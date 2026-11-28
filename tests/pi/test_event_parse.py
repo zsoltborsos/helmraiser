@@ -194,6 +194,7 @@ class TestClassify:
             "insufficient_quota",
             "529 overloaded",
             "Provider Overloaded",
+            "Codex error: The usage limit has been reached",
         ],
     )
     def test_error_matching_quota_pattern(self, message: str):

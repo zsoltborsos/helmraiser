@@ -20,7 +20,9 @@ if TYPE_CHECKING:
 
 GARBAGE_TYPE = "stderr_or_garbage"
 
-QUOTA_PATTERN = re.compile(r"(429|rate.?limit|quota|insufficient|overloaded|529)", re.IGNORECASE)
+QUOTA_PATTERN = re.compile(
+    r"(429|rate.?limit|usage.?limit|quota|insufficient|overloaded|529)", re.IGNORECASE
+)
 
 UNREADABLE_USAGE_MESSAGE = (
     "pi reported no readable usage on an assistant message (input/output/cost.total); "

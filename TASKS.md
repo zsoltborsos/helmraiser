@@ -172,10 +172,24 @@ Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks
    - Clean cases, held-out findings/severe: v1 22/0, v5 30/0, v7 48/2 (clean-e2923a21,
      tests derive the expected value from the production constant; not audited), v8 24/0.
    - Reading alone is not the lever: `v8` reads as much as v5 and v7 (median 16 files
-     against 7) at the highest cost and catches the fewest. The differences between
-     variants are two to four hits on 11 cases, too few to pick one. Keep the live
-     directive as is; the next gain needs more held-out cases (Standards ones above all),
-     not more variants.
+     against 7) at the highest cost and catches the fewest.
+   - Checks on the measurement (`heldout/NOTES.md`): re-grading 290 rows with
+     `gpt-6.2-sol:xhigh` agrees with the profile judge on 286, so the judge is not the
+     noise. A read-only audit of the five misses no variant caught found two bad labels
+     (miss-9cc9b093 rests on brief text added after the review; miss-58f95f20 on padding
+     the brief did not name), now in `heldout/excluded.json`; the other three are
+     findable from the repo (sibling help tests, tint compositing, test routes added
+     after `buildApp`). That leaves 9 fair held-out misses; re-graded, the four prompt
+     variants score 11, 13, 14 and 13 of 27: a tie.
+   - Severity needs no calibration: every finding, minor too, goes back to the
+     implementer in the feedback round (`runner.py`, `review_feedback_rounds`).
+   - The reviewer model moves recall more than any prompt. `v1` on the 9 fair held-out
+     misses: `astra:high` (live) 11/27, `astra:xhigh` 12/27, `sol:xhigh` 16/27 (it alone
+     catches 0fd56e6d 3/3 and 4f7bb745 once), with no more clean-case noise (20 findings,
+     0 severe). Derivation, 1 rep: 9, 10 and 9 of 17. `sol:xhigh` reads about twice the
+     input tokens of `astra:high` (median 311k against 134k held-out).
+     Next: decide on `sol:xhigh` for the live review profile, then grow the held-out set
+     (Standards cases above all) before testing further prompts.
    Remaining after that: the implement-stage pass, first `pi_rpc_implement` on against
    off (a candidate for the next live experiment), which informs item 1.
 5. **Decide on redacting verify output sent to models.** Verify and evidence tails reach

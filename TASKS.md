@@ -63,10 +63,18 @@ the grilling session:
 - **Report.** `experiment report [<name>] [--json]`: judged win/tie/loss, wins by
   failure, median cost/time/iterations, review verdicts and post-pick rework per arm, a
   sign-test p-value on judged pairs, the reasons.
-- **First experiment: running.** `hub-skills-vs-none`, started 2026-11-25 22:26 UTC: A
-  `default` (hub skills) against B `none`, all projects, 30 decided pairs or 2026-12-09,
-  brake 95%. Check it with `helmraiser experiment status|report`. Leeboard rule `a21b` tells
-  coordinators to pick pairs through a blind judge.
+- **First experiment: ended.** `hub-skills-vs-none` (2026-11-25 to 2026-11-29, 30 pairs):
+  A `default` (hub skills) 16 judged wins, B `none` 11, 2 ties, sign test p = 0.44. The
+  owner kept skills on (the config default).
+- **Second experiment: running.** `impl-sol-vs-astra-medium`, started 2026-11-29: which
+  6.2 model writes and which reviews. A implements with `gpt-6.2-sol:medium` (plan `:high`,
+  fallback `:xhigh`) and reviews with `gpt-6.2-astra:xhigh`; B implements with
+  `gpt-6.2-astra:medium` (plan `:high`, fallback `:xhigh`) and reviews with
+  `gpt-6.2-sol:xhigh`, the live review profile since the replay (item 4 under Next).
+  Neither arm is today's implement setup (`gpt-6.1-sol`), which unpaired runs keep.
+  30 decided pairs or 2026-12-13, brake 95%. Check it with
+  `helmraiser experiment status|report`. Leeboard rule `a21b` tells coordinators to pick
+  pairs through a blind judge.
 
 Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks):
 

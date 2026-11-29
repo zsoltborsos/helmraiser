@@ -289,6 +289,40 @@ async def test_second_run_copies_the_routing_of_the_first(
     assert len(ledger.events(run_y_id, types=("routing",))) == len(decisions)
 
 
+async def test_routing_events_name_the_implement_model_of_each_arm(
+    make_task, make_run, ledger, config, reading
+):
+    start(ledger)
+    task = make_task()
+    routed = task.models["implement"].render()
+    decisions = [
+        {"lever": "plan", "from": False, "to": False, "reason": "no_plan_headroom", "headroom": {}},
+        {
+            "lever": "implement",
+            "from": routed,
+            "to": routed,
+            "reason": "overflow_not_needed",
+            "headroom": {},
+        },
+    ]
+    arm, pair = fork_decision(task, ledger, config, NOW).runs(labels=("B", "A"))
+    run_x, _ = make_run(task, adapter(), arm=arm, pair=pair, routing_decisions=decisions)
+    await run_x.run()
+    run_y_id = ledger.pair_for_run(run_x.run_id)["run_y"]
+
+    x_events = [e["payload"] for e in ledger.events(run_x.run_id, types=("routing",))]
+    y_events = [e["payload"] for e in ledger.events(run_y_id, types=("routing",))]
+
+    arm_b = ARM_B_MODEL.render()
+    assert x_events == [
+        decisions[0],
+        {**decisions[1], "from": arm_b, "to": arm_b, "arm": "B"},
+    ]
+    assert y_events == decisions
+    replaced = ledger.events(run_x.run_id, types=("experiment_arm",))[0]["payload"]["replaced"]
+    assert replaced == {"models": {"implement": routed}}
+
+
 async def test_second_run_takes_its_own_base_when_the_first_left_none(
     make_task, make_run, ledger, config, data_dir, tmp_project, reading
 ):

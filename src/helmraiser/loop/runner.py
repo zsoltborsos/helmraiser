@@ -53,7 +53,7 @@ from helmraiser.loop.budget import (
 from helmraiser.loop.delivery import open_pull_request, pr_body
 from helmraiser.loop.evidence import EvidenceResult, run_evidence
 from helmraiser.loop.excerpt import DEFAULT_EXCERPT_CHARS, DEFAULT_EXCERPT_LINES, FailureReport
-from helmraiser.loop.experiments import RunArm, RunPair, apply_arm
+from helmraiser.loop.experiments import RunArm, RunPair, apply_arm, arm_routing
 from helmraiser.loop.hints import SETUP_READONLY_HINT, setup_readonly_line
 from helmraiser.loop.merge import MergeDecision, decide
 from helmraiser.loop.pairs import auto_pick
@@ -427,7 +427,13 @@ class GovernedRun:
         self.adapter_factory = adapter_factory
         self.pi_version = pi_version
         self.data_dir = data_dir
-        self.routing_decisions = copy.deepcopy(routing_decisions or [])
+        # As dispatched, before any arm; a pair's claim gives run Y these with its arm.
+        self._unarmed_routing = copy.deepcopy(routing_decisions or [])
+        self.routing_decisions = (
+            arm_routing(self._unarmed_routing, arm)
+            if arm is not None
+            else copy.deepcopy(self._unarmed_routing)
+        )
         self.project_notes = project_notes_for_body(task.project, task.body)
         self._leeboard_brief: BriefResult | None = None
         self.run_id = resolve_run_id(run_id)
@@ -652,7 +658,7 @@ class GovernedRun:
     def _pair_claim(self) -> dict[str, Any] | None:
         """What this run's claim records for its pair's other run (``claim_queued_run``):
         that run's row and ``experiment_arm`` event, with its own arm applied to the
-        task as dispatched, and copies of this run's routing decisions."""
+        task as dispatched, and the routing decisions as they apply to that arm."""
         if self.pair is None or self.arm is None:
             return None
         arm = self.pair.arm
@@ -666,7 +672,7 @@ class GovernedRun:
             ),
             "events": [
                 ("experiment_arm", arm_event(arm, replaced)),
-                *(("routing", decision) for decision in self.routing_decisions),
+                *(("routing", decision) for decision in arm_routing(self._unarmed_routing, arm)),
             ],
         }
 

@@ -100,6 +100,23 @@ def apply_arm(
     return replace(task, models={**task.models, **arm.models}), replaced
 
 
+def arm_routing(decisions: list[dict[str, Any]], arm: RunArm) -> list[dict[str, Any]]:
+    """``decisions`` (made on the task before any arm) as they apply to a run with
+    ``arm``. An arm that sets the implement model overrides the implement lever, so
+    that decision names the arm's model as ``from`` and ``to`` and the arm as ``arm``;
+    what routing had chosen stays in the ``replaced`` field of the ``experiment_arm``
+    event."""
+    model = arm.models.get("implement")
+    return [
+        (
+            {**decision, "from": model.render(), "to": model.render(), "arm": arm.name}
+            if model is not None and decision.get("lever") == "implement" and "to" in decision
+            else dict(decision)
+        )
+        for decision in decisions
+    ]
+
+
 @dataclass(frozen=True)
 class RunPair:
     """Given to the run that claims a task as a pair (run X): the experiment and the

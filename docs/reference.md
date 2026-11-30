@@ -185,7 +185,7 @@ Until the pick, the commands and the status output name a paired run by its labe
 by its arm.
 
 ```bash
-helmraiser pick <task> X|Y|tie --reason "<why>" --judge "<harness/agent (model, effort)>" [--json]
+helmraiser pick <task> X|Y|tie --reason "<why>" --judge "<harness/agent (model, effort)>" [--no-deliver] [--json]
 ```
 
 `<task>` is a task id (the short id or `<project-key>:<id>`) or a run of the pair,
@@ -218,6 +218,10 @@ exits 2. Otherwise `pick`, in this order:
    merges (see [Policies](#policies)).
 4. prints the reveal: which arm each label was, with that arm's overrides.
 
+With `--no-deliver`, step 3 is skipped: the picked arm stays `awaiting_approval` with
+its pending merge approval, as an ordinary run. Rework it with `rework`, then deliver it
+with `approve` (or `land` for `delivery: pr`). `delivered` is then `null`.
+
 `tie` delivers the cheaper arm (lower `cost_usd`), then the one with fewer iterations,
 then X. The pair's `pick` stays `tie`.
 
@@ -226,7 +230,7 @@ Because `pick` delivers, review the chosen arm against its brief before picking,
 that `show <task>` and `status` print for a pair awaiting its pick says so.
 
 `--json` prints one object: `picked`, `task_id`, `decided_by`, `reason`, `judge`,
-`delivered` (the delivered label), `winner` (`label`, `run_id`, `status`, `branch_name`,
+`delivered` (the delivered label, or `null` with `--no-deliver` or a refused delivery), `winner` (`label`, `run_id`, `status`, `branch_name`,
 `delivery` and `head` or `pr_url`), `loser` (`label`, `run_id`, `status`, `branch_name`,
 and `worktree_removed` / `worktree_error` when `pick` rejected it), `reveal`
 (`{"X": {"arm", "overrides"}, "Y": {…}}`), `unblinded` (whether [`--reveal`](#--reveal)
@@ -512,7 +516,7 @@ scope approval, or no arm awaits its merge approval (both failed).
 code 2:
 
 ```text
-this run is one arm of a pair; pick first, then rework the winner (helmraiser pick <task>)
+this run is one arm of a pair; pick first, then rework the winner (helmraiser pick <task> X|Y --no-deliver)
 ```
 
 A rework would change what the pick judges. After the pick, the picked run is reworked
@@ -1545,7 +1549,9 @@ run. It requires a non-empty, non-whitespace `--note`, refuses `--paths` and any
 awaiting a scope approval (exit 2). It does not touch `paths:` or any other byte of the
 task file. It re-reads and validates the owner's task file before deciding, so edits to
 the body or verify contract become the ledger snapshot and the run's `task.md`; an
-invalid file leaves the run parked without recording a decline. The pending scope
+invalid file leaves the run parked without recording a decline. If the edited
+`paths:` already lists a requested path, the decline is refused (exit 2) with the
+`approve --paths` command that takes those paths instead. The pending scope
 approval row becomes `decision: "declined"` with the note. The `handed_back` payload is
 `{"stage": "implement", "scope": {"paths": [], "declined": [<requested paths>], "note": <note>}}`.
 The run resumes in the requesting implement session (the fallback's when it asked),

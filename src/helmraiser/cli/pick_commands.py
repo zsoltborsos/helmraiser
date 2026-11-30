@@ -88,6 +88,11 @@ def pick(
     judge: str = typer.Option(
         ..., "--judge", help="Who judged: harness/agent (model, effort); recorded with the pick"
     ),
+    deliver: bool = typer.Option(
+        True,
+        "--deliver/--no-deliver",
+        help="--no-deliver leaves the picked arm awaiting merge approval, to rework it first",
+    ),
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
@@ -95,6 +100,8 @@ def pick(
     reject the other arm (branch kept), deliver the picked arm as ``approve`` does (merge
     delivery merges it, PR delivery opens its PR), and reveal which arm each label was.
     Review the chosen arm before picking: this is its last review before delivery.
+    With --no-deliver the picked arm stays awaiting merge approval as an ordinary run,
+    for ``rework`` and then ``approve``.
     ``tie`` delivers the cheaper arm, then the one with fewer iterations, then X."""
 
     def refuse(message: str, code: int = commands.EXIT_ERROR) -> NoReturn:
@@ -167,18 +174,19 @@ def pick(
         "delivery": winner_row["delivery"],
     }
     error: str | None = None
-    try:
-        pr_url, head = commands._approve_merge(
-            ledger,
-            winner_row,
-            winner_task,
-            ledger.pending_approval(states[winner].run_id),
-            reason,
-            base,
-        )
-        won.update({"pr_url": pr_url} if pr_url else {"head": head})
-    except commands.MergeApprovalRefused as exc:
-        error = str(exc)
+    if deliver:
+        try:
+            pr_url, head = commands._approve_merge(
+                ledger,
+                winner_row,
+                winner_task,
+                ledger.pending_approval(states[winner].run_id),
+                reason,
+                base,
+            )
+            won.update({"pr_url": pr_url} if pr_url else {"head": head})
+        except commands.MergeApprovalRefused as exc:
+            error = str(exc)
     # The run says what became of it: ``landed`` once its merge or its pull request
     # is made, ``awaiting_approval`` after a refused delivery.
     delivered = ledger.get_run(states[winner].run_id)
@@ -190,7 +198,7 @@ def pick(
         "decided_by": decided_by,
         "reason": reason,
         "judge": judge,
-        "delivered": winner if error is None else None,
+        "delivered": winner if error is None and deliver else None,
         "winner": won,
         "loser": lost,
         "reveal": pairs.reveal(ledger, pair),
@@ -217,7 +225,8 @@ def pick(
 
 def _print_pick(payload: dict[str, Any]) -> None:
     won, lost = payload["winner"], payload["loser"]
-    what = f"tie ({won['label']} is delivered)" if payload["picked"] == "tie" else payload["picked"]
+    kept = "delivered" if payload["delivered"] else "kept"
+    what = f"tie ({won['label']} is {kept})" if payload["picked"] == "tie" else payload["picked"]
     typer.echo(f"picked {what} for {payload['task_id']}, judged by {payload['judge']}")
     if "worktree_removed" in lost:
         typer.echo(f"  {lost['label']} rejected: run {lost['run_id']}")
@@ -231,6 +240,12 @@ def _print_pick(payload: dict[str, Any]) -> None:
         typer.echo(
             "  the pick is recorded and the run awaits merge approval as any run: "
             f"helmraiser approve {won['run_id']}"
+        )
+    elif payload["delivered"] is None:
+        typer.echo(f"  {won['label']} not delivered (--no-deliver): run {won['run_id']}")
+        typer.echo(
+            "  it awaits merge approval as any run: "
+            f"helmraiser rework {won['run_id']} or helmraiser approve {won['run_id']}"
         )
     elif "pr_url" in won:
         typer.echo(f"  {won['label']} PR opened: run {won['run_id']} → {won['pr_url']}")

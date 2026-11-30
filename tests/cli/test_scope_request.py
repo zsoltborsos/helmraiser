@@ -274,6 +274,29 @@ def test_decline_needs_pending_scope(tmp_project, data_dir, fake_pi, kind):
     assert decision_state(ledger, run_id, path, data_dir) == before
 
 
+def test_decline_refuses_paths_the_edited_task_grants(tmp_project, data_dir, fake_pi):
+    outcome, path = park_on_scope(tmp_project, data_dir, fake_pi)
+    text = path.read_text()
+    assert "paths:\n- done.txt\n" in text  # intake rewrote the file
+    path.write_text(text.replace("paths:\n- done.txt\n", "paths:\n- done.txt\n- docs/notes.md\n"))
+    run_id = outcome["run_id"]
+    ledger = Ledger(data_dir / "helmraiser.db")
+    before = decision_state(ledger, run_id, path, data_dir)
+    result = invoke("approve", run_id, "--decline", "--note", "no", "--json", data_dir=data_dir)
+    assert result.exit_code == 2, result.output
+    error = json.loads(result.output)["error"]
+    assert "now grants docs/notes.md" in error
+    assert f"helmraiser approve {run_id} --paths docs/notes.md" in error
+    assert decision_state(ledger, run_id, path, data_dir) == before
+
+    result = invoke("approve", run_id, "--paths", "docs/notes.md", "--json", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    assert (ledger.get_run(run_id)["status"], ledger.get_run(run_id)["stage"]) == (
+        "resuming",
+        "implement",
+    )
+
+
 def test_decline_invalid_task_is_read_only(tmp_project, data_dir, fake_pi):
     outcome, path = park_on_scope(tmp_project, data_dir, fake_pi)
     path.write_text(path.read_text().replace("policy: review", "policy: nonsense"))

@@ -2241,7 +2241,29 @@ def _decline_scope(
     requested = request["paths"] if request else []
     task_row = ledger.get_task(str(row["task_id"]))
     assert task_row is not None  # _awaiting_run refuses a run without one
-    spec, _ = _reread_task(ledger, run_id, task_row, config, data_dir, as_json=as_json, parked=True)
+
+    def refuse_granted(spec: TaskSpec, source: Path) -> None:
+        # The decline tells the implementer the paths are unchanged; an edited task file
+        # that grants a requested path would contradict it. ``approve`` takes such paths.
+        granted = [p for p in requested if p in (spec.paths or [])]
+        if granted:
+            _fail(
+                f"{source} now grants {', '.join(granted)}: approve them with "
+                f"`helmraiser approve {run_id} --paths {','.join(granted)}`, not --decline",
+                as_json=as_json,
+                code=EXIT_VALIDATION,
+            )
+
+    spec, _ = _reread_task(
+        ledger,
+        run_id,
+        task_row,
+        config,
+        data_dir,
+        as_json=as_json,
+        parked=True,
+        check=refuse_granted,
+    )
     ledger.decide_approval(int(pending["id"]), "declined", note)
     payload = _hand_back(
         ledger,
@@ -2460,7 +2482,7 @@ def _rework_run(
         # A rework would change what the pick judges, and count against one arm.
         _fail(
             "this run is one arm of a pair; pick first, then rework the winner "
-            f"(helmraiser pick {pair['task_id']})",
+            f"(helmraiser pick {pair['task_id']} X|Y --no-deliver)",
             as_json=as_json,
             code=EXIT_VALIDATION,
         )

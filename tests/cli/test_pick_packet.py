@@ -261,7 +261,7 @@ def test_rework_is_refused_before_the_pick_and_allowed_after_it(
         assert refused.exit_code == 2, refused.output
         assert json.loads(refused.stdout)["error"] == (
             "this run is one arm of a pair; pick first, then rework the winner "
-            f"(helmraiser pick {task_id})"
+            f"(helmraiser pick {task_id} X|Y --no-deliver)"
         )
     with open_ledger(data_dir) as ledger:
         assert ledger.reworks(x["run_id"]) == []
@@ -302,4 +302,44 @@ def test_pick_reports_a_pull_request_as_opened_not_as_landed(
     lines = result.output.splitlines()
     assert f"  X PR opened: run {x['run_id']} → https://example.test/pr/1" in lines
     assert f"  it is not merged yet: helmraiser land {x['run_id']}" in lines
+    assert not [line for line in lines if "landed" in line]
+
+
+def test_pick_no_deliver_keeps_the_winner_for_rework(
+    tmp_project, data_dir, pi, reading  # noqa: F811
+):
+    task_id = queue_task(tmp_project, data_dir)
+    start_experiment(data_dir)
+    x, y, _ = work(data_dir=data_dir)
+    head = git(tmp_project, "rev-parse", "HEAD")
+
+    result = invoke("pick", task_id, "X", *PICK, "--no-deliver", "--json", data_dir=data_dir)
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["delivered"] is None and "error" not in payload
+    assert payload["winner"]["status"] == "awaiting_approval"
+    assert "head" not in payload["winner"] and "pr_url" not in payload["winner"]
+    assert payload["loser"]["status"] == "failed"
+    assert git(tmp_project, "rev-parse", "HEAD") == head
+    with open_ledger(data_dir) as ledger:
+        assert ledger.pair_for_task(task_id)["pick"] == "X"
+        assert ledger.pending_approval(x["run_id"])["kind"] == "merge"
+    rework = invoke("rework", x["run_id"], "--note", "tidy up", "--json", data_dir=data_dir)
+    assert rework.exit_code == 0, rework.output
+    assert json.loads(rework.stdout)["status"] == "resuming"
+
+
+def test_pick_no_deliver_says_how_to_go_on(tmp_project, data_dir, pi, reading):  # noqa: F811
+    task_id = queue_task(tmp_project, data_dir)
+    start_experiment(data_dir)
+    x, _y, _ = work(data_dir=data_dir)
+
+    result = invoke("pick", task_id, "tie", *PICK, "--no-deliver", data_dir=data_dir)
+
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0].startswith("picked tie (")
+    assert "is kept)" in lines[0]
+    assert any("not delivered (--no-deliver)" in line for line in lines)
     assert not [line for line in lines if "landed" in line]

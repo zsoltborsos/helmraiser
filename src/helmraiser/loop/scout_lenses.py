@@ -26,34 +26,75 @@ Verify hints: the project's existing documentation checks (link checker, doc tes
 markdown lint) if it has them, and a check that the stale text is gone, such as
 "! grep -n 'old-flag' README.md".
 """,
-    "tests": """Find tests that give no real assurance. Look for:
+    "tests": """Find tests that give no real assurance, and behaviour that no test protects. Look for:
 1. Tests that cannot fail: they would still pass if the behaviour they name were removed
    or reverted. For example, they assert what a mock was told to return, assert on their
    own input, assert only a type or "not None", or catch and discard the failure.
-2. Duplicates: two tests that prove the same behaviour through the same interface, with no
+2. Tautological expected values: the expected value is computed with the code under test,
+   its helpers or its data (a loop over the production table expecting whatever it says),
+   or restates the same rule. Such a test copies a mistaken rule; expect literal values.
+3. Duplicates: two tests that prove the same behaviour through the same interface, with no
    different input or branch.
-3. Implementation pinning: tests that assert private helpers, call order or internal
+4. Cross-level duplicates: a higher-level test re-proving what a lower-level test pins (for
+   example per-feature 401/403 HTTP tests next to a full access-decision grid). Keep the
+   lowest level that proves it, plus one case that proves the wiring.
+5. Fan-out: a table or loop whose rows outnumber the distinct branches of the code it
+   tests. Report rows against branches.
+6. False concurrency: a test named as a race whose calls cannot interleave (no barrier,
+   pause or controlled scheduling). It is a sequential duplicate.
+7. Change detectors: the same migration filename, config value, constant or copy pinned in
+   several tests; tests that grep source, config or CSS text; tests that pin HTML
+   attribute order. Keep one pin each.
+8. Hand-listed "nothing was called" spy lists, which a new method escapes. Prefer one
+   guard that fails on any call.
+9. Implementation pinning: tests that assert private helpers, call order or internal
    structure, where a test of the behaviour exists or should exist instead.
-4. Snapshots that capture incidental output rather than the behaviour.
-5. Tests whose name promises a behaviour their body never exercises.
+10. Tests of the harness or of the test's own helper, presented as product tests.
+11. Snapshots that capture incidental output rather than the behaviour.
+12. Tests whose name promises a behaviour their body never exercises, including a name
+   that says X is "protected elsewhere" or "the same as Y" when the body only compares
+   constants.
 Look first at tests near recently changed code (recent_commits). Do not flag a test for
 style alone.
 
+Separate the findings into four kinds and start each candidate's title with its kind:
+"Gap:" (a behaviour no test in the suite catches), "False picture:" (a test that claims
+protection it does not give), "Duplicate:" (a true duplicate, removed against a named
+keeper), "Cosmetic:" (a collapse that changes no assurance). Do not mix kinds in one
+candidate. Propose gaps and false pictures before duplicates and cosmetic collapses.
+
 Evidence: the test's file:line and the file:line of the production behaviour it should
-prove; for a duplicate, both tests.
+prove; for a duplicate, both tests. Give any count of removable tests as "an upper bound,
+by reading" unless mutation checks back it. If you quote the size of the suite, take it
+from the runner's own report, and check that the runner does not also collect stale
+copies (other worktrees, .claude/worktrees).
 
 In "change", prefer strengthening the test so it fails when the behaviour is reverted.
 Merge duplicates. Delete a test only when another named test already proves the same
-behaviour. Never weaken an assertion. Require each strengthened or remaining test to be proved able to fail, by a check rather
-than a report. In "verify_hints", propose one mutation check per test: a command that
-breaks the named behaviour without changing any file in the worktree (for example a short
-script that patches it with a mock, or that runs the test against a modified copy of the
-source outside the worktree), runs only that test, and exits 0 only when the test fails.
-Say that the check is red_on_base: on the unchanged code the weak test survives the
-mutation, so the check fails until the test is strengthened. When the named test survives
-its mutation, print the fixed marker `MUTANT SURVIVED: <test name>` before exiting nonzero.
-Name that exact marker as the step's red_output in the hint. Never print the survival
-marker for runner-loading errors or other infrastructure failures.
+behaviour, and name that keeper in "change". Never delete or shrink a test that another
+candidate names as its keeper; a removal that leans on a table or grid is safe only while
+every row it relies on stays. Before folding a table to one row per class, name each
+class boundary and add a mutation check that breaks it, so a folded row that alone caught
+a case is kept. Never weaken an assertion. Require each strengthened or remaining test to
+be proved able to fail, by a check rather than a report. In "verify_hints", propose one
+mutation check per test: a command that breaks the named behaviour without changing any
+file in the worktree (for example a short script that patches it with a mock, or that
+runs the test against a modified copy of the source outside the worktree), runs only that
+test, and exits 0 only when the test fails. Say that the check is red_on_base: on the
+unchanged code the weak test survives the mutation, so the check fails until the test is
+strengthened. When the named test survives its mutation, print the fixed marker
+`MUTANT SURVIVED: <test name>` before exiting nonzero. Name that exact marker as the
+step's red_output in the hint. Never print the survival marker for runner-loading errors
+or other infrastructure failures.
+
+Each mutation check makes its own fresh copy outside the worktree and never shares it with
+another check. It first runs the test on the unmutated copy, and exits nonzero without
+the marker unless that baseline passes. A run that fails to load or build, that runs no
+test, or where the mutant throws for a reason unrelated to the behaviour (for example a
+name out of scope) is an error, not a kill: exit nonzero without the marker. For a "Gap:"
+or "False picture:" candidate, also say whether any other test catches the break: give a
+second check that runs the same mutation against the whole suite, because a break that
+nothing in the suite catches is the severe finding.
 
 Verify hints: the mutation checks; the changed test files; the project's full test suite
 and its coverage gate, if it has one, as evidence. Coverage must not drop.

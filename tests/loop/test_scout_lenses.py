@@ -7,7 +7,79 @@ from helmraiser.pi.directives import render_scout_directives
 BASE = '# Helmraiser scout id — read-only task discovery\n\nScout project repo in the detached worktree at tree. This is strictly\nread-only: never modify, create, or delete files. Propose only code or documentation\nwork that can be verified by local commands. Do not propose host, cloud, provider,\ndeployment, credential, or external-service work. Do not reopen recorded owner\ndecisions. Do not propose work touching these excluded path prefixes: (none).\n\nReturn only one strict JSON list, with no Markdown fence or prose. Every object must\nhave exactly these keys: "id", "title", "why", "evidence", "files", "change",\n"verify_hints", "size", "needs_owner_ruling", and "ruling_question". Evidence is\na non-empty list of relative "file:line" strings; files is a non-empty list of\nrelative paths; size is "S", "M", or "L". Set needs_owner_ruling true and provide\na non-empty ruling_question whenever the work requires an owner decision.\n\nverify_hints is a list of non-empty strings or objects. Each object requires a\nnon-empty string command (run is a synonym); optional keys are timeout (positive\ninteger), red_on_base (boolean), red_output (non-empty string), and purpose (string).\nUnknown hint-object keys are ignored. For a probe that must fail before the change,\nset red_on_base: true and red_output to a non-empty literal failure marker.\n\n- Keep each evidence entry exactly "file:line"; name the symbol at that line in "why" (for example "DiaryExcerpt in src/api.py"), so the finding survives small line shifts.\n- Make "change" name every edit the verify hints check, and nothing the code contradicts; read the code before stating how it behaves.\n- A candidate that only changes tests never asks to edit production code; prove a test can fail with a mutation check outside the worktree instead.\n- Put findings that touch the same file into one candidate.\n- When a candidate removes information from logs, errors or other output, its "change" also says what must remain (for example fixed labels, counts, durations or class names).\n'
 TEXTS = {
     "docs": 'Find documentation that disagrees with the code. Read the project\'s user-facing and\nagent-facing documents (README, docs/, AGENTS.md, CLAUDE.md, CURRENT_STATE.md, TASKS.md,\nskill files) and the help strings of its commands. Check each concrete claim, such as a\ncommand, flag, option, default, file path, config key, limit, behaviour or status, against\nthe code. Report a claim only when the code contradicts it, or when a document describes a\nbehaviour but omits a part of it that would make a reader act wrongly.\n\nEvidence must always pair the document line with the code line that contradicts it, for\nexample "README.md:40" and "src/cli.py:112". Do not report style, tone, wording\npreferences, or missing documentation for internal code.\n\nIn "change", give the corrected text, describing only what the code does. If the code\nlooks wrong rather than the document, set needs_owner_ruling and ask which one is\nintended. Group the findings for one document area into one candidate, size S or M.\nVerify hints: the project\'s existing documentation checks (link checker, doc tests,\nmarkdown lint) if it has them, and a check that the stale text is gone, such as\n"! grep -n \'old-flag\' README.md".\n',
-    "tests": 'Find tests that give no real assurance. Look for:\n1. Tests that cannot fail: they would still pass if the behaviour they name were removed\n   or reverted. For example, they assert what a mock was told to return, assert on their\n   own input, assert only a type or "not None", or catch and discard the failure.\n2. Duplicates: two tests that prove the same behaviour through the same interface, with no\n   different input or branch.\n3. Implementation pinning: tests that assert private helpers, call order or internal\n   structure, where a test of the behaviour exists or should exist instead.\n4. Snapshots that capture incidental output rather than the behaviour.\n5. Tests whose name promises a behaviour their body never exercises.\nLook first at tests near recently changed code (recent_commits). Do not flag a test for\nstyle alone.\n\nEvidence: the test\'s file:line and the file:line of the production behaviour it should\nprove; for a duplicate, both tests.\n\nIn "change", prefer strengthening the test so it fails when the behaviour is reverted.\nMerge duplicates. Delete a test only when another named test already proves the same\nbehaviour. Never weaken an assertion. Require each strengthened or remaining test to be proved able to fail, by a check rather\nthan a report. In "verify_hints", propose one mutation check per test: a command that\nbreaks the named behaviour without changing any file in the worktree (for example a short\nscript that patches it with a mock, or that runs the test against a modified copy of the\nsource outside the worktree), runs only that test, and exits 0 only when the test fails.\nSay that the check is red_on_base: on the unchanged code the weak test survives the\nmutation, so the check fails until the test is strengthened. When the named test survives\nits mutation, print the fixed marker `MUTANT SURVIVED: <test name>` before exiting nonzero.\nName that exact marker as the step\'s red_output in the hint. Never print the survival\nmarker for runner-loading errors or other infrastructure failures.\n\nVerify hints: the mutation checks; the changed test files; the project\'s full test suite\nand its coverage gate, if it has one, as evidence. Coverage must not drop.\n',
+    "tests": """Find tests that give no real assurance, and behaviour that no test protects. Look for:
+1. Tests that cannot fail: they would still pass if the behaviour they name were removed
+   or reverted. For example, they assert what a mock was told to return, assert on their
+   own input, assert only a type or "not None", or catch and discard the failure.
+2. Tautological expected values: the expected value is computed with the code under test,
+   its helpers or its data (a loop over the production table expecting whatever it says),
+   or restates the same rule. Such a test copies a mistaken rule; expect literal values.
+3. Duplicates: two tests that prove the same behaviour through the same interface, with no
+   different input or branch.
+4. Cross-level duplicates: a higher-level test re-proving what a lower-level test pins (for
+   example per-feature 401/403 HTTP tests next to a full access-decision grid). Keep the
+   lowest level that proves it, plus one case that proves the wiring.
+5. Fan-out: a table or loop whose rows outnumber the distinct branches of the code it
+   tests. Report rows against branches.
+6. False concurrency: a test named as a race whose calls cannot interleave (no barrier,
+   pause or controlled scheduling). It is a sequential duplicate.
+7. Change detectors: the same migration filename, config value, constant or copy pinned in
+   several tests; tests that grep source, config or CSS text; tests that pin HTML
+   attribute order. Keep one pin each.
+8. Hand-listed "nothing was called" spy lists, which a new method escapes. Prefer one
+   guard that fails on any call.
+9. Implementation pinning: tests that assert private helpers, call order or internal
+   structure, where a test of the behaviour exists or should exist instead.
+10. Tests of the harness or of the test's own helper, presented as product tests.
+11. Snapshots that capture incidental output rather than the behaviour.
+12. Tests whose name promises a behaviour their body never exercises, including a name
+   that says X is "protected elsewhere" or "the same as Y" when the body only compares
+   constants.
+Look first at tests near recently changed code (recent_commits). Do not flag a test for
+style alone.
+
+Separate the findings into four kinds and start each candidate's title with its kind:
+"Gap:" (a behaviour no test in the suite catches), "False picture:" (a test that claims
+protection it does not give), "Duplicate:" (a true duplicate, removed against a named
+keeper), "Cosmetic:" (a collapse that changes no assurance). Do not mix kinds in one
+candidate. Propose gaps and false pictures before duplicates and cosmetic collapses.
+
+Evidence: the test's file:line and the file:line of the production behaviour it should
+prove; for a duplicate, both tests. Give any count of removable tests as "an upper bound,
+by reading" unless mutation checks back it. If you quote the size of the suite, take it
+from the runner's own report, and check that the runner does not also collect stale
+copies (other worktrees, .claude/worktrees).
+
+In "change", prefer strengthening the test so it fails when the behaviour is reverted.
+Merge duplicates. Delete a test only when another named test already proves the same
+behaviour, and name that keeper in "change". Never delete or shrink a test that another
+candidate names as its keeper; a removal that leans on a table or grid is safe only while
+every row it relies on stays. Before folding a table to one row per class, name each
+class boundary and add a mutation check that breaks it, so a folded row that alone caught
+a case is kept. Never weaken an assertion. Require each strengthened or remaining test to
+be proved able to fail, by a check rather than a report. In "verify_hints", propose one
+mutation check per test: a command that breaks the named behaviour without changing any
+file in the worktree (for example a short script that patches it with a mock, or that
+runs the test against a modified copy of the source outside the worktree), runs only that
+test, and exits 0 only when the test fails. Say that the check is red_on_base: on the
+unchanged code the weak test survives the mutation, so the check fails until the test is
+strengthened. When the named test survives its mutation, print the fixed marker
+`MUTANT SURVIVED: <test name>` before exiting nonzero. Name that exact marker as the
+step's red_output in the hint. Never print the survival marker for runner-loading errors
+or other infrastructure failures.
+
+Each mutation check makes its own fresh copy outside the worktree and never shares it with
+another check. It first runs the test on the unmutated copy, and exits nonzero without
+the marker unless that baseline passes. A run that fails to load or build, that runs no
+test, or where the mutant throws for a reason unrelated to the behaviour (for example a
+name out of scope) is an error, not a kill: exit nonzero without the marker. For a "Gap:"
+or "False picture:" candidate, also say whether any other test catches the break: give a
+second check that runs the same mutation against the whole suite, because a break that
+nothing in the suite catches is the severe finding.
+
+Verify hints: the mutation checks; the changed test files; the project's full test suite
+and its coverage gate, if it has one, as evidence. Coverage must not drop.
+""",
     "guardrails": """Find project rules that nothing enforces, and checks that cannot catch what they guard.
 Read the rules the project states for itself: AGENTS.md, CLAUDE.md, CONTRIBUTING, docs on
 development or testing, .helmraiser/notes.md, and the header comments of guard scripts and
@@ -66,7 +138,25 @@ def test_mutation_failure_marker():
     assert "When the named test survives" in text
     assert "before exiting nonzero" in text
     assert "red_output" in text
-    assert "Never print the survival\nmarker for runner-loading errors" in text
+    assert "Never print the survival marker for runner-loading errors" in text
+
+
+def test_tests_lens_audit_rules():
+    text = lens_text("tests")
+    for kind in ('"Gap:"', '"False picture:"', '"Duplicate:"', '"Cosmetic:"'):
+        assert kind in text
+    assert "Tautological expected values" in text
+    assert "Cross-level duplicates" in text
+    assert "rows outnumber the distinct branches" in text
+    assert "False concurrency" in text
+    assert "name that keeper" in text
+    assert "Never delete or shrink a test that another\ncandidate names as its keeper" in text
+    assert "mutation check that breaks it" in text
+    assert "first runs the test on the unmutated copy" in text
+    assert "runs no\ntest" in text
+    assert "is an error, not a kill" in text
+    assert "against the whole suite" in text
+    assert '"an upper bound,\nby reading"' in text
 
 
 def test_state_compatibility():

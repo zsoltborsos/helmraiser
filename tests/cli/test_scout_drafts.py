@@ -1147,6 +1147,12 @@ class TestScoutCommand:
         assert fm["verify"][0]["run"] == second_command
         assert fm["status"] == "draft" and "intake" not in fm
         assert ledger.get_task(task_id)["snapshot"] == Path(out["written_paths"][0]).read_text()
+        # Intake reads the scout's hints on both attempts; the written draft keeps only
+        # the verify intake wrote, so the body cannot contradict it.
+        assert all("## Verify hints" in prompt for prompt in prompts)
+        written_body = parse_frontmatter(Path(out["written_paths"][0]).read_text())["body"]
+        assert "## Verify hints" not in written_body
+        assert "## Goal" in written_body and "## Change" in written_body
         note = "re-proposed after a failed acceptance check: broken"
         assert note in draft["intake_notes"]
         assert note in Path(out["report_path"]).read_text()

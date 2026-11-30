@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, Required, TypedDict
@@ -464,6 +464,17 @@ def render_draft(
     )
     body = append_project_notes(body, project_notes)
     return serialize_frontmatter(frontmatter, body) + "\n"
+
+
+def without_verify_hints(body: str) -> str:
+    """``body`` without its "## Verify hints" section. The hints are the scout's input to
+    intake; once intake has written the draft's verify and evidence, they would only
+    contradict them."""
+    head, marker, rest = body.partition("## Verify hints\n")
+    if not marker:
+        return body
+    _, next_heading, tail = rest.partition("\n## ")
+    return head.rstrip("\n") + ("\n\n## " + tail if next_heading else "\n")
 
 
 def render_scout_report(
@@ -1070,7 +1081,12 @@ def execute_scout(
                     _record_preparation_stopped(ledger, spec.task_id)
                     break
                 intake_notes = list(dict.fromkeys([*intake_notes, *intake_outcome.notes]))
-                write_task(intake_outcome.spec, path)
+                write_task(
+                    replace(
+                        intake_outcome.spec, body=without_verify_hints(intake_outcome.spec.body)
+                    ),
+                    path,
+                )
                 written = path.read_text(encoding="utf-8")
                 ledger.upsert_task(intake_outcome.spec, written)
                 ledger.set_scout_draft_hash(spec.task_id, draft_acceptance_scope_hash(written))

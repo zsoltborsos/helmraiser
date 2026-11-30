@@ -100,6 +100,14 @@ Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks
 
 ## Next
 
+- **Intake warns falsely on mutation checks** (tests-lens batch 1, 2026-11-30). On all four
+  drafts intake flagged a step that locates the mutation site with `ast.parse` as a
+  "structure check", and a step that mutates a throwaway copy of a production file as
+  "runs <file>, which is outside paths". Neither applies when the step edits only a copy
+  outside the worktree. Teach both heuristics to skip red_on_base mutation checks (or
+  steps that edit only a temporary copy), so the warnings that remain are worth reading.
+  Scorecard: `~/.helmraiser/eval/scout-tests-1/NOTES.md`.
+
 - **A run whose child dies leaves its waiter hanging until reconcile** (KosmoSenti report,
   2026-11-28). On 2026-11-28 an `omarchy-update` slowed fsyncs on the btrfs home volume.
   It locked the ledger 15:53–15:58 UTC, and pair arm 700d82f0 then died on an event
@@ -136,6 +144,9 @@ Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks
   `test_only_line_delimited_fences_complete_a_block` requires that strictness today.
   Accepting a final unclosed block when its JSON parses would avoid such false
   uncertains.
+- **A flaky shell retry timing test.** `tests/loop/test_shell.py::test_retry_uses_remaining_timeout`
+  asserts a timed-out retry finishes within 1.5 s; it failed once in a 40-minute full suite
+  on a loaded machine (2026-11-30, replays and scouts running) and passes alone.
 - **A flaky Leeboard timeout test.** `test_leeboard_supervisor_unavailable_warn_streak[timeout]`
   (`tests/cli/test_leeboard_hold_skip.py`) gives a fake `lb` a 0.2 s timeout against a 1 s
   sleep and expects one warning. In run a07bc610's 22-minute full suite it saw none; it

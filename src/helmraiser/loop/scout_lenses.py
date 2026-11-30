@@ -88,8 +88,9 @@ step's red_output in the hint. Never print the survival marker for runner-loadin
 or other infrastructure failures.
 
 Each mutation check makes its own fresh copy outside the worktree and never shares it with
-another check. It first runs the test on the unmutated copy, and exits nonzero without
-the marker unless that baseline passes. A run that fails to load or build, that runs no
+another check. It first runs the test on the unmutated copy, with exactly the command the
+mutant run uses (the same file, name filter and options), and exits nonzero without the
+marker unless that baseline passes and its report shows the named test ran. A run that fails to load or build, that runs no
 test, or where the mutant throws for a reason unrelated to the behaviour (for example a
 name out of scope) is an error, not a kill: exit nonzero without the marker. For a "Gap:"
 or "False picture:" candidate, also say whether any other test catches the break: give a

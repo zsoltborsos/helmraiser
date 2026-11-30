@@ -174,7 +174,11 @@ def pick(
         "delivery": winner_row["delivery"],
     }
     error: str | None = None
-    if deliver:
+    # A winner whose last review still names severe findings is not delivered: the
+    # coordinator reworks it, or approves it after judging the findings wrong.
+    severe = _severe_findings(ledger, states[winner].run_id)
+    held = f"{severe} severe finding(s) in its last review" if deliver and severe else None
+    if deliver and held is None:
         try:
             pr_url, head = commands._approve_merge(
                 ledger,
@@ -198,7 +202,7 @@ def pick(
         "decided_by": decided_by,
         "reason": reason,
         "judge": judge,
-        "delivered": winner if error is None and deliver else None,
+        "delivered": winner if error is None and deliver and held is None else None,
         "winner": won,
         "loser": lost,
         "reveal": pairs.reveal(ledger, pair),
@@ -211,6 +215,8 @@ def pick(
     }
     if error is not None:
         payload["error"] = error
+    if held is not None:
+        payload["held"] = held
     hint = commands._eligible_hint(ledger, winner_task.project, data_dir, config)
     if hint:
         payload["eligible"] = hint
@@ -221,6 +227,15 @@ def pick(
         commands._print_eligible(hint)
     if error is not None:
         raise typer.Exit(code=commands.EXIT_ERROR)
+
+
+def _severe_findings(ledger: Any, run_id: str) -> int:
+    """The number of severe findings in the run's last review."""
+    reviews = ledger.events(run_id, types=("review_verdict",))
+    if not reviews:
+        return 0
+    findings = reviews[-1]["payload"].get("findings") or []
+    return sum(1 for f in findings if isinstance(f, dict) and f.get("severity") == "severe")
 
 
 def _print_pick(payload: dict[str, Any]) -> None:
@@ -240,6 +255,12 @@ def _print_pick(payload: dict[str, Any]) -> None:
         typer.echo(
             "  the pick is recorded and the run awaits merge approval as any run: "
             f"helmraiser approve {won['run_id']}"
+        )
+    elif "held" in payload:
+        typer.echo(f"  {won['label']} not delivered: {payload['held']}: run {won['run_id']}")
+        typer.echo(
+            "  rework it, or approve it if the findings are wrong: "
+            f"helmraiser rework {won['run_id']} or helmraiser approve {won['run_id']}"
         )
     elif payload["delivered"] is None:
         typer.echo(f"  {won['label']} not delivered (--no-deliver): run {won['run_id']}")

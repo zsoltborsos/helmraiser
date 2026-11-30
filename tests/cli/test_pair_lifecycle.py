@@ -177,6 +177,61 @@ def test_pick_rejects_the_loser_then_delivers_the_winner(
         assert "  Y was arm A: {}" in lines
 
 
+def test_pick_holds_a_winner_whose_last_review_has_severe_findings(
+    tmp_project, data_dir, pi, reading  # noqa: F811
+):
+    task_id = queue_task(tmp_project, data_dir)
+    start_experiment(data_dir)
+    x, y, _ = work(data_dir=data_dir)
+    head = git(tmp_project, "rev-parse", "HEAD")
+    finding = {"severity": "severe", "file": "done.txt", "line": 1, "note": "double charge"}
+    with open_ledger(data_dir) as ledger:
+        ledger.append_event(
+            x["run_id"],
+            "helmraiser",
+            "review_verdict",
+            {"verdict": "uncertain", "findings": [finding], "evidence_checks": []},
+        )
+
+    result = invoke("pick", "fix-widget", "X", *PICK, "--json", data_dir=data_dir)
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["delivered"] is None and "error" not in payload
+    assert payload["held"] == "1 severe finding(s) in its last review"
+    assert payload["winner"]["status"] == "awaiting_approval"
+    assert git(tmp_project, "rev-parse", "HEAD") == head
+    with open_ledger(data_dir) as ledger:
+        assert ledger.pair_for_task(task_id)["pick"] == "X"
+        assert ledger.get_run(y["run_id"])["failure_reason"] == "rejected"
+        assert ledger.pending_approval(x["run_id"])["kind"] == "merge"
+    # The coordinator who judges the finding wrong approves the winner as any run.
+    approved = invoke("approve", x["run_id"], "--json", data_dir=data_dir)
+    assert approved.exit_code == 0, approved.output
+    assert (tmp_project / "done.txt").read_text() == "ok\n"
+
+
+def test_pick_held_output_names_the_findings(tmp_project, data_dir, pi, reading):  # noqa: F811
+    queue_task(tmp_project, data_dir)
+    start_experiment(data_dir)
+    x, _y, _ = work(data_dir=data_dir)
+    finding = {"severity": "severe", "file": "done.txt", "line": 1, "note": "double charge"}
+    with open_ledger(data_dir) as ledger:
+        ledger.append_event(
+            x["run_id"],
+            "helmraiser",
+            "review_verdict",
+            {"verdict": "concerns", "findings": [finding], "evidence_checks": []},
+        )
+
+    result = invoke("pick", "fix-widget", "X", *PICK, data_dir=data_dir)
+
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert f"  X not delivered: 1 severe finding(s) in its last review: run {x['run_id']}" in lines
+    assert not [line for line in lines if "landed" in line]
+
+
 def test_pick_delivers_a_pull_request_and_the_last_pick_ends_the_experiment(
     tmp_project, tmp_path, data_dir, pi, reading, monkeypatch  # noqa: F811
 ):

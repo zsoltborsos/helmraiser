@@ -222,6 +222,11 @@ With `--no-deliver`, step 3 is skipped: the picked arm stays `awaiting_approval`
 its pending merge approval, as an ordinary run. Rework it with `rework`, then deliver it
 with `approve` (or `land` for `delivery: pr`). `delivered` is then `null`.
 
+Step 3 is also skipped when the picked arm's last review still names severe findings:
+`pick` prints `<label> not delivered: <n> severe finding(s) in its last review`, and
+`--json` carries `held` with that reason and `delivered: null`. Rework the arm, or
+`approve` it if you judge the findings wrong.
+
 `tie` delivers the cheaper arm (lower `cost_usd`), then the one with fewer iterations,
 then X. The pair's `pick` stays `tie`.
 
@@ -1341,8 +1346,8 @@ whole nested dictionaries.
   share preserves partial work in a commit and escalates. Helmraiser also escalates when
   the iterations run out. The fallback gets a fresh session, the failure history and
   half the iterations. If those also run out, the run fails with `verify_exhausted`.
-  After verify passes, parsed, non-uncertain reviews with any findings—including
-  minor-only `pass` reviews—are fed back to the current implement model for half-size
+  After verify passes, parsed reviews with any findings, whatever the verdict
+  (minor-only `pass` and `uncertain` included), are fed back to the current implement model for half-size
   fix rounds. `review_feedback_rounds` bounds these rounds (default `1`); set it to `0`
   to disable review feedback. Only remaining severe findings can trigger review-driven
   escalation once to a different fallback model.
@@ -1606,8 +1611,8 @@ binary files keep the path-only fallback. A different model then reviews the
 diff, the verify results and the evidence in a clean, read-only context. It answers
 `pass`, `concerns` or `uncertain`. A `pass` is downgraded when an evidence check is not
 met or not assessed. A missing or malformed verdict, a failed review session, or a failed
-evidence step forces `uncertain`. Any findings, severe or minor, in a parsed review
-that is not `uncertain` trigger a fix/verify/evidence/review round before policy is
+evidence step forces `uncertain`. Any findings, severe or minor, in a parsed review,
+whatever its verdict (a forced `uncertain` included), trigger a fix/verify/evidence/review round before policy is
 decided (bounded by `review_feedback_rounds`); remaining severe findings may trigger the fallback.
 A round that cannot verify or exceeds the budget is rolled back to the reviewed commit.
 For findings that remain after the rounds, an uncertain verdict, or your own concerns, use

@@ -344,20 +344,55 @@ async def test_review_feedback_can_be_disabled(
 @pytest.mark.parametrize(
     "findings", [SEVERE, MINOR, SEVERE + MINOR], ids=["severe", "minor", "mixed"]
 )
-async def test_uncertain_verdict_with_findings_gets_no_round(make_task, make_run, ledger, findings):
+async def test_uncertain_verdict_with_findings_gets_a_fix_round(
+    make_task, make_run, ledger, findings
+):
+    # "uncertain" (chosen by the reviewer, or forced when evidence fails) still carries
+    # findings; they go back to the implementer as for "concerns".
     adapter = ScriptedPiAdapter(
         {
-            "implement": PiScript(files=[("done.txt", "first\n")]),
-            "review": PiScript(final_text=verdict_text("uncertain", findings)),
+            "implement": [
+                PiScript(files=[("done.txt", "first\n")]),
+                PiScript(files=[("fixed.txt", "fixed\n")]),
+            ],
+            "review": [
+                PiScript(final_text=verdict_text("uncertain", findings)),
+                PiScript(final_text=verdict_text("pass")),
+            ],
         }
     )
     run, _ = make_run(make_task(), adapter)
 
     outcome = await run.run()
 
-    assert outcome.review_rounds == 0 and not outcome.escalated
-    assert len(adapter.calls_for("review")) == 1
-    assert len(adapter.calls_for("implement")) == 1
+    assert outcome.review_rounds == 1 and not outcome.escalated
+    assert outcome.verdict["verdict"] == "pass"
+    assert len(adapter.calls_for("review")) == 2
+    fix = adapter.calls_for("implement")[1]
+    assert all(finding["note"] in fix.prompt for finding in findings)
+
+
+async def test_remaining_severe_uncertain_escalates_fallback(make_task, make_run, ledger):
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": [
+                PiScript(files=[("done.txt", "first\n")]),
+                PiScript(files=[("fixed.txt", "fixed\n")]),
+                PiScript(files=[("fallback.txt", "fallback\n")]),
+            ],
+            "review": [
+                PiScript(final_text=verdict_text("uncertain", SEVERE)),
+                PiScript(final_text=verdict_text("uncertain", SEVERE)),
+                PiScript(final_text=verdict_text("pass")),
+            ],
+        }
+    )
+    run, _ = make_run(make_task(), adapter)
+
+    outcome = await run.run()
+
+    assert outcome.review_rounds == 2 and outcome.escalated
+    assert "race remains" in adapter.calls_for("implement")[2].prompt
 
 
 async def test_unparsed_review_gets_no_round(make_task, make_run, ledger):

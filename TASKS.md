@@ -100,6 +100,32 @@ Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks
 
 ## Next
 
+- **Decide the review model with the experiment's end** (replay 2026-11-30,
+  `~/.helmraiser/eval/experiment-replay-1/NOTES.md`). On the 32 experiment runs (26
+  defects confirmed in code, 15 clean, 2 reps), `astra:xhigh` found 71% and `sol:xhigh`
+  54%, and astra leads on both models' code (astra-code 22/32 vs 19/32, sol-code 14/19 vs
+  9/20). The held-out set had favoured sol (16/27 vs 12/27); pooled, astra 62% vs sol 56%.
+  astra:xhigh cost 3.6x here and gave slightly more severe findings on clean runs. The live
+  review profile stays `sol:xhigh` (the default implement profile is now `gpt-6.2-astra`,
+  and the two must differ); arm A of the running experiment already reviews with astra.
+- **Done 2026-11-30: findings of an "uncertain" review now go back to the implementer.**
+  23 of the 26 defects above were in the live review's findings and still landed or reached
+  the pick. Over 14 days, 19 of 24 uncertain verdicts were forced (evidence failed or not
+  assessed) and 11 carried findings that no round ever saw, including a severe
+  double-charge defect (run 4364c16b). `pick` now holds a winner whose last review still
+  names severe findings.
+- **The conventions prompt does not help the new reviewer** (replay 2026-11-30,
+  `heldout/out-model-sol-xhigh-v7`). `v7-conventions` on `sol:xhigh` ties `v1` on the cases
+  it was not written from (20/36 each), with 3.5x the clean-case findings and 1.7x the cost;
+  its gain is only on the four Leeboard-retro cases it was written from. Grow the held-out
+  Standards cases before testing another Standards prompt.
+- **PR-delivery siblings rebase in turn** (Leeboard, 2026-11-30). Landing one `delivery: pr`
+  run moves main, so every other run of that repo awaiting landing needs
+  `rework --rebase`. One such rework ran `git merge main` despite the prompt's "no git
+  merge", and approval did not flatten it: merge commit 3fc2f84 is in Leeboard's main.
+  Enforce the rebase (refuse a merge commit in a rebase rework) or let `land` rebase a
+  clean branch itself.
+
 - **Intake warns falsely on mutation checks** (tests-lens batch 1, 2026-11-30). On all four
   drafts intake flagged a step that locates the mutation site with `ast.parse` as a
   "structure check", and a step that mutates a throwaway copy of a production file as

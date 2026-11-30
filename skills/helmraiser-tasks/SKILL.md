@@ -211,8 +211,10 @@ the task and wrote its brief, so you are not a blind judge: do not judge it your
    "<harness>/<agent> (<model>, <effort>)" [--no-deliver]`, copying its choice. Pick
    rejects the other arm (its branch is kept), delivers the chosen one as `approve` does
    (merge delivery merges it; PR delivery opens its PR), and reveals the setups. With
-   `--no-deliver` it delivers nothing: the winner awaits merge approval as any run. For
-   PR delivery, then `helmraiser land <run>` as usual.
+   `--no-deliver` it delivers nothing: the winner awaits merge approval as any run. It
+   also holds a winner whose last review still names severe findings (`held` in
+   `--json`): rework it, or `approve` it if you judge the findings wrong. For PR
+   delivery, then `helmraiser land <run>` as usual.
 6. Rework only the winner, after the pick, if it needs it: that rework counts against it.
 
 The judge prompt, given verbatim:

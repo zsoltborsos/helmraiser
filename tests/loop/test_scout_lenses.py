@@ -68,8 +68,11 @@ strengthened. When the named test survives its mutation, print the fixed marker
 step's red_output in the hint. Never print the survival marker for runner-loading errors
 or other infrastructure failures.
 
-Each mutation check makes its own fresh copy outside the worktree, keeping symlinks as
-symlinks (for example `cp -a`), and never shares it with another check. It first runs the
+Each mutation check makes its own fresh copy outside the worktree from the git-tracked
+files only, symlinks kept (for example `git ls-files -z | tar --null -T - -cf - | tar -xf -
+-C <copy>`; the sandbox masks some untracked files, which cannot be copied), links in
+untracked dependency directories such as node_modules or .venv from the worktree, and
+never shares the copy with another check. It first runs the
 test on the unmutated copy, with exactly the command the mutant run uses (the same file,
 name filter and options), and exits nonzero without the marker unless that baseline
 passes and its report shows the named test ran. A run that fails to load or build, that
@@ -166,7 +169,8 @@ def test_tests_lens_audit_rules():
     assert "runs no test" in text
     assert "is an error, not a kill" in text
     assert "against the\nwhole suite" in text
-    assert "keeping symlinks as\nsymlinks" in text
+    assert "from the git-tracked\nfiles only, symlinks kept" in text
+    assert "links in\nuntracked dependency directories" in text
     assert "a\nfailure of any other test is not an error by itself" in text
     assert "It catches the mutation only when it fails\non the mutant and passes unmutated" in text
     assert "needs no unmutated whole-suite baseline" in text

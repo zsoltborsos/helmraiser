@@ -64,8 +64,12 @@ origin kinds in [Workflow commands](../../docs/reference.md#quick-start): the qu
 owns review, and registration alone does not start work.
 
 Record each queued task in the repository's `TASKS.md` (one line under its next-work
-section) in your own commit on the base branch. Remove the line yourself once the run
-lands. Keep `TASKS.md` out of the task's `paths`, or every sibling task overlaps.
+section) in your own commit on the base branch, **before** `intake`, so the run starts
+from it. Remove the line yourself once the run has merged: after `land` for
+`delivery: pr` (`pick` and `approve` only open the PR), after `approve` or `pick` for
+merge delivery. Do not commit to the base branch while a `delivery: pr` run is in flight:
+`land` then refuses until `rework --rebase`. Keep `TASKS.md` out of the task's `paths`, or
+every sibling task overlaps.
 
 Diff guards must use `$HELMRAISER_BASE_SHA`, so scope checks use the captured base
 rather than a moving branch. Keep fetch/rebase commands out of task bodies;

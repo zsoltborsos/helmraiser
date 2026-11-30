@@ -1,16 +1,16 @@
 {
   "_comment": "Tried-and-working setup (November 2026) on an OpenAI Codex subscription and OpenCode Go; adapt to your own pi providers.",
   "profiles": {
-    "intake": {"model": "openai-codex/gpt-6-astra", "thinking": "high"},
-    "plan": {"model": "openai-codex/gpt-6.1-sol", "thinking": "high"},
-    "implement": {"model": "openai-codex/gpt-6.1-sol", "thinking": "high"},
-    "fallback": {"model": "openai-codex/gpt-6.1-sol", "thinking": "xhigh"},
-    "review": {"model": "openai-codex/gpt-6-astra", "thinking": "high"},
+    "intake": {"model": "openai-codex/gpt-6.2-astra", "thinking": "high"},
+    "plan": {"model": "openai-codex/gpt-6.2-astra", "thinking": "high"},
+    "implement": {"model": "openai-codex/gpt-6.2-astra", "thinking": "high"},
+    "fallback": {"model": "openai-codex/gpt-6.2-astra", "thinking": "xhigh"},
+    "review": {"model": "openai-codex/gpt-6.2-sol", "thinking": "xhigh"},
     "scout": {"model": "opencode-go/deepseek-v4.1-flash", "thinking": "high"},
-    "judge": {"model": "openai-codex/gpt-6-astra", "thinking": "high"}
+    "judge": {"model": "openai-codex/gpt-6.2-astra", "thinking": "high"}
   },
   "routing": {
-    "scout": {"model": "openai-codex/gpt-6.1-sol:high"}
+    "scout": {"model": "openai-codex/gpt-6.2-sol:high"}
   },
   "subscriptions": {
     "opencode-go": {"warn_at": 0.6, "stop_at": 0.7},

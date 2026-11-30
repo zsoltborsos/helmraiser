@@ -87,15 +87,22 @@ strengthened. When the named test survives its mutation, print the fixed marker
 step's red_output in the hint. Never print the survival marker for runner-loading errors
 or other infrastructure failures.
 
-Each mutation check makes its own fresh copy outside the worktree and never shares it with
-another check. It first runs the test on the unmutated copy, with exactly the command the
-mutant run uses (the same file, name filter and options), and exits nonzero without the
-marker unless that baseline passes and its report shows the named test ran. A run that fails to load or build, that runs no
-test, or where the mutant throws for a reason unrelated to the behaviour (for example a
-name out of scope) is an error, not a kill: exit nonzero without the marker. For a "Gap:"
-or "False picture:" candidate, also say whether any other test catches the break: give a
-second check that runs the same mutation against the whole suite, because a break that
-nothing in the suite catches is the severe finding.
+Each mutation check makes its own fresh copy outside the worktree, keeping symlinks as
+symlinks (for example `cp -a`), and never shares it with another check. It first runs the
+test on the unmutated copy, with exactly the command the mutant run uses (the same file,
+name filter and options), and exits nonzero without the marker unless that baseline
+passes and its report shows the named test ran. A run that fails to load or build, that
+runs no test, or where the mutant throws for a reason unrelated to the behaviour (for
+example a name out of scope) is an error, not a kill: exit nonzero without the marker.
+
+For a "Gap:" or "False picture:" candidate, also say whether any other test catches the
+break: give a second check, as evidence only, that runs the same mutation against the
+whole suite, because a break that nothing in the suite catches is the severe finding. It
+needs no unmutated whole-suite baseline. Suites have tests that fail under load, so a
+failure of any other test is not an error by itself: rerun each such test once, alone, on
+the mutant copy and on a fresh unmutated copy. It catches the mutation only when it fails
+on the mutant and passes unmutated; otherwise report it as flaky or failing on the base
+and leave it out. Print the tests that catch the mutation, and the marker when none does.
 
 Verify hints: the mutation checks; the changed test files; the project's full test suite
 and its coverage gate, if it has one, as evidence. Coverage must not drop.

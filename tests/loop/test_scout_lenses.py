@@ -68,15 +68,22 @@ strengthened. When the named test survives its mutation, print the fixed marker
 step's red_output in the hint. Never print the survival marker for runner-loading errors
 or other infrastructure failures.
 
-Each mutation check makes its own fresh copy outside the worktree and never shares it with
-another check. It first runs the test on the unmutated copy, with exactly the command the
-mutant run uses (the same file, name filter and options), and exits nonzero without the
-marker unless that baseline passes and its report shows the named test ran. A run that fails to load or build, that runs no
-test, or where the mutant throws for a reason unrelated to the behaviour (for example a
-name out of scope) is an error, not a kill: exit nonzero without the marker. For a "Gap:"
-or "False picture:" candidate, also say whether any other test catches the break: give a
-second check that runs the same mutation against the whole suite, because a break that
-nothing in the suite catches is the severe finding.
+Each mutation check makes its own fresh copy outside the worktree, keeping symlinks as
+symlinks (for example `cp -a`), and never shares it with another check. It first runs the
+test on the unmutated copy, with exactly the command the mutant run uses (the same file,
+name filter and options), and exits nonzero without the marker unless that baseline
+passes and its report shows the named test ran. A run that fails to load or build, that
+runs no test, or where the mutant throws for a reason unrelated to the behaviour (for
+example a name out of scope) is an error, not a kill: exit nonzero without the marker.
+
+For a "Gap:" or "False picture:" candidate, also say whether any other test catches the
+break: give a second check, as evidence only, that runs the same mutation against the
+whole suite, because a break that nothing in the suite catches is the severe finding. It
+needs no unmutated whole-suite baseline. Suites have tests that fail under load, so a
+failure of any other test is not an error by itself: rerun each such test once, alone, on
+the mutant copy and on a fresh unmutated copy. It catches the mutation only when it fails
+on the mutant and passes unmutated; otherwise report it as flaky or failing on the base
+and leave it out. Print the tests that catch the mutation, and the marker when none does.
 
 Verify hints: the mutation checks; the changed test files; the project's full test suite
 and its coverage gate, if it has one, as evidence. Coverage must not drop.
@@ -153,12 +160,16 @@ def test_tests_lens_audit_rules():
     assert "name that keeper" in text
     assert "Never delete or shrink a test that another\ncandidate names as its keeper" in text
     assert "mutation check that breaks it" in text
-    assert "first runs the test on the unmutated copy" in text
-    assert "exactly the command the\nmutant run uses" in text
+    assert "first runs the\ntest on the unmutated copy" in text
+    assert "exactly the command the mutant run uses" in text
     assert "its report shows the named test ran" in text
-    assert "runs no\ntest" in text
+    assert "runs no test" in text
     assert "is an error, not a kill" in text
-    assert "against the whole suite" in text
+    assert "against the\nwhole suite" in text
+    assert "keeping symlinks as\nsymlinks" in text
+    assert "a\nfailure of any other test is not an error by itself" in text
+    assert "It catches the mutation only when it fails\non the mutant and passes unmutated" in text
+    assert "needs no unmutated whole-suite baseline" in text
     assert '"an upper bound,\nby reading"' in text
 
 

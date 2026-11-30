@@ -342,4 +342,6 @@ def test_pick_no_deliver_says_how_to_go_on(tmp_project, data_dir, pi, reading): 
     assert lines[0].startswith("picked tie (")
     assert "is kept)" in lines[0]
     assert any("not delivered (--no-deliver)" in line for line in lines)
+    assert f"helmraiser rework {x['run_id']}" in result.output, "missing rework command for X"
+    assert f"helmraiser approve {x['run_id']}" in result.output, "missing approve command for X"
     assert not [line for line in lines if "landed" in line]

@@ -289,8 +289,9 @@ async def test_second_run_copies_the_routing_of_the_first(
     assert len(ledger.events(run_y_id, types=("routing",))) == len(decisions)
 
 
+@pytest.mark.parametrize("labels", [("B", "A"), ("A", "B")], ids=["override-x", "override-y"])
 async def test_routing_events_name_the_implement_model_of_each_arm(
-    make_task, make_run, ledger, config, reading
+    make_task, make_run, ledger, config, reading, labels
 ):
     start(ledger)
     task = make_task()
@@ -305,7 +306,7 @@ async def test_routing_events_name_the_implement_model_of_each_arm(
             "headroom": {},
         },
     ]
-    arm, pair = fork_decision(task, ledger, config, NOW).runs(labels=("B", "A"))
+    arm, pair = fork_decision(task, ledger, config, NOW).runs(labels=labels)
     run_x, _ = make_run(task, adapter(), arm=arm, pair=pair, routing_decisions=decisions)
     await run_x.run()
     run_y_id = ledger.pair_for_run(run_x.run_id)["run_y"]
@@ -314,12 +315,20 @@ async def test_routing_events_name_the_implement_model_of_each_arm(
     y_events = [e["payload"] for e in ledger.events(run_y_id, types=("routing",))]
 
     arm_b = ARM_B_MODEL.render()
-    assert x_events == [
+    overridden_decisions = [
         decisions[0],
         {**decisions[1], "from": arm_b, "to": arm_b, "arm": "B"},
     ]
-    assert y_events == decisions
-    replaced = ledger.events(run_x.run_id, types=("experiment_arm",))[0]["payload"]["replaced"]
+    if labels[0] == "B":
+        assert x_events == overridden_decisions
+        assert y_events == decisions
+        overriding_run_id = run_x.run_id
+    else:
+        assert x_events == decisions
+        assert y_events == overridden_decisions, "run Y must report arm B implement routing"
+        overriding_run_id = run_y_id
+
+    replaced = ledger.events(overriding_run_id, types=("experiment_arm",))[0]["payload"]["replaced"]
     assert replaced == {"models": {"implement": routed}}
 
 

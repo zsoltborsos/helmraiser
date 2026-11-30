@@ -100,8 +100,6 @@ Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks
 
 ## Next
 
-- **Queued in Helmraiser** (tests-lens scout, 2026-11-30): `test-routing-override-on-second-pair-run`
-  (the per-arm routing test also puts the overriding arm on run Y). Test-only.
 - **Decide the review model with the experiment's end** (replay 2026-11-30,
   `~/.helmraiser/eval/experiment-replay-1/NOTES.md`). On the 32 experiment runs (26
   defects confirmed in code, 15 clean, 2 reps), `astra:xhigh` found 71% and `sol:xhigh`

@@ -1615,6 +1615,14 @@ class Ledger:
         )
         return self._decode_pair(row) if row else None
 
+    def experiment_pairs(self, experiment_id: int) -> list[dict[str, Any]]:
+        """Every pair of the experiment, in the order they were made."""
+        self._require_experiments()
+        rows = self._get_conn().execute(
+            "SELECT * FROM pairs WHERE experiment_id = ? ORDER BY id", (experiment_id,)
+        )
+        return [self._decode_pair(row) for row in rows.fetchall()]
+
     def unpicked_pairs(self) -> list[dict[str, Any]]:
         """Every pair without a pick; none on a ledger left at version 11."""
         if not self.experiments_available:

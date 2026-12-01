@@ -1978,6 +1978,7 @@ per command.
 | `helmraiser preflight <repo> [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
 | `helmraiser compare <run-a> <run-b> [--json]` / `helmraiser compare --variant-of <task> [--project P] [--json]` | Judges two runs blind, then reveals their setups (see [Comparing runs](#comparing-runs)) |
+| `helmraiser eval implement <experiment> --out DIR --name NAME [--task ID]… [--json]` | Queues a past experiment's tasks in an eval data dir, each on a branch at its recorded base (see [Implement replay](#implement-replay)) |
 | `helmraiser eval review <cases.json> --variant V… [--case ID]… [--out DIR] [--max-cost USD] [--repeat N] [--review-model M] [--skill DIR]… [--dry-run] [--json]` / `helmraiser eval report <out> [--json]` | Replays past review stages under reviewer variants and scores them against labelled defects (see [Review replay](#review-replay)) |
 | `helmraiser scout <repo> [--lens NAME] [--max N] [--force]` | Runs one read-only scout session and writes validated, non-ruling candidates as draft task files (see [Scout drafts](#scout-drafts)) |
 | `helmraiser drafts [--project P]` / `drafts drop <task> --reason TEXT [--class CLASS]` | Lists pending scout drafts, or retains one as dropped with its reason and optional class |
@@ -2268,6 +2269,23 @@ are per rep, and a Hits per case table shows each case found in k of N reps. It 
 Exit codes: 0 on success (also when `--max-cost` stops, reported as `stopped`), 1 when a
 pair failed or the sandbox is unavailable, 2 for an invalid case file, variant, case id,
 unknown run, missing models, or a skill variant without a valid `--skill`.
+
+### Implement replay
+
+`helmraiser eval implement <experiment> --out <dir> --name <name> [--task ID]… [--json]`
+queues the tasks of a past experiment's pairs again, in a separate eval data dir
+`<dir>`, so a new experiment can compare implementation setups on known tasks. Each
+task gets a local branch `helmraiser-replay/<name>/<id>` at the base commit its pair
+started from, and its snapshot as dispatched (before any arm) is queued with `base:`
+set to that branch and no `depends_on`. The source ledger (`--data-dir`) is only read;
+a branch that already points elsewhere is refused (exit 1).
+
+Run the replay as a live experiment in that directory: set `experiment` in config,
+`helmraiser experiment start --data-dir <dir>`, `helmraiser worker start --data-dir <dir>`,
+then pick each pair blind (§12 of the helmraiser-tasks skill) with
+`helmraiser pick <task> X|Y|tie --no-deliver --data-dir <dir>` and `helmraiser reject` the
+held winner to free its project's slot. `helmraiser experiment report --data-dir <dir>`
+scores it. Reject removes the worktree; the run branches and replay branches stay in each project until removed.
 
 ### Omarchy widget
 

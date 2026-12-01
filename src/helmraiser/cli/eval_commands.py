@@ -1,4 +1,5 @@
-"""``eval review`` and ``eval report``: replay past review stages under reviewer variants."""
+"""``eval review`` and ``eval report``: replay past review stages under reviewer variants;
+``eval implement``: queue a past experiment's tasks again for a replay experiment."""
 
 from __future__ import annotations
 
@@ -11,6 +12,13 @@ import typer
 from helmraiser.cli.model_setup import require_models
 from helmraiser.config import load_config
 from helmraiser.ledger.db import Ledger, default_data_dir
+from helmraiser.loop.eval_implement import (
+    ReplayPrepError,
+    check_name,
+    experiment_tasks,
+    pin_branch,
+    queue_replay,
+)
 from helmraiser.loop.eval_review import (
     EvalContext,
     EvalError,
@@ -32,7 +40,9 @@ from helmraiser.task.project import load_project_defaults
 EXIT_ERROR = 1
 EXIT_VALIDATION = 2
 
-eval_app = typer.Typer(help="Replay past review stages under reviewer variants and score them")
+eval_app = typer.Typer(
+    help="Replay past review stages, or queue a past experiment's tasks for a replay experiment"
+)
 
 
 def _fail(message: str, *, as_json: bool, code: int = EXIT_ERROR) -> NoReturn:
@@ -189,3 +199,68 @@ def eval_report(
     path.write_text(render_report(report), encoding="utf-8")
     report["report"] = str(path)
     typer.echo(json.dumps(report) if as_json else path.read_text(encoding="utf-8"))
+
+
+@eval_app.command("implement")
+def eval_implement(
+    experiment: str = typer.Argument(..., help="Past experiment whose tasks to queue again"),
+    out: Path = typer.Option(
+        ..., "--out", help="Eval data dir: its own ledger and runs; pass it as --data-dir later"
+    ),
+    name: str = typer.Option(..., "--name", help="Replay name, used in the base branch names"),
+    task: list[str] = typer.Option([], "--task", help="Only this task id; repeatable"),
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+    data_dir: Path | None = typer.Option(
+        None, "--data-dir", help="Source data dir (default: HELMRAISER_DATA_DIR)"
+    ),
+) -> None:
+    """Queue a past experiment's tasks in the eval data dir <out>, each pinned to the
+    base commit its pair started from (branch helmraiser-replay/<name>/<id>).
+
+    Then start an experiment with --data-dir <out>, run the worker there, and pick
+    each pair blind with pick --no-deliver."""
+    source_dir = data_dir.expanduser() if data_dir is not None else default_data_dir()
+    target_dir = out.expanduser().resolve()
+    if target_dir == source_dir.resolve():
+        _fail("--out must not be the source data dir", as_json=as_json, code=EXIT_VALIDATION)
+    try:
+        check_name(name)
+    except ReplayPrepError as exc:
+        _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+    config = load_config()
+    try:
+        with Ledger(source_dir / "helmraiser.db", read_only=True) as source:
+            tasks = experiment_tasks(source, source_dir, experiment, name)
+    except ReplayPrepError as exc:
+        _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+    if task:
+        unknown = set(task) - {t.task_id for t in tasks}
+        if unknown:
+            _fail(
+                f"not tasks of {experiment}: {', '.join(sorted(unknown))}",
+                as_json=as_json,
+                code=EXIT_VALIDATION,
+            )
+        tasks = [t for t in tasks if t.task_id in task]
+    queued: list[dict[str, Any]] = []
+    with Ledger(target_dir / "helmraiser.db") as target:
+        for item in tasks:
+            try:
+                branch = pin_branch(item)
+                key = queue_replay(item, target, target_dir / "tasks", config)
+            except (ReplayPrepError, ValueError) as exc:
+                _fail(f"task {item.task_id}: {exc}", as_json=as_json)
+            queued.append(
+                {
+                    "task_id": key,
+                    "base_commit": item.base_commit,
+                    "branch": item.branch,
+                    "branch_status": branch,
+                }
+            )
+            if not as_json:
+                typer.echo(f"queued {key} from {item.branch} ({item.base_commit[:12]}, {branch})")
+    if as_json:
+        typer.echo(json.dumps({"data_dir": str(target_dir), "queued": queued}))
+    else:
+        typer.echo(f"{len(queued)} task(s) queued in {target_dir}")

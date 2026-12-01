@@ -97,8 +97,11 @@ def test_status_without_subscriptions(cli_env, monkeypatch, data_dir):
 
 
 @pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
-    return tmp_path / "data"
+def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # The default data dir, as for the main worker: its status goes to the runtime file.
+    path = tmp_path / "data"
+    monkeypatch.setenv("HELMRAISER_DATA_DIR", str(path))
+    return path
 
 
 @pytest.fixture
@@ -1555,3 +1558,19 @@ def test_depends_on_status_release(ledger, tmp_project, data_dir):
     assert after["held"] == []
     assert after["queue_next"][0]["held_by"] is None
     assert before["queued_count"] == after["queued_count"] == 1
+
+
+def test_another_data_dir_keeps_its_status_out_of_the_runtime_file(cli_env, tmp_path, monkeypatch):
+    """An eval worker's --data-dir must not overwrite the file the widget reads."""
+    from helmraiser.loop.status import status_path
+
+    monkeypatch.setenv("HELMRAISER_DATA_DIR", str(tmp_path / "main"))
+    other = tmp_path / "eval"
+
+    assert status_path() == cli_env / "helmraiser" / "status.json"
+    assert status_path(tmp_path / "main") == cli_env / "helmraiser" / "status.json"
+    assert status_path(other) == other / "status.json"
+    result = runner.invoke(app, ["status", "--json", "--data-dir", str(other)])
+    assert result.exit_code == 0, result.output
+    assert (other / "status.json").is_file()
+    assert not (cli_env / "helmraiser" / "status.json").exists()

@@ -34,11 +34,16 @@ from helmraiser.task.model import PRIORITIES, TaskOrigin
 
 
 def status_path(data_dir: Path | None = None) -> Path:
-    """``$XDG_RUNTIME_DIR/helmraiser/status.json``, else ``$HELMRAISER_DATA_DIR/status.json``."""
+    """``$XDG_RUNTIME_DIR/helmraiser/status.json``, else ``$HELMRAISER_DATA_DIR/status.json``.
+
+    Another data dir (``--data-dir``, such as an eval's) always writes its own
+    ``<data_dir>/status.json``: the runtime file shows only the default data dir."""
+    default = default_data_dir()
+    other = data_dir is not None and data_dir.expanduser().resolve() != default.resolve()
     runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime and Path(runtime).is_dir():
+    if not other and runtime and Path(runtime).is_dir():
         return Path(runtime) / "helmraiser" / "status.json"
-    return (data_dir or default_data_dir()) / "status.json"
+    return (data_dir or default) / "status.json"
 
 
 def _snapshot_origin(snapshot: Any) -> TaskOrigin | None:

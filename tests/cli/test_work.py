@@ -60,8 +60,11 @@ def cli_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, configured_config: 
 
 
 @pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
-    return tmp_path / "data"
+def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # The default data dir, as for the main worker: its status goes to the runtime file.
+    path = tmp_path / "data"
+    monkeypatch.setenv("HELMRAISER_DATA_DIR", str(path))
+    return path
 
 
 def queue_task(

@@ -2398,8 +2398,9 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
 `helmraiser status` reports the ledger state and refreshes `status.json`. The file is
 written atomically to `$XDG_RUNTIME_DIR/helmraiser/status.json` when
 `XDG_RUNTIME_DIR` names an existing directory, or to
-`$HELMRAISER_DATA_DIR/status.json` otherwise. The work loop also refreshes it at each
-stage change.
+`$HELMRAISER_DATA_DIR/status.json` otherwise. A `--data-dir` other than the default
+(such as an eval's) always writes its own `<data-dir>/status.json`, so it never replaces
+the runtime file the widget reads. The work loop also refreshes it at each stage change.
 
 The `status.json` object has these fields:
 

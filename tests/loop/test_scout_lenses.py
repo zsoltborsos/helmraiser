@@ -35,6 +35,11 @@ TEXTS = {
 12. Tests whose name promises a behaviour their body never exercises, including a name
    that says X is "protected elsewhere" or "the same as Y" when the body only compares
    constants.
+13. Absence checks that cannot fail: an exact-text "not shown" check where the text, if
+   shown, would sit in an element with other text; or an absence asserted in a state where
+   the element cannot exist anyway (a Remove button with nothing listed).
+14. Coinciding fixture values: sample data whose fields hold the same value, so reading the
+   wrong field still passes.
 Look first at tests near recently changed code (recent_commits). Do not flag a test for
 style alone.
 
@@ -43,6 +48,14 @@ Separate the findings into four kinds and start each candidate's title with its 
 protection it does not give), "Duplicate:" (a true duplicate, removed against a named
 keeper), "Cosmetic:" (a collapse that changes no assurance). Do not mix kinds in one
 candidate. Propose gaps and false pictures before duplicates and cosmetic collapses.
+A gap needs a stated intent for the behaviour (a comment, doc, contract or user-facing
+copy); without one, set needs_owner_ruling rather than add a test that freezes what the
+code does today. Many mutants are equivalent or unreachable (an owner-only route, a gate
+already enforced upstream): say why yours is neither. A duplicate needs mutation
+evidence, not a reading: the removed test catches no mutation its keeper misses, and,
+where the suite measures coverage, removing it drops no per-file coverage (a keeper that
+runs only in a browser can match the mutations yet lose server-side coverage). Counts by
+reading run far above what mutation checks allow.
 
 Evidence: the test's file:line and the file:line of the production behaviour it should
 prove; for a duplicate, both tests. Give any count of removable tests as "an upper bound,
@@ -80,7 +93,8 @@ runs no test, or where the mutant throws for a reason unrelated to the behaviour
 example a name out of scope) is an error, not a kill: exit nonzero without the marker.
 
 For a "Gap:" or "False picture:" candidate, also say whether any other test catches the
-break: give a second check, as evidence only, that runs the same mutation against the
+break; a mutant that survives the tests of one file or group is not a gap until the
+whole suite misses it. Give a second check, as evidence only, that runs the same mutation against the
 whole suite, because a break that nothing in the suite catches is the severe finding. It
 needs no unmutated whole-suite baseline. Suites have tests that fail under load, so a
 failure of any other test is not an error by itself: rerun each such test once, alone, on
@@ -175,6 +189,12 @@ def test_tests_lens_audit_rules():
     assert "It catches the mutation only when it fails\non the mutant and passes unmutated" in text
     assert "needs no unmutated whole-suite baseline" in text
     assert '"an upper bound,\nby reading"' in text
+    assert "Absence checks that cannot fail" in text
+    assert "Coinciding fixture values" in text
+    assert "A gap needs a stated intent" in text
+    assert "A duplicate needs mutation\nevidence, not a reading" in text
+    assert "drops no per-file coverage" in text
+    assert "not a gap until the\nwhole suite misses it" in text
 
 
 def test_state_compatibility():

@@ -720,8 +720,27 @@ async def test_failed_evidence_forces_uncertain_but_review_still_runs(
     )
     adapter = ScriptedPiAdapter(
         {
-            "implement": PiScript(files=[("done.txt", "")]),
-            "review": PiScript(final_text=verdict_text("pass")),
+            "implement": [
+                PiScript(files=[("done.txt", "ok")]),
+                PiScript(files=[("done.txt", "ok\n")]),
+            ],
+            "review": [
+                PiScript(
+                    final_text=verdict_text(
+                        "pass",
+                        [
+                            {
+                                "severity": "minor",
+                                "file": "done.txt",
+                                "line": 1,
+                                "note": "add newline to marker",
+                            }
+                        ],
+                        evidence_checks=SHOTS_MET,
+                    )
+                ),
+                PiScript(final_text=verdict_text("pass", evidence_checks=SHOTS_MET)),
+            ],
         }
     )
     run, _ = make_run(task, adapter)
@@ -729,9 +748,14 @@ async def test_failed_evidence_forces_uncertain_but_review_still_runs(
     assert outcome.status == "awaiting_approval"
     assert outcome.verdict["verdict"] == "uncertain"
     assert outcome.verdict["forced"] == "evidence not ok: shots"
+    assert outcome.review_rounds == 1, "failed evidence dropped review feedback"
     assert ledger.get_run(run.run_id)["verdict"] == "uncertain"
-    (review,) = adapter.calls_for("review")
-    assert "### shots: NOT OK (ok exit, no file for never.png)" in review.prompt
+    reviews = adapter.calls_for("review")
+    implements = adapter.calls_for("implement")
+    assert len(reviews) == len(implements) == 2
+    for review in reviews:
+        assert "### shots: NOT OK (ok exit, no file for never.png)" in review.prompt
+    assert "done.txt:1: add newline to marker" in implements[1].prompt
     assert (
         "- forced: evidence not ok: shots"
         in (data_dir / "runs" / run.run_id / "summary.md").read_text()

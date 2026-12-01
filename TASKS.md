@@ -66,15 +66,14 @@ the grilling session:
 - **First experiment: ended.** `hub-skills-vs-none` (2026-11-25 to 2026-11-29, 30 pairs):
   A `default` (hub skills) 16 judged wins, B `none` 11, 2 ties, sign test p = 0.44. The
   owner kept skills on (the config default).
-- **Second experiment: running.** `impl-sol-vs-astra-medium`, started 2026-11-29: which
-  6.2 model writes and which reviews. A implements with `gpt-6.2-sol:medium` (plan `:high`,
-  fallback `:xhigh`) and reviews with `gpt-6.2-astra:xhigh`; B implements with
-  `gpt-6.2-astra:medium` (plan `:high`, fallback `:xhigh`) and reviews with
-  `gpt-6.2-sol:xhigh`, the live review profile since the replay (item 4 under Next).
-  Neither arm is today's implement setup (`gpt-6.1-sol`), which unpaired runs keep.
-  30 decided pairs or 2026-12-13, brake 95%. Check it with
-  `helmraiser experiment status|report`. Leeboard rule `a21b` tells coordinators to pick
-  pairs through a blind judge.
+- **Second experiment: ended.** `impl-sol-vs-astra-medium` (2026-11-29 to 2026-11-30,
+  32 pairs): A (`gpt-6.2-sol:medium` implements, `gpt-6.2-astra:xhigh` reviews) 19 judged
+  wins plus 1 by failure, B (the reverse) 12; sign test p = 0.28 on 31 judged pairs. Median
+  cost per run A $2.22 vs B $3.37; median time A 57 min vs B 40 min; post-pick reworks 5
+  each. With the reviewer replay (astra:xhigh 71% vs sol:xhigh 54% of known defects), the
+  owner set Sol as the workhorse (implement, plan, intake, scout at `:high`) and Astra for
+  judgment (review `:xhigh`, fallback, judge). Next: an effort experiment, implement
+  `gpt-6.2-sol:medium` against `:high`.
 
 Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks):
 
@@ -100,8 +99,6 @@ Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks
 
 ## Next
 
-- **Queued in Helmraiser** (tests-lens scout, 2026-11-30): `test-feedback-after-failed-evidence`
-  (findings reach the implementer when failed evidence forces an uncertain verdict). Test-only.
 - **Decide the review model with the experiment's end** (replay 2026-11-30,
   `~/.helmraiser/eval/experiment-replay-1/NOTES.md`). On the 32 experiment runs (26
   defects confirmed in code, 15 clean, 2 reps), `astra:xhigh` found 71% and `sol:xhigh`

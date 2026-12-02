@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import subprocess
 import time
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.loop import shell
 from helmraiser.loop.shell import run_shell
 from tests.mocks.fake_srt import FakeSrt, unwrap_guard
+from tests.mocks.leader_only_controller import LeaderOnlyController
 
 
 def sandbox(tmp_path, failures=1, delay=0):
@@ -215,3 +217,51 @@ def test_long_command_is_wrapped_as_a_script(tmp_path: Path):
     assert run_shell(command, tmp_path, 5, dict(os.environ), wrap=wrap).exit_code == 0
     assert seen[0][:3] == ["/bin/bash", "-o", "pipefail"]
     assert seen[0][3].startswith("/tmp/helmraiser-step-") and len(seen[0]) == 4
+
+
+class RecordingController(LeaderOnlyController):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[str] = []
+
+    def terminate(self, identity):
+        assert identity.pgid == identity.leader_pid != os.getpgrp()
+        self.calls.append("terminate")
+        return super().terminate(identity)
+
+    def kill(self, identity):
+        # The leader is not reaped yet, so its PID cannot have been reused.
+        assert self.is_running(identity)
+        self.calls.append("kill")
+        return super().kill(identity)
+
+
+@pytest.mark.parametrize("command", ["exec sleep 30", "trap '' TERM; while :; do sleep 0.05; done"])
+def test_timeout_stops_the_whole_process_group(command, tmp_path, monkeypatch):
+    """Killing only srt orphans its host-side socat bridge: SIGTERM lets it clean up."""
+    controller = RecordingController()
+    monkeypatch.setattr(shell, "_CONTROLLER", controller)
+    monkeypatch.setattr(shell, "STOP_GRACE_SECONDS", 0.3)
+    started = time.monotonic()
+
+    result = run_shell(f"echo before; {command}", tmp_path, 1, dict(os.environ))
+
+    assert result.timed_out
+    assert result.exit_code is None
+    assert result.output == "before\n"
+    assert controller.calls == ["terminate", "kill"]
+    assert time.monotonic() - started < 3
+
+
+def test_interrupt_stops_the_whole_process_group(tmp_path, monkeypatch):
+    controller = RecordingController()
+    monkeypatch.setattr(shell, "_CONTROLLER", controller)
+
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        run_shell("exec sleep 30", tmp_path, 20, dict(os.environ))
+
+    assert controller.calls == ["terminate", "kill"]

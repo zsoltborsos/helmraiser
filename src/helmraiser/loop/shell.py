@@ -6,6 +6,9 @@ with stdin on ``/dev/null``: an inherited descriptor is outside srt's socket fil
 A command longer than ``SCRIPT_THRESHOLD`` bytes runs from a script file in ``/tmp``
 (writable and readable in the command sandbox) instead of ``-c``: srt and the service relay
 quote the command into one shell argument, which Linux caps at 128 KiB.
+
+Each command leads its own process group. A timeout or an interrupt stops the whole group,
+SIGTERM first: srt killed outright leaves its host-side socat bridge running.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from pathlib import Path
 from helmraiser.isolation.placeholders import PlaceholderCleanupError, remove_placeholders
 from helmraiser.isolation.retry import SandboxLaunch
 from helmraiser.ledger.event_logger import EventLogger
+from helmraiser.runner.process_control import PosixProcessController, ProcessController
 
 # Turns the bash argv into the sandboxed argv (``srt --settings <file> -- ...``).
 Wrap = Callable[[list[str]], list[str]]
@@ -33,6 +37,9 @@ SANDBOX_NONE = "none"
 SANDBOX_HOST = "host"
 UNCONFINED_NOTE = "ran unconfined (sandbox: host)"
 SCRIPT_THRESHOLD = 4096
+# How long a stopped command gets between SIGTERM and SIGKILL.
+STOP_GRACE_SECONDS = 5.0
+_CONTROLLER: ProcessController = PosixProcessController()
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 
@@ -79,6 +86,46 @@ def run_shell(
             os.unlink(script)
 
 
+def _stop_group(proc: subprocess.Popen[str]) -> None:
+    """Stop the command's process group. The leader is reaped only after the SIGKILL, so
+    its PID cannot be reused in between."""
+    if proc.returncode is not None:
+        return
+    identity = _CONTROLLER.identify(proc.pid)
+    _CONTROLLER.terminate(identity)
+    deadline = time.monotonic() + STOP_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+            break
+        time.sleep(0.02)
+    _CONTROLLER.kill(identity)
+    proc.wait()
+
+
+def _communicate(
+    argv: list[str], cwd: Path, timeout: float, env: dict[str, str], stdin: int | None
+) -> subprocess.CompletedProcess[str]:
+    """``subprocess.run`` with captured output, but stopping the whole process group."""
+    with subprocess.Popen(
+        argv,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        stdin=stdin,
+        start_new_session=True,
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            _stop_group(proc)
+            raise
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+
 def _run(
     argv: list[str],
     cwd: Path,
@@ -94,17 +141,12 @@ def _run(
             remaining = timeout if attempt == 0 else timeout - (time.monotonic() - started)
             if remaining <= 0:
                 return ShellResult(None, round(time.monotonic() - started, 3), "", timed_out=True)
-            proc = subprocess.run(
+            proc = _communicate(
                 launch.guarded_argv() if isinstance(launch, SandboxLaunch) else launch,
-                cwd=str(cwd),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                timeout=remaining,
-                env=env,
-                stdin=subprocess.DEVNULL if wrap is not None else None,
+                cwd,
+                remaining,
+                env,
+                subprocess.DEVNULL if wrap is not None else None,
             )
             if attempt == 0 and isinstance(launch, SandboxLaunch):
                 path = launch.retry_path(proc.returncode, proc.stdout, proc.stderr)

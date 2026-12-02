@@ -19,11 +19,8 @@ def test_sandbox_cleanup(tmp_path, monkeypatch, result):
     settings = tmp_path / "settings.json"
     settings.write_text('{"filesystem": {}}')
     launch = SandboxLaunch(["srt", "--", "true"], settings, tmp_path, "verify")
-    real_run = subprocess.run
 
-    def run(argv, **kwargs):
-        if argv[0] == "git":
-            return real_run(argv, **kwargs)
+    def run(argv, *_args):
         (cwd / ".bashrc").touch()
         launch.marker.touch()
         if result == "timeout":
@@ -32,7 +29,7 @@ def test_sandbox_cleanup(tmp_path, monkeypatch, result):
             raise OSError("launch failed")
         return subprocess.CompletedProcess(argv, result, "output", "")
 
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(shell, "_communicate", run)
     outcome = shell.run_shell("true", cwd, 1, {}, lambda argv: launch)
     assert not (cwd / ".bashrc").exists()
     assert not launch.marker.exists()
@@ -56,12 +53,9 @@ def test_partial_cleanup_logs_removals(tmp_path, monkeypatch, timed_out):
     settings = tmp_path / "settings.json"
     settings.write_text('{"filesystem": {}}')
     launch = SandboxLaunch(["srt", "--", "true"], settings, tmp_path, "verify")
-    real_run = subprocess.run
     real_unlink = Path.unlink
 
-    def run(argv, **kwargs):
-        if argv[0] == "git":
-            return real_run(argv, **kwargs)
+    def run(argv, *_args):
         (cwd / ".gitconfig").touch()
         (cwd / ".gitmodules").touch()
         if timed_out:
@@ -73,7 +67,7 @@ def test_partial_cleanup_logs_removals(tmp_path, monkeypatch, timed_out):
             raise OSError(errno.EBUSY, "mounted")
         return real_unlink(path, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(shell, "_communicate", run)
     monkeypatch.setattr(Path, "unlink", unlink)
     outcome = shell.run_shell("true", cwd, 1, {}, lambda argv: launch)
     assert outcome.timed_out == timed_out
@@ -101,7 +95,7 @@ def test_cleanup_error_preserves_result(tmp_path, monkeypatch):
     settings.write_text('{"filesystem": {}}')
     launch = SandboxLaunch(["srt", "--", "true"], settings, tmp_path, "verify")
     monkeypatch.setattr(
-        subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 7, "ok", "")
+        shell, "_communicate", lambda *a: subprocess.CompletedProcess([], 7, "ok", "")
     )
 
     def fail(cwd):

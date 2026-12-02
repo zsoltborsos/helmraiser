@@ -17,6 +17,8 @@ from typing import Any
 
 import pytest
 
+from tests.mocks.leader_only_controller import LeaderOnlyController
+
 # Isolate test config from real ~/.helmraiser/
 _TEST_CONFIG_DIR = Path(
     os.environ.get("HELMRAISER_CONFIG_DIR", str(Path.home() / ".helmraiser-test"))
@@ -134,6 +136,8 @@ def forbid_real_process_group_signals(monkeypatch):
         raise AssertionError("real os.killpg is forbidden in the test suite")
 
     monkeypatch.setattr(os, "killpg", refuse)
+    # Shell steps that time out stop their own child only.
+    monkeypatch.setattr("helmraiser.loop.shell._CONTROLLER", LeaderOnlyController())
 
 
 @pytest.fixture(autouse=True)

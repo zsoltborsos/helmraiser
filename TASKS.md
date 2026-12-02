@@ -124,6 +124,10 @@ Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks
   New claims were refused ("isolation process unavailable"), but runs already claimed failed
   at start and the queue kept cycling. Pause the queue with a clear hold when isolation is
   unavailable, and check `srt` in `helmraiser doctor`.
+- **Done 2026-12-02: a timed-out shell step no longer orphans srt's socat bridge.** Setup,
+  verify and evidence steps lead their own process group; a timeout or an interrupt sends
+  it SIGTERM, then SIGKILL (`loop/shell.py`). Before, only srt was killed and its host-side
+  `socat UNIX-LISTEN` stayed until reboot.
 - **Small CLI gaps met in the replay.** `abort` has no `--data-dir` (worked around with
   `HELMRAISER_DATA_DIR`); `clean` left the worktrees of fresh failed/aborted eval runs.
 - **Done 2026-11-30: findings of an "uncertain" review now go back to the implementer.**

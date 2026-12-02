@@ -106,14 +106,26 @@ Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks
 
 ## Next
 
-- **Decide the review model with the experiment's end** (replay 2026-11-30,
-  `~/.helmraiser/eval/experiment-replay-1/NOTES.md`). On the 32 experiment runs (26
-  defects confirmed in code, 15 clean, 2 reps), `astra:xhigh` found 71% and `sol:xhigh`
-  54%, and astra leads on both models' code (astra-code 22/32 vs 19/32, sol-code 14/19 vs
-  9/20). The held-out set had favoured sol (16/27 vs 12/27); pooled, astra 62% vs sol 56%.
-  astra:xhigh cost 3.6x here and gave slightly more severe findings on clean runs. The live
-  review profile stays `sol:xhigh` (the default implement profile is now `gpt-6.2-astra`,
-  and the two must differ); arm A of the running experiment already reviews with astra.
+- **Done 2026-11-30: review model decided.** Replay (`~/.helmraiser/eval/experiment-replay-1/NOTES.md`):
+  on the 32 experiment runs `astra:xhigh` found 71% of 26 confirmed defects, `sol:xhigh`
+  54%, at 3.6x the cost. Live review is now `gpt-6.2-astra:xhigh` (Sol implements).
+- **Owner decision: implement effort.** The effort replay (see Live experiments) gave
+  `sol:high` 18 judged wins to `sol:medium` 12 (p = 0.36), about 5% more cost and 20 more
+  minutes per run. Live implement stays `:high` until the owner decides.
+- **A provider failure in one pair arm decides the pair** (effort replay, 2026-12-01). An arm
+  that fails on the provider (Codex usage limit, "servers overloaded") makes the other arm a
+  failure win, and a picked pair cannot be retried. The workaround was to abort the live
+  survivor and `retry` the task. Treat `quota:` and provider-error failures as retryable for
+  pairs: hold the pair unpicked and re-arm the failed run when the hold lifts.
+- **The quota brake wastes replay tasks.** At the brake a task runs unpaired; in an eval data
+  dir that run counts for nothing (KosmoSenti payments-fake-packs, 2026-12-01). Let an
+  experiment choose to pause instead of running unpaired.
+- **Missing `srt` failed every run within a second** (2026-12-01, after a mise Node upgrade).
+  New claims were refused ("isolation process unavailable"), but runs already claimed failed
+  at start and the queue kept cycling. Pause the queue with a clear hold when isolation is
+  unavailable, and check `srt` in `helmraiser doctor`.
+- **Small CLI gaps met in the replay.** `abort` has no `--data-dir` (worked around with
+  `HELMRAISER_DATA_DIR`); `clean` left the worktrees of fresh failed/aborted eval runs.
 - **Done 2026-11-30: findings of an "uncertain" review now go back to the implementer.**
   23 of the 26 defects above were in the live review's findings and still landed or reached
   the pick. Over 14 days, 19 of 24 uncertain verdicts were forced (evidence failed or not

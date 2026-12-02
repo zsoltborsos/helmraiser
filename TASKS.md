@@ -73,11 +73,14 @@ the grilling session:
   each. With the reviewer replay (astra:xhigh 71% vs sol:xhigh 54% of known defects), the
   owner set Sol as the workhorse (implement, plan, intake, scout at `:high`) and Astra for
   judgment (review `:xhigh`, fallback, judge).
-- **Third experiment: running (replay).** `impl-sol-effort-replay` (from 2026-12-01): the
-  second experiment's 32 tasks queued again with `eval implement` in the eval data dir
-  `~/.helmraiser/eval/implement-effort-1/data`, each at its recorded base commit. A
-  `gpt-6.2-sol:medium` implements, B `gpt-6.2-sol:high`; plan, review and fallback as
-  live. Picked blind with `pick --no-deliver`, held winners rejected.
+- **Third experiment: ended (replay).** `impl-sol-effort-replay` (2026-12-01 to 2026-12-02,
+  32 pairs): the second experiment's tasks queued again with `eval implement` in
+  `~/.helmraiser/eval/implement-effort-1/data`, each at its recorded base commit, picked
+  blind with `pick --no-deliver`. A (`gpt-6.2-sol:medium` implements) 12 judged wins, B
+  (`gpt-6.2-sol:high`) 18 plus 1 by failure (a quota artifact), 1 tie; sign test p = 0.36
+  on 30. Median cost per run A $2.46 vs B $2.58; median time A 36 min vs B 57 min; review
+  verdicts alike (pass 23 each). Incidents and per-pair notes in that dir's NOTES.md.
+  Live implement stays `:high` until the owner decides.
 
 Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks):
 

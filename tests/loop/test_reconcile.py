@@ -116,6 +116,17 @@ def test_live_worker_is_not_a_phantom(ledger, make_task):
     assert find_phantom_runs(ledger) == []
 
 
+def test_run_whose_workers_pid_was_reused_is_a_phantom(ledger, make_task, monkeypatch):
+    task = make_task()
+    run_id = "11111111-1111-4111-8111-111111111111"
+    _record_run(ledger, task, run_id)
+    state = StateManager(task.project / ".helmraiser" / "state.db")
+    monkeypatch.setattr("helmraiser.storage.state.process_start_token", lambda pid: "earlier")
+    state.acquire_lock(run_id, task.id, os.getpid())
+
+    assert [p.run_id for p in find_phantom_runs(ledger)] == [run_id]
+
+
 @pytest.mark.parametrize("status", ["running", "awaiting_approval", "resuming", "landed", "failed"])
 def test_identity_proven_dead_worker_override(ledger, make_task, monkeypatch, status):
     task = make_task()
@@ -123,7 +134,7 @@ def test_identity_proven_dead_worker_override(ledger, make_task, monkeypatch, st
     _record_run(ledger, task, run_id, status=status)
     state = StateManager(task.project / ".helmraiser" / "state.db")
     state.acquire_lock(run_id, task.id, 123)
-    monkeypatch.setattr("helmraiser.loop.reconcile.is_process_alive", lambda pid: True)
+    monkeypatch.setattr("helmraiser.loop.reconcile.is_process_alive", lambda pid, token: True)
     assert find_phantom_runs(ledger) == []
     assert find_phantom_runs(ledger, dead_worker_pids={456}) == []
     assert find_phantom_runs(ledger, ProjectScope.of(["/elsewhere"]), dead_worker_pids={123}) == []

@@ -1,5 +1,8 @@
 """Approver feedback and the resumed governed pipeline."""
 
+import os
+import sqlite3
+
 import pytest
 
 from helmraiser.loop.prompts import review_feedback_prompt, rework_prompt
@@ -250,7 +253,7 @@ async def test_resume_takes_over_only_a_dead_workers_leftover_lock(
     await first.run()
     state = StateManager(tmp_project / ".helmraiser" / "state.db")
     assert state.acquire_lock(first.run_id, first.lock_topic, 424242)
-    monkeypatch.setattr("helmraiser.loop.runner.is_process_alive", lambda pid: holder_alive)
+    monkeypatch.setattr("helmraiser.loop.runner.is_process_alive", lambda pid, token: holder_alive)
     ledger.hand_back(first.run_id, "verify")
 
     resumed = resume_rework(first.run_id, ScriptedPiAdapter(), config, ledger, data_dir)
@@ -269,9 +272,30 @@ async def test_fresh_run_takes_over_a_dead_workers_lock_of_a_finished_run(
     await first.run()
     state = StateManager(tmp_project / ".helmraiser" / "state.db")
     assert state.acquire_lock(first.run_id, first.lock_topic, 424242)
-    monkeypatch.setattr("helmraiser.loop.runner.is_process_alive", lambda pid: False)
+    monkeypatch.setattr("helmraiser.loop.runner.is_process_alive", lambda pid, token: False)
     ledger.set_task_status(task.task_id, "queued")
 
     second, _ = make_run(task, ScriptedPiAdapter(script))
     assert (await second.run()).status == "aborted"
     assert state.get_lock(first.lock_topic) is None
+
+
+async def test_resume_takes_over_a_lock_whose_pid_was_reused(
+    make_task, make_run, config, ledger, data_dir, tmp_project
+):
+    adapter = ScriptedPiAdapter({"implement": PiScript(ok=False, error_kind="aborted")})
+    first, _ = make_run(make_task(), adapter)
+    await first.run()
+    db = tmp_project / ".helmraiser" / "state.db"
+    state = StateManager(db)
+    # The dead worker had this live process's PID, but started at another time.
+    assert state.acquire_lock(first.run_id, first.lock_topic, os.getpid())
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE locks SET process_start_token = 'earlier'")
+    conn.close()
+    ledger.hand_back(first.run_id, "verify")
+
+    resumed = resume_rework(first.run_id, ScriptedPiAdapter(), config, ledger, data_dir)
+
+    assert resumed.claim_resume()
+    assert state.get_lock(first.lock_topic)["process_start_token"] != "earlier"

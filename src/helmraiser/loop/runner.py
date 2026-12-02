@@ -758,12 +758,12 @@ class GovernedRun:
         or idle in the ledger (its ``_close`` could not release it): reconcile closes
         only active runs, so nothing else frees that lock."""
         lock = self.state.get_lock(self.lock_topic)
-        if lock is not None and not is_process_alive(int(lock["pid"])):
+        if lock is not None and not is_process_alive(int(lock["pid"]), lock["process_start_token"]):
             holder = self.ledger.get_run(str(lock["run_id"]))
             if holder is not None and (
                 holder["status"] in TERMINAL_RUN_STATUSES or holder["status"] in IDLE_RUN_STATUSES
             ):
-                self.state.release_dead_lock(str(lock["run_id"]), self.lock_topic, int(lock["pid"]))
+                self.state.release_dead_lock(int(lock["id"]))
         return self.state.acquire_lock(self.run_id, self.lock_topic, os.getpid())
 
     def claim_resume(self) -> bool:

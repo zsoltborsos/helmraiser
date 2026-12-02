@@ -96,7 +96,7 @@ def test_abort_does_not_restamp_without_ledger_transition(_ledger_abort_case, mo
         ledger.finish_run(run_id, "landed")
         ledger.set_task_status(task.task_id, "landed")
         summary.write_text("## Task — landed\n\n- worktree: keep\n")
-    monkeypatch.setattr("helmraiser.loop.abort.is_process_alive", lambda pid: not landed)
+    monkeypatch.setattr("helmraiser.loop.abort.is_process_alive", lambda pid, token: not landed)
     before_run = ledger.get_run(run_id)
     before = summary.read_bytes()
     assert abort_run(project, run_id, FakeProcessController()) is True

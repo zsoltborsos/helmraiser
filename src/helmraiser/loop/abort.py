@@ -110,10 +110,11 @@ def abort_run(
             ledger_run = ledger.get_run(canonical_run_id)
             lock = state.get_lock(str(run["topic_id"]))
             worker_pid = int(lock["pid"]) if lock is not None else None
+            worker_token = lock["process_start_token"] if lock is not None else None
             if (
                 ledger_run is not None
                 and ledger_run["status"] not in TERMINAL_RUN_STATUSES
-                and not is_process_alive(worker_pid)
+                and not is_process_alive(worker_pid, worker_token)
             ):
                 ledger.finish_run(canonical_run_id, "aborted", "aborted: no worker alive")
                 ledger.set_task_status(

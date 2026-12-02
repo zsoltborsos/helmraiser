@@ -14,6 +14,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from helmraiser.utils.process import process_start_token
+
 _SCHEMA = """
     CREATE TABLE IF NOT EXISTS runs (
         run_id TEXT PRIMARY KEY,
@@ -30,6 +32,7 @@ _SCHEMA = """
         pid INTEGER NOT NULL,
         acquired_at REAL NOT NULL,
         heartbeat_at REAL NOT NULL,
+        process_start_token TEXT,
         UNIQUE(topic_id)
     );
 
@@ -126,6 +129,7 @@ class StateManager:
         conn = self._get_conn()
         names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master").fetchall()}
         if {"runs", "locks", "active_processes"} <= names:
+            self._add_lock_token(conn)
             return
         with self._write_lock:
             # Not ``executescript``: it would commit the open transaction first.
@@ -134,6 +138,27 @@ class StateManager:
                 for statement in _SCHEMA.split(";"):
                     if statement.strip():
                         conn.execute(statement)
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+        self._add_lock_token(conn)
+
+    def _add_lock_token(self, conn: sqlite3.Connection) -> None:
+        """Add ``locks.process_start_token`` to a DB from before it existed. Nullable:
+        a worker still on older code inserts locks without it."""
+
+        def present() -> bool:
+            columns = conn.execute("PRAGMA table_info(locks)").fetchall()
+            return any(column["name"] == "process_start_token" for column in columns)
+
+        if present():
+            return
+        with self._write_lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not present():  # another process may have added it meanwhile
+                    conn.execute("ALTER TABLE locks ADD COLUMN process_start_token TEXT")
             except BaseException:
                 conn.rollback()
                 raise
@@ -268,14 +293,18 @@ class StateManager:
     # ── Locks ──────────────────────────────────────────────────────────
 
     def acquire_lock(self, run_id: str, topic_id: str, pid: int) -> bool:
+        try:
+            token: str | None = process_start_token(pid)
+        except (OSError, IndexError):
+            token = None  # liveness of this lock is then judged by PID alone
         with self._write_lock:
             conn = self._get_conn()
             now = time.time()
             try:
                 conn.execute(
-                    "INSERT INTO locks (run_id, topic_id, pid, acquired_at, heartbeat_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (run_id, topic_id, pid, now, now),
+                    "INSERT INTO locks (run_id, topic_id, pid, acquired_at, heartbeat_at, "
+                    "process_start_token) VALUES (?, ?, ?, ?, ?, ?)",
+                    (run_id, topic_id, pid, now, now, token),
                 )
                 conn.commit()
                 return True
@@ -294,15 +323,12 @@ class StateManager:
             )
             conn.commit()
 
-    def release_dead_lock(self, run_id: str, topic_id: str, pid: int) -> None:
-        """Release the lock only while dead worker ``pid`` still holds it, so a process
-        that has taken the topic since keeps its own lock."""
+    def release_dead_lock(self, lock_id: int) -> None:
+        """Release exactly this lock row, so a process that has taken the topic since
+        keeps its own lock, even with the dead worker's PID."""
         with self._write_lock:
             conn = self._get_conn()
-            conn.execute(
-                "DELETE FROM locks WHERE run_id = ? AND topic_id = ? AND pid = ?",
-                (run_id, topic_id, pid),
-            )
+            conn.execute("DELETE FROM locks WHERE id = ?", (lock_id,))
             conn.commit()
 
     def get_locked_run_id(self, topic_id: str) -> str | None:

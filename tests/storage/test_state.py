@@ -14,6 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
 
 from helmraiser.storage.state import ProcessLease, StateManager
+from helmraiser.utils.process import process_start_token
 
 
 class TestStateManagerRunLifecycle:
@@ -294,6 +295,41 @@ class TestStateManagerLocks:
         mgr.release_lock("run-y", "task/run-y")
         assert mgr.get_run_lock("run-y") is None
         assert mgr.get_run_lock("run-x")["pid"] == 11
+
+    def test_lock_records_its_holders_start_token(self):
+        mgr, _ = self._make_manager()
+        mgr.acquire_lock("run", "topic", pid=os.getpid())
+        assert mgr.get_lock("topic")["process_start_token"] == process_start_token(os.getpid())
+
+    def test_db_without_the_token_column_keeps_its_locks(self, tmp_path):
+        db = tmp_path / "state.db"
+        StateManager(db).close()
+        old = sqlite3.connect(db)
+        old.execute("ALTER TABLE locks DROP COLUMN process_start_token")
+        insert = (
+            "INSERT INTO locks (run_id, topic_id, pid, acquired_at, heartbeat_at) "
+            "VALUES (?, ?, 7, 0, 0)"
+        )
+        old.execute(insert, ("run", "topic"))
+        old.commit()
+
+        mgr = StateManager(db)
+
+        lock = mgr.get_lock("topic")
+        assert (lock["pid"], lock["process_start_token"]) == (7, None)
+        old.execute(insert, ("run-2", "topic-2"))  # a worker still on the older code
+        old.commit()
+        old.close()
+        assert mgr.get_lock("topic-2")["process_start_token"] is None
+
+    def test_dead_lock_release_spares_a_new_lock_with_the_same_pid(self):
+        mgr, _ = self._make_manager()
+        mgr.acquire_lock("run", "topic", pid=os.getpid())
+        dead = mgr.get_lock("topic")["id"]
+        mgr.release_dead_lock(dead)
+        mgr.acquire_lock("run", "topic", pid=os.getpid())
+        mgr.release_dead_lock(dead)
+        assert mgr.get_lock("topic") is not None
 
     def test_concurrent_lock_acquisition(self):
         with tempfile.TemporaryDirectory() as tmpdir:

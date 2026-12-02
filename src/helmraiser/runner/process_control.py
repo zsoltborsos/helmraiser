@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from helmraiser.utils.process import process_start_token
+
 
 @dataclass(frozen=True)
 class ProcessIdentity:
@@ -43,11 +45,7 @@ class PosixProcessController:
         return type(value) is int and value > 1
 
     def _start_token(self, pid: int) -> str:
-        stat = (self.proc_root / str(pid) / "stat").read_text(encoding="utf-8")
-        # The comm field is parenthesized and may contain spaces. Fields after
-        # the final ')' begin at field 3; starttime is field 22, index 19 here.
-        fields_after_comm = stat.rsplit(")", 1)[1].split()
-        return fields_after_comm[19]
+        return process_start_token(pid, self.proc_root)
 
     def identify(self, pid: int) -> ProcessIdentity:
         if not self._real_safe_pid(pid):

@@ -83,6 +83,7 @@ def find_phantom_runs(
         topic_id = str(task["id"]) if task is not None else task_id
         state_path = _state_path(project)
         worker_pid: int | None = None
+        worker_token: str | None = None
         lock_topic: str | None = None
         lease: ProcessLease | None = None
         if state_path.is_file():
@@ -92,12 +93,13 @@ def find_phantom_runs(
             lock = state.get_run_lock(str(run["run_id"]))
             if lock is not None:
                 worker_pid = int(lock["pid"])
+                worker_token = lock["process_start_token"]
                 lock_topic = str(lock["topic_id"])
             lease = state.get_process_lease(str(run["run_id"]))
         if (
             worker_pid is not None
             and worker_pid not in (dead_worker_pids or set())
-            and is_process_alive(worker_pid)
+            and is_process_alive(worker_pid, worker_token)
         ):
             continue
         phantoms.append(

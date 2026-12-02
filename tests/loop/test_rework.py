@@ -4,6 +4,7 @@ import pytest
 
 from helmraiser.loop.prompts import review_feedback_prompt, rework_prompt
 from helmraiser.loop.runner import GovernedRun
+from helmraiser.storage.state import StateManager
 from tests.loop.test_evidence_review_merge import verdict_text
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
@@ -237,3 +238,40 @@ def test_default_review_feedback_requires_every_finding():
     prompt = review_feedback_prompt([{"severity": "minor"}])
     assert "## Minor findings" in prompt and "optional" not in prompt
     assert "## Severe findings" not in prompt
+
+
+@pytest.mark.parametrize("holder_alive", [False, True])
+async def test_resume_takes_over_only_a_dead_workers_leftover_lock(
+    make_task, make_run, config, ledger, data_dir, tmp_project, monkeypatch, holder_alive
+):
+    """A worker that died in ``_close`` leaves its lock behind; reconcile skips the run."""
+    adapter = ScriptedPiAdapter({"implement": PiScript(ok=False, error_kind="aborted")})
+    first, _ = make_run(make_task(), adapter)
+    await first.run()
+    state = StateManager(tmp_project / ".helmraiser" / "state.db")
+    assert state.acquire_lock(first.run_id, first.lock_topic, 424242)
+    monkeypatch.setattr("helmraiser.loop.runner.is_process_alive", lambda pid: holder_alive)
+    ledger.hand_back(first.run_id, "verify")
+
+    resumed = resume_rework(first.run_id, ScriptedPiAdapter(), config, ledger, data_dir)
+
+    assert resumed.claim_resume() is not holder_alive
+    assert (state.get_lock(first.lock_topic)["pid"] == 424242) is holder_alive
+    assert ledger.get_run(first.run_id)["status"] == ("resuming" if holder_alive else "running")
+
+
+async def test_fresh_run_takes_over_a_dead_workers_lock_of_a_finished_run(
+    make_task, make_run, ledger, tmp_project, monkeypatch
+):
+    script = {"implement": PiScript(ok=False, error_kind="aborted")}
+    task = make_task()
+    first, _ = make_run(task, ScriptedPiAdapter(script))
+    await first.run()
+    state = StateManager(tmp_project / ".helmraiser" / "state.db")
+    assert state.acquire_lock(first.run_id, first.lock_topic, 424242)
+    monkeypatch.setattr("helmraiser.loop.runner.is_process_alive", lambda pid: False)
+    ledger.set_task_status(task.task_id, "queued")
+
+    second, _ = make_run(task, ScriptedPiAdapter(script))
+    assert (await second.run()).status == "aborted"
+    assert state.get_lock(first.lock_topic) is None

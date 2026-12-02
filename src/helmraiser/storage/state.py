@@ -294,6 +294,17 @@ class StateManager:
             )
             conn.commit()
 
+    def release_dead_lock(self, run_id: str, topic_id: str, pid: int) -> None:
+        """Release the lock only while dead worker ``pid`` still holds it, so a process
+        that has taken the topic since keeps its own lock."""
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute(
+                "DELETE FROM locks WHERE run_id = ? AND topic_id = ? AND pid = ?",
+                (run_id, topic_id, pid),
+            )
+            conn.commit()
+
     def get_locked_run_id(self, topic_id: str) -> str | None:
         """Return the run ID holding the topic lock, if any."""
         lock = self.get_lock(topic_id)

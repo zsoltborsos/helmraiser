@@ -39,7 +39,13 @@ from helmraiser.isolation.environment import command_environment
 from helmraiser.isolation.placeholders import PlaceholderCleanupError, remove_placeholders
 from helmraiser.isolation.process import tracked_denial_warnings, tracked_denials
 from helmraiser.isolation.setup import prepare_setup
-from helmraiser.ledger.db import LIVE_RUN_STATUSES, NEW_RUN_STAGE, Ledger
+from helmraiser.ledger.db import (
+    IDLE_RUN_STATUSES,
+    LIVE_RUN_STATUSES,
+    NEW_RUN_STAGE,
+    TERMINAL_RUN_STATUSES,
+    Ledger,
+)
 from helmraiser.ledger.event_logger import EventLogger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.leeboard import BriefResult, fetch_brief
@@ -113,6 +119,7 @@ from helmraiser.task.project import (
     load_project_defaults,
     worktree_manager,
 )
+from helmraiser.utils.process import is_process_alive
 
 RETRY_DELAY_SECONDS = 30.0
 # A pair's second run waits this long for its first run to record a base commit.
@@ -630,7 +637,7 @@ class GovernedRun:
         task = self.task
         self.started_at = self.clock()
         self.guard = BudgetGuard(task.budget, self.started_at, self.clock)
-        if not self.state.acquire_lock(self.run_id, self.lock_topic, os.getpid()):
+        if not self._acquire_lock():
             raise TaskLocked(self.state.get_locked_run_id(self.lock_topic))
         self.locked = True
         try:
@@ -746,8 +753,21 @@ class GovernedRun:
             raise
         return self._close(status, reason)
 
+    def _acquire_lock(self) -> bool:
+        """Take the topic lock, first freeing one left by a dead worker whose run is over
+        or idle in the ledger (its ``_close`` could not release it): reconcile closes
+        only active runs, so nothing else frees that lock."""
+        lock = self.state.get_lock(self.lock_topic)
+        if lock is not None and not is_process_alive(int(lock["pid"])):
+            holder = self.ledger.get_run(str(lock["run_id"]))
+            if holder is not None and (
+                holder["status"] in TERMINAL_RUN_STATUSES or holder["status"] in IDLE_RUN_STATUSES
+            ):
+                self.state.release_dead_lock(str(lock["run_id"]), self.lock_topic, int(lock["pid"]))
+        return self.state.acquire_lock(self.run_id, self.lock_topic, os.getpid())
+
     def claim_resume(self) -> bool:
-        if not self.state.acquire_lock(self.run_id, self.lock_topic, os.getpid()):
+        if not self._acquire_lock():
             return False
         self.locked = True
         try:
@@ -764,7 +784,7 @@ class GovernedRun:
     async def _run_resumed(self, row: dict[str, Any]) -> RunOutcome:
         task = self.task
         if not self.locked:
-            if not self.state.acquire_lock(self.run_id, self.lock_topic, os.getpid()):
+            if not self._acquire_lock():
                 raise TaskLocked(self.state.get_locked_run_id(self.lock_topic))
             self.locked = True
         if self.resume_stage == NEW_RUN_STAGE:

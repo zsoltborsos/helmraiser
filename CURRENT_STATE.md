@@ -113,6 +113,11 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
   the 30-second busy timeout, but a run child does not: an event or status write that
   times out fails the run, or ends its process before it records the failure. The
   worker's next reconcile then marks the run failed (`orphaned`), and `retry` refuses it.
+- **A leftover task lock can outlive its worker.** A worker that dies while closing a run
+  (a disk error, a power loss) can leave the topic's lock in the project's `state.db`. The
+  next run or resume of the topic frees it when the lock's PID is dead and its run is
+  terminal or idle in the ledger. If the PID has been reused by another process, the lock
+  stays and a resumed run is skipped without a message until that process ends.
 - **Failed reopened PR runs.** A reopened run that fails (including setup failure) cannot be retried, reworked or landed while its PR stays open; recovery is a hand commit on the PR branch or closing the PR.
 - **Git maintenance needs idle time.** A project that always has a live run never
   receives sweep maintenance. External Git commands in a repository without

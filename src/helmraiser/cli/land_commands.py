@@ -14,6 +14,22 @@ from helmraiser.loop import landing
 from helmraiser.task.loader import TaskLoadError
 
 
+def land_event(result: landing.LandingResult) -> dict[str, str | None]:
+    """The ``land`` event of a run whose PR is delivered: merged, or the step that stopped
+    it and why. The run stays Landed either way, so this tells an open PR from a merged
+    one. An attempt refused before approval changes nothing and is not recorded."""
+    payload = result.payload
+    if payload.get("landed"):
+        return {"result": "merged", "step": None, "error": None}
+    steps = payload.get("steps") or []
+    step = steps[-1] if steps else {}
+    return {
+        "result": "blocked" if step.get("status") == "blocked" else "failed",
+        "step": step.get("name"),
+        "error": str(payload.get("error") or ""),
+    }
+
+
 def land(
     run: str = typer.Argument(..., help="Run id (or unique prefix)"),
     timeout: float = typer.Option(1800, "--timeout", help="CI deadline in seconds"),
@@ -97,6 +113,8 @@ def land(
         no_ci=no_ci,
         progress=None if as_json else progress,
     )
+    if (ledger.get_run(run_id) or {}).get("status") == "landed":
+        ledger.append_event(run_id, "helmraiser", "land", land_event(result))
     if as_json:
         typer.echo(json.dumps(result.payload))
     elif result.exit_code == 0:

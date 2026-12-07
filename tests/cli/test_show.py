@@ -44,6 +44,7 @@ Make the widget work.
 RUN_ID = "0123abcd-0000-4000-8000-000000000001"
 NOW = 1_800_000_000.0
 SHOW_KEYS = {
+    "last_land",
     "run_id",
     "task_id",
     "project",
@@ -204,6 +205,7 @@ def test_a_fresh_failed_run_reports_its_state_and_limits(
         "pending_approval": None,
         "rework_rounds": 0,
         "landed_outside": None,
+        "last_land": None,
         "review": None,
         "warnings": [],
         "limits": {

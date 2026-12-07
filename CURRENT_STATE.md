@@ -63,6 +63,7 @@ read-only advisory review precede policy-controlled delivery. The central ledger
 Independent review receives all approved/declined scope decisions, their paths and owner notes, oldest first.
 `approve` (including `--decline`), `reject`, `rework` and `record-landed` accept `--note -` to read a non-empty note from stdin, removing one trailing newline.
 `approve --decline` refuses (exit 2) when the re-read task file already lists a requested path, and names the `approve --paths` command that takes it instead.
+A `delivery: pr` run is Landed once its PR is opened, so `land` records each attempt on such a run as a `land` event (merged, or failed or blocked with the step and error), and `show` reports the last one since the latest rework as `last_land`; an attempt refused before approval records nothing. `show` reads only the ledger: a PR merged on GitHub outside `land` still shows the last attempt.
 Parsed reviews with severe or minor findings receive bounded in-run feedback whatever the verdict (a chosen or forced `uncertain` included); review-driven fallback escalation remains severe-only.
 
 Rework resumes the same worktree with feedback and additional bounded allowances,

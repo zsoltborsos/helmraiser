@@ -1179,6 +1179,9 @@ def build_show(
 
     pending = ledger.pending_approval(run_id)
     outside = ledger.events(run_id, types=("landed_outside",))
+    # A rework replaces the PR head, so a land attempt before it no longer applies.
+    lands = ledger.events(run_id, types=("land", "rework_requested"))
+    lands = lands if not lands or lands[-1]["type"] == "land" else []
     reviews = ledger.events(run_id, types=("review_verdict",))
     worktree = row["worktree_path"]
     return {
@@ -1212,6 +1215,7 @@ def build_show(
             if outside
             else None
         ),
+        "last_land": ({**lands[-1]["payload"], "at": _iso(lands[-1]["ts"])} if lands else None),
         "review": (
             {
                 "verdict": reviews[-1]["payload"].get("verdict"),
@@ -1290,6 +1294,14 @@ def _print_show(data: dict[str, Any]) -> None:
     if data["landed_outside"]:
         landed = data["landed_outside"]
         typer.echo(f"landed_outside: {landed['commit']} {' '.join(str(landed['note']).split())}")
+    if data["last_land"]:
+        land = data["last_land"]
+        text = (
+            "merged"
+            if land["result"] == "merged"
+            else f"{land['result']} at {land['step']}: {' '.join(str(land['error']).split())}"
+        )
+        typer.echo(f"last_land: {text} ({land['at']})")
     limits = data["limits"]
     iterations = limits["iterations"]
     source = f" ({iterations['limit_source']})" if iterations["limit_source"] else ""

@@ -705,3 +705,74 @@ def test_ineligible_changes_nothing(env, case):
     assert case in json.loads(result.stdout)["error"]
     assert env.ledger.get_run(run_id) == before
     assert env.calls() == []
+
+
+def _show(env, out):
+    result = runner.invoke(app, ["show", out["run_id"], "--json", "--data-dir", str(env.data)])
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+def test_failed_land_after_approval_shows_in_show(env):
+    """A land that stops at sync leaves the run Landed (its PR is open), and show says so."""
+    out = env.new()
+    (env.project / "README.md").write_text("origin ahead")
+    git(env.project, "commit", "-am", "origin ahead")
+    git(env.project, "push", "origin", "main")
+    git(env.project, "reset", "--hard", "HEAD^")
+    assert env.land(out).exit_code == 1
+    shown = _show(env, out)
+    assert shown["status"] == "landed"
+    land = shown["last_land"]
+    assert (land["result"], land["step"]) == ("failed", "sync")
+    assert f"helmraiser rework {out['run_id']} --rebase" in land["error"]
+    text = runner.invoke(app, ["show", out["run_id"], "--data-dir", str(env.data)]).stdout
+    assert "last_land: failed at sync: origin/main is not an ancestor" in text
+
+
+def test_later_merged_land_replaces_failed_one_in_show(env):
+    out = env.new()
+    env.state.write_text("OPEN")
+    assert env.land(out).exit_code == 1
+    assert _show(env, out)["last_land"]["step"] == "confirm"
+    env.state.write_text("auto")
+    assert env.land(out).exit_code == 0
+    land = _show(env, out)["last_land"]
+    assert (land["result"], land["step"], land["error"]) == ("merged", None, None)
+    text = runner.invoke(app, ["show", out["run_id"], "--data-dir", str(env.data)]).stdout
+    assert "last_land: merged (" in text
+
+
+def test_land_blocked_by_hold_is_recorded_after_approval(env, fake_lb):
+    out = env.new()
+    env.checks.write_text("1|failed\n")
+    assert env.land(out).exit_code == 1
+    assert _show(env, out)["last_land"]["step"] == "ci"
+    fake_lb.write_script({"check#push": {"exit": 3, "stdout": json.dumps([{"id": "hold-1"}])}})
+    assert env.land(out).exit_code == 3
+    land = _show(env, out)["last_land"]
+    assert (land["result"], land["step"]) == ("blocked", "leeboard")
+
+
+def test_rework_clears_last_land_until_the_next_attempt(env, fake_pi):
+    out = env.new()
+    run_id = out["run_id"]
+    env.checks.write_text("1|failed\n")
+    assert env.land(out).exit_code == 1
+    assert _show(env, out)["last_land"]["step"] == "ci"
+    result = invoke("rework", run_id, "--note", "fix CI", "--json", data_dir=env.data)
+    assert result.exit_code == 0, result.output
+    assert _show(env, out)["last_land"] is None
+    fake_pi.write_script(
+        {
+            "sessions": {
+                "*-implement": {"text": "Fixed", "files": [["done.txt", "fixed\\n"]]},
+                "*-review*": {"text": REVIEW_PASS},
+            }
+        }
+    )
+    assert invoke("work", "--once", "--json", data_dir=env.data).exit_code == 0
+    assert _show(env, out)["last_land"] is None
+    env.checks.write_text("0|passed\n")
+    assert env.land(out).exit_code == 0
+    assert _show(env, out)["last_land"]["result"] == "merged"

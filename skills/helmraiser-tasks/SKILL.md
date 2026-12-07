@@ -125,7 +125,9 @@ approving again: gates and acceptance pass even when an assertion has been delet
 Count assertions per test file across that diff (some repos ship a script for this,
 such as `scripts/removed-assertions.sh`), and treat any drop the rework note did not
 ask for as a defect.
-Use `helmraiser land <run>` for governed PR landing.
+Use `helmraiser land <run>` for governed PR landing. A PR run reads `landed` once its PR
+opens; whether it merged is `land`'s exit code 0 or `last_land.result == "merged"` in
+`helmraiser show <run> --json`, never the status.
 See [Policies](../../docs/reference.md#policies) and
 [Reworking a run awaiting merge approval](../../docs/reference.md#reworking-a-run-awaiting-merge-approval).
 

@@ -1656,7 +1656,10 @@ CI polling defaults to `--timeout 1800` seconds and `--interval 10` seconds; int
 `0` is allowed. Missing checks are retried for a 60-second grace before failing closed.
 Use `--no-ci` only for repositories without CI: it accepts absent checks immediately,
 but existing checks still must pass. A failed or timed-out landing leaves the approved
-run `landed` with its PR; re-running is safe and skips approval. An already merged PR
+run `landed` with its PR; re-running is safe and skips approval. Each attempt on a run
+whose PR is delivered is recorded, and `helmraiser show <run>` reports the last as
+`last_land`: its `result` (or `land`'s exit code 0), not the run's status, says whether
+the PR merged. An attempt refused before approval records nothing. An already merged PR
 returns without refreshing the local base. Local checkout warnings do not fail a
 successful remote merge; follow the printed manual command in a clean base checkout.
 PR dependencies remain held until the local base contains the recorded head.
@@ -2096,6 +2099,10 @@ minutes: 12.0 of 53.3
 directory now. `pending_approval` is `plan`, `scope` or `merge` only while an approval is
 pending, otherwise null. `rework_rounds` counts the owner's rework requests.
 `landed_outside` is `{commit, note}` for a run recorded with `record-landed`, otherwise null.
+`last_land` is the last `helmraiser land` attempt on a run whose PR is delivered, since its
+latest rework: `{result, step, error, at}`, with `result` `merged`, `failed` or `blocked`
+(`step` and `error` are null when merged), otherwise null. Text:
+`last_land: merged (<at>)` or `last_land: failed at sync: <error> (<at>)`.
 `review` is the run's last `review_verdict` event as `{verdict, findings}` (findings as the
 reviewer recorded them, `[]` when none), or null before a review; it is JSON only.
 `warnings` lists why a limit is unknown: an unreadable snapshot leaves each `limit` null.

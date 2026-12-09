@@ -173,7 +173,8 @@ helmraiser intake .helmraiser/tasks/slug-cli.md --check --yes
 helmraiser queue list
 ```
 
-The check runs in a throwaway worktree of committed HEAD. Here it should report
+The check runs in a throwaway worktree of the task's `base:` branch, or of committed HEAD
+without one. Here it should report
 **expected red** because `slug.py` does not exist yet. A sandbox error or unrelated
 failure must be fixed before queueing. The task already has valid acceptance, so
 these commands do not ask a model to propose it. Intake's notes about `test_slug.py`

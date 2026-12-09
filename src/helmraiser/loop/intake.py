@@ -422,7 +422,8 @@ def _preflight_candidate_files(spec: TaskSpec) -> tuple[str, ...]:
 
 
 def check_acceptance(spec: TaskSpec, *, config: dict[str, Any], data_dir: Path) -> dict[str, Any]:
-    """Preflight verify then evidence on HEAD, without pi or ledger access."""
+    """Preflight verify then evidence on the task's base branch (HEAD without one),
+    as a run would start from it, without pi or ledger access."""
     steps = [
         *spec.verify,
         *(
@@ -433,7 +434,13 @@ def check_acceptance(spec: TaskSpec, *, config: dict[str, Any], data_dir: Path) 
         ),
     ]
     try:
-        payload = run_preflight_steps(spec.project, steps, config=config, data_dir=data_dir)
+        payload = run_preflight_steps(
+            spec.project,
+            steps,
+            config=config,
+            data_dir=data_dir,
+            ref=f"refs/heads/{spec.base}" if spec.base is not None else "HEAD",
+        )
     except PreflightError as exc:
         return failed_scout_preflight(str(exc))
     return normalize_scout_preflight(spec.project, payload, _preflight_candidate_files(spec))

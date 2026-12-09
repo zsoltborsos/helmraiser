@@ -72,7 +72,7 @@ moved base before those gates. See [the execution model](docs/architecture/execu
 Open PR-delivered runs can be reworked and approved back onto the same PR, with serialized per-run reopening, history-preserving base merges and dependent holds.
 
 A fresh install has no models and refuses model work until the required roles are configured.
-`intake --check` preflights verify/evidence on committed HEAD without ledger writes; `--check --yes` queues only after green/expected-red results.
+`intake --check` preflights verify/evidence on the task's local `base:` branch (committed HEAD without one) without ledger writes; `--check --yes` queues only after green/expected-red results.
 Intake adds an advisory note (`notes` in `--json`) when `budget.max_cost_usd` is at least $20, suggesting smaller tasks linked with `depends_on`.
 New `intake --yes` queueing adds detected related tests to `paths:` (all up to 20, none above); check-only previews them, and recorded additions are marked as permitted test scope.
 

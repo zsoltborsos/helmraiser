@@ -415,9 +415,33 @@ class TestIntakeAcceptanceCheck:
                     VerifyStep("verify", "echo verify", 7, "host"),
                     VerifyStep("evidence", "echo evidence", 19, "host"),
                 ],
-                {"config": {}, "data_dir": tmp_path},
+                {"config": {}, "data_dir": tmp_path, "ref": "HEAD"},
             )
         ]
+
+    def test_runs_on_the_task_base_branch(self, tmp_project, tmp_path, config, srt_log):
+        """A step reading a file only the task's base branch has is green there, not on HEAD."""
+        main = git(tmp_project, "rev-parse", "--abbrev-ref", "HEAD")
+        git(tmp_project, "checkout", "-b", "feature/programme")
+        (tmp_project / "only-on-branch.txt").write_text("table\n")
+        git(tmp_project, "add", "only-on-branch.txt")
+        git(tmp_project, "commit", "-m", "branch-only file")
+        git(tmp_project, "checkout", main)
+        step = VerifyStep("table", "test -f only-on-branch.txt", 30, "host")
+        spec = replace(self.spec(tmp_project), verify=(step,), evidence=())
+
+        on_head = intake.check_acceptance(spec, config=config, data_dir=tmp_path / "data")
+        on_base = intake.check_acceptance(
+            replace(spec, base="feature/programme"), config=config, data_dir=tmp_path / "data"
+        )
+
+        assert on_head["steps"][0]["class"] == "fail"
+        assert on_base["steps"][0]["class"] == "green"
+
+    def test_missing_base_branch_is_an_error(self, tmp_project, tmp_path, config, srt_log):
+        spec = replace(self.spec(tmp_project), base="feature/missing")
+        result = intake.check_acceptance(spec, config=config, data_dir=tmp_path / "data")
+        assert "refs/heads/feature/missing" in result["error"]
 
     @pytest.mark.parametrize(
         ("paths", "body", "target", "classification"),

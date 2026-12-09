@@ -730,7 +730,9 @@ checkout) runs inside `srt` with the same read rules and network allowlist as a 
 Without a working `srt`, intake refuses to ask the model unless
 `isolation.intake_unsandboxed` is `true` in `~/.helmraiser/config.json`.
 
-Before accepting with `--yes`, use `helmraiser intake <file> --check`. Check-only never
+Before accepting with `--yes`, use `helmraiser intake <file> --check`. The check runs in a
+throwaway worktree of the task's local `base:` branch (`refs/heads/<base>`, the branch a run
+starts from), or of committed HEAD when the task has no `base:`. Check-only never
 opens an editor or writes to the ledger, and leaves an already-valid file byte-for-byte
 unchanged. If intake needs a model proposal, it saves the validated proposal as a draft
 without an approval stamp, even if the check fails. `--check --propose` is also check-only.

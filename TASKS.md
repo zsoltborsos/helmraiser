@@ -264,6 +264,9 @@ Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks
    reviewer (`loop/review.py`) verbatim. Service-provided variables such as database URLs
    reach those models only through these tails. `loop/redact.py` already redacts the
    scout's intake retry feedback and could be applied there too.
+- **`tests/loop/test_shell.py::test_retry_uses_remaining_timeout` is timing-flaky.** It
+  failed once in a full run (2026-12-09: the fake srt saw 1 call, not 2) and passed 5 of 5
+  alone. A 0.6 s fake-srt delay against a 1 s timeout leaves no margin under load.
 
 ## Waiting
 

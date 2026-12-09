@@ -19,7 +19,8 @@ See [Trying commands in the sandbox](../../docs/reference.md#trying-commands-in-
 ## 2. Prove acceptance before queueing
 
 Queue with `helmraiser intake <file> --check --yes`: it runs every `verify` and
-`evidence` command on the unchanged base and queues only when each step is `green`
+`evidence` command on the unchanged base (the task's local `base:` branch, else the
+primary checkout's committed HEAD) and queues only when each step is `green`
 or `expected red` (fails only because a file the task creates is missing). Use
 `--check` alone to look first. For a single command, use `helmraiser preflight`.
 Expect only failures the task explicitly intends to fix; investigate any others.
@@ -29,7 +30,7 @@ Intake proposals can choose an environment variable a
 tool ignores or a type-check gate that already fails on the base. Broken
 acceptance wastes implementation runs.
 
-Preflight takes the **primary checkout**, tests its committed HEAD and uses
+`helmraiser preflight` tests the **primary checkout**'s committed HEAD. Both checks use
 project setup/environment, not task overrides. Account explicitly for task-only
 `setup` or `env` differences before treating the result as proof. Select the
 project interpreter explicitly, such as `.venv/bin/python`, where applicable.

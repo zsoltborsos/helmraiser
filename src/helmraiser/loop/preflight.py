@@ -195,12 +195,14 @@ def require_primary_checkout(repo: Path) -> None:
     )
 
 
-def create_throwaway_worktree(repo: Path, purpose: str, run_id: str) -> tuple[Path, str]:
-    """Create a detached worktree at HEAD and return its path and commit."""
-    head_result = _git(repo, "rev-parse", "HEAD")
+def create_throwaway_worktree(
+    repo: Path, purpose: str, run_id: str, ref: str = "HEAD"
+) -> tuple[Path, str]:
+    """Create a detached worktree at ``ref`` and return its path and commit."""
+    head_result = _git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
     if head_result.returncode != 0:
         detail = (head_result.stderr or head_result.stdout).strip()
-        raise PreflightError(f"git rev-parse HEAD failed: {detail}")
+        raise PreflightError(f"git rev-parse {ref} failed: {detail}")
     head = head_result.stdout.strip()
     worktree = worktree_manager(repo).path_for(purpose, run_id)
     worktree.parent.mkdir(parents=True, exist_ok=True)
@@ -228,8 +230,9 @@ def run_preflight_steps(
     data_dir: Path,
     tail: int = 40,
     progress: Callable[[str], None] = lambda _message: None,
+    ref: str = "HEAD",
 ) -> dict[str, Any]:
-    """Run named verify ``steps`` in a throwaway worktree, as verify would."""
+    """Run named verify ``steps`` in a throwaway worktree at ``ref``, as verify would."""
     top = _git(repo, "rev-parse", "--show-toplevel")
     if top.returncode != 0:
         raise PreflightError(f"{repo} is not a git repository")
@@ -268,7 +271,7 @@ def run_preflight_steps(
     worktree_created = False
     try:
         try:
-            worktree, head = create_throwaway_worktree(repo, "preflight", run_id)
+            worktree, head = create_throwaway_worktree(repo, "preflight", run_id, ref)
         except PreflightError as exc:
             payload["error"] = str(exc)
             return payload

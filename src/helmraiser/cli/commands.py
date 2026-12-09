@@ -366,7 +366,9 @@ def intake(
         help="Save the proposed acceptance block to the file without queueing",
     ),
     check: bool = typer.Option(
-        False, "--check", help="Check acceptance on committed HEAD before queueing"
+        False,
+        "--check",
+        help="Check acceptance on the task's base branch (else committed HEAD) before queueing",
     ),
     model: str | None = typer.Option(None, "--model", help="Intake model provider/id[:thinking]"),
     allow_auto: bool = typer.Option(False, "--allow-auto", help="Let intake propose policy auto"),

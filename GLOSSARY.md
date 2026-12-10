@@ -179,6 +179,11 @@ The long-running process that takes tasks from the queue and runs them, several 
 to its limits.
 _Avoid_: Daemon, runner, agent
 
+**Batch job**:
+A queued list of one-shot prompts, each run as its own no-tools pi call on one exact model,
+with one result per item; it has no worktree, verify, review or delivery, and is not a task.
+_Avoid_: Batch run, eval job, bulk task
+
 **Pause**:
 A stop on starting new runs in any project, set by the owner or by Helmraiser itself; runs in
 progress continue.

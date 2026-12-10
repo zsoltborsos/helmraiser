@@ -784,6 +784,10 @@ class TestPairTaskStatus:
         assert ledger.get_run("y")["status"] == "running"
         assert ledger.get_task(task_id)["status"] == "running"
 
+        assert ledger.close_run("y", "aborted")
+        assert ledger.get_run("y")["status"] == "aborted"
+        assert ledger.get_task(task_id)["status"] == "aborted"
+
     @pytest.mark.parametrize(
         ("x_end", "y_end", "final"),
         [

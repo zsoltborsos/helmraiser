@@ -122,7 +122,8 @@ branch, and marks the run failed.
 | Read by | every CLI command, `status.json` | `abort`, `ExecutionEngine` lease publishing |
 
 The ledger is the source of truth. When a run is closed, the ledger writes its status
-and its task's status in the same transaction.
+and its task's status in the same transaction. For a pair, the task's status still
+accounts for the other run if it is nonterminal.
 
 A fresh run first claims its task in project state;
 if another worker holds the lock, `work` skips that task without creating a run row or

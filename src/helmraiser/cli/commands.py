@@ -1864,8 +1864,7 @@ def _settle_run(
     ended_at: float | None = None,
     summary_note: str | None = None,
 ) -> None:
-    ledger.finish_run(run_id, status, failure_reason, ended_at=ended_at)
-    ledger.set_task_status(task.task_id, status, run_id=run_id)
+    ledger.close_run(run_id, status, failure_reason, ended_at=ended_at)
     state = StateManager(task.project / ".helmraiser" / "state.db")
     if state.get_run(run_id) is not None:
         state.update_run_status(run_id, STATE_STATUS.get(status, "failed"))

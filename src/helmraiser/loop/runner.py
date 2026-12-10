@@ -2532,8 +2532,7 @@ class GovernedRun:
         self._stop_services()
         minutes = (self.clock() - self.started_at) / 60.0
         self.ledger.update_run(self.run_id, head_commit=self.head_commit, stage=None)
-        self.ledger.finish_run(self.run_id, status, reason)
-        self.ledger.set_task_status(self.task.task_id, status, run_id=self.run_id)
+        self.ledger.close_run(self.run_id, status, reason)
         if (
             status == "awaiting_approval"
             and self.pending_approval in ("plan", "merge", "scope")

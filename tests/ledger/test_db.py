@@ -767,10 +767,22 @@ class TestPairTaskStatus:
         return spec.task_id
 
     def end(self, ledger: Ledger, task_id: str, run_id: str, status: str) -> str:
-        """As ``GovernedRun._close``: the run first, then its task."""
+        """Exercise the separate ledger writes: the run first, then its task."""
         ledger.finish_run(run_id, status)
         ledger.set_task_status(task_id, status, run_id=run_id)
         return str(ledger.get_task(task_id)["status"])
+
+    def test_close_run_keeps_task_running_while_other_arm_runs(
+        self, ledger: Ledger, tmp_path: Path, experiment: int
+    ):
+        task_id = self.pair(ledger, tmp_path, experiment)
+        assert ledger.claim_resumable("y")
+
+        assert ledger.close_run("x", "failed")
+
+        assert ledger.get_run("x")["status"] == "failed"
+        assert ledger.get_run("y")["status"] == "running"
+        assert ledger.get_task(task_id)["status"] == "running"
 
     @pytest.mark.parametrize(
         ("x_end", "y_end", "final"),
@@ -1636,6 +1648,35 @@ class TestRunsAndEvents:
         assert run["status"] == "failed"
         assert run["failure_reason"] == "verify_exhausted"
         assert run["ended_at"] is not None
+
+    @pytest.mark.parametrize("ended_at", [None, 0.0])
+    def test_close_run_updates_run_and_task(
+        self,
+        ledger: Ledger,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ended_at: float | None,
+    ):
+        task_id = ledger.upsert_task(make_spec(tmp_path, status="running"), "")
+        ledger.create_run(run_row("r1", task_id, str(tmp_path), status="running"))
+        monkeypatch.setattr(ledger_db.time, "time", lambda: 1234.5)
+
+        assert ledger.close_run("r1", "failed", "verify_exhausted", ended_at=ended_at)
+
+        run = ledger.get_run("r1")
+        assert run is not None
+        assert run["status"] == "failed"
+        assert run["failure_reason"] == "verify_exhausted"
+        assert run["ended_at"] == (1234.5 if ended_at is None else 0.0)
+        assert ledger.get_task(task_id)["status"] == "failed"
+
+    def test_close_run_unknown_run_changes_no_task(self, ledger: Ledger, tmp_path: Path):
+        ledger.upsert_task(make_spec(tmp_path, status="running"), "")
+        before = ledger.list_tasks()
+
+        assert ledger.close_run("missing", "failed") is False
+
+        assert ledger.list_tasks() == before
 
     def test_close_run_rolls_back_when_task_update_fails(self, ledger: Ledger, tmp_path: Path):
         task_id = ledger.upsert_task(make_spec(tmp_path, status="running"), "")

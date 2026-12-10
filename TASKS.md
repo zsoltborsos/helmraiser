@@ -110,7 +110,7 @@ The review found run settlement written by hand in four places, holds answered b
 several readers that disagree, and intake's acceptance check copied into scout. Each
 line is one queued task; delete it once its run merges.
 
-- `scout-preflight-on-base-branch`: scout preflights drafts on `HEAD`, not the base branch.
+- `scout-shares-acceptance-check`: scout uses intake's acceptance check, not its own copy.
 - `ledger-close-run-one-transaction`: run and task status in one ledger transaction.
 
 ## Next

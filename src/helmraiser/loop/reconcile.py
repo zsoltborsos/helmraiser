@@ -152,8 +152,7 @@ def reconcile(
 
         worker = str(phantom.worker_pid) if phantom.worker_pid is not None else "unknown"
         reason = f"orphaned: worker {worker} is gone"
-        ledger.finish_run(phantom.run_id, "failed", reason)
-        ledger.set_task_status(phantom.task_id, "failed", run_id=phantom.run_id)
+        ledger.close_run(phantom.run_id, "failed", reason)
         if state.get_run(phantom.run_id) is not None:
             state.update_run_status(phantom.run_id, "failed")
         try:

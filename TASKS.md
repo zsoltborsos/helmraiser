@@ -111,6 +111,7 @@ several readers that disagree, and intake's acceptance check copied into scout. 
 line is one queued task; delete it once its run merges.
 
 - `scout-shares-acceptance-check`: scout uses intake's acceptance check, not its own copy.
+- `admission-decide`: one admission module decides which queued task starts and why others don't.
 - `ledger-close-run-one-transaction`: run and task status in one ledger transaction.
 
 ## Next

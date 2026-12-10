@@ -104,6 +104,15 @@ Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks
   and `architecture` (with an import-graph summary as scout input).
 - A scheduled package-health check outside the scout.
 
+## Deepening (architecture review 2026-12-10, queued in Helmraiser)
+
+The review found run settlement written by hand in four places, holds answered by
+several readers that disagree, and intake's acceptance check copied into scout. Each
+line is one queued task; delete it once its run merges.
+
+- `scout-preflight-on-base-branch`: scout preflights drafts on `HEAD`, not the base branch.
+- `ledger-close-run-one-transaction`: run and task status in one ledger transaction.
+
 ## Next
 
 - **Done 2026-11-30: review model decided.** Replay (`~/.helmraiser/eval/experiment-replay-1/NOTES.md`):

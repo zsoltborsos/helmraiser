@@ -121,7 +121,10 @@ branch, and marks the run failed.
 | Statuses | `starting, running, verifying, reviewing, awaiting_approval, resuming, landed, failed, aborting, aborted` | `queued, starting, running, succeeded, failed, aborting, aborted` |
 | Read by | every CLI command, `status.json` | `abort`, `ExecutionEngine` lease publishing |
 
-The ledger is the source of truth. A fresh run first claims its task in project state;
+The ledger is the source of truth. When a run is closed, the ledger writes its status
+and its task's status in the same transaction.
+
+A fresh run first claims its task in project state;
 if another worker holds the lock, `work` skips that task without creating a run row or
 changing task status. Project state also allows a recorded run to be aborted from the
 repository without the ledger. Worktree metadata (`<run>.json`) sits next to the

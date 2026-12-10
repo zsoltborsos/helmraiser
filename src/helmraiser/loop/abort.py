@@ -116,10 +116,7 @@ def abort_run(
                 and ledger_run["status"] not in TERMINAL_RUN_STATUSES
                 and not is_process_alive(worker_pid, worker_token)
             ):
-                ledger.finish_run(canonical_run_id, "aborted", "aborted: no worker alive")
-                ledger.set_task_status(
-                    str(ledger_run["task_id"]), "aborted", run_id=canonical_run_id
-                )
+                ledger.close_run(canonical_run_id, "aborted", "aborted: no worker alive")
                 try:
                     restamp_summary(RunDir(canonical_run_id, ledger_path.parent), "aborted")
                 except OSError:
@@ -139,8 +136,7 @@ def _abort_unstarted(ledger: Ledger, run_id: str) -> bool:
     row = ledger.get_run(run_id)
     if row is None or row["status"] != RESUMING_RUN_STATUS or not ledger.claim_resumable(run_id):
         return False
-    ledger.finish_run(run_id, "aborted", "aborted: before it started")
-    ledger.set_task_status(str(row["task_id"]), "aborted", run_id=run_id)
+    ledger.close_run(run_id, "aborted", "aborted: before it started")
     return True
 
 

@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 import warnings
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import count
@@ -1635,6 +1636,25 @@ class TestRunsAndEvents:
         assert run["status"] == "failed"
         assert run["failure_reason"] == "verify_exhausted"
         assert run["ended_at"] is not None
+
+    def test_close_run_rolls_back_when_task_update_fails(self, ledger: Ledger, tmp_path: Path):
+        task_id = ledger.upsert_task(make_spec(tmp_path, status="running"), "")
+        ledger.create_run(run_row("r1", task_id, str(tmp_path), status="running"))
+        before_run = ledger.get_run("r1")
+        before_task = ledger.get_task(task_id)
+
+        with closing(sqlite3.connect(ledger.db_path, isolation_level=None)) as conn:
+            conn.execute(
+                "CREATE TRIGGER reject_close_run_task_update BEFORE UPDATE ON tasks "
+                "BEGIN SELECT RAISE(ABORT, 'close_run task update refused'); END"
+            )
+            try:
+                with pytest.raises(sqlite3.IntegrityError, match="close_run task update refused"):
+                    ledger.close_run("r1", "failed", "verify_exhausted")
+                assert ledger.get_run("r1") == before_run
+                assert ledger.get_task(task_id) == before_task
+            finally:
+                conn.execute("DROP TRIGGER reject_close_run_task_update")
 
     def test_create_run_rejects_unknown_columns(self, ledger: Ledger, tmp_path: Path):
         key = ledger.upsert_task(make_spec(tmp_path), "")

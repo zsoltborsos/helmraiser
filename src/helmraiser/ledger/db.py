@@ -641,15 +641,26 @@ class Ledger:
         task's other nonterminal run, if any, then takes part (see ``_task_status``)."""
         now = time.time()
         with self._write() as conn:
-            if run_id is not None:
-                status = self._task_status(conn, task_id, status, run_id)
-            cursor = conn.execute(
-                "UPDATE tasks SET status = ?, updated_at = ?, "
-                "queued_at = CASE WHEN ? = 'queued' THEN COALESCE(queued_at, ?) ELSE queued_at END "
-                "WHERE task_id = ?",
-                (status, now, status, now, task_id),
-            )
-            return cursor.rowcount == 1
+            return self._set_task_status(conn, task_id, status, now, run_id=run_id)
+
+    def _set_task_status(
+        self,
+        conn: sqlite3.Connection,
+        task_id: str,
+        status: str,
+        now: float,
+        *,
+        run_id: str | None = None,
+    ) -> bool:
+        if run_id is not None:
+            status = self._task_status(conn, task_id, status, run_id)
+        cursor = conn.execute(
+            "UPDATE tasks SET status = ?, updated_at = ?, "
+            "queued_at = CASE WHEN ? = 'queued' THEN COALESCE(queued_at, ?) ELSE queued_at END "
+            "WHERE task_id = ?",
+            (status, now, status, now, task_id),
+        )
+        return cursor.rowcount == 1
 
     def dequeue_task(self, task_id: str) -> bool:
         """``queued`` → ``draft`` in one statement; False if the task was not queued."""
@@ -1470,11 +1481,38 @@ class Ledger:
     ) -> bool:
         """``ended_at`` defaults to now; pass the run's earlier end to keep it."""
         with self._write() as conn:
-            cursor = conn.execute(
-                "UPDATE runs SET status = ?, failure_reason = ?, ended_at = ? WHERE run_id = ?",
-                (status, failure_reason, time.time() if ended_at is None else ended_at, run_id),
-            )
-            return cursor.rowcount == 1
+            return self._finish_run(conn, run_id, status, failure_reason, ended_at)
+
+    @staticmethod
+    def _finish_run(
+        conn: sqlite3.Connection,
+        run_id: str,
+        status: str,
+        failure_reason: str | None,
+        ended_at: float | None,
+    ) -> bool:
+        cursor = conn.execute(
+            "UPDATE runs SET status = ?, failure_reason = ?, ended_at = ? WHERE run_id = ?",
+            (status, failure_reason, time.time() if ended_at is None else ended_at, run_id),
+        )
+        return cursor.rowcount == 1
+
+    def close_run(
+        self,
+        run_id: str,
+        status: str,
+        failure_reason: str | None = None,
+        *,
+        ended_at: float | None = None,
+    ) -> bool:
+        """Write a run's outcome and its task's status together; False if the run is missing."""
+        with self._write() as conn:
+            row = conn.execute("SELECT task_id FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row is None:
+                return False
+            self._finish_run(conn, run_id, status, failure_reason, ended_at)
+            self._set_task_status(conn, str(row["task_id"]), status, time.time(), run_id=run_id)
+            return True
 
     # ── Experiments ───────────────────────────────────────────────────
     # Each method raises ``ValueError(upgrade_pending)`` on a ledger left at version 11.

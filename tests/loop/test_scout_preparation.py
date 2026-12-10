@@ -43,6 +43,7 @@ class Prepared:
     outcome: ScoutOutcome
     intakes: int
     preflights: int
+    preflight_kwargs: list[dict[str, object]]
 
     @property
     def task_id(self) -> str:
@@ -72,6 +73,7 @@ def prepare(
     *,
     owner: Owner | None = None,
     when: tuple[str, int] = ("never", 0),
+    base: str | None = None,
 ) -> Prepared:
     """Scout one candidate whose acceptance check fails on the first attempt.
 
@@ -82,6 +84,7 @@ def prepare(
     adapter = ScriptedPiAdapter({"scout": PiScript(final_text=json.dumps([candidate()]))})
     monkeypatch.setattr("helmraiser.loop.scout._leeboard_brief", lambda repo: None)
     counts = {"intake": 0, "preflight": 0}
+    preflight_kwargs: list[dict[str, object]] = []
 
     def owner_acts(step: str) -> None:
         counts[step] += 1
@@ -92,10 +95,11 @@ def prepare(
         owner_acts("intake")
         name = f"check-{counts['intake']}"
         step = VerifyStep(name, "true")
-        return IntakeOutcome(replace(spec, verify=(step,)), {"verify": [name]}, [], [])
+        return IntakeOutcome(replace(spec, verify=(step,), base=base), {"verify": [name]}, [], [])
 
     def preflight(repo: Path, steps: list[VerifyStep], **kwargs: object) -> dict:
         owner_acts("preflight")
+        preflight_kwargs.append(kwargs)
         command = {
             "name": steps[0].name,
             "command": steps[0].run,
@@ -119,7 +123,18 @@ def prepare(
         force=True,
     )
     assert outcome.outcome == "succeeded", outcome.error
-    return Prepared(ledger, outcome, counts["intake"], counts["preflight"])
+    return Prepared(ledger, outcome, counts["intake"], counts["preflight"], preflight_kwargs)
+
+
+@pytest.mark.parametrize(
+    ("base", "expected_ref"), [("feature/x", "refs/heads/feature/x"), (None, "HEAD")]
+)
+def test_preflight_runs_on_the_draft_base_branch(
+    tmp_project, tmp_path, monkeypatch, base, expected_ref
+):
+    result = prepare(tmp_project, tmp_path, monkeypatch, base=base)
+
+    assert [kwargs.get("ref") for kwargs in result.preflight_kwargs] == [expected_ref, expected_ref]
 
 
 def test_an_unchanged_draft_gets_both_attempts(tmp_project, tmp_path, monkeypatch):

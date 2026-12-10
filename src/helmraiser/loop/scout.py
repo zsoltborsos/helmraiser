@@ -1117,6 +1117,11 @@ def execute_scout(
                         steps,
                         config=config,
                         data_dir=data_dir,
+                        ref=(
+                            f"refs/heads/{intake_outcome.spec.base}"
+                            if intake_outcome.spec.base is not None
+                            else "HEAD"
+                        ),
                     )
                     preflight = normalize_scout_preflight(repo, preflight_payload, candidate.files)
                 except PreflightError as exc:

@@ -360,6 +360,27 @@ def decide(
     )
 
 
+def resumable_batches(
+    ledger: Ledger, config: dict[str, Any], now: float, *, no_caps: bool
+) -> list[dict[str, Any]]:
+    """Find automatically resumable jobs without changing their status."""
+    paused = ledger.list_batch_jobs("paused")
+    if not paused:
+        return []
+    inputs = _AdmissionInputs(ledger, config, None, now)
+    enforced = not no_caps and caps_enforcement(ledger, config)[0]
+    ready = []
+    for job in paused:
+        kind, name = job["pause_kind"], job["provider"]
+        if kind == "quota" and name not in inputs.provider_holds():
+            ready.append(job)
+        elif kind == "usage" and (
+            not enforced or batch_stop_block(inputs.readings(), config, name) is None
+        ):
+            ready.append(job)
+    return ready
+
+
 def _survey_queue(
     ledger: Ledger, config: dict[str, Any], scope: ProjectScope, exclude: Collection[str]
 ) -> Iterator[dict[str, Any] | Skip]:

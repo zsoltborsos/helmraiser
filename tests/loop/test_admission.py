@@ -799,3 +799,52 @@ def test_batch_job_shares_task_admission_inputs(ledger, config, tmp_project, mon
     holds.assert_called_once_with(NOW)
     live.assert_called_once_with(ledger, config, NOW)
     usage.assert_called_once_with(ledger, config, NOW, live=live.return_value)
+
+
+def test_batch_job_resumable_quota(ledger, config):
+    job = queue_batch(ledger, provider="held", snapshot=False)
+    until = NOW + 1800
+    ledger.hold_provider("held", until, "quota")
+    assert ledger.move_batch_job(job, "paused", pause_kind="quota")
+
+    assert admission.resumable_batches(ledger, config, until - 1, no_caps=False) == []
+    paused = ledger.get_batch_job(job)
+    assert admission.resumable_batches(ledger, config, until, no_caps=False) == [paused]
+    assert paused["status"] == "paused"
+    assert ledger.get_batch_job(job) == paused
+
+
+@pytest.mark.parametrize(
+    "fraction,caps_off,no_caps,eligible",
+    [
+        (0.89, False, False, True),
+        (0.9, False, False, False),
+        (0.91, False, False, False),
+        (0.91, True, False, True),
+        (0.91, False, True, True),
+    ],
+)
+def test_batch_job_resumable_usage(
+    ledger, config, monkeypatch, fraction, caps_off, no_caps, eligible
+):
+    config["subscriptions"]["a"] = {"stop_at": 0.9}
+    usage = Mock(return_value={"a": {"5h": {"fraction": fraction}}})
+    live = Mock(return_value={})
+    monkeypatch.setattr(admission, "live_for", live)
+    monkeypatch.setattr(admission, "usage", usage)
+    for index, kind in enumerate(("usage", "usage", "owner", "limit", "system"), start=1):
+        assert ledger.move_batch_job(queue_batch(ledger, index), "paused", pause_kind=kind)
+    if caps_off:
+        ledger.set_caps_switch("off")
+    paused = ledger.list_batch_jobs("paused")
+
+    result = admission.resumable_batches(ledger, config, NOW, no_caps=no_caps)
+
+    assert result == (paused[:2] if eligible else [])
+    assert ledger.list_batch_jobs("paused") == paused
+    if caps_off or no_caps:
+        live.assert_not_called()
+        usage.assert_not_called()
+    else:
+        live.assert_called_once_with(ledger, config, NOW)
+        usage.assert_called_once_with(ledger, config, NOW, live=live.return_value)

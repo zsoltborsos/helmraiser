@@ -63,7 +63,7 @@ def supervisors(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         def run(self) -> SupervisorResult:
             return SupervisorResult()
 
-    monkeypatch.setattr(commands, "Supervisor", Recording)
+    monkeypatch.setattr(supervisor, "Supervisor", Recording)
     return calls
 
 

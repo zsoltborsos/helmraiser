@@ -35,14 +35,6 @@ from rich.table import Table
 
 from helmraiser.cli.model_setup import require_models, require_work_models
 from helmraiser.cli.resources import disable_core_dumps
-from helmraiser.cli.supervisor import (
-    Child,
-    CodeVersion,
-    Supervisor,
-    code_version,
-    read_restart_children,
-    restore_children,
-)
 from helmraiser.cli.worker_commands import (
     exit_text,
     max_parallel,
@@ -123,6 +115,7 @@ from helmraiser.task.schema import validate_task
 from helmraiser.utils.markdown import serialize_frontmatter
 
 if TYPE_CHECKING:
+    from helmraiser.cli.supervisor import Child, CodeVersion
     from helmraiser.loop.runner import RunOutcome
 
 console = Console()
@@ -1067,7 +1060,11 @@ def work(
     )
     running_code = _serve_from_snapshot(base, as_json=as_json) if watch else None
     ledger = _ledger(data_dir)
-    children = restore_children(base) if watch else []
+    children: list[Child] = []
+    if watch:
+        from helmraiser.cli.supervisor import restore_children
+
+        children = restore_children(base)
     reconciled_runs = (
         []
         if supervised
@@ -1381,6 +1378,7 @@ def _supervise(
 ) -> None:
     """``work --watch`` / ``--max-parallel``: run the supervisor, then print the summary
     of every run it saw finish."""
+    from helmraiser.cli.supervisor import Supervisor, code_version
 
     holds = HoldGate(
         lambda text: typer.echo(json.dumps({"warning": text}) if as_json else f"[warn] {text}")
@@ -1483,6 +1481,8 @@ def _serve_from_snapshot(base: Path, *, as_json: bool) -> CodeVersion | None:
     rather than serve from the working tree. On its snapshot it records the commit in
     ``worker.json``, prunes old snapshots and returns the version it runs. ``None``
     for a package installed outside a git checkout, which has no uncommitted code."""
+    from helmraiser.cli.supervisor import code_version, read_restart_children
+
     commit = os.environ.get(SNAPSHOT_ENV)
     if commit:
         snapshot = snapshot_path(base, commit)

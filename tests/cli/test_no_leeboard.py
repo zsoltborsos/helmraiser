@@ -180,6 +180,7 @@ def test_worker_admits_without_leeboard(
     task_id = queue_real(ledger, tmp_project, "fix")
     harness = Harness(ledger)
     monkeypatch.setattr(supervisor, "_read_child_stat", lambda pid: ("S", str(pid)))
+    real_supervisor = supervisor.Supervisor
 
     def make_supervisor(**options):
         harness.run_config = options["run_config"]
@@ -189,9 +190,9 @@ def test_worker_admits_without_leeboard(
             sleep=harness.sleep,
             controller=FakeController(),
         )
-        return supervisor.Supervisor(**options)
+        return real_supervisor(**options)
 
-    monkeypatch.setattr(commands, "Supervisor", make_supervisor)
+    monkeypatch.setattr(supervisor, "Supervisor", make_supervisor)
     commands._supervise(
         ledger,
         configured_test_config(),

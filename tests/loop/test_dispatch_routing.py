@@ -12,7 +12,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from helmraiser.cli import commands
+from helmraiser.cli import commands, supervisor
 from helmraiser.cli.app import app
 from helmraiser.cli.supervisor import SupervisorResult
 from helmraiser.config import DEFAULT_CONFIG, SUBSCRIPTION_TEMPLATES
@@ -1104,7 +1104,7 @@ def test_supervisor_previews_routing_without_events(
             previews.append(self.decide(ProjectScope.of(), set()))
             return SupervisorResult()
 
-    monkeypatch.setattr(commands, "Supervisor", PreviewSupervisor)
+    monkeypatch.setattr(supervisor, "Supervisor", PreviewSupervisor)
     result = routing_cli.invoke(
         app, ["work", "--max-parallel", "2", "--json", "--no-notify", "--data-dir", str(data_dir)]
     )

@@ -330,7 +330,7 @@ def test_leeboard_supervise_wires_shared_gate(ledger, data_dir, tmp_path, fake_l
         def run(self):
             return SupervisorResult()
 
-    monkeypatch.setattr(commands, "Supervisor", Capture)
+    monkeypatch.setattr(supervisor, "Supervisor", Capture)
     commands._supervise(
         ledger,
         configured_test_config(),

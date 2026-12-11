@@ -1338,7 +1338,7 @@ def capture_survey_worker(ledger, data_dir, harness, monkeypatch, *, at_capacity
         return instance
 
     with monkeypatch.context() as patch:
-        patch.setattr(commands, "Supervisor", capture)
+        patch.setattr(supervisor, "Supervisor", capture)
         patch.setattr(Supervisor, "run", lambda self: self.result)
         commands._supervise(
             ledger,
@@ -2205,7 +2205,7 @@ class FakeSupervisor:
 @pytest.fixture
 def fake_supervisor(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     FakeSupervisor.calls = []
-    monkeypatch.setattr(commands, "Supervisor", FakeSupervisor)
+    monkeypatch.setattr(supervisor, "Supervisor", FakeSupervisor)
     # ``work --watch`` would re-exec into a code snapshot (tests/cli/test_worker_snapshot.py)
     monkeypatch.setattr(commands, "_serve_from_snapshot", lambda base, *, as_json: None)
     monkeypatch.setattr(FakeSupervisor, "behaviour", None)

@@ -637,6 +637,56 @@ class TestStatus:
         with Ledger(path, read_only=True) as ledger:
             assert ledger.schema_version == 12
 
+    def test_batch_job_human_status(self, ledger, data_dir, tmp_project, monkeypatch):
+        monkeypatch.setenv("COLUMNS", "80")
+        ledger.set_task_status(seed_task(ledger, tmp_project), "queued")
+        running, queued, held = "batch-00000001", "batch-00000002", "batch-00000003"
+        _seed_batch_job(ledger, running)
+        assert ledger.claim_batch_job(running, 3456)
+        ledger.set_batch_items(running, done=2, failed=0)
+        ledger.record_batch_call(
+            running,
+            "item-1",
+            "openai-codex/judge",
+            tokens_in=20,
+            tokens_out=5,
+            cost_usd=0.125,
+            ok=True,
+        )
+        directory = _seed_batch_job(ledger, queued)
+        directory.mkdir(parents=True)
+        (directory / "items.jsonl").touch()
+        _seed_batch_job(ledger, held, provider="opencode-go")
+        until = time.time() + 600
+        ledger.hold_provider("opencode-go", until, "429 quota")
+        local = datetime.fromtimestamp(until).strftime("%H:%M")
+        long_reason = (
+            "[bold]literal[/bold] " + "check these results before resuming " * 4 + "[items]"
+        )
+        paused_lines = []
+        for number, kind, reason, next_step in (
+            (4, "quota", "429 quota", "resumes by itself"),
+            (5, "usage", "usage cap", "resumes by itself"),
+            (6, "owner", long_reason, "helmraiser batch resume batch-00000006"),
+        ):
+            job_id = f"batch-{number:08d}"
+            _seed_batch_job(ledger, job_id)
+            assert ledger.claim_batch_job(job_id, 3456)
+            assert ledger.move_batch_job(job_id, "paused", pause_kind=kind, pause_reason=reason)
+            paused_lines.append(f"Batch paused: {job_id} ({reason}); {next_step}")
+
+        result = invoke("status", data_dir=data_dir)
+
+        assert result.exit_code == 0, result.output
+        lines = re.sub(r"\x1b\[[0-9;]*m", "", result.output).splitlines()
+        assert lines[0].startswith("Queue: queued 1 — not paused — ")
+        assert [line for line in lines if line.startswith("Batch ")] == [
+            f"Batch running: {running} 2/3 items $0.1250 openai-codex/judge",
+            f"Batch queued: {queued} 3 items (ready)",
+            f"Batch queued: {held} 3 items (opencode-go out of quota until {local})",
+            *paused_lines,
+        ]
+
     def test_writes_status_json_atomically_with_spec_shape(
         self, ledger: Ledger, data_dir: Path, tmp_project: Path, cli_env: Path
     ):

@@ -70,6 +70,7 @@ from helmraiser.task.project import load_project_defaults, pnpm_store_check, wor
 
 ATTACH_STAGES: tuple[str, ...] = ("implement", "review", "plan")
 SUMMARY_WIDTH = 100
+_BATCH_AUTO_RESUME_KINDS = frozenset({"quota", "usage"})
 
 
 # ── doctor / status ───────────────────────────────────────────────────
@@ -643,6 +644,23 @@ def status(
             markup=False,
             soft_wrap=True,
         )
+    for job in payload["batches"]["active"]:
+        job_id = job["job_id"]
+        if job["status"] == "running":
+            line = (
+                f"Batch running: {job_id} {job['items_done']}/{job['items_total']} items "
+                f"${job['cost_usd']:.4f} {job['model']}"
+            )
+        elif job["status"] == "queued":
+            line = f"Batch queued: {job_id} {job['items_total']} items ({job['wait_reason'] or 'ready'})"
+        else:
+            next_step = (
+                "resumes by itself"
+                if job["pause_kind"] in _BATCH_AUTO_RESUME_KINDS
+                else f"helmraiser batch resume {job_id}"
+            )
+            line = f"Batch paused: {job_id} ({job['pause_reason'] or '-'}); {next_step}"
+        console.print(line, markup=False, soft_wrap=True)
     if payload["running"]:
         table = Table(title="Running")
         for column in ("run_id", "task", "stage", "iter", "cost", "min"):

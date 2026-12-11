@@ -3,11 +3,14 @@
 import json
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from typer import Exit
 from typer.testing import CliRunner, Result
 
 from helmraiser.cli import app, batch_commands, caps_commands
@@ -333,6 +336,27 @@ def test_batch_submit_refusal_force_and_caps_off(
         assert jobs[normal_job["job_id"]]["options"] == {"max_output": 500}
 
 
+def test_batch_submit_refuses_at_summed_decimal_cost(
+    data_dir: Path, source: Path, agent_dir: Path, config: dict, live_usage: dict
+) -> None:
+    source.write_text("".join(json.dumps({"id": str(i), "prompt": "go"}) + "\n" for i in range(10)))
+    write_prices(agent_dir, input_rate=0, output_rate=200)  # 500 output tokens: $0.10 per item.
+    config["subscriptions"] = {
+        "provider": {"default_monthly_limit_usd": 8, "window_share": {"5h": 0.5}, "stop_at": 0.8}
+    }
+    live_usage["provider"] = {"5h": {"fraction": 0.55, "resets_at": 1234}}
+    result = invoke(data_dir, "submit", str(source), "--model", "provider/id")
+    assert result.exit_code == 3, result.output
+    assert json.loads(result.stdout)["block"] == {
+        "reason": "usage:provider:5h",
+        "until": 1234.0,
+        "fraction": 0.55,
+        "projected": 0.25,
+        "stop_at": 0.8,
+    }
+    assert_no_jobs(data_dir)
+
+
 def test_batch_submit_unpriced(
     data_dir: Path, source: Path, config: dict, live_usage: dict
 ) -> None:
@@ -397,6 +421,26 @@ def test_batch_submit_invalid_usage_allowance(
         assert "invalid subscription allowance" in payload["error"]
     else:
         assert "subscription provider" in payload["error"]
+    assert_no_jobs(data_dir)
+
+
+@pytest.mark.parametrize(
+    "subscriptions",
+    [
+        ["provider"],
+        {"provider": {"default_monthly_limit_usd": 10, "window_share": [0.5]}},
+        {"provider": {"default_monthly_limit_usd": 10, "warn_at": {}}},
+    ],
+)
+def test_batch_submit_malformed_subscription_config(
+    data_dir: Path, source: Path, config: dict, subscriptions
+) -> None:
+    config["subscriptions"] = subscriptions
+    result = invoke(data_dir, "submit", str(source), "--model", "provider/id")
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert set(payload) == {"error"}
+    assert "subscription" in payload["error"]
     assert_no_jobs(data_dir)
 
 
@@ -471,6 +515,52 @@ def test_batch_lifecycle(data_dir: Path) -> None:
     assert final["ended_at"] is not None
     assert json.loads(invoke(data_dir, "status", job).stdout) == final
     assert not (data_dir / "batches").exists()
+
+
+def test_competing_resumes_keep_winners_limits(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = "batch-00000001"
+    with Ledger(default_db_path(data_dir)) as ledger:
+        seed_job(ledger, job)
+        assert ledger.move_batch_job(job, "paused", pause_kind="owner")
+
+    first_checked, second_finished = Event(), Event()
+    set_limits = Ledger.set_batch_limits
+
+    def interleave(ledger, job_id, **limits):
+        if limits["max_calls"] == 1:
+            # Give the second resume a chance to finish after the first saw 'paused'.
+            # With serialization it can't finish until the first releases the lock.
+            first_checked.set()
+            second_finished.wait(timeout=0.5)
+        return set_limits(ledger, job_id, **limits)
+
+    monkeypatch.setattr(Ledger, "set_batch_limits", interleave)
+
+    def resume(limit):
+        # CliRunner redirects process-wide stdio; call the command directly in threads.
+        try:
+            batch_commands.batch_resume(
+                job, max_calls=limit, max_cost=limit, as_json=True, data_dir=data_dir
+            )
+        except Exit as exc:
+            return exc.exit_code
+        return 0
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(resume, 1)
+        assert first_checked.wait(timeout=10)
+        try:
+            second_code = resume(2)
+        finally:
+            second_finished.set()
+        codes = [first.result(), second_code]
+    assert sorted(codes) == [0, 5]
+    winner = codes.index(0) + 1
+    status = json.loads(invoke(data_dir, "status", job).stdout)
+    assert status["status"] == "queued"
+    assert status["max_calls"] == status["max_cost_usd"] == winner
 
 
 @pytest.mark.parametrize(

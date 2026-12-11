@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import shutil
@@ -179,27 +180,32 @@ def batch_submit(
             items, system_text, max_output=max_output, prices=batch.model_prices(model)
         )
         now = time.time()
-        live = spend.live_for(ledger, config, now)
+        subs = config.get("subscriptions")
+        if not isinstance(subs, dict) or not all(isinstance(sub, dict) for sub in subs.values()):
+            _fail("subscriptions must map provider names to objects", as_json=as_json)
         try:
+            live = spend.live_for(ledger, config, now)
             usage = spend.usage(ledger, config, now, live=live)
+            cost = estimate["cost_usd"]
+            if spend.caps_enforcement(ledger, config)[0] and not force:
+                block = batch.refusal(config, usage, provider, model, cost)
+                if block is not None:
+                    _fail(
+                        f"batch job refused by stop_at ({block['reason']}); use --force to submit",
+                        as_json=as_json,
+                        code=3,
+                        block=block,
+                    )
+            notes, warnings = batch.notes_for(
+                config, usage, provider, unpriced_model=model if cost is None else None
+            )
+        except (AttributeError, TypeError) as exc:
+            _fail(f"invalid subscription configuration: {exc}", as_json=as_json)
         except ZeroDivisionError:
             _fail(
                 "invalid subscription allowance: monthly limits and window shares must be positive",
                 as_json=as_json,
             )
-        cost = estimate["cost_usd"]
-        if spend.caps_enforcement(ledger, config)[0] and not force:
-            block = batch.refusal(config, usage, provider, model, cost)
-            if block is not None:
-                _fail(
-                    f"batch job refused by stop_at ({block['reason']}); use --force to submit",
-                    as_json=as_json,
-                    code=3,
-                    block=block,
-                )
-        notes, warnings = batch.notes_for(
-            config, usage, provider, unpriced_model=model if cost is None else None
-        )
         job_id = batch.new_job_id()
         items_path = batch.snapshot_items(base, job_id, items, system_text)
         try:
@@ -265,21 +271,25 @@ def _move(
 ) -> None:
     base = _base_dir(data_dir, as_json=as_json)
     with _batch_ledger(base, as_json=as_json) as ledger:
-        job = _get_job(ledger, job_id)
-        assert ledger is not None  # _get_job found a row.
-        source = job["status"]
-        if to not in BATCH_TRANSITIONS[source]:
-            _fail(f"cannot move {job_id} from {source} to {to}", as_json=as_json, code=5)
-        _validate_limits(max_calls, max_cost, as_json=as_json)
-        if max_calls is not None or max_cost is not None:
-            ledger.set_batch_limits(job_id, max_calls=max_calls, max_cost_usd=max_cost)
-        owner = "owner" if to == "paused" else None
-        if not ledger.move_batch_job(
-            job_id, to, from_=(source,), pause_kind=owner, pause_reason=owner
-        ):
-            _fail(f"status changed: could not move {job_id} to {to}", as_json=as_json, code=5)
-        with ledger.read_snapshot():
-            payload = batch_payload(ledger, base, job_id)
+        if ledger is None:
+            raise UnknownBatchJob(job_id)
+        # The limits and transition are separate ledger writes. Serialize owner actions
+        # from before the status check; never unlink the lock while waiters may exist.
+        with (base / "batch-move.lock").open("ab") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            source = _get_job(ledger, job_id)["status"]
+            if to not in BATCH_TRANSITIONS[source]:
+                _fail(f"cannot move {job_id} from {source} to {to}", as_json=as_json, code=5)
+            _validate_limits(max_calls, max_cost, as_json=as_json)
+            if max_calls is not None or max_cost is not None:
+                ledger.set_batch_limits(job_id, max_calls=max_calls, max_cost_usd=max_cost)
+            owner = "owner" if to == "paused" else None
+            if not ledger.move_batch_job(
+                job_id, to, from_=(source,), pause_kind=owner, pause_reason=owner
+            ):
+                _fail(f"status changed: could not move {job_id} to {to}", as_json=as_json, code=5)
+            with ledger.read_snapshot():
+                payload = batch_payload(ledger, base, job_id)
     _emit(payload, as_json)
 
 

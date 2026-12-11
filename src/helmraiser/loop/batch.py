@@ -10,6 +10,7 @@ import shutil
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from decimal import Decimal
 from fractions import Fraction
 from itertools import islice
 from pathlib import Path
@@ -199,7 +200,7 @@ def estimate(
 ) -> dict[str, Any]:
     """Estimate each item's tokens and cost using the result of model_prices."""
     input_tokens = 0
-    cost = 0.0
+    total_microusd = Decimal(0)
     tiers = (
         sorted(prices["tiers"], key=lambda tier: tier["inputTokensAbove"], reverse=True)
         if prices
@@ -211,7 +212,14 @@ def estimate(
         input_tokens += tokens
         if prices is not None:
             rates = next((tier for tier in tiers if tokens > tier["inputTokensAbove"]), prices)
-            cost += (tokens * rates["input"] + max_output * rates["output"]) / 1e6
+            # Accumulate at decimal store rates; round to a JSON number only once.
+            item_microusd = tokens * Decimal(str(rates["input"])) + max_output * Decimal(
+                str(rates["output"])
+            )
+            if not math.isfinite(item_microusd):
+                raise ValueError("estimated batch cost is not finite")
+            total_microusd += item_microusd
+    cost = float(total_microusd / 1_000_000)
     if not math.isfinite(cost):
         raise ValueError("estimated batch cost is not finite")
     return {

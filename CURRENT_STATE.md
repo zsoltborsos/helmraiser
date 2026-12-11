@@ -9,7 +9,7 @@ The ledger is at schema version 12, with `experiments` and `pairs` tables for li
 
 The bar widget runs `drafts list --json` only on the first status with drafts, when the per-project draft counts change, or on a full refresh (timer, right click, `r`, panel open), not on every `status.json` write.
 
-`loop/admission.py` owns the per-task admission rules (`decide`, `check`, `dispatch_task`, `Skip` kinds) and reads provider holds and usage at most once per pass; `work` and the worker still walk the queue themselves. The experiment quota brake (`fork_decision`) still reads codex usage per task.
+`loop/admission.py` owns the per-task admission rules (`decide`, `check`, `dispatch_task`, `Skip` kinds) and reads provider holds and usage at most once per pass; `work` and the worker take their next task from `admission.decide()`. The experiment quota brake (`fork_decision`) still reads codex usage per task.
 
 `loop/intake.py` `prepare` and `queue` hold intake's logic (proposal, related-test augmentation, scope notes, acceptance check, save); the `intake` command parses options and prints. Check-only never opens the ledger.
 

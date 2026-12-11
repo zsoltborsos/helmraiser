@@ -111,7 +111,7 @@ several readers that disagree, and intake's acceptance check copied into scout. 
 line is one queued task; delete it once its run merges.
 
 - Drafted, queued after the chains above: `preflight-checks-take-a-slot` (checks run one at a time and take a worker slot) and `cli-lazy-heavy-imports` (light commands skip the runner, supervisor, scout and eval imports).
-- `admission-work-and-worker`: `work` and the worker walk the queue through `admission.decide()`.
+- `admission-readers`: `status`, `next` and `explain` read the queue through `admission.decide(survey=True)`.
 - `experiment-brake-shares-readings`: `fork_decision` takes admission's usage reading instead of reading codex usage per task (strict xfail `test_decide_shares_readings_with_experiment_brake` marks it).
 - `lock-liveness-one-rule`: one lock-holder liveness rule for runner, reconcile and abort (abort read a different lock row).
 

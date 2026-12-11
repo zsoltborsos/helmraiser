@@ -34,9 +34,11 @@ from helmraiser.task.model import ISOLATIONS, ModelSpec, TaskSpec, VerifyStep
 from helmraiser.task.project import effective_env, effective_setup, load_project_defaults
 from helmraiser.task.schema import protected_path_errors, validate_task
 from helmraiser.task.structural import (
+    RELATED_TESTS_AUTO_ADD_LIMIT,
     body_outside_paths_warnings,
     large_budget_warnings,
     outside_paths_warnings,
+    related_tests_outside_scope,
     related_tests_warnings,
     structural_reason,
 )
@@ -489,6 +491,97 @@ def check_acceptance(spec: TaskSpec, *, config: dict[str, Any], data_dir: Path) 
     return run_acceptance_check(spec, config=config, data_dir=data_dir).result
 
 
+def _scope_warnings(spec: TaskSpec) -> list[str]:
+    return (
+        outside_paths_warnings(spec)
+        + body_outside_paths_warnings(spec)
+        + large_budget_warnings(spec)
+    )
+
+
+@dataclass(frozen=True)
+class RelatedTestsPreview:
+    count: int
+    would_add: list[str]
+    notes: list[str]
+
+
+@dataclass(frozen=True)
+class Prepared:
+    spec: TaskSpec
+    proposal: dict[str, Any] | None
+    notes: list[str]
+    check: dict[str, Any] | None
+    source_text: str
+    was_queued: bool
+    edited: bool = False
+
+    @property
+    def passed(self) -> bool:
+        return self.check is None or (
+            not self.check.get("error")
+            and all(step["class"] in ("green", "expected red") for step in self.check["steps"])
+        )
+
+    @property
+    def scope_notes(self) -> list[str]:
+        return _scope_warnings(self.spec) + related_tests_warnings(self.spec)
+
+    @property
+    def preview(self) -> RelatedTestsPreview:
+        candidates = related_tests_outside_scope(self.spec.paths, self.spec.project)
+        notes = _scope_warnings(self.spec)
+        if candidates and len(candidates) <= RELATED_TESTS_AUTO_ADD_LIMIT and not self.was_queued:
+            notes.append("Would add related tests to paths: " + ", ".join(candidates))
+            notes.append(
+                "Preview only: additions require a task that is neither queued nor active "
+                "in the ledger; check-only does not inspect ledger state."
+            )
+            return RelatedTestsPreview(len(candidates), candidates, notes)
+        notes += related_tests_warnings(self.spec, candidates)
+        return RelatedTestsPreview(len(candidates), [], notes)
+
+
+@dataclass(frozen=True)
+class Refused:
+    message: str
+    errors: list[str] | None = None
+    check: dict[str, Any] | None = None
+
+
+def prepare(
+    spec: TaskSpec,
+    *,
+    adapter: PiAdapter | None,
+    model: ModelSpec | None,
+    config: dict[str, Any],
+    data_dir: Path,
+    approve: bool,
+    allow_auto: bool = False,
+    check: bool = False,
+) -> Prepared | Refused:
+    """Prepare and optionally check acceptance without saving the task or opening the ledger."""
+    source_text = spec.source_path.read_bytes().decode("utf-8")
+    was_queued = spec.status == "queued"
+    requires_approval = load_project_defaults(spec.project).require_approval
+    outcome = run_intake(
+        spec,
+        config=config,
+        adapter=adapter,
+        model=model,
+        data_dir=data_dir,
+        allow_auto=allow_auto and not requires_approval,
+        approve=approve,
+        collect_scope_warnings=False,
+    )
+    if requires_approval and allow_auto:
+        outcome.notes.append("project requires approval; --allow-auto ignored")
+    if outcome.errors:
+        return Refused("acceptance block is not valid for queueing", outcome.errors)
+    checked = check_acceptance(outcome.spec, config=config, data_dir=data_dir) if check else None
+    return Prepared(outcome.spec, outcome.proposal, outcome.notes, checked, source_text, was_queued)
+
+
 def run_intake(
     spec: TaskSpec,
     *,
@@ -577,8 +670,6 @@ def run_intake(
     except TaskLoadError as exc:
         return IntakeOutcome(spec, proposal, notes, [str(exc)])
     if collect_scope_warnings:
-        notes += outside_paths_warnings(merged)
-        notes += body_outside_paths_warnings(merged)
-        notes += large_budget_warnings(merged)
+        notes += _scope_warnings(merged)
         notes += related_tests_warnings(merged)
     return IntakeOutcome(merged, proposal, notes, validate_task(replace(merged, status="queued")))

@@ -33,6 +33,7 @@ Update them in the commit that lands a slice.
 | `task/` | Task file model, loader/writer, validity rules, `project.toml` defaults, the intake structure-check heuristic (`structural.py`) |
 | `ledger/` | Central SQLite ledger (`~/.helmraiser/helmraiser.db`), run directories, `EventLogger` |
 | `loop/runner.py` | `GovernedRun`, the outer loop |
+| `loop/admission.py` | Queued-task selection, dispatch routing, and skip reasons |
 | `loop/transitions.py` | `settle_run`, the shared path for ending or parking a run |
 | `loop/intake.py` | Intake prompt, proposal parsing, acceptance merge and validation |
 | `loop/compare.py` | Run selection, blind prompt, verdict parsing and comparison rendering |

@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import shutil
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -20,7 +18,7 @@ import yaml
 
 from helmraiser.config import CONFIG_FILE
 from helmraiser.isolation import ProcessIsolation
-from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger, TaskActive, default_data_dir
+from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger, TaskActive
 from helmraiser.loop.preflight import (
     PreflightError,
     failed_scout_preflight,
@@ -569,21 +567,6 @@ class Refused:
     check: dict[str, Any] | None = None
 
 
-@contextmanager
-def _preflight_default_data_dir(path: Path) -> Iterator[None]:
-    """Point preflight's implicit worktree root at scratch storage for this check."""
-    name = "HELMRAISER_DATA_DIR"
-    previous = os.environ.get(name)
-    os.environ[name] = str(path)
-    try:
-        yield
-    finally:
-        if previous is None:
-            del os.environ[name]
-        else:
-            os.environ[name] = previous
-
-
 def prepare(
     spec: TaskSpec,
     *,
@@ -601,59 +584,24 @@ def prepare(
     if source_text is None:
         source_text = spec.source_path.read_bytes().decode("utf-8")
     was_queued = spec.status == "queued"
-    defaults = load_project_defaults(spec.project)
-    worktree_data_dir: Path | None = None
-    with ExitStack() as stack:
-        if check and not approve:
-            default_dir = default_data_dir()
-            temporary_data = not data_dir.exists()
-            temporary_worktree = (
-                (temporary_data or not default_dir.exists())
-                and defaults.worktree_dir is None
-                and config.get("worktree_root") is None
-            )
-            if temporary_data or temporary_worktree:
-                scratch = Path(
-                    stack.enter_context(tempfile.TemporaryDirectory(prefix="helmraiser-check-"))
-                )
-                # Keep denying the persistent paths if another process creates them.
-                isolation = config.get("isolation") or {}
-                config = {
-                    **config,
-                    "isolation": {
-                        **isolation,
-                        "deny_read": [
-                            *(isolation.get("deny_read") or []),
-                            str(data_dir.resolve()),
-                            str(default_dir.resolve()),
-                        ],
-                    },
-                }
-                if temporary_data:
-                    data_dir = scratch
-                if temporary_worktree:
-                    worktree_data_dir = scratch
-        outcome = run_intake(
-            spec,
-            config=config,
-            adapter=adapter,
-            model=model,
-            data_dir=data_dir,
-            allow_auto=allow_auto and not defaults.require_approval,
-            approve=approve,
-            collect_scope_warnings=False,
-        )
-        if defaults.require_approval and allow_auto:
-            outcome.notes.append("project requires approval; --allow-auto ignored")
-        if outcome.errors:
-            return Refused("acceptance block is not valid for queueing", outcome.errors)
-        if outcome.proposal is not None and on_proposal is not None:
-            on_proposal(outcome.spec)
-        if worktree_data_dir is not None:
-            stack.enter_context(_preflight_default_data_dir(worktree_data_dir))
-        checked = (
-            check_acceptance(outcome.spec, config=config, data_dir=data_dir) if check else None
-        )
+    requires_approval = load_project_defaults(spec.project).require_approval
+    outcome = run_intake(
+        spec,
+        config=config,
+        adapter=adapter,
+        model=model,
+        data_dir=data_dir,
+        allow_auto=allow_auto and not requires_approval,
+        approve=approve,
+        collect_scope_warnings=False,
+    )
+    if requires_approval and allow_auto:
+        outcome.notes.append("project requires approval; --allow-auto ignored")
+    if outcome.errors:
+        return Refused("acceptance block is not valid for queueing", outcome.errors)
+    if outcome.proposal is not None and on_proposal is not None:
+        on_proposal(outcome.spec)
+    checked = check_acceptance(outcome.spec, config=config, data_dir=data_dir) if check else None
     return Prepared(outcome.spec, outcome.proposal, outcome.notes, checked, source_text, was_queued)
 
 

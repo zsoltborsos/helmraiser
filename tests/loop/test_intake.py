@@ -12,7 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from helmraiser.cli import app, commands
-from helmraiser.ledger.db import Ledger, TaskActive
+from helmraiser.ledger.db import Ledger, TaskActive, default_data_dir
 from helmraiser.loop import intake
 from helmraiser.loop.preflight import PreflightError
 from helmraiser.task.loader import load_task, render_task
@@ -188,8 +188,13 @@ def test_prepare_passed(
     if classification == "expected red":
         acceptance += "  red_on_base: true\n  red_output: widget not ready\n"
     spec = _task(tmp_project, configured_config, acceptance=acceptance)
+    data_dir = tmp_path / "selected-data"
+    default_dir = tmp_path / "default-data"
+    monkeypatch.setenv("HELMRAISER_DATA_DIR", str(default_dir))
 
     def run_preflight_steps(repo, steps, **kwargs):
+        assert kwargs["data_dir"] == data_dir
+        assert default_data_dir() == default_dir
         if exit_code is None:
             raise PreflightError("preflight unavailable")
         (step,) = steps
@@ -211,8 +216,8 @@ def test_prepare_passed(
         adapter=_adapter(),
         model=spec.models["intake"],
         config=configured_config,
-        data_dir=tmp_path / "data",
-        approve=True,
+        data_dir=data_dir,
+        approve=False,
         check=True,
     )
 
@@ -285,56 +290,6 @@ def green_check(monkeypatch):
             "commands": [{"name": step.name, "exit_code": 0} for step in steps]
         },
     )
-
-
-@pytest.mark.parametrize("existing", [False, True])
-def test_prepare_check_only_storage(
-    tmp_project, configured_config, data_dir, monkeypatch, existing
-):
-    spec = _task(tmp_project, configured_config)
-    if existing:
-        data_dir.mkdir()
-
-    def write_session(_cwd):
-        session = adapter.calls[-1].session_dir
-        session.mkdir(parents=True)
-        (session / "s.jsonl").write_text("{}\n")
-
-    adapter = ScriptedPiAdapter(
-        {"intake": PiScript(final_text=f"```yaml\n{ACCEPTANCE}```", action=write_session)}
-    )
-    roots = []
-
-    def preflight(repo, steps, **kwargs):
-        root = kwargs["data_dir"]
-        roots.append(root)
-        session = root / "intake" / adapter.run_ids[0] / "sessions/s.jsonl"
-        assert session.read_text() == "{}\n"
-        if not existing:
-            assert str(data_dir) in kwargs["config"]["isolation"]["deny_read"]
-        (root / "setup-cache").mkdir()
-        return {"commands": [{"name": step.name, "exit_code": 0} for step in steps]}
-
-    monkeypatch.setattr(intake, "run_preflight_steps", preflight)
-    prepared = intake.prepare(
-        spec,
-        adapter=adapter,
-        model=spec.models["intake"],
-        config=configured_config,
-        data_dir=data_dir,
-        approve=False,
-        check=True,
-    )
-
-    assert isinstance(prepared, intake.Prepared) and prepared.passed
-    (root,) = roots
-    if existing:
-        assert root == data_dir
-        assert (root / "intake" / adapter.run_ids[0] / "sessions/s.jsonl").is_file()
-    else:
-        assert not root.exists()
-        assert not data_dir.exists()
-    assert not (data_dir / "helmraiser.db").exists()
 
 
 def test_queue_cannot_be_overwritten_by_a_checked_proposal(

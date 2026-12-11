@@ -9,7 +9,6 @@ Every command accepts ``--json`` and ``--data-dir``. Exit codes: 0 ok, 1 error,
 from __future__ import annotations
 
 import asyncio
-import copy
 import fcntl
 import functools
 import json
@@ -34,7 +33,6 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from helmraiser import config as config_module
 from helmraiser.cli.base_sync import HeldBaseSync, base_sync_text
 from helmraiser.cli.model_setup import require_models, require_work_models
 from helmraiser.cli.resources import disable_core_dumps
@@ -358,15 +356,7 @@ def intake(
     if propose and yes:
         _fail("--propose and --yes are exclusive", as_json=as_json, code=EXIT_VALIDATION)
     requested_origin = _parse_origin_option(origin, as_json=as_json) if origin is not None else None
-    intake_data_dir = _data_dir(data_dir)
-    if check_only and any(
-        not root.exists() and config_module.CONFIG_DIR.resolve().is_relative_to(root.resolve())
-        for root in (intake_data_dir, default_data_dir())
-    ):
-        # A fresh installation may share one directory for configuration and run data.
-        config = copy.deepcopy(config_module.DEFAULT_CONFIG)
-    else:
-        config = load_config()
+    config = load_config()
     spec, source_text = _load_snapshot(file.expanduser(), config, as_json=as_json)
     if requested_origin is not None:
         spec = replace(spec, origin=requested_origin)
@@ -393,7 +383,7 @@ def intake(
             config=config,
             adapter=get_intake_adapter(config),
             model=intake_model,
-            data_dir=intake_data_dir,
+            data_dir=_data_dir(data_dir),
             allow_auto=allow_auto,
             approve=not (propose or check_only),
             check=check,

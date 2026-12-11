@@ -66,6 +66,9 @@ def isolate_default_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(process, "DEFAULT_SRT_TMPDIR", srt_tmp_root / "srt-tmp")
     config_dir = tmp_path / "helmraiser-config"
     monkeypatch.setenv("HELMRAISER_DATA_DIR", str(tmp_path / "helmraiser-data"))
+    runtime_dir = tmp_path / "helmraiser-runtime"
+    runtime_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
     monkeypatch.setenv("HELMRAISER_CONFIG_DIR", str(config_dir))
     monkeypatch.setattr(config, "CONFIG_DIR", config_dir)
     monkeypatch.setattr(config, "CONFIG_FILE", config_dir / "config.json")

@@ -7,13 +7,11 @@ from typing import Any
 
 import typer
 
+from helmraiser import config as config_module
 from helmraiser.config import missing_models
 from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.task.loader import parse_task
 from helmraiser.task.model import TaskSpec
-
-WORK_MODEL_ROLES = ("plan", "implement", "fallback", "review")
-
 
 def require_work_models(
     config: dict[str, Any],
@@ -25,7 +23,8 @@ def require_work_models(
     as_json: bool = False,
 ) -> None:
     """Inspect existing queue snapshots without creating or writing to a ledger."""
-    if not missing_models(config, WORK_MODEL_ROLES):
+    roles = config_module.WORK_MODEL_ROLES
+    if not missing_models(config, roles):
         return
     db = base / "helmraiser.db"
     limit = 1 if dry_run else max_runs
@@ -42,7 +41,7 @@ def require_work_models(
                 row = ledger.get_task(str(run["task_id"]))
                 if row is not None:
                     task = parse_task(str(row["snapshot"]), Path(str(row["source_path"])), config)
-                    missing.update(missing_models(config, WORK_MODEL_ROLES, task))
+                    missing.update(missing_models(config, roles, task))
                     selected += 1
             excluded = set()
             while limit is None or selected < limit:
@@ -51,19 +50,12 @@ def require_work_models(
                     break
                 excluded.add(str(row["task_id"]))
                 task = parse_task(str(row["snapshot"]), Path(str(row["source_path"])), config)
-                missing.update(missing_models(config, WORK_MODEL_ROLES, task))
+                missing.update(missing_models(config, roles, task))
                 selected += 1
     require_models(
         config,
-        [role for role in WORK_MODEL_ROLES if role in missing] if selected else WORK_MODEL_ROLES,
+        [role for role in roles if role in missing] if selected else roles,
         as_json=as_json,
-    )
-
-
-def models_not_configured_message(missing: Iterable[str]) -> str:
-    return (
-        f"models not configured: {', '.join(missing)}. Set them in ~/.helmraiser/config.json "
-        "(see examples/config.json for a tried-and-working setup, or run the /helmraiser-setup skill)."
     )
 
 
@@ -79,6 +71,6 @@ def require_models(
         typer.echo(
             json.dumps({"error": "models_not_configured", "missing": missing})
             if as_json
-            else models_not_configured_message(missing)
+            else config_module.models_not_configured_message(missing)
         )
         raise typer.Exit(2)

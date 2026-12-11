@@ -10,8 +10,8 @@ from typing import NoReturn
 
 import typer
 
-from helmraiser.cli.model_setup import models_not_configured_message, require_models
-from helmraiser.config import load_config, missing_models
+from helmraiser.cli.model_setup import require_models
+from helmraiser.config import load_config, missing_models, models_not_configured_message
 from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.ledger.db import Ledger, ScoutRequestUnavailable, default_data_dir
 from helmraiser.loop.intake import (

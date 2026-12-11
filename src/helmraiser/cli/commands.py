@@ -34,12 +34,7 @@ from rich.console import Console
 from rich.table import Table
 
 from helmraiser.cli.base_sync import HeldBaseSync, base_sync_text
-from helmraiser.cli.model_setup import (
-    WORK_MODEL_ROLES,
-    models_not_configured_message,
-    require_models,
-    require_work_models,
-)
+from helmraiser.cli.model_setup import require_models, require_work_models
 from helmraiser.cli.resources import disable_core_dumps
 from helmraiser.cli.supervisor import (
     Child,
@@ -68,7 +63,12 @@ from helmraiser.code_snapshot import (
     snapshot_path,
     source_repo,
 )
-from helmraiser.config import load_config, missing_models
+from helmraiser.config import (
+    WORK_MODEL_ROLES,
+    load_config,
+    missing_models,
+    models_not_configured_message,
+)
 from helmraiser.isolation import Isolation, ProcessIsolation, for_level
 from helmraiser.ledger.db import (
     NEW_RUN_STAGE,

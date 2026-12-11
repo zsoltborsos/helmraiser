@@ -144,6 +144,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 
+WORK_MODEL_ROLES = ("plan", "implement", "fallback", "review")
+
+
 def missing_models(
     config: dict[str, Any], roles: Iterable[str], task: "TaskSpec | None" = None
 ) -> list[str]:
@@ -163,6 +166,13 @@ def missing_models(
             else role not in models or not models[role].model.strip()
         )
     ]
+
+
+def models_not_configured_message(missing: Iterable[str]) -> str:
+    return (
+        f"models not configured: {', '.join(missing)}. Set them in ~/.helmraiser/config.json "
+        "(see examples/config.json for a tried-and-working setup, or run the /helmraiser-setup skill)."
+    )
 
 
 def _fill_missing(defaults: dict[str, Any], values: dict[str, Any]) -> None:

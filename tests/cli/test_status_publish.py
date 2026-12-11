@@ -182,8 +182,9 @@ def test_drafts_settings_publish_lens(cli_env, data_dir):
     assert docs["source"]["auto"] == "default"
 
 
+@pytest.mark.usefixtures("srt_log")
 def test_scout_publishes_drafts_and_recent_outcome(
-    cli_env, data_dir, tmp_project, fake_pi, srt_log, monkeypatch
+    cli_env, data_dir, tmp_project, fake_pi, monkeypatch
 ):
     fake_pi.write_script(
         {

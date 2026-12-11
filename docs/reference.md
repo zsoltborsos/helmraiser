@@ -2188,7 +2188,7 @@ per command.
 |---------|---------------|
 | `helmraiser doctor` | Pi version and profile authentication, isolation availability, and data directory and ledger readiness. A missing ledger is informational and is created on first use, not by doctor; an existing ledger must open successfully. The reserved `vm` row is informational (`reserved; not implemented`). It includes informational [Leeboard diagnostics](#leeboard-optional). It also reports informational pnpm store filesystem and setup-write warnings without affecting readiness. It also lists the environment names stripped from runs, orphaned worktree metadata and phantom ledger runs for the current repository; phantom runs are informational until the next `work` reconciles them. When the repository declares `[[services]]`, it checks that `docker info` answers (not ready otherwise) and lists orphaned service containers |
 | `helmraiser doctor --exposure [repo]` | Emits 12 stable component/probe rows (pi session, command, setup and service container × loopback, `~/.ssh` and SSH agent), or one JSON object. Loopback is a listener on a random host `127.0.0.1` (and `::1`) port, tried directly, through every proxy in the component's environment (HTTP `CONNECT`, forwarded `GET`, SOCKS5) and, from the container, through `host.docker.internal` and its gateway. Each row carries a positive control (`control: ok\|failed\|n/a`, `[control …]` in text): an allowed listener, a readable token file, or the same probe run on the host; a failed control makes the row `error`, never `blocked`. Exit 0 means every available target was blocked; 1 means exposed/error; 2 means evidence is incomplete because srt or Docker was skipped. An absent host SSH agent is a neutral skip. |
-| `helmraiser status` | Queue depth, running runs, runs waiting for the worker to resume them, awaiting approvals, held tasks with their holder runs or unmet-dependency reasons, failures and landings in the last 24 h (`--json`: `failed` and `landed` lists, by when the run ended), provider spend and subscription routing headroom. It also rewrites `status.json` |
+| `helmraiser status` | Queue depth, running runs, runs waiting for the worker to resume them, awaiting approvals, held tasks with their holder runs or unmet-dependency reasons, failures and landings in the last 24 h (`--json`: `failed` and `landed` lists, by when the run ended), provider spend and subscription routing headroom. It refreshes `status.json` only when its content changes |
 | `helmraiser stats [--since 24h\|7d\|30d\|90d\|all] [--project PATH] [--json]` | Read-only dashboard outcome, quality, cost, latency, scout funnel and weekly aggregates |
 | `helmraiser report [--since 24h\|7d\|30d] [--models [--by model\|setup]]` | Morning report in markdown: Landed, Awaiting your approval, Failed, Cost; `--models` appends a per-implement-model table, or per model setup with `--by setup` |
 | `helmraiser preflight <repo> [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
@@ -2620,13 +2620,17 @@ written atomically to `$XDG_RUNTIME_DIR/helmraiser/status.json` when
 `XDG_RUNTIME_DIR` names an existing directory, or to
 `$HELMRAISER_DATA_DIR/status.json` otherwise. A `--data-dir` other than the default
 (such as an eval's) always writes its own `<data-dir>/status.json`, so it never replaces
-the runtime file the widget reads. The work loop also refreshes it at each stage change.
+the runtime file the widget reads. The work loop also refreshes it at each stage change,
+and commands that change queue, draft, run, caps or scout state publish it after success.
+The file is rewritten only when its content changes, ignoring `updated_at` and the
+routing headroom windows' `elapsed` and `headroom` fields. Those paced values can lag
+in the file; `helmraiser status --json` always prints current values.
 
 The `status.json` object has these fields:
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `updated_at` | ISO-8601 string (UTC) | When the file was written |
+| `updated_at` | ISO-8601 string (UTC) | When the file's content last changed |
 | `queued_count` | integer | Tasks with status `queued` |
 | `drafts_counted_kinds` | array | `["scout", "manual"]`: both kinds count toward `drafts` and safety caps |
 | `scouts.lenses` | object | Per-lens `auto`, `cooldown_hours`, and `source.auto` / `source.cooldown_hours` (`ledger`, `config`, `default`), as in drafts settings |

@@ -3672,6 +3672,36 @@ def test_queue_next_matches_work_dry_run(tmp_project, data_dir, ledger, fake_pi)
     ]
 
 
+@pytest.mark.parametrize(
+    "overrides,kind",
+    [
+        ({"models": {"plan": ModelSpec("", "high")}}, "models"),
+        ({"extra": {"env": "bad"}}, "invalid"),
+    ],
+)
+def test_queue_next_continues_past_foreground_errors(
+    tmp_project, data_dir, ledger, fake_pi, overrides, kind
+):
+    first = make_spec(tmp_project, "first", priority="high", **overrides)
+    ready = make_spec(tmp_project, "ready")
+    for spec in (first, ready):
+        ledger.upsert_task(spec, render_task(spec))
+
+    preview = invoke("queue", "next", "--json", data_dir=data_dir)
+    work = invoke("work", "--once", "--dry-run", "--json", data_dir=data_dir)
+
+    assert preview.exit_code == 0, preview.output
+    payload = json.loads(preview.stdout)
+    assert payload["task"]["task_id"] == ready.task_id
+    (skip,) = payload["skips"]
+    assert (skip["task_id"], skip["kind"]) == (first.task_id, kind)
+    assert work.exit_code != 0
+    if kind == "models":
+        assert json.loads(work.stdout) == {"error": "models_not_configured", "missing": ["plan"]}
+    else:
+        assert "env must be a mapping" in str(work.exception)
+
+
 def test_queue_next_leeboard_warning_stays_on_stderr(tmp_project, data_dir, ledger, fake_lb):
     task = make_spec(tmp_project)
     ledger.upsert_task(task, render_task(task))

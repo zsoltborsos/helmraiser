@@ -2521,11 +2521,13 @@ include `unmet` explanations naming the sibling. When only held tasks are left, 
 for an empty queue and names them: `no eligible task` and one `held: <task> by run
 <run8> (awaiting merge approval)` line each, or `"held"` rows (`task_id`, `run_id`,
 `status`, `pending`) in the `--json` object and in the batch summary. `queue next` previews
-the fresh queued task ordinary `work` would pick under the reader's inputs. It keeps the
-legacy `held` output and adds non-hold admission reasons as `skips` in JSON (`task_id`,
-`kind`, `text`, and skip payload) or `skipped <task_id>: <text>` lines in text, even when
-it names a task to start. `approve` and `reject`, once they settle a run, list that project's queued
-tasks that are now eligible (`"eligible": {"task_ids", "worker", "worker_serves_project",
+the first fresh queued task eligible under the [reader's inputs](#why-a-task-is-not-starting).
+Unlike foreground `work`, which stops on a missing required model or an unloadable task
+snapshot, `queue next` continues past those errors and can name a later task. It keeps
+`held` for project and dependency holds and reports other reasons in `skips` in JSON
+(`task_id`, `kind`, `text`, and skip payload) or as `skipped <task_id>: <text>` lines in
+text, even when it names a task to start. `approve` and `reject`, once they settle a run,
+list that project's queued tasks that are now eligible (`"eligible": {"task_ids", "worker", "worker_serves_project",
 "project"}` with `--json`) and say whether a running background worker serves that
 project; they do not start one. Provider quota
 holds skip tasks whose implement or review model uses that provider while tasks on other

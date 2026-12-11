@@ -343,7 +343,7 @@ def build_status(
     usage_payload = usage(ledger, config, now, live=live_for(ledger, config, now))
     queued = ledger.list_tasks(status="queued")
     decision = admission.decide(
-        ledger, config, ProjectScope.of(), survey=True, forks=False, readings=usage_payload
+        ledger, config, ProjectScope.of(), survey=True, forks=False, readings=usage_payload, now=now
     )
     held_by = {skip.task_id: dict(skip.payload) for skip in decision.skips if skip.is_hold}
     held_details = held_by | {

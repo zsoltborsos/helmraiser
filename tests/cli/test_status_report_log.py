@@ -20,6 +20,7 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import admission
 from helmraiser.loop.report import parse_since
+from helmraiser.loop.status import build_status
 from helmraiser.task.loader import parse_task, render_task
 from helmraiser.task.model import ModelSpec
 from tests.ledger.test_db import make_spec, run_row
@@ -828,6 +829,38 @@ class TestStatus:
         assert f"Held: {invalid.task_id}: invalid: {invalid_error}" in human
         assert f"Held: {unloadable.task_id}: invalid: task could not be loaded:" in human
         assert fake_lb.calls() == []
+
+    @pytest.mark.parametrize("args,rows", [(("queue", "next"), "skips"), (("status",), "held")])
+    def test_reader_uses_ledger_id_when_snapshot_lacks_id(
+        self, ledger, data_dir, tmp_project, args, rows
+    ):
+        task = make_spec(tmp_project, "missing-id")
+        snapshot = render_task(task).replace(f"\nid: {task.id}\n", "\n")
+        ledger.upsert_task(task, snapshot)
+
+        result = invoke(*args, "--json", data_dir=data_dir)
+
+        assert result.exit_code == 0, result.output
+        (skip,) = json.loads(result.stdout)[rows]
+        assert skip["task_id"] == task.task_id
+        assert skip["kind"] == "invalid"
+        assert skip["errors"][0].startswith("id is required")
+
+    def test_provider_hold_uses_status_timestamp(
+        self, ledger, data_dir, tmp_project, configured_config
+    ):
+        task = make_spec(tmp_project, "quota")
+        ledger.upsert_task(task, render_task(task))
+        # Active at the status timestamp, expired by the time admission runs.
+        now = time.time() - 3600
+        until = now + 60
+        ledger.hold_provider("a", until, "quota")
+
+        status = build_status(ledger, now=now, data_dir=data_dir, config=configured_config)
+
+        assert status["held_providers"] == {"a": {"until": until, "detail": "quota"}}
+        (skip,) = status["held"]
+        assert (skip["task_id"], skip["kind"], skip["until"]) == (task.task_id, "provider", until)
 
     def test_status_never_startable_hold_can_differ_from_projection_list(
         self, ledger, data_dir, tmp_project, configured_config, monkeypatch

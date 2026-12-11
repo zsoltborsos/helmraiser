@@ -68,11 +68,15 @@ class _AdmissionInputs:
     """Read provider holds and subscription usage lazily, once per pass."""
 
     def __init__(
-        self, ledger: Ledger, config: dict[str, Any], readings: Mapping[str, Any] | None
+        self,
+        ledger: Ledger,
+        config: dict[str, Any],
+        readings: Mapping[str, Any] | None,
+        now: float | None,
     ) -> None:
         self.ledger = ledger
         self.config = config
-        self.now = datetime.now(UTC).timestamp()
+        self.now = now if now is not None else datetime.now(UTC).timestamp()
         self._holds: dict[str, dict[str, Any]] | Exception | None = None
         self._readings: dict[str, Any] | Exception | None = (
             dict(readings) if readings is not None else None
@@ -116,26 +120,27 @@ def _dispatch_task(
     )
 
 
-def _invalid_skip(task: TaskSpec) -> Skip | None:
+def _invalid_skip(task_id: str, task: TaskSpec) -> Skip | None:
     errors = validate_task(task)
     if not errors:
         return None
-    return Skip("invalid", task.task_id, f"invalid: {'; '.join(errors)}", {"errors": errors})
+    return Skip("invalid", task_id, f"invalid: {'; '.join(errors)}", {"errors": errors})
 
 
-def _models_skip(task: TaskSpec, config: dict[str, Any]) -> Skip | None:
+def _models_skip(task_id: str, task: TaskSpec, config: dict[str, Any]) -> Skip | None:
     missing = missing_models(config, WORK_MODEL_ROLES, task)
     if not missing:
         return None
     return Skip(
         "models",
-        task.task_id,
+        task_id,
         models_not_configured_message(missing),
         {"reason": "models_not_configured", "missing": missing},
     )
 
 
 def _check(
+    task_id: str,
     task: TaskSpec,
     inputs: _AdmissionInputs,
     *,
@@ -144,12 +149,11 @@ def _check(
     fork: Fork | None,
 ) -> Skip | None:
     config = inputs.config
-    task_id = task.task_id
-    if invalid := _invalid_skip(task):
+    if invalid := _invalid_skip(task_id, task):
         return invalid
     armed = fork.tasks(task, config) if fork is not None else [task]
     for candidate in armed:
-        if missing := _models_skip(candidate, config):
+        if missing := _models_skip(task_id, candidate, config):
             return missing
     held_providers = inputs.provider_holds()
     held = next(
@@ -214,6 +218,7 @@ def decide(
     max_skips: int | None = None,
     require_base_models: bool = False,
     readings: Mapping[str, Any] | None = None,
+    now: float | None = None,
 ) -> Decision:
     """Find the first startable queued task and explain the tasks passed over.
 
@@ -235,7 +240,7 @@ def decide(
     checked_projects: set[str] = set()
     excluded = set(exclude)
     active_scope = scope
-    inputs = _AdmissionInputs(ledger, config, readings)
+    inputs = _AdmissionInputs(ledger, config, readings, now)
     surveyed = _survey_queue(ledger, config, scope, excluded) if survey else None
 
     def limit_reached() -> bool:
@@ -257,15 +262,17 @@ def decide(
             excluded.add(task_id)
         try:
             parsed = parse_task(row["snapshot"], Path(row["source_path"]), config)
-            skip = _models_skip(parsed, config) if require_base_models else None
+            skip = _models_skip(task_id, parsed, config) if require_base_models else None
             if skip is not None:
-                skip = _invalid_skip(parsed) or skip
+                skip = _invalid_skip(task_id, parsed) or skip
             else:
                 effective, records = _dispatch_task(parsed, inputs)
                 candidate_fork = (
                     fork_decision(effective, ledger, config, inputs.now) if forks else None
                 )
-                skip = _check(effective, inputs, gate=gate, no_caps=no_caps, fork=candidate_fork)
+                skip = _check(
+                    task_id, effective, inputs, gate=gate, no_caps=no_caps, fork=candidate_fork
+                )
         except Exception as exc:
             if survey:
                 message = f"task could not be loaded: {exc}"

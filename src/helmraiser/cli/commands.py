@@ -566,7 +566,7 @@ def queue_next(
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
-    """Print the task ``work`` would pick next."""
+    """Preview the first eligible queued task and list admission skips."""
     config = load_config()
     scope = work_scope([project] if project else None, config)
     ledger = _ledger(data_dir)

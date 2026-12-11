@@ -82,7 +82,6 @@ from helmraiser.loop import intake as intake_logic
 from helmraiser.loop.budget import completed_active_minutes
 from helmraiser.loop.cleanup import discard_landed_worktree
 from helmraiser.loop.delivery import open_pull_request, pr_body
-from helmraiser.loop.experiments import Fork
 from helmraiser.loop.intake import _intake_model_overrides, get_intake_adapter
 from helmraiser.loop.pairs import FAILED_RUN_STATUSES, arms, auto_pick, task_pair
 from helmraiser.loop.prompts import REBASE_NOTE, initial_prompt
@@ -954,21 +953,6 @@ def _notify_text(text: str, enabled: bool) -> None:
         )
     except OSError:
         pass
-
-
-def _task_skip(
-    task: TaskSpec,
-    ledger: Ledger,
-    config: dict[str, Any],
-    no_caps: bool,
-    *,
-    holds: HoldGate | None = None,
-    fork: Fork | None = None,
-) -> tuple[dict[str, Any], str] | None:
-    """Adapt a per-task admission result to the current ``work`` output."""
-    gate = holds if holds is not None else HoldGate(lambda text: typer.echo(f"[warn] {text}"))
-    skip = admission.check(task, ledger, config, gate=gate, no_caps=no_caps, fork=fork)
-    return (dict(skip.payload), skip.text) if skip is not None else None
 
 
 def _child_argv(project: str, *, data_dir: Path, no_caps: bool) -> list[str]:

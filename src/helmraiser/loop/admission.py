@@ -97,13 +97,6 @@ class _AdmissionInputs:
         return self._readings
 
 
-def dispatch_task(
-    task: TaskSpec, ledger: Ledger, config: dict[str, Any]
-) -> tuple[TaskSpec, list[dict[str, Any]]]:
-    """Resolve fresh dispatch before holds/caps inspect the selected models."""
-    return _dispatch_task(task, _AdmissionInputs(ledger, config))
-
-
 def _dispatch_task(
     task: TaskSpec, inputs: _AdmissionInputs
 ) -> tuple[TaskSpec, list[dict[str, Any]]]:
@@ -118,19 +111,6 @@ def _dispatch_task(
     return route_dispatch(
         task, config, inputs.readings(), inputs.now, held_providers=held_providers
     )
-
-
-def check(
-    task: TaskSpec,
-    ledger: Ledger,
-    config: dict[str, Any],
-    *,
-    gate: HoldGate | None = None,
-    no_caps: bool = False,
-    fork: Fork | None = None,
-) -> Skip | None:
-    """Return the first per-task skip for a routed task, if any."""
-    return _check(task, _AdmissionInputs(ledger, config), gate=gate, no_caps=no_caps, fork=fork)
 
 
 def _check(

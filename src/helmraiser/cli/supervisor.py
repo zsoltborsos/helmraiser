@@ -50,7 +50,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import typer
 
@@ -68,15 +68,17 @@ from helmraiser.ledger.db import (
     is_busy,
 )
 from helmraiser.ledger.rundir import RunDir
-from helmraiser.loop.admission import Decision
 from helmraiser.loop.cleanup import clean_worktrees
 from helmraiser.loop.preflight_slot import active_check
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile
-from helmraiser.loop.scout import ScoutError, configured_focus_projects, scout_gate
+from helmraiser.loop.scout_state import ScoutError, configured_focus_projects, scout_gate
 from helmraiser.loop.status import write_status
 from helmraiser.runner.process_control import PosixProcessController, ProcessController
 from helmraiser.storage.state import StateManager
 from helmraiser.task.project import effective_run_limit, worktree_manager
+
+if TYPE_CHECKING:
+    from helmraiser.loop.admission import Decision
 
 # A child that ends without a run (an error, or another worker got there first)
 # keeps its project out of the next checks for this long.
@@ -776,8 +778,8 @@ class Supervisor:
                 continue
             if self._start_scout(project, int(request["id"])):
                 spawned += 1
-        from helmraiser.loop.scout import scout_due_at
         from helmraiser.loop.scout_lenses import scout_lens_settings
+        from helmraiser.loop.scout_state import scout_due_at
 
         settings = scout_lens_settings(config, self.ledger)
         candidates = []

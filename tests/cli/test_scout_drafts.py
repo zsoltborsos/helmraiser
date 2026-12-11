@@ -2291,10 +2291,10 @@ class TestScoutSupervisorGateHeadroomAndDrafts:
         monkeypatch.setattr(spend, "usage", lambda *a, **k: {})
 
     def _headroom(self, monkeypatch: pytest.MonkeyPatch, has: bool) -> None:
-        import helmraiser.loop.scout as scout_module
+        from helmraiser.loop import scout_state
 
         monkeypatch.setattr(
-            scout_module,
+            scout_state,
             "calculate_headroom",
             lambda usage, config, now: {"openai-codex": {"has_headroom": has}},
         )
@@ -2424,7 +2424,7 @@ class TestScoutSupervisorGateHeadroomAndDrafts:
 
 
 def test_per_lens_due_and_automatic_gates(tmp_project, monkeypatch):
-    from helmraiser.loop import scout as module
+    from helmraiser.loop import scout_state as module
 
     config = _gate_config(tmp_project)
     config["routing"]["scout"]["lenses"] = {"docs": {"auto": False}}

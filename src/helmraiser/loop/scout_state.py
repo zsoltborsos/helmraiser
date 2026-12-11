@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import math
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
-from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
+from helmraiser.loop import spend
+from helmraiser.loop.routing import calculate_headroom
 from helmraiser.task.loader import TaskLoadError, origin_from_text
 from helmraiser.utils.markdown import parse_frontmatter
 
@@ -50,3 +54,171 @@ def draft_rows(
             }
         )
     return sorted(rows, key=lambda item: (item["project"], item["id"]))
+
+
+class ScoutError(Exception):
+    """A scout cannot start or violated its output contract."""
+
+    def __init__(self, message: str, *, wait_reason: str | None = None):
+        super().__init__(message)
+        self.wait_reason = wait_reason
+
+
+def head_commit(repo: Path) -> str:
+    """Return the repository's current commit, or raise a user-facing scout error."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ScoutError(f"git rev-parse HEAD failed: {exc}") from exc
+    commit = result.stdout.strip()
+    if result.returncode != 0 or not commit:
+        detail = (result.stderr or result.stdout).strip() or "empty result"
+        raise ScoutError(f"git rev-parse HEAD failed: {detail}")
+    return commit
+
+
+def _routing_scout(config: dict[str, Any]) -> dict[str, Any]:
+    routing = config.get("routing") or {}
+    scout = routing.get("scout") or {}
+    if not isinstance(scout, dict):
+        raise ScoutError("routing.scout must be an object")
+    return scout
+
+
+def _configured_projects(values: Any) -> set[Path]:
+    if not isinstance(values, list):
+        return set()
+    return {Path(str(value)).expanduser().resolve() for value in values}
+
+
+def configured_focus_projects(config: dict[str, Any]) -> tuple[Path, ...]:
+    """Resolved focus projects in deterministic supervisor order."""
+    return tuple(sorted(_configured_projects(_routing_scout(config).get("focus_projects"))))
+
+
+def configured_paused_projects(config: dict[str, Any]) -> tuple[Path, ...]:
+    """Resolved paused scout projects in deterministic order."""
+    return tuple(sorted(_configured_projects(_routing_scout(config).get("paused_projects"))))
+
+
+def _nonnegative_number(value: Any, name: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ScoutError(f"{name} must be a non-negative number") from exc
+    if not math.isfinite(number) or number < 0:
+        raise ScoutError(f"{name} must be a non-negative number")
+    return number
+
+
+def scout_due_at(
+    repo: Path,
+    ledger: Ledger,
+    config: dict[str, Any],
+    *,
+    lens: str = "state",
+    scouts: list[dict[str, Any]] | None = None,
+    settings: dict[str, Any] | None = None,
+    current_head: str | None = None,
+) -> float:
+    from helmraiser.loop.scout_lenses import scout_lens_settings
+
+    cooldown = (settings if settings is not None else scout_lens_settings(config, ledger))[lens][
+        "cooldown_hours"
+    ]
+    successful = [
+        row
+        for row in (scouts if scouts is not None else ledger.list_scouts(str(repo)))
+        if (scouts is None or row["project"] == str(repo))
+        and row["outcome"] == "succeeded"
+        and row["lens"] == lens
+    ]
+    if not successful:
+        return float("-inf")
+    latest = max(successful, key=lambda row: float(row["ended_at"] or row["started_at"]))
+    last_at = float(latest["ended_at"] or latest["started_at"])
+    return last_at + (
+        cooldown * 3600
+        if latest.get("head_commit")
+        == (current_head if current_head is not None else head_commit(repo))
+        else 0
+    )
+
+
+def scout_gate(
+    repo: Path,
+    ledger: Ledger,
+    config: dict[str, Any],
+    now: float,
+    *,
+    refresh: bool = True,
+    ignore_enabled_and_cooldown: bool = False,
+    lens: str = "state",
+    automatic: bool = False,
+) -> None:
+    """Raise ``ScoutError`` unless a scout may start for ``repo`` now. ``refresh=False``
+    reads live usage from its cache (the worker checks every tick and must not call the
+    usage APIs that often); a scout itself checks again with a fresh reading. Requested
+    scouts may skip only the enabled and unchanged-HEAD/cooldown checks."""
+    from helmraiser.loop.scout_lenses import lens_text, scout_lens_settings
+
+    lens_text(lens)
+    scout = _routing_scout(config)
+    resolved = repo.expanduser().resolve()
+    enabled = (
+        scout_lens_settings(config, ledger)[lens]["auto"]
+        if automatic
+        else scout.get("enabled", False)
+    )
+    if not ignore_enabled_and_cooldown and not enabled:
+        raise ScoutError("routing.scout.enabled is false")
+    if resolved in configured_paused_projects(config):
+        raise ScoutError(f"project is paused for scouting: {resolved}")
+    if resolved not in configured_focus_projects(config):
+        raise ScoutError(f"project is not in routing.scout.focus_projects: {resolved}")
+    if ledger.is_paused() is not None:
+        raise ScoutError("queue is paused", wait_reason="queue paused")
+    if ledger.list_tasks(status="queued", project=str(resolved)):
+        raise ScoutError("project has queued work", wait_reason="project busy")
+    active = [
+        row
+        for row in ledger.list_runs(project=str(resolved))
+        if str(row["status"]) not in TERMINAL_RUN_STATUSES
+    ]
+    if active:
+        raise ScoutError(
+            f"project has a non-terminal run: {active[0]['status']}",
+            wait_reason="project busy",
+        )
+    maximum = _nonnegative_number(scout.get("max_pending_drafts", 3), "max_pending_drafts")
+    pending = len(ledger.list_tasks(status="draft", project=str(resolved)))
+    if pending >= maximum:
+        raise ScoutError(
+            f"project already has {pending} pending drafts (maximum {maximum:g})",
+            wait_reason="draft cap",
+        )
+    if not ignore_enabled_and_cooldown:
+        if scout_due_at(resolved, ledger, config, lens=lens) > now:
+            raise ScoutError("repository HEAD is unchanged and scout cooldown has not elapsed")
+    model = str(scout.get("model") or "").strip()
+    subscription = spend.provider(model)
+    subscriptions = spend.subscriptions(config)
+    if not model or subscription not in subscriptions:
+        raise ScoutError(
+            f"scout subscription is not configured: {subscription or 'unknown'}",
+            wait_reason="no headroom",
+        )
+    live = spend.live_for(ledger, config, now, refresh=refresh)
+    usage = spend.usage(ledger, config, now, live=live)
+    headroom = calculate_headroom(usage, config, now).get(subscription)
+    if not headroom or not headroom.get("has_headroom"):
+        raise ScoutError(
+            f"scout subscription has no headroom: {subscription}", wait_reason="no headroom"
+        )

@@ -152,14 +152,13 @@ def build_scout_status(
     worker: dict[str, Any],
 ) -> dict[str, Any]:
     """Build the owner-facing state of requested and recent scouts."""
-    # Local import avoids loop.runner → status → scout → preflight → runner.
-    from helmraiser.loop.scout import (
+    from helmraiser.loop.scout_lenses import scout_lens_settings
+    from helmraiser.loop.scout_state import (
         ScoutError,
         configured_focus_projects,
         configured_paused_projects,
         scout_gate,
     )
-    from helmraiser.loop.scout_lenses import scout_lens_settings
 
     ledger_running = [row for row in ledger.list_scouts() if row["outcome"] == "running"]
     running_by_id = {str(row["id"]): row for row in ledger_running}

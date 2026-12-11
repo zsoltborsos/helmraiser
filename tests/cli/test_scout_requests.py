@@ -15,6 +15,7 @@ from helmraiser.cli import app, monitor, scout_commands, supervisor
 from helmraiser.config import SUBSCRIPTION_TEMPLATES
 from helmraiser.ledger.db import Ledger, ProjectScope, ScoutRequestUnavailable
 from helmraiser.loop import scout as scout_module
+from helmraiser.loop import scout_state
 from helmraiser.loop.scout import ScoutError, scout_gate
 from helmraiser.loop.status import build_scout_status
 from helmraiser.pi.adapter import PiJsonAdapter
@@ -91,10 +92,10 @@ def test_ledger_request_consumption_is_atomic_with_scout_creation(tmp_path: Path
 
 @pytest.fixture
 def available_headroom(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(scout_module.spend, "live_for", lambda *args, **kwargs: {})
-    monkeypatch.setattr(scout_module.spend, "usage", lambda *args, **kwargs: {})
+    monkeypatch.setattr(scout_state.spend, "live_for", lambda *args, **kwargs: {})
+    monkeypatch.setattr(scout_state.spend, "usage", lambda *args, **kwargs: {})
     monkeypatch.setattr(
-        scout_module,
+        scout_state,
         "calculate_headroom",
         lambda *args, **kwargs: {"openai-codex": {"has_headroom": True}},
     )
@@ -335,11 +336,11 @@ def test_requested_gate_skips_disabled_and_head_but_not_safety_gates(
 ) -> None:
     ledger = Ledger(tmp_path / "db")
     config = config_for(tmp_project, enabled=False)
-    monkeypatch.setattr(scout_module, "head_commit", lambda repo: pytest.fail("HEAD was read"))
-    monkeypatch.setattr(scout_module.spend, "live_for", lambda *args, **kwargs: {})
-    monkeypatch.setattr(scout_module.spend, "usage", lambda *args, **kwargs: {})
+    monkeypatch.setattr(scout_state, "head_commit", lambda repo: pytest.fail("HEAD was read"))
+    monkeypatch.setattr(scout_state.spend, "live_for", lambda *args, **kwargs: {})
+    monkeypatch.setattr(scout_state.spend, "usage", lambda *args, **kwargs: {})
     monkeypatch.setattr(
-        scout_module,
+        scout_state,
         "calculate_headroom",
         lambda *args, **kwargs: {"openai-codex": {"has_headroom": True}},
     )
@@ -395,7 +396,7 @@ def test_pending_status_wait_reasons_retain_request(
         if gate_reason:
             raise ScoutError("blocked", wait_reason=gate_reason)
 
-    monkeypatch.setattr(scout_module, "scout_gate", gate)
+    monkeypatch.setattr(scout_state, "scout_gate", gate)
     config = config_for(project)
     payload = build_scout_status(ledger, config, 20.0, worker)
     assert payload["pending"] == [
@@ -807,7 +808,7 @@ def test_scout_status_running_recent_shape_and_cutoff(
                 ended_at=ended,
                 error=error,
             )
-    monkeypatch.setattr(scout_module, "scout_gate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(scout_state, "scout_gate", lambda *args, **kwargs: None)
     config = config_for(project)
     config["routing"]["scout"]["paused_projects"] = [str(project)]
     payload = build_scout_status(ledger, config, now, {})
@@ -846,7 +847,7 @@ def test_status_human_lines_and_help(tmp_path: Path, monkeypatch: pytest.MonkeyP
     )
     config = config_for(project)
     monkeypatch.setattr(monitor, "load_config", lambda: config)
-    monkeypatch.setattr(scout_module, "scout_gate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(scout_state, "scout_gate", lambda *args, **kwargs: None)
     monkeypatch.setenv("COLUMNS", "300")
 
     result = runner.invoke(app, ["status", "--data-dir", str(data_dir)])

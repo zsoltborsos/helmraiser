@@ -2851,7 +2851,7 @@ def test_held_pr_parent_excludes_inflight_backoff_and_stop(
 
 
 def test_automatic_lens_order_and_disabled_lenses(ledger, data_dir, harness, tmp_path, monkeypatch):
-    from helmraiser.loop import scout
+    from helmraiser.loop import scout_state
 
     first, second = tmp_path / "a", tmp_path / "b"
     config = TestScoutSupervisor().config(first, second)
@@ -2865,7 +2865,7 @@ def test_automatic_lens_order_and_disabled_lenses(ledger, data_dir, harness, tmp
         (str(second), "tests"): 30,
     }
     monkeypatch.setattr(
-        scout, "scout_due_at", lambda repo, ledger, config, *, lens: due[str(repo), lens]
+        scout_state, "scout_due_at", lambda repo, ledger, config, *, lens: due[str(repo), lens]
     )
     monkeypatch.setattr(supervisor, "scout_gate", lambda *a, **k: None)
     harness.hooks[1] = lambda: (data_dir / "worker.stop").write_text("stop\n")

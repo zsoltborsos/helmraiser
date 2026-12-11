@@ -6,7 +6,7 @@ import json
 import subprocess
 from dataclasses import replace
 from pathlib import Path
-from typing import NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 import typer
 
@@ -14,30 +14,23 @@ from helmraiser.cli.model_setup import require_models
 from helmraiser.config import load_config, missing_models, models_not_configured_message
 from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.ledger.db import Ledger, ScoutRequestUnavailable, default_data_dir
-from helmraiser.loop.intake import (
-    AcceptanceCheck,
-    IntakeOutcome,
-    get_intake_adapter,
-    run_acceptance_check,
-    run_intake,
-)
-from helmraiser.loop.scout import (
-    AcceptanceCallback,
-    IntakeCallback,
+from helmraiser.loop.intake import get_intake_adapter, run_acceptance_check, run_intake
+from helmraiser.loop.scout_state import (
+    DROP_CLASSES,
     ScoutError,
     configured_focus_projects,
     configured_paused_projects,
-    drop_draft,
-    effective_scout_limit,
-    execute_scout,
-    resolve_draft,
+    draft_rows,
     scout_gate,
 )
-from helmraiser.loop.scout_state import DROP_CLASSES, draft_rows
 from helmraiser.pi.adapter import PiJsonAdapter
-from helmraiser.task.model import TaskSpec
 from helmraiser.task.project import load_project_defaults
 from helmraiser.task.schema import validate_task
+
+if TYPE_CHECKING:
+    from helmraiser.loop.intake import AcceptanceCheck, IntakeOutcome
+    from helmraiser.loop.scout import AcceptanceCallback, IntakeCallback
+    from helmraiser.task.model import TaskSpec
 
 EXIT_ERROR = 1
 EXIT_VALIDATION = 2
@@ -308,6 +301,8 @@ def drafts_drop(
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
     """Keep a draft but mark it dropped with an owner reason."""
+    from helmraiser.loop.scout import drop_draft, resolve_draft
+
     base = data_dir.expanduser() if data_dir is not None else default_data_dir()
     ledger = Ledger(base / "helmraiser.db")
     try:
@@ -345,6 +340,7 @@ def scout(
     automatic: bool = typer.Option(False, "--automatic", hidden=True),
 ) -> None:
     """Run one read-only scout session and write proposed tasks as drafts."""
+    from helmraiser.loop.scout import effective_scout_limit, execute_scout
     from helmraiser.loop.scout_lenses import lens_text
 
     try:

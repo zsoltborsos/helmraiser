@@ -110,7 +110,6 @@ The review found run settlement written by hand in four places, holds answered b
 several readers that disagree, and intake's acceptance check copied into scout. Each
 line is one queued task; delete it once its run merges.
 
-- `status-json-quiet-and-prompt` (status.json is rewritten only when its content changes; every mutating command publishes it), from FunkyOctopus's status-cache work: queued 2026-12-11 after `cli-lazy-heavy-imports`.
 - `experiment-brake-shares-readings`: `fork_decision` takes admission's usage reading instead of reading codex usage per task (strict xfail `test_decide_shares_readings_with_experiment_brake` marks it).
 
 ## Batch jobs (agreed 2026-12-10, after the admission tasks)

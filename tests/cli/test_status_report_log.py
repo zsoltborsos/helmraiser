@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from helmraiser.cli import app, monitor
+from helmraiser.cli import app, monitor, worker_commands
 from helmraiser.config import DEFAULT_CONFIG, SUBSCRIPTION_TEMPLATES
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
@@ -828,6 +828,90 @@ class TestStatus:
         assert f"Held: {provider.task_id}: {quota_text}" in human
         assert f"Held: {invalid.task_id}: invalid: {invalid_error}" in human
         assert f"Held: {unloadable.task_id}: invalid: task could not be loaded:" in human
+        assert fake_lb.calls() == []
+
+    @pytest.mark.parametrize("worker", ["matching", "exited", "foreign", "malformed"])
+    def test_leeboard_survey_held_rows(
+        self, ledger, data_dir, tmp_project, configured_config, fake_lb, monkeypatch, worker
+    ):
+        monkeypatch.setattr(monitor, "load_config", lambda: configured_config)
+        task = make_spec(tmp_project, "blocked", origin={"kind": "fo", "session": "survey"})
+        dependency = make_spec(tmp_project, "dependent", depends_on=("missing",))
+        finished = make_spec(tmp_project, "finished", status="landed")
+        for spec in (task, dependency, finished):
+            ledger.upsert_task(spec, render_task(spec))
+
+        payload = {
+            "text": "leeboard hold: [hold-one] Wait",
+            "leeboard_hold": [{"id": "hold-one", "title": "Wait"}],
+            "checked_at": 1760000000.5,
+        }
+        surveyed = [
+            {"task_id": dependency.task_id, **payload},
+            {"task_id": finished.task_id, **payload},
+            42,
+            {"task_id": [task.task_id], **payload},
+            {"task_id": task.task_id, "text": "missing timestamp"},
+            {
+                "task_id": task.task_id,
+                "id": "not-the-ledger-id",
+                "title": "not-the-ledger-title",
+                "project": "/not-the-ledger-project",
+                "origin": None,
+                "kind": "not-leeboard",
+                **payload,
+            },
+            {"task_id": task.task_id, **payload, "text": "duplicate survey row"},
+        ]
+        monkeypatch.setattr(worker_commands, "pid_alive", lambda pid: worker != "exited")
+        worker_commands.write_record({"pid": 123}, data_dir)
+        worker_commands.write_active(
+            {
+                "pid": 456 if worker == "foreign" else 123,
+                "leeboard_holds": {"bad": surveyed} if worker == "malformed" else surveyed,
+            },
+            data_dir,
+        )
+
+        result = invoke("status", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 0, result.output
+        out = json.loads(result.stdout)
+        dependency_hold = {
+            "reason": "depends_on",
+            "unmet": [
+                {"id": "missing", "reason": "unknown", "text": "missing: unknown dependency id"}
+            ],
+        }
+        expected_rows = [
+            {
+                "task_id": dependency.task_id,
+                "id": dependency.id,
+                "title": dependency.title,
+                "project": str(tmp_project),
+                "origin": None,
+                **dependency_hold,
+            }
+        ]
+        if worker == "matching":
+            expected_rows.append(
+                {
+                    "task_id": task.task_id,
+                    "id": task.id,
+                    "title": task.title,
+                    "project": str(tmp_project),
+                    "origin": {"kind": "fo", "session": "survey"},
+                    "kind": "leeboard",
+                    **payload,
+                }
+            )
+        assert out["held"] == expected_rows
+        assert out["worker"]["leeboard_holds"] == (surveyed if worker == "matching" else [])
+        assert {row["task_id"]: row["held_by"] for row in out["queue_next"]} == {
+            task.task_id: None,
+            dependency.task_id: dependency_hold,
+        }
+        assert json.loads(Path(out["status_path"]).read_text())["held"] == expected_rows
         assert fake_lb.calls() == []
 
     @pytest.mark.parametrize("args,rows", [(("queue", "next"), "skips"), (("status",), "held")])

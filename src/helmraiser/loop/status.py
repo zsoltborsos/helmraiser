@@ -375,6 +375,33 @@ def build_status(
         for task in queued
         if task["task_id"] in held_details
     ]
+    queued_by_id = {task["task_id"]: task for task in queued}
+    seen = set(held_details)
+    for row in worker["leeboard_holds"]:
+        if not isinstance(row, dict):
+            continue
+        task_id = row.get("task_id")
+        if (
+            not isinstance(task_id, str)
+            or task_id in seen
+            or task_id not in queued_by_id
+            or not isinstance(row.get("text"), str)
+            or type(row.get("checked_at")) not in (int, float)
+        ):
+            continue
+        task = queued_by_id[task_id]
+        held.append(
+            {
+                **row,
+                "task_id": task["task_id"],
+                "id": task["id"],
+                "title": task["title"],
+                "project": task["project"],
+                "origin": _task_origin(task),
+                "kind": "leeboard",
+            }
+        )
+        seen.add(task_id)
     return {
         "updated_at": datetime.fromtimestamp(now, tz=UTC).isoformat(),
         "queued_count": len(queued),

@@ -205,6 +205,14 @@ def mechanical_rebase_conflict_note(detail: str, *, conflicted: bool) -> str:
     )
 
 
+def mechanical_rebase_dirty_prompt(detail: str) -> str:
+    return (
+        f"## Preserve existing work\n\n{detail} Helmraiser did not attempt integration. "
+        "Inspect and preserve those edits before following the base update instructions below. "
+        "Commit the intended task changes so verify and review assess the same code."
+    )
+
+
 def mechanical_rebase_verify_note(*, base_adopted: bool) -> str:
     detail = (
         "verify then failed. Fix the failed steps on the integrated branch."

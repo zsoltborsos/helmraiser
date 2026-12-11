@@ -156,6 +156,51 @@ async def test_mechanical_rebase_merges_a_published_pr_without_an_implement_sess
     assert rebased["payload"]["base_commit"] == moved
 
 
+@pytest.mark.parametrize("staged", [False, True])
+async def test_mechanical_rebase_hands_tracked_edits_to_implement(
+    make_task, make_run, ledger, data_dir, config, staged
+):
+    def task_with_verify(**kwargs):
+        return make_task(
+            verify=[("upstream-compat", "test ! -f upstream.txt || grep -q fixed done.txt")],
+            **kwargs,
+        )
+
+    task, run_id, parked = await park_run(task_with_verify, make_run)
+    tree = Path(parked.worktree_path)
+    ledger.update_run(run_id, pr_url="https://example/pr/1")
+    moved = move_base_cleanly(task.project)
+    base = ledger.get_run(run_id)["base_branch"]
+    hand_back_rework(ledger, run_id, task, note=REBASE_NOTE, rebase=True, mechanical=True)
+    # Verify would pass on this edit even though it is not in the commit under review.
+    (tree / "done.txt").write_text("task version fixed\n")
+    if staged:
+        _git(tree, "add", "done.txt")
+    status_before = _git(tree, "status", "--porcelain")
+
+    def integrate(worktree):
+        assert _git(worktree, "rev-parse", "HEAD") == parked.head_commit
+        assert _git(worktree, "status", "--porcelain") == status_before
+        assert (worktree / "done.txt").read_text() == "task version fixed\n"
+        _git(worktree, "add", "done.txt")
+        _git(worktree, "commit", "-m", "record the fix")
+        _git(worktree, "merge", "--no-edit", base)
+
+    adapter = rework_adapter(PiScript(action=integrate))
+    outcome = await resume_rework(run_id, adapter, config, ledger, data_dir).run()
+
+    (implement,) = adapter.calls_for("implement")
+    assert "uncommitted tracked changes" in implement.prompt
+    (fallback,) = ledger.events(run_id, types=("rebase_mechanical_fallback",))
+    assert fallback["payload"]["reason"] == "conflict"
+    assert "uncommitted tracked changes" in fallback["payload"]["detail"]
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    (rebased,) = ledger.events(run_id, types=("rebased",))
+    assert "mechanical" not in rebased["payload"]
+    assert rebased["payload"]["base_commit"] == moved
+    assert _git(tree, "show", "HEAD:done.txt") == "task version fixed"
+
+
 async def test_mechanical_rebase_leaves_an_existing_merge_untouched(
     make_task, make_run, ledger, data_dir, config
 ):

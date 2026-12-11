@@ -68,6 +68,7 @@ from helmraiser.loop.prompts import (
     feedback_prompt,
     initial_prompt,
     mechanical_rebase_conflict_note,
+    mechanical_rebase_dirty_prompt,
     mechanical_rebase_verify_note,
     plan_prompt,
     retry_implement_prompt,
@@ -930,6 +931,7 @@ class GovernedRun:
         *,
         note: str | None = None,
         verify_results: list[VerifyResult] | None = None,
+        before_integration: str | None = None,
     ) -> tuple[str, str | None]:
         assert self.rework_request is not None
         approved = self._plan_approved()
@@ -940,6 +942,8 @@ class GovernedRun:
             rebase_onto=self.rebase_onto,
             published_pr=bool(self.pr_url),
         )
+        if before_integration is not None:
+            prompt = f"{before_integration}\n\n{prompt}"
         if plan is not None:
             heading = "Approved plan" if approved else "Plan"
             prompt += f"\n\n## {heading}\n\n{plan}"
@@ -1042,6 +1046,17 @@ class GovernedRun:
                 "failed",
                 "blocked: a merge or rebase is already in progress; left it untouched. "
                 "Finish integrating the base in the worktree before retrying.",
+            )
+        # A merge can succeed with unstaged changes that verify would see but review would not.
+        if self._has_tracked_changes():
+            detail = "The worktree has uncommitted tracked changes."
+            self._event(
+                "rebase_mechanical_fallback",
+                {"reason": "conflict", "base_branch": base, "detail": detail},
+                stage="implement",
+            )
+            return await self._finish_from_rework(
+                plan, before_integration=mechanical_rebase_dirty_prompt(detail)
             )
         head = self._git("rev-parse", "--verify", "HEAD")
         if head.returncode != 0:
@@ -2799,6 +2814,14 @@ class GovernedRun:
         head = self._git("rev-parse", "HEAD").stdout.strip()
         status = self._git("status", "--porcelain").stdout.strip()
         return head, status
+
+    def _has_tracked_changes(self) -> bool:
+        status = self._git(
+            "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"
+        )
+        if status.returncode != 0:
+            raise RuntimeError(f"cannot check for tracked changes: {status.stderr.strip()}")
+        return bool(status.stdout)
 
     def _commit_timeout_work(self, iteration: int) -> str | None:
         """Commit edits left by a timed-out implement session for inspection or fallback."""

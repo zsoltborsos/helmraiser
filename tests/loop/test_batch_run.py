@@ -440,6 +440,53 @@ async def test_owner_stop_drains_active_items(ledger, tmp_path, status, ids):
     assert destination.read_bytes() == b"keep this"
 
 
+@pytest.mark.parametrize("owner_cancels", [False, True])
+async def test_interruption_drains_active_call_and_does_not_admit_more(
+    ledger, tmp_path, owner_cancels
+):
+    job_id, results = seed_job(ledger, tmp_path, [{"id": item, "prompt": item} for item in "ab"])
+    active = asyncio.Event()
+    release = asyncio.Event()
+    started = []
+
+    class InterruptAdapter(ScriptedPiAdapter):
+        async def run(self, req, on_event, run_id):
+            started.append(req.prompt)
+            active.set()
+            await asyncio.wait_for(release.wait(), 5)
+            return await super().run(req, on_event, run_id)
+
+    adapter = InterruptAdapter({"batch": PiScript(usage=Usage(4, 7, 0.25))})
+    task = asyncio.create_task(run_job(ledger, {}, tmp_path, job_id, adapter=adapter))
+    try:
+        await asyncio.wait_for(active.wait(), 5)
+        task.cancel()
+        # Let the cancellation reach the executor before releasing the active call.
+        await asyncio.sleep(0)
+        if owner_cancels:
+            with Ledger(default_db_path(tmp_path)) as owner:
+                assert owner.move_batch_job(job_id, "cancelled", from_=["running"])
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+
+    assert started == ["a"]
+    assert ledger.batch_progress(job_id) == {
+        "calls": 1,
+        "tokens_in": 4,
+        "tokens_out": 7,
+        "cost_usd": 0.25,
+    }
+    assert [row["id"] for row in read_rows(results)] == ["a"]
+    job = ledger.get_batch_job(job_id)
+    assert job["items_done"] == 1 and job["items_failed"] == 0
+    if owner_cancels:
+        assert job["status"] == "cancelled" and job["pause_reason"] is None
+    else:
+        assert job["status"] == "paused" and job["pause_reason"] == "interrupted"
+
+
 async def test_contract_failure_stops_admission_and_pauses_queue(ledger, tmp_path):
     job_id, results = seed_job(
         ledger, tmp_path, [{"id": item, "prompt": item} for item in ("a", "b")], expect="json"

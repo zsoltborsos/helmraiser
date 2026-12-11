@@ -1083,7 +1083,9 @@ own system prompt.
 
 At most the job's `--concurrency` items are in flight. Pause or cancel stops new
 items from starting; calls for items in flight finish and their results are
-written. To continue a paused job, use `batch resume JOB` and then `batch run JOB`.
+written. Ctrl-C also lets those items finish and pauses the job with reason
+`interrupted` unless the owner has already changed its status. To continue a
+paused job, use `batch resume JOB` and then `batch run JOB`.
 The executor recounts and skips item IDs already in `results.jsonl`, including
 failed items. It trims a torn final fragment and reruns that item; damaged complete
 lines fail the job. On completion, `--out` (set at submit) gets an atomic copy of

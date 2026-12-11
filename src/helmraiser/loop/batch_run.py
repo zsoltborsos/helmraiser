@@ -271,7 +271,7 @@ async def run_job(
             append_lock = asyncio.Lock()
             contract_broken = write_failed = False
 
-            async def run_item(ordinal: int, item: dict[str, Any]) -> None:
+            async def run_item(ordinal: int, item: dict[str, Any]) -> KeyboardInterrupt | None:
                 nonlocal stop_reason, done, failed, needs_separator, contract_broken, write_failed
                 async with slots:
                     try:
@@ -309,21 +309,45 @@ async def run_job(
                             done += 1
                             failed += bool(row["error"] or row.get("parse_error"))
                             ledger.set_batch_items(job_id, done, failed)
+                    except KeyboardInterrupt as exc:
+                        # Raise in the caller only after the siblings have drained.
+                        stop_reason = "interrupted"
+                        return exc
                     except (Exception, asyncio.CancelledError):
                         stop_reason = "executor"
                         raise
+                    return None
 
-            # Drain already-started items before closing their output, even on errors.
-            errors = await asyncio.gather(
+            # The first Ctrl-C under asyncio.run cancels the caller, not this group.
+            pending = asyncio.gather(
                 *(run_item(n, item) for n, item in enumerate(items, 1) if item["id"] not in seen),
                 return_exceptions=True,
             )
+            try:
+                errors = await asyncio.shield(pending)
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                stop_reason = "interrupted"
+                # Keep the output open until admitted items have recorded usage and results.
+                while not pending.done():
+                    try:
+                        await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        continue
+                raise
             for error in errors:
                 if isinstance(error, BaseException):
                     raise error
         if stop_reason is None and done == len(items):
             if ledger.move_batch_job(job_id, "done", from_=["running"]):
                 destination = job["options"].get("out")
+    except (KeyboardInterrupt, asyncio.CancelledError) as exc:
+        try:
+            ledger.move_batch_job(
+                job_id, "paused", from_=["running"], pause_kind="system", pause_reason="interrupted"
+            )
+        except sqlite3.Error as transition_error:
+            exc.add_note(f"could not pause {job_id} after interruption: {transition_error}")
+        raise
     except (OSError, ValueError, RecursionError) as exc:
         ledger.move_batch_job(job_id, "failed", from_=["running"], error=f"{path}: {exc}")
     except Exception as exc:

@@ -5,6 +5,7 @@
 The ledger is at schema version 12, with `experiments` and `pairs` tables for live experiments (tables and ledger lifecycle methods); a version 11 ledger is backed up beside itself (`helmraiser.db.v11-<UTC time>.bak`) and upgraded on the first open with no live run (`starting`, `running`, `verifying`, `reviewing`, `aborting`), and until then opens at 11 with `Ledger.upgrade_pending` saying why.
 
 `Ledger.close_run` writes a run's final or parked status and its task's status in one transaction; the runner's close, `approve`/`reject`/record-landed, abort and reconcile all use it.
+`loop/transitions.py` `settle_run` settles every run in one order: ledger close, pending approval, project state and lock, a `run_end` event, pick by failure, summary restamp, `status.json`. Approve, reject and record-landed now emit `run_end`; abort, reconcile and record-landed record `active_minutes: 0`; abort releases a dead worker's lock; a pair abort signals the live arm before it writes status once.
 
 `helmraiser stats --json` provides read-only window/project outcome, quality, failure, cost, latency, scout-funnel and weekly aggregates, with scout acceptance/scope fingerprints and cooldown scheduling errors isolated per project.
 

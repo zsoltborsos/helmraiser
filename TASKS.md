@@ -114,7 +114,7 @@ line is one queued task; delete it once its run merges.
 - Drafted, queued after the chains above: `preflight-checks-take-a-slot` (checks run one at a time and take a worker slot) and `cli-lazy-heavy-imports` (light commands skip the runner, supervisor, scout and eval imports).
 - `intake-prepare-and-queue`: the intake command's steps move behind `prepare` and `queue` in `loop/intake.py`.
 - `admission-decide`: one admission module decides which queued task starts and why others don't.
-- `run-transitions-module`: one module settles a run (ledger, state.db, lock, `run_end`, pick, summary, status).
+- `lock-liveness-one-rule`: one lock-holder liveness rule for runner, reconcile and abort (abort read a different lock row).
 
 ## Batch jobs (agreed 2026-12-10, after the admission tasks)
 

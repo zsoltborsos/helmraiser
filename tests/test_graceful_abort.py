@@ -119,12 +119,18 @@ def test_abort_ignores_another_runs_lock(_ledger_abort_case):
     ledger.create_run(run_row(other_run_id, task.task_id, str(project), "running"))
     state.create_run(other_run_id, task.id)
     assert state.acquire_lock(other_run_id, task.id, os.getpid())
+    other_lease = ProcessLease(other_run_id, "attempt", 42, 42, "token")
+    assert state.register_process(other_lease)
     assert state.get_run_lock(run_id) is None
+    controller = FakeProcessController(running=False)
 
-    assert abort_run(project, run_id, FakeProcessController()) is True
+    assert abort_run(project, run_id, controller) is True
 
     assert ledger.get_run(run_id)["status"] == "aborted"
+    assert ledger.get_run(other_run_id)["status"] == "running"
     assert state.get_lock(task.id)["run_id"] == other_run_id
+    assert state.get_process_lease(other_run_id) == other_lease
+    assert controller.terminated == []
 
 
 @pytest.fixture

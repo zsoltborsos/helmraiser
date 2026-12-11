@@ -1,10 +1,12 @@
-"""Submit and manage batch jobs without executing them."""
+"""Submit, execute and manage batch jobs."""
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import json
 import math
+import os
 import shutil
 import sqlite3
 import time
@@ -21,6 +23,7 @@ from helmraiser.config import load_config
 from helmraiser.ledger.db import BATCH_TRANSITIONS, Ledger, default_data_dir, default_db_path
 from helmraiser.loop import batch, spend
 from helmraiser.loop.batch import JOB_ID_PATTERN, UnknownBatchJob, batch_payload
+from helmraiser.pi.protocol import PiAdapter
 from helmraiser.task.model import PRIORITY_RANK, ModelSpec
 
 try:
@@ -30,7 +33,13 @@ except ImportError:  # Older Typer versions use external Click.
 else:
     _USAGE_ERRORS = (UsageError, TyperUsageError)
 
-batch_app = typer.Typer(help="Submit and manage batch jobs.")
+batch_app = typer.Typer(help="Submit, execute and manage batch jobs.")
+
+
+def get_batch_adapter(config: dict[str, Any]) -> PiAdapter:
+    from helmraiser.pi.adapter import PiJsonAdapter
+
+    return PiJsonAdapter(pi_bin=str(config.get("pi_bin") or "pi"))
 
 
 def _emit(payload: dict[str, Any], as_json: bool) -> None:
@@ -338,6 +347,70 @@ def _result_rows(raw: bytes) -> list[dict[str, Any]]:
             raise ValueError(f"results.jsonl line {number}: expected an object")
         rows.append(row)
     return rows
+
+
+def _show_run(ledger: Ledger, outcome: dict[str, Any]) -> None:
+    path = Path(outcome["results_path"])
+    try:
+        rows = _result_rows(path.read_bytes())
+    except FileNotFoundError:
+        rows = []
+    except (OSError, ValueError):
+        if outcome["outcome"] != "failed":
+            raise
+        rows = []  # The executor may have failed because it could not read the results.
+    for row in rows:
+        typer.echo(f"done {row['id']} ${row.get('cost', 0):.6f} {row.get('latency_ms', 0)} ms")
+    job_id = outcome["job_id"]
+    typer.echo(
+        f"{job_id} {outcome['outcome']}: {outcome['items_done']} items done, "
+        f"{outcome['items_failed']} failed, ${outcome['cost_usd']:.6f}"
+    )
+    if outcome["outcome"] == "failed":
+        error = _get_job(ledger, job_id)["error"]
+        if error:
+            typer.echo(f"Error: {error}")
+
+
+@batch_app.command("run", cls=_BatchCommand)
+def batch_run(
+    job_id: str = typer.Argument(..., metavar="JOB"),
+    as_json: bool = typer.Option(False, "--json"),
+    data_dir: Path | None = typer.Option(None, "--data-dir"),
+) -> None:
+    """Claim and execute a queued batch job."""
+    from helmraiser.loop.batch_run import run_job
+
+    base = _base_dir(data_dir, as_json=as_json)
+    with _batch_ledger(base, as_json=as_json) as ledger:
+        if ledger is None:
+            raise UnknownBatchJob(job_id)
+        _get_job(ledger, job_id)
+        # A paused invocation may still be draining even after the owner requeues it.
+        # Keep the lock file stable so no new claimant can get a different inode.
+        with (base / f".{job_id}.run.lock").open("ab") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                _fail(f"{job_id} already has an active invocation", as_json=as_json, code=5)
+            status = _get_job(ledger, job_id)["status"]
+            if status != "queued":
+                _fail(f"cannot run {job_id} from {status}", as_json=as_json, code=5)
+            try:
+                config = load_config()
+            except TypeError as exc:
+                _fail(f"invalid configuration: {exc}", as_json=as_json)
+            if not ledger.claim_batch_job(job_id, os.getpid()):
+                _fail(f"could not claim {job_id}: not queued", as_json=as_json, code=5)
+            outcome = asyncio.run(
+                run_job(ledger, config, base, job_id, adapter=get_batch_adapter(config))
+            )
+            if as_json:
+                _emit(outcome, as_json)
+            else:
+                _show_run(ledger, outcome)
+            if outcome["outcome"] == "failed":
+                raise typer.Exit(code=1)
 
 
 @batch_app.command("results", cls=_BatchCommand)

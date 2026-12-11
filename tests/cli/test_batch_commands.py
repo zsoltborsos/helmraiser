@@ -685,4 +685,4 @@ def test_batch_group_help() -> None:
     output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
     for command in ("submit", "status", "pause", "resume", "cancel", "results"):
         assert re.search(rf"\b{command}\b", output)
-    assert not re.search(r"\brun\b", output)
+    assert re.search(r"\brun\b", output)

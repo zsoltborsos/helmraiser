@@ -1,0 +1,187 @@
+import fcntl
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from helmraiser.cli import app, batch_commands
+from helmraiser.ledger.db import Ledger, default_db_path
+from helmraiser.loop.batch import batch_dir
+from helmraiser.loop.batch_run import BATCH_OUTCOME_KEYS
+from tests.ledger.test_db import make_v12_ledger
+
+runner = CliRunner()
+
+
+def batch_args(data_dir, command, *args, as_json=True):
+    return ["batch", command, "--data-dir", str(data_dir), *(["--json"] if as_json else []), *args]
+
+
+def one_object(result, exit_code):
+    assert result.exit_code == exit_code, result.output
+    assert len(result.stdout.splitlines()) == 1, result.output
+    return json.loads(result.stdout)
+
+
+@pytest.fixture
+def data_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "pi-agent"))
+    return tmp_path / "data"
+
+
+def submit(data_dir, *args):
+    items = data_dir.parent / "input.jsonl"
+    items.write_text(
+        '{"id":"a","prompt":"first item"}\n{"id":"b","prompt":"second item"}\n',
+        encoding="utf-8",
+    )
+    result = runner.invoke(
+        app, batch_args(data_dir, "submit", str(items), "--model", "example/judge:low", *args)
+    )
+    return one_object(result, 0)["job_id"]
+
+
+def test_batch_run_json_from_module(data_dir, fake_pi):
+    system = data_dir.parent / "system.txt"
+    system.write_bytes(b"Only answer the question.\r\n")
+    job = submit(data_dir, "--system-file", str(system), "--concurrency", "1")
+    system.unlink()
+    fake_pi.write_script(
+        {
+            "prompts": {
+                "first item": {"text": "answer A", "cost": 0.25, "response_model": "served"},
+                "second item": {"text": "answer B", "cost": 0.5, "thinking_level": "medium"},
+            }
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "helmraiser", *batch_args(data_dir, "run", job)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(result.stdout.splitlines()) == 1
+    payload = json.loads(result.stdout)
+    assert payload.keys() == BATCH_OUTCOME_KEYS
+    assert payload == {
+        "job_id": job,
+        "outcome": "done",
+        "items_done": 2,
+        "items_failed": 0,
+        "cost_usd": 0.75,
+        "results_path": str(batch_dir(data_dir, job) / "results.jsonl"),
+    }
+    rows = [json.loads(line) for line in Path(payload["results_path"]).read_text().splitlines()]
+    assert [(row["id"], row["raw_text"]) for row in rows] == [("a", "answer A"), ("b", "answer B")]
+    assert rows[0]["response_model"] == "served" and rows[1]["thinking"] == "medium"
+    calls = fake_pi.calls()
+    assert [call["prompt"] for call in calls] == ["first item", "second item"]
+    for call in calls:
+        argv = call["argv"]
+        assert argv[argv.index("--mode") + 1] == "json"
+        assert {"--no-session", "--no-tools", "--no-skills", "--no-context-files"} <= set(argv)
+        assert "--session-id" not in argv and "--append-system-prompt" not in argv
+        assert call["session_id"] is None
+        system_path = Path(argv[argv.index("--system-prompt") + 1])
+        assert system_path == Path(call["cwd"]).parent / "run" / "system.md"
+        assert not system_path.exists()
+
+    assert set(one_object(runner.invoke(app, batch_args(data_dir, "run", job)), 5)) == {"error"}
+    assert fake_pi.calls() == calls
+
+
+def test_batch_run_unknown(data_dir, fake_pi):
+    result = runner.invoke(app, batch_args(data_dir, "run", "batch-00000000"))
+    assert one_object(result, 4) == {"error": "unknown batch job: batch-00000000"}
+    assert not default_db_path(data_dir).exists()
+    submit(data_dir)
+    result = runner.invoke(app, batch_args(data_dir, "run", "../wrong"))
+    assert one_object(result, 4) == {"error": "unknown batch job: ../wrong"}
+    assert fake_pi.calls() == []
+
+
+def test_batch_run_upgrade_pending(data_dir, fake_pi):
+    data_dir.mkdir()
+    make_v12_ledger(default_db_path(data_dir), run_status="running")
+    result = runner.invoke(app, batch_args(data_dir, "run", "batch-00000000"))
+    assert one_object(result, 2)["error"].startswith("upgrade_pending:")
+    assert fake_pi.calls() == []
+
+
+def test_batch_run_lock_blocks_claim_while_draining(data_dir, fake_pi):
+    job = submit(data_dir)
+    lock_path = data_dir / f".{job}.run.lock"
+    with lock_path.open("ab") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = runner.invoke(app, batch_args(data_dir, "run", job))
+        assert "active invocation" in one_object(result, 5)["error"]
+        with Ledger(default_db_path(data_dir)) as ledger:
+            assert ledger.get_batch_job(job)["status"] == "queued"
+        assert fake_pi.calls() == []
+    result = runner.invoke(app, batch_args(data_dir, "run", job))
+    assert one_object(result, 0)["outcome"] == "done"
+    assert len(fake_pi.calls()) == 2
+    assert lock_path.exists()
+
+
+def test_batch_run_checks_claim_result(data_dir, monkeypatch, fake_pi):
+    job = submit(data_dir)
+    monkeypatch.setattr(Ledger, "claim_batch_job", lambda *args: False)
+    result = runner.invoke(app, batch_args(data_dir, "run", job))
+    assert "could not claim" in one_object(result, 5)["error"]
+    assert fake_pi.calls() == []
+
+
+def test_batch_run_config_error_does_not_claim(data_dir, monkeypatch, fake_pi):
+    job = submit(data_dir)
+
+    def invalid_config():
+        raise ValueError("bad config")
+
+    monkeypatch.setattr(batch_commands, "load_config", invalid_config)
+    result = runner.invoke(app, batch_args(data_dir, "run", job))
+    assert one_object(result, 1) == {"error": "bad config"}
+    with Ledger(default_db_path(data_dir)) as ledger:
+        assert ledger.get_batch_job(job)["status"] == "queued"
+    assert fake_pi.calls() == []
+
+
+def test_batch_run_missing_snapshot(data_dir, fake_pi):
+    job = submit(data_dir)
+    (batch_dir(data_dir, job) / "items.jsonl").unlink()
+    result = runner.invoke(app, batch_args(data_dir, "run", job))
+    payload = one_object(result, 1)
+    assert payload.keys() == BATCH_OUTCOME_KEYS
+    assert payload["outcome"] == "failed"
+    assert payload["items_done"] == 0
+    assert fake_pi.calls() == []
+
+
+def test_batch_run_human_output_includes_prior_rows(data_dir, fake_pi):
+    job = submit(data_dir)
+    path = batch_dir(data_dir, job) / "results.jsonl"
+    path.write_text('{"id":"a","cost":0.25,"latency_ms":12}\n', encoding="utf-8")
+    fake_pi.write_script({"prompts": {"second item": {"cost": 0.5}}})
+    result = runner.invoke(app, batch_args(data_dir, "run", job, as_json=False))
+    assert result.exit_code == 0, result.output
+    first, second, summary = result.stdout.splitlines()
+    assert first == "done a $0.250000 12 ms"
+    assert re.fullmatch(r"done b \$0\.500000 \d+ ms", second)
+    assert summary == f"{job} done: 2 items done, 0 failed, $0.500000"
+    assert [call["prompt"] for call in fake_pi.calls()] == ["second item"]
+
+
+def test_batch_run_human_output_when_results_unreadable(data_dir, fake_pi):
+    job = submit(data_dir)
+    (batch_dir(data_dir, job) / "results.jsonl").mkdir()
+    result = runner.invoke(app, batch_args(data_dir, "run", job, as_json=False))
+    assert result.exit_code == 1, result.output
+    assert f"{job} failed: 0 items done, 0 failed, $0.000000" in result.stdout
+    assert "Error:" in result.stdout and "results.jsonl" in result.stdout
+    assert fake_pi.calls() == []

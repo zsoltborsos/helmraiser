@@ -2838,6 +2838,44 @@ class TestWorkCommand:
         ]
         assert call["scout_config"] is config
 
+    @pytest.mark.parametrize("no_caps", [False, True])
+    def test_batch_job_worker_wiring(
+        self, ledger, data_dir, config, fake_pi, fake_supervisor, monkeypatch, no_caps
+    ):
+        job_id = queue_batch(ledger)
+        spawned = []
+        sentinel = object()
+        output = data_dir / "batch-child.jsonl"
+        monkeypatch.setattr(
+            commands, "_spawn_child", lambda argv, path: spawned.append((argv, path)) or sentinel
+        )
+
+        def exercise(call):
+            assert call["no_caps"] is no_caps
+            assert call["decide"](call["scope"], ()).next_batch == ledger.get_batch_job(job_id)
+            assert call["survey_holds"](call["scope"], 0).next_batch is None
+            assert call["spawn_batch"](job_id, output) is sentinel
+
+        FakeSupervisor.behaviour = exercise
+        flags = ["--no-caps"] if no_caps else []
+        result = work("--watch", "--json", *flags, data_dir=data_dir)
+
+        assert result.exit_code == 0, result.output
+        assert len(fake_supervisor) == 1
+        argv = [
+            sys.executable,
+            "-m",
+            "helmraiser",
+            "batch",
+            "run",
+            job_id,
+            "--json",
+            "--data-dir",
+            str(data_dir),
+        ]
+        assert spawned == [(argv + flags, output)]
+        assert json.loads(result.output.splitlines()[-1])["runs"] == []
+
     def test_child_argv(self, tmp_path: Path):
         argv = commands._child_argv("/p1", data_dir=tmp_path, no_caps=True)
         assert argv[:3] == [sys.executable, "-m", "helmraiser"]

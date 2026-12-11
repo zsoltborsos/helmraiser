@@ -1013,6 +1013,15 @@ def _scout_child_argv(
     return argv
 
 
+def _batch_child_argv(job_id: str, *, data_dir: Path, no_caps: bool) -> list[str]:
+    """One supervised batch job using the worker's current code snapshot."""
+    argv = [sys.executable, "-m", "helmraiser", "batch", "run", job_id, "--json"]
+    argv += ["--data-dir", str(data_dir)]
+    if no_caps:
+        argv.append("--no-caps")
+    return argv
+
+
 def _spawn_child(argv: list[str], output: Path) -> subprocess.Popen[bytes]:
     with output.open("wb") as handle:
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=handle)
@@ -1406,6 +1415,9 @@ def _supervise(
             output,
         )
 
+    def spawn_batch(job_id: str, output: Path) -> subprocess.Popen[bytes]:
+        return _spawn_child(_batch_child_argv(job_id, data_dir=base, no_caps=no_caps), output)
+
     def survey_holds(scope: ProjectScope, now: float) -> admission.Decision:
         decision = admission.decide(
             ledger, config, scope, gate=holds, no_caps=no_caps, survey=True, forks=False, now=now
@@ -1436,10 +1448,12 @@ def _supervise(
         stop_file=stop_path(data_dir),
         spawn=spawn,
         spawn_scout=spawn_scout,
+        spawn_batch=spawn_batch,
+        no_caps=no_caps,
         run_config=config,
         scout_config=config,
         decide=lambda scope, exclude: admission.decide(
-            ledger, config, scope, gate=holds, exclude=exclude, no_caps=no_caps
+            ledger, config, scope, gate=holds, exclude=exclude, no_caps=no_caps, batches=True
         ),
         begin_pass=holds.clear,
         survey_holds=survey_holds,

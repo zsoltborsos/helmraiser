@@ -105,7 +105,6 @@ from helmraiser.runner.process_control import PosixProcessController
 from helmraiser.storage.state import StateManager
 from helmraiser.task.loader import (
     TaskLoadError,
-    load_task,
     parse_task,
     render_task,
     resolve_models,
@@ -178,13 +177,21 @@ def _resolve_note(note: str | None, *, as_json: bool) -> str | None:
     return text
 
 
-def _load(path: Path, config: dict[str, Any], *, as_json: bool) -> TaskSpec:
+def _load_snapshot(path: Path, config: dict[str, Any], *, as_json: bool) -> tuple[TaskSpec, str]:
     if not path.is_file():
         _fail(f"task file not found: {path}", as_json=as_json, code=EXIT_ERROR)
+    source_text = path.read_bytes().decode("utf-8")
     try:
-        return load_task(path, config)
+        # Parse with the same universal newlines as load_task, keeping the exact
+        # bytes of that revision for a conditional save or rollback.
+        text = source_text.replace("\r\n", "\n").replace("\r", "\n")
+        return parse_task(text, path.resolve(), config), source_text
     except TaskLoadError as exc:
         _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+
+
+def _load(path: Path, config: dict[str, Any], *, as_json: bool) -> TaskSpec:
+    return _load_snapshot(path, config, as_json=as_json)[0]
 
 
 def _is_tty() -> bool:
@@ -350,7 +357,7 @@ def intake(
         _fail("--propose and --yes are exclusive", as_json=as_json, code=EXIT_VALIDATION)
     requested_origin = _parse_origin_option(origin, as_json=as_json) if origin is not None else None
     config = load_config()
-    spec = _load(file.expanduser(), config, as_json=as_json)
+    spec, source_text = _load_snapshot(file.expanduser(), config, as_json=as_json)
     if requested_origin is not None:
         spec = replace(spec, origin=requested_origin)
     requires_approval = load_project_defaults(spec.project).require_approval
@@ -376,6 +383,7 @@ def intake(
             allow_auto=allow_auto,
             approve=not (propose or check_only),
             check=check,
+            source_text=source_text,
         )
     except ValueError as exc:
         _fail(str(exc), as_json=as_json, code=EXIT_ERROR)
@@ -393,9 +401,9 @@ def intake(
     if preview is not None:
         notes += preview.notes
         if prepared.proposal is not None:
-            # Preflight may have taken long enough for the owner to edit or queue the task.
             path = prepared.spec.source_path
-            with suppress(FileNotFoundError):
+            # Never replace a newer queue write between the comparison and save.
+            with suppress(FileNotFoundError), intake_logic.task_write_lock(path):
                 if path.read_bytes() == prepared.source_text.encode("utf-8"):
                     write_task(prepared.spec, path)
 

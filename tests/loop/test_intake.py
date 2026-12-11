@@ -1,14 +1,18 @@
-"""Intake preparation and queueing without a command or a real model."""
+"""Intake preparation, queueing and shared file-write guarantees."""
 
 from __future__ import annotations
 
+import fcntl
+import json
 import subprocess
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+from typer.testing import CliRunner
 
+from helmraiser.cli import app, commands
 from helmraiser.ledger.db import Ledger, TaskActive
 from helmraiser.loop import intake
 from helmraiser.loop.preflight import PreflightError
@@ -282,6 +286,111 @@ def green_check(monkeypatch):
             "commands": [{"name": step.name, "exit_code": 0} for step in steps]
         },
     )
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_prepare_check_only_storage(
+    tmp_project, configured_config, data_dir, monkeypatch, existing
+):
+    spec = _task(tmp_project, configured_config)
+    if existing:
+        data_dir.mkdir()
+
+    def write_session(_cwd):
+        session = adapter.calls[-1].session_dir
+        session.mkdir(parents=True)
+        (session / "s.jsonl").write_text("{}\n")
+
+    adapter = ScriptedPiAdapter(
+        {"intake": PiScript(final_text=f"```yaml\n{ACCEPTANCE}```", action=write_session)}
+    )
+    roots = []
+
+    def preflight(repo, steps, **kwargs):
+        root = kwargs["data_dir"]
+        roots.append(root)
+        session = root / "intake" / adapter.run_ids[0] / "sessions/s.jsonl"
+        assert session.read_text() == "{}\n"
+        if not existing:
+            assert str(data_dir) in kwargs["config"]["isolation"]["deny_read"]
+        (root / "setup-cache").mkdir()
+        return {"commands": [{"name": step.name, "exit_code": 0} for step in steps]}
+
+    monkeypatch.setattr(intake, "run_preflight_steps", preflight)
+    prepared = intake.prepare(
+        spec,
+        adapter=adapter,
+        model=spec.models["intake"],
+        config=configured_config,
+        data_dir=data_dir,
+        approve=False,
+        check=True,
+    )
+
+    assert isinstance(prepared, intake.Prepared) and prepared.passed
+    (root,) = roots
+    if existing:
+        assert root == data_dir
+        assert (root / "intake" / adapter.run_ids[0] / "sessions/s.jsonl").is_file()
+    else:
+        assert not root.exists()
+        assert not data_dir.exists()
+    assert not (data_dir / "helmraiser.db").exists()
+
+
+@pytest.mark.parametrize("moment", ["before prepare", "during preflight", "after comparison"])
+def test_queue_cannot_be_overwritten_by_a_checked_proposal(
+    tmp_project, configured_config, tmp_path, monkeypatch, moment
+):
+    spec = _task(tmp_project, configured_config)
+    path = spec.source_path
+    ledger = Ledger(tmp_path / "ledger.db")
+    approved = _prepare_for_queue(spec, configured_config, tmp_path)
+
+    def queue():
+        assert isinstance(intake.queue(approved, ledger, config=configured_config), intake.Queued)
+
+    def adapter(_config):
+        if moment == "before prepare":
+            queue()  # the command has loaded the draft, but not called prepare yet
+        return _adapter()
+
+    write_task = commands.write_task
+    flock = fcntl.flock
+    collisions = []
+
+    def compete_before_write(draft, source):
+        # The comparison succeeded, but no bytes have been written yet. Try a
+        # real queue with a nonblocking lock so this interleaving needs no sleeps.
+        with monkeypatch.context() as other:
+            other.setattr(fcntl, "flock", lambda fd, op: flock(fd, op | fcntl.LOCK_NB))
+            with pytest.raises(BlockingIOError):
+                queue()
+        collisions.append(source)
+        return write_task(draft, source)
+
+    def preflight(repo, steps, **kwargs):
+        if moment == "during preflight":
+            queue()
+        elif moment == "after comparison":
+            monkeypatch.setattr(commands, "write_task", compete_before_write)
+        return {"commands": [{"name": step.name, "exit_code": 0} for step in steps]}
+
+    monkeypatch.setattr(intake, "run_preflight_steps", preflight)
+    monkeypatch.setattr(commands, "load_config", lambda: configured_config)
+    monkeypatch.setattr(commands, "get_intake_adapter", adapter)
+    monkeypatch.setattr(commands, "_ledger", lambda *a: pytest.fail("check opened ledger"))
+    result = CliRunner().invoke(
+        app, ["intake", str(path), "--check", "--data-dir", str(tmp_path / "data"), "--json"]
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.output)["check"]["summary"] == "green"
+    if moment == "after comparison":
+        assert collisions == [path]
+        queue()  # the checked draft has been saved; the queue can now commit
+    row = ledger.get_task(spec.task_id)
+    assert row["status"] == "queued"
+    assert path.read_bytes() == row["snapshot"].encode("utf-8")
 
 
 def test_queue_writes_matching_file_and_row_and_adds_related_tests_once(

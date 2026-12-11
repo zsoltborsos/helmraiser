@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -577,26 +580,45 @@ def prepare(
     approve: bool,
     allow_auto: bool = False,
     check: bool = False,
+    source_text: str | None = None,
 ) -> Prepared | Refused:
-    """Prepare and optionally check acceptance without saving the task or opening the ledger."""
-    source_text = spec.source_path.read_bytes().decode("utf-8")
+    """Prepare without saving. Use the caller's exact loaded snapshot when available."""
+    if source_text is None:
+        source_text = spec.source_path.read_bytes().decode("utf-8")
     was_queued = spec.status == "queued"
     requires_approval = load_project_defaults(spec.project).require_approval
-    outcome = run_intake(
-        spec,
-        config=config,
-        adapter=adapter,
-        model=model,
-        data_dir=data_dir,
-        allow_auto=allow_auto and not requires_approval,
-        approve=approve,
-        collect_scope_warnings=False,
-    )
-    if requires_approval and allow_auto:
-        outcome.notes.append("project requires approval; --allow-auto ignored")
-    if outcome.errors:
-        return Refused("acceptance block is not valid for queueing", outcome.errors)
-    checked = check_acceptance(outcome.spec, config=config, data_dir=data_dir) if check else None
+    with ExitStack() as stack:
+        if check and not approve and not data_dir.exists():
+            # Don't initialize persistent storage just to preview a draft. Preflight
+            # must still deny the real data dir if another process creates it.
+            isolation = config.get("isolation") or {}
+            config = {
+                **config,
+                "isolation": {
+                    **isolation,
+                    "deny_read": [*(isolation.get("deny_read") or []), str(data_dir.resolve())],
+                },
+            }
+            data_dir = Path(
+                stack.enter_context(tempfile.TemporaryDirectory(prefix="helmraiser-check-"))
+            )
+        outcome = run_intake(
+            spec,
+            config=config,
+            adapter=adapter,
+            model=model,
+            data_dir=data_dir,
+            allow_auto=allow_auto and not requires_approval,
+            approve=approve,
+            collect_scope_warnings=False,
+        )
+        if requires_approval and allow_auto:
+            outcome.notes.append("project requires approval; --allow-auto ignored")
+        if outcome.errors:
+            return Refused("acceptance block is not valid for queueing", outcome.errors)
+        checked = (
+            check_acceptance(outcome.spec, config=config, data_dir=data_dir) if check else None
+        )
     return Prepared(outcome.spec, outcome.proposal, outcome.notes, checked, source_text, was_queued)
 
 
@@ -605,6 +627,17 @@ def _never_startable_warning(never: dict[str, Any]) -> str:
         f"{never['reason']} (caps are not enforced, so it may run now): "
         f"{never_startable_text(never)}"
     )
+
+
+@contextmanager
+def task_write_lock(path: Path) -> Iterator[None]:
+    """Serialize intake saves without adding a lock file to the task directory."""
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queued | Refused:
@@ -625,11 +658,12 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
         else:
             notes.append(_never_startable_warning(never))
     if spec.status == "draft":
-        write_task(spec, spec.source_path)
-        try:
-            key = ledger.upsert_task(spec, spec.source_path.read_text(encoding="utf-8"))
-        except TaskActive as exc:
-            return Refused(str(exc))
+        with task_write_lock(spec.source_path):
+            write_task(spec, spec.source_path)
+            try:
+                key = ledger.upsert_task(spec, spec.source_path.read_text(encoding="utf-8"))
+            except TaskActive as exc:
+                return Refused(str(exc))
         return Queued(key, spec, notes, 0, [])
 
     additions: list[str] = []
@@ -668,12 +702,13 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
             notes += related_tests_warnings(spec, candidates)
         notes += _scope_warnings(spec)
     document = render_task(spec)
-    spec.source_path.write_bytes(document.encode("utf-8"))
-    try:
-        key = ledger.upsert_task(spec, document)
-    except TaskActive as exc:
-        spec.source_path.write_bytes(prepared.source_text.encode("utf-8"))
-        return Refused(str(exc), check=prepared.check)
+    with task_write_lock(spec.source_path):
+        spec.source_path.write_bytes(document.encode("utf-8"))
+        try:
+            key = ledger.upsert_task(spec, document)
+        except TaskActive as exc:
+            spec.source_path.write_bytes(prepared.source_text.encode("utf-8"))
+            return Refused(str(exc), check=prepared.check)
     if additions:
         notes.append("Added related tests to paths: " + ", ".join(additions))
     return Queued(key, spec, notes, count, additions)

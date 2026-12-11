@@ -113,6 +113,25 @@ def _dispatch_task(
     )
 
 
+def _invalid_skip(task: TaskSpec) -> Skip | None:
+    errors = validate_task(task)
+    if not errors:
+        return None
+    return Skip("invalid", task.task_id, f"invalid: {'; '.join(errors)}", {"errors": errors})
+
+
+def _models_skip(task: TaskSpec, config: dict[str, Any]) -> Skip | None:
+    missing = missing_models(config, WORK_MODEL_ROLES, task)
+    if not missing:
+        return None
+    return Skip(
+        "models",
+        task.task_id,
+        models_not_configured_message(missing),
+        {"reason": "models_not_configured", "missing": missing},
+    )
+
+
 def _check(
     task: TaskSpec,
     inputs: _AdmissionInputs,
@@ -123,19 +142,12 @@ def _check(
 ) -> Skip | None:
     config = inputs.config
     task_id = task.task_id
-    errors = validate_task(task)
-    if errors:
-        return Skip("invalid", task_id, f"invalid: {'; '.join(errors)}", {"errors": errors})
+    if invalid := _invalid_skip(task):
+        return invalid
     armed = fork.tasks(task, config) if fork is not None else [task]
     for candidate in armed:
-        missing = missing_models(config, WORK_MODEL_ROLES, candidate)
-        if missing:
-            return Skip(
-                "models",
-                task_id,
-                models_not_configured_message(missing),
-                {"reason": "models_not_configured", "missing": missing},
-            )
+        if missing := _models_skip(candidate, config):
+            return missing
     held_providers = inputs.provider_holds()
     held = next(
         (
@@ -197,11 +209,13 @@ def decide(
     forks: bool = True,
     survey: bool = False,
     max_skips: int | None = None,
+    require_base_models: bool = False,
 ) -> Decision:
     """Find the first startable queued task and explain the tasks passed over.
 
     Survey also reports ledger holds and evaluates past a pause or selection.
     Experiment evaluation can end an expired experiment; use ``forks=False`` to omit it.
+    Foreground work requires the queued task's models before routing or applying arms.
     """
     paused = ledger.is_paused()
     if (paused is not None and not survey) or (max_skips is not None and max_skips <= 0):
@@ -240,9 +254,15 @@ def decide(
         excluded.add(task_id)
         try:
             parsed = parse_task(row["snapshot"], Path(row["source_path"]), config)
-            effective, records = _dispatch_task(parsed, inputs)
-            candidate_fork = fork_decision(effective, ledger, config, inputs.now) if forks else None
-            skip = _check(effective, inputs, gate=gate, no_caps=no_caps, fork=candidate_fork)
+            skip = _models_skip(parsed, config) if require_base_models else None
+            if skip is not None:
+                skip = _invalid_skip(parsed) or skip
+            else:
+                effective, records = _dispatch_task(parsed, inputs)
+                candidate_fork = (
+                    fork_decision(effective, ledger, config, inputs.now) if forks else None
+                )
+                skip = _check(effective, inputs, gate=gate, no_caps=no_caps, fork=candidate_fork)
         except Exception as exc:
             if survey:
                 message = f"task could not be loaded: {exc}"

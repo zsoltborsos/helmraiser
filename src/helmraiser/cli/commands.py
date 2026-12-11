@@ -1196,6 +1196,7 @@ def work(
             no_caps=no_caps,
             forks=not dry_run,
             max_skips=1,
+            require_base_models=True,
         )
         if decision.paused:
             continue

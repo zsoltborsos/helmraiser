@@ -15,7 +15,7 @@ from helmraiser.leeboard import HoldGate
 from helmraiser.loop import admission, experiments
 from helmraiser.loop.experiments import Fork, RunArm
 from helmraiser.task.loader import TaskLoadError, render_task
-from helmraiser.task.model import Budget, ModelSpec
+from helmraiser.task.model import Budget, ModelSpec, VerifyStep
 from tests.ledger.test_db import make_spec, run_row
 
 NOW = 1_790_000_000.0
@@ -40,6 +40,13 @@ def queue_spec(ledger, project, name, **overrides):
         pytest.param(("paused",), {}, None, [], id="paused"),
         pytest.param(
             ("invalid", "clean"), {"max_skips": 1}, None, [("invalid", "invalid")], id="limit"
+        ),
+        pytest.param(
+            ("invalid", "models"),
+            {"max_skips": 1, "require_base_models": True},
+            None,
+            [("invalid", "invalid")],
+            id="invalid-before-base-models",
         ),
         pytest.param(("invalid", "clean"), {"max_skips": 0}, None, [], id="zero-limit"),
     ],
@@ -105,12 +112,20 @@ def test_work_dry_run_agrees_with_limited_decide(
     queue_spec(ledger, tmp_project, "third", priority="low")
     scope = ProjectScope()
 
-    skipped = admission.decide(ledger, config, scope, forks=False, max_skips=1)
+    skipped = admission.decide(
+        ledger, config, scope, forks=False, max_skips=1, require_base_models=True
+    )
     assert skipped.next_task is None and skipped.errors == []
     (skip,) = skipped.skips
     assert (skip.kind, skip.task_id) == ("invalid", first.task_id)
     selected = admission.decide(
-        ledger, config, scope, forks=False, max_skips=1, exclude={first.task_id}
+        ledger,
+        config,
+        scope,
+        forks=False,
+        max_skips=1,
+        require_base_models=True,
+        exclude={first.task_id},
     )
     assert selected.skips == [] and selected.errors == []
     assert selected.next_task == ledger.get_task(second.task_id)
@@ -147,6 +162,51 @@ def test_work_reports_missing_task_override_despite_configured_profile(
         assert result.output.strip() == models_not_configured_message(["plan"])
     assert ledger.get_task(task.task_id)["status"] == "queued"
     assert ledger.list_runs() == []
+    assert fake_pi.calls() == []
+
+
+def test_work_requires_base_models_before_forking(
+    ledger, tmp_project, config, data_dir, fake_pi, monkeypatch
+):
+    del config["profiles"]["plan"]
+    first = queue_spec(
+        ledger,
+        tmp_project,
+        "held",
+        priority="critical",
+        models={"plan": ModelSpec("a/plan"), "implement": ModelSpec("held/impl")},
+        experiment=False,
+    )
+    second = queue_spec(
+        ledger, tmp_project, "would-fork", verify=(VerifyStep("marker", "test -f done.txt"),)
+    )
+    until = 4_000_000_000.0
+    ledger.hold_provider("held", until, "quota")
+    experiment_id = ledger.start_experiment(
+        "e",
+        {name: {"models": {"plan": {"model": f"a/plan-{name}"}}} for name in ("A", "B")},
+        quota_brake=0.85,
+    )
+    monkeypatch.setattr(experiments, "codex_weekly_fraction", lambda *args: 0.2)
+    monkeypatch.setattr(commands, "load_config", lambda: config)
+    fake_pi.write_script(
+        {
+            "sessions": {
+                "*-implement": {"files": [["done.txt", "ok\n"]]},
+                "*-review": {"text": '```json\n{"verdict":"pass","findings":[]}\n```'},
+            }
+        }
+    )
+
+    result = CliRunner().invoke(app, ["work", "--once", "--json", "--data-dir", str(data_dir)])
+
+    assert result.exit_code == 2, result.output
+    hold, error = map(json.loads, result.output.splitlines())
+    assert hold == {"skipped": first.task_id, "reason": "quota:held", "until": until}
+    assert error == {"error": "models_not_configured", "missing": ["plan"]}
+    assert ledger.get_task(second.task_id)["status"] == "queued"
+    assert ledger.list_runs() == []
+    assert ledger.get_pair(experiment_id, second.task_id) is None
     assert fake_pi.calls() == []
 
 

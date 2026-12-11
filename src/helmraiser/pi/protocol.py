@@ -49,6 +49,9 @@ class PiRequest:
     # Extra pi flags before the prompt: skill flags (``pi/skills.py``) for a stage with a
     # skill folder, and the review replay's variant flags.
     extra_args: tuple[str, ...] = ()
+    # Replacement system prompt file, resolved by pi from cwd.
+    system_prompt_replace: Path | None = None
+    no_session: bool = False
 
     @property
     def run_dir(self) -> Path:

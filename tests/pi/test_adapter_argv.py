@@ -134,6 +134,88 @@ class TestBuildArgv:
             "Begin.",
         ]
 
+    def test_default_request_argv_unchanged(self, tmp_path: Path):
+        run_dir = tmp_path / "runs" / RUN_ID
+        sid = f"{RUN_ID}-implement"
+        req = PiRequest(
+            prompt="Begin.",
+            session_id=sid,
+            model=ModelSpec("openai-codex/gpt-6.1-sol", "medium"),
+            cwd=tmp_path / "worktree",
+            session_dir=run_dir / "sessions",
+        )
+        adapter = PiJsonAdapter()
+        assert adapter.build_argv(req) == [
+            "pi",
+            "--mode",
+            "json",
+            "--session-id",
+            sid,
+            "--session-dir",
+            str(run_dir / "sessions"),
+            "--model",
+            "openai-codex/gpt-6.1-sol:medium",
+            "--no-extensions",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--",
+            "Begin.",
+        ]
+        restricted = replace(
+            req, system_prompt_path=run_dir / "directives.md", tools=(), context_files=False
+        )
+        assert adapter.build_argv(restricted) == [
+            "pi",
+            "--mode",
+            "json",
+            "--session-id",
+            sid,
+            "--session-dir",
+            str(run_dir / "sessions"),
+            "--model",
+            "openai-codex/gpt-6.1-sol:medium",
+            "--append-system-prompt",
+            str(run_dir / "directives.md"),
+            "--no-extensions",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--no-tools",
+            "--no-context-files",
+            "--",
+            "Begin.",
+        ]
+
+    def test_no_session_omits_session_args(self, tmp_path: Path):
+        req = _request(tmp_path, tools=(), context_files=False, extra_args=("--no-skills",))
+        adapter = PiJsonAdapter()
+        normal = adapter.build_argv(req)
+        argv = adapter.build_argv(replace(req, no_session=True))
+        assert "--session-id" not in argv
+        assert "--session-dir" not in argv
+        assert argv.count("--no-session") == 1
+        assert argv == normal[:3] + ["--no-session"] + normal[7:]
+
+    def test_replaced_system_prompt_flag(self, tmp_path: Path):
+        replacement = tmp_path / "replacement system.md"
+        adapter = PiJsonAdapter()
+        req = _request(tmp_path, system_prompt_path=None, system_prompt_replace=replacement)
+        argv = adapter.build_argv(req)
+        index = argv.index("--system-prompt")
+        assert argv[index : index + 2] == ["--system-prompt", str(replacement)]
+        assert index + 1 < argv.index("--")
+        assert "--append-system-prompt" not in argv
+
+        append_path = tmp_path / "append.md"
+        argv = adapter.build_argv(replace(req, system_prompt_path=append_path))
+        index = argv.index("--system-prompt")
+        assert argv[index : index + 4] == [
+            "--system-prompt",
+            str(replacement),
+            "--append-system-prompt",
+            str(append_path),
+        ]
+        assert index + 3 < argv.index("--")
+
     def test_review_stage_adds_tools_and_no_context_files(self, tmp_path: Path):
         req = _request(
             tmp_path,

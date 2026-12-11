@@ -105,17 +105,14 @@ class PiJsonAdapter:
         """The pi command for ``req``. Pure: a prompt that must travel by file is
         shown as ``@<path>`` but only ``run`` writes it (pass ``prompt_file``).
         RPC carries no positional prompt or prompt file."""
-        argv = [
-            self.pi_bin,
-            "--mode",
-            "rpc" if req.rpc else "json",
-            "--session-id",
-            req.session_id,
-            "--session-dir",
-            str(req.session_dir),
-            "--model",
-            req.model.render(),
-        ]
+        argv = [self.pi_bin, "--mode", "rpc" if req.rpc else "json"]
+        if req.no_session:
+            argv.append("--no-session")
+        else:
+            argv += ["--session-id", req.session_id, "--session-dir", str(req.session_dir)]
+        argv += ["--model", req.model.render()]
+        if req.system_prompt_replace is not None:
+            argv += ["--system-prompt", str(req.system_prompt_replace)]
         if req.system_prompt_path is not None:
             argv += ["--append-system-prompt", str(req.system_prompt_path)]
         argv += ["--no-extensions", "--no-prompt-templates", "--no-themes"]

@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 
+from helmraiser.config import save_config
 from helmraiser.ledger.db import ProjectScope
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile
@@ -206,15 +207,23 @@ def test_reconcile_closes_run_releases_lock_keeps_worktree_and_rewrites_status(
     assert status["running"] == []
 
 
-def test_reconcile_finishes_batch_when_status_cannot_be_written(ledger, make_task, runtime_dir):
-    (runtime_dir / "helmraiser" / "status.json").mkdir(parents=True)
+@pytest.mark.parametrize(
+    "error, match", [(IsADirectoryError, "status.json"), (ValueError, "max_runs_per_project")]
+)
+def test_reconcile_finishes_batch_when_status_cannot_be_written(
+    ledger, make_task, runtime_dir, error, match
+):
+    if error is IsADirectoryError:
+        (runtime_dir / "helmraiser" / "status.json").mkdir(parents=True)
+    else:
+        save_config({"max_runs_per_project": 0})
     for task_id in ("first", "second"):
         task = make_task(task_id=task_id)
         _record_run(ledger, task, str(uuid4()))
     phantoms = find_phantom_runs(ledger)
     assert len(phantoms) == 2
 
-    with pytest.raises(IsADirectoryError, match="status.json"):
+    with pytest.raises(error, match=match):
         reconcile(ledger, phantoms, FakeController())
 
     for phantom in phantoms:

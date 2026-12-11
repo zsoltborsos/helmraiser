@@ -346,9 +346,9 @@ def test_the_landed_outside_event_keeps_what_happened(
     }
 
 
-@pytest.mark.parametrize("resumed, expected_minutes", [(False, 3.0), (True, 1.25)])
-def test_record_landed_preserves_active_time_of_legacy_run(
-    tmp_project, data_dir, monkeypatch, resumed, expected_minutes
+@pytest.mark.parametrize("resumed", [False, True], ids=["unmatched-start", "unmatched-resume"])
+def test_record_landed_does_not_invent_minutes_for_legacy_run(
+    tmp_project, data_dir, monkeypatch, resumed
 ):
     ledger = Ledger(data_dir / "helmraiser.db")
     task = make_spec(tmp_project)
@@ -367,28 +367,31 @@ def test_record_landed_preserves_active_time_of_legacy_run(
         }
     )
     ledger.set_task_status(task.task_id, status)
-    with monkeypatch.context() as clock:
-        now = started_at + 10
-        clock.setattr("helmraiser.ledger.db.time", SimpleNamespace(time=lambda: now))
-        ledger.append_event(run_id, "helmraiser", "run_start", {})
-        if resumed:
-            now = started_at + 85
-            ledger.append_event(run_id, "helmraiser", "run_end", {"active_minutes": 1.25})
-            now = started_at + 120
-            ledger.append_event(run_id, "helmraiser", "run_resume", {})
+    now = started_at
+    monkeypatch.setattr("helmraiser.ledger.db.time", SimpleNamespace(time=lambda: now))
+    ledger.append_event(run_id, "helmraiser", "run_start", {})
+    if resumed:
+        now = started_at + 75
+        ledger.append_event(run_id, "helmraiser", "run_end", {"active_minutes": 1.25})
+        now = started_at + 120
+        ledger.append_event(run_id, "helmraiser", "run_resume", {})
 
     def shown_minutes():
         shown = invoke("show", run_id, "--json", data_dir=data_dir)
         assert shown.exit_code == 0, shown.output
         return json.loads(shown.output)["limits"]["minutes"]["used"]
 
-    assert shown_minutes() == expected_minutes
+    assert shown_minutes() == (1.25 if resumed else 3.0)
+    now = started_at + 3600  # the outside landing was recorded an hour later
     commit = _git(tmp_project, "rev-parse", "HEAD")
     result = invoke("record-landed", run_id, "--commit", commit, "--note", NOTE, data_dir=data_dir)
 
     assert result.exit_code == 0, result.output
     assert ledger.get_run(run_id)["ended_at"] == ended_at
-    assert shown_minutes() == expected_minutes
+    end = ledger.events(run_id, types=("run_end",))[-1]
+    assert end["payload"] == {"status": "landed", "failure_reason": None}
+    # With no measurement, show applies its elapsed-time rule to the open segment.
+    assert shown_minutes() == (1.25 + 58 if resumed else 60)
 
 
 def test_log_shows_the_landed_outside_event_readably(

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 
+from helmraiser.config import save_config
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.abort import abort_run, abort_runs
@@ -14,7 +15,7 @@ from helmraiser.storage.state import ProcessLease, StateManager
 from helmraiser.task.loader import render_task
 from tests.ledger.test_db import make_spec, run_row
 from tests.loop.test_experiment_forking import start
-from tests.loop.test_pairs import claim_pair
+from tests.loop.test_pairs import claim_pair, park
 from tests.loop.test_reconcile import _dead_pid
 from tests.runner.test_abort import FakeProcessController
 
@@ -110,17 +111,13 @@ def test_abort_releases_dead_worker_lock(_ledger_abort_case):
     assert state.get_lock(task.id) is None
 
 
-@pytest.mark.parametrize("status_recovers", [False, True])
-def test_pair_abort_signals_live_arm_even_when_status_cannot_be_written(
-    tmp_project, tmp_path, configured_config, monkeypatch, status_recovers
-):
+@pytest.fixture
+def live_pair(tmp_project, tmp_path, configured_config, monkeypatch):
     data_dir = tmp_path / "data"
     runtime = tmp_path / "runtime"
     monkeypatch.setenv("HELMRAISER_DATA_DIR", str(data_dir))
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
-    # An atomic status-file replacement fails against a directory, even as root.
-    status_file = runtime / "helmraiser" / "status.json"
-    status_file.mkdir(parents=True)
+    runtime.mkdir()
     ledger = Ledger(data_dir / "helmraiser.db")
     task = make_spec(tmp_project)
     snapshot = render_task(task)
@@ -135,6 +132,16 @@ def test_pair_abort_signals_live_arm_even_when_status_cannot_be_written(
     state.create_run(live, topic)
     assert state.acquire_lock(live, topic, os.getpid())
     state.register_process(ProcessLease(live, "attempt", 42, 42, "token"))
+    return ledger, live, unstarted, state, runtime / "helmraiser" / "status.json"
+
+
+@pytest.mark.parametrize("status_recovers", [False, True])
+def test_pair_abort_signals_live_arm_even_when_status_cannot_be_written(
+    tmp_project, live_pair, monkeypatch, status_recovers
+):
+    ledger, live, unstarted, state, status_file = live_pair
+    # An atomic status-file replacement fails against a directory, even as root.
+    status_file.mkdir(parents=True)
     controller = FakeProcessController(running=False)
     if status_recovers:
         terminate = controller.terminate
@@ -145,8 +152,10 @@ def test_pair_abort_signals_live_arm_even_when_status_cannot_be_written(
 
         monkeypatch.setattr(controller, "terminate", restore_status_path)
 
-    with pytest.raises(IsADirectoryError, match="status.json"):
-        abort_runs(tmp_project, live, controller)
+        assert abort_runs(tmp_project, live, controller) == [unstarted, live]
+    else:
+        with pytest.raises(IsADirectoryError, match="status.json"):
+            abort_runs(tmp_project, live, controller)
 
     assert controller.terminated == [ProcessIdentity(42, 42, "token")]
     assert state.get_run(live)["status"] == "aborted"
@@ -154,6 +163,27 @@ def test_pair_abort_signals_live_arm_even_when_status_cannot_be_written(
     assert ledger.get_run(unstarted)["status"] == "aborted"
     assert ledger.pair_for_run(live)["pick"] is None
     assert status_file.is_file() == status_recovers
+
+
+@pytest.mark.parametrize("parked", [False, True], ids=["unstarted-arm", "parked-arm"])
+def test_pair_abort_signals_live_arm_before_reporting_invalid_status_config(
+    tmp_project, live_pair, parked
+):
+    ledger, live, other, state, _ = live_pair
+    if parked:
+        park(ledger, other)
+        state.create_run(other, f"other/{other}")
+        state.update_run_status(other, "succeeded")
+    save_config({"max_runs_per_project": 0})
+    controller = FakeProcessController(running=False)
+
+    with pytest.raises(ValueError, match="max_runs_per_project"):
+        abort_runs(tmp_project, live, controller)
+
+    assert ledger.get_run(other)["status"] == "aborted"
+    assert controller.terminated == [ProcessIdentity(42, 42, "token")]
+    assert state.get_run(live)["status"] == "aborted"
+    assert ledger.pair_for_run(live)["pick"] is None
 
 
 @pytest.mark.parametrize("landed", [False, True])

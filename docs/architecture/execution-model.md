@@ -135,14 +135,17 @@ runner writes its full summary after settlement.
 
 Merge approval, rejection, `record-landed`, dead-worker and unstarted-arm abort, and
 reconciliation now also record `run_end`. Approval, rejection, and `record-landed`
-omit `active_minutes` for segments that already ended in the event history. If a
-legacy abort or reconcile left a segment open, `record-landed` preserves the
-previously counted minutes rather than counting the wait until landing. Abort and
-reconcile now record zero for the open segment, rather than charging the wall-clock
-time until recovery. Dead-worker abort releases the run's lock and changes a parked
-run's project state from `succeeded` to `aborted`. Reconcile refreshes `status.json`
-once per closed run. A status publication error does not stop a pair abort from
-processing both arms or reconciliation from recording its audit events for the batch.
+omit `active_minutes`: they did not measure a segment. `record-landed` preserves the
+run's `ended_at`. If a legacy abort or reconcile left an unmatched start or resume,
+`show` counts elapsed time through the new end event; `stats` gets no new numeric
+sample. A segment that already has an end accrues no extra minutes.
+
+Abort and reconcile record zero for the open segment rather than charging the time
+until recovery. Dead-worker abort releases the run's lock and changes a parked
+run's project state from `succeeded` to `aborted`. A pair abort processes both arms
+and reports a status refresh failure only if its final refresh fails. Reconcile
+refreshes `status.json` once per closed run and defers refresh errors until it has
+recorded the batch's `reconciled` events.
 
 A fresh run first claims its task in project state;
 if another worker holds the lock, `work` skips that task without creating a run row or

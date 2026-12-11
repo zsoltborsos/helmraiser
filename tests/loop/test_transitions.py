@@ -356,7 +356,15 @@ def test_settle_run_releases_lock_when_state_write_raises(
 
     monkeypatch.setattr(StateManager, "update_run_status", fail)
     with pytest.raises(RuntimeError, match="state write failed"):
-        settle_run(ledger, run_id, "landed", state=state, data_dir=data_dir, lock_topic=task.id)
+        settle_run(
+            ledger,
+            run_id,
+            "landed",
+            state=state,
+            data_dir=data_dir,
+            lock_topic=task.id,
+            status_errors=[],
+        )
 
     assert ledger.get_run(run_id)["status"] == ledger.get_task(task.task_id)["status"] == "landed"
     assert state.get_lock(task.id) is None

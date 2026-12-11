@@ -125,7 +125,7 @@ def reconcile(
 ) -> list[dict[str, Any]]:
     """Stop leased children and close each phantom as a failed run."""
     reconciled: list[dict[str, Any]] = []
-    status_errors: list[OSError] = []
+    status_errors: list[Exception] = []
     for phantom in phantoms:
         state = StateManager(_state_path(phantom.project))
         lease = phantom.lease

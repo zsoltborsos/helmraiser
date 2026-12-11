@@ -620,7 +620,9 @@ def queue_pause(
 ) -> None:
     """Pause dispatch (indefinitely, or for --minutes)."""
     until = datetime.now(UTC).timestamp() + minutes * 60 if minutes else None
-    _ledger(data_dir).pause_queue(reason, until)
+    ledger = _ledger(data_dir)
+    ledger.pause_queue(reason, until)
+    write_status(ledger, _data_dir(data_dir))
     if as_json:
         typer.echo(json.dumps({"paused": {"reason": reason, "until": until}}))
     else:
@@ -633,7 +635,9 @@ def queue_resume(
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
     """Resume dispatch and clear provider holds."""
-    _ledger(data_dir).resume_queue()
+    ledger = _ledger(data_dir)
+    ledger.resume_queue()
+    write_status(ledger, _data_dir(data_dir))
     if as_json:
         typer.echo(json.dumps({"paused": None, "held_providers": {}}))
     else:
@@ -670,6 +674,7 @@ def queue_remove(
             as_json=as_json,
             code=EXIT_VALIDATION,
         )
+    write_status(ledger, _data_dir(data_dir))
     if as_json:
         typer.echo(json.dumps({"task_id": row["task_id"], "status": "draft"}))
     else:

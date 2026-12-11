@@ -2,12 +2,14 @@
 
 import json
 import os
+import time
 
 import pytest
 from typer.testing import CliRunner
 
 from helmraiser.cli import app, monitor
 from helmraiser.config import SUBSCRIPTION_TEMPLATES, save_config
+from helmraiser.ledger.db import Ledger
 from helmraiser.loop import status as status_module
 from tests.cli.test_add_intake_queue import COMPLETE, use_adapter, write_task
 
@@ -69,6 +71,54 @@ def test_intake_publishes_task(cli_env, data_dir, tmp_project, monkeypatch, opti
     else:
         assert snapshot["drafts"] == {str(tmp_project): 1}
         assert snapshot["queued_count"] == 0
+
+
+def stale_snapshot(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"stale": true}\n', encoding="utf-8")
+    os.utime(path, (1, 1))
+    return file_state(path)
+
+
+def test_queue_remove_publishes_draft(cli_env, data_dir, tmp_project, monkeypatch):
+    use_adapter(monkeypatch, None)
+    task = write_task(tmp_project, COMPLETE)
+    queued = invoke_json("intake", str(task), "--yes", data_dir=data_dir)
+    invoke_json("queue", "remove", queued["id"], data_dir=data_dir)
+    snapshot = read_status(cli_env)
+    assert snapshot["drafts"] == {str(tmp_project): 1}
+    assert snapshot["queue_next"] == []
+    assert snapshot["queued_count"] == 0
+
+    previous = stale_snapshot(cli_env)
+    refused = invoke("queue", "remove", queued["id"], "--json", data_dir=data_dir)
+    assert refused.exit_code == 2, refused.output
+    assert file_state(cli_env) == previous
+
+
+def test_queue_pause_publishes_reason(cli_env, data_dir):
+    invoke_json("queue", "pause", "--reason", "maintenance", data_dir=data_dir)
+    assert read_status(cli_env)["paused"] == {"reason": "maintenance", "until": None}
+
+
+def test_queue_resume_clears_pause_and_holds(cli_env, data_dir):
+    ledger = Ledger(data_dir / "helmraiser.db")
+    ledger.hold_provider("openai-codex", time.time() + 3600, "weekly limit")
+    invoke_json("queue", "pause", data_dir=data_dir)
+    assert "openai-codex" in read_status(cli_env)["held_providers"]
+    invoke_json("queue", "resume", data_dir=data_dir)
+    snapshot = read_status(cli_env)
+    assert snapshot["paused"] is None
+    assert snapshot["held_providers"] == {}
+
+
+def test_alternate_data_dir_preserves_runtime_snapshot(cli_env, data_dir, tmp_path):
+    invoke_json("queue", "pause", "--reason", "runtime", data_dir=data_dir)
+    previous = file_state(cli_env)
+    alternate = tmp_path / "eval"
+    invoke_json("queue", "pause", "--reason", "eval", data_dir=alternate)
+    assert read_status(alternate / "status.json")["paused"]["reason"] == "eval"
+    assert file_state(cli_env) == previous
 
 
 def test_status_poll_does_not_rewrite(cli_env, data_dir, monkeypatch, configured_config):

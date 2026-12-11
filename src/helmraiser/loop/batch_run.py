@@ -30,9 +30,8 @@ PARSE_RETRY_NOTE = "Your previous reply was not valid JSON. Reply again with onl
 
 class BatchPiJsonAdapter(PiJsonAdapter):
     def _prompt_needs_file(self, req: PiRequest) -> bool:
-        # pi interprets a positional @path as a host file. Pass our own prompt
-        # file instead so user text is read as content, not another path.
-        return req.prompt.startswith("@") or super()._prompt_needs_file(req)
+        # pi interprets a positional @path as a host file, and argv cannot contain NUL.
+        return req.prompt.startswith("@") or "\x00" in req.prompt or super()._prompt_needs_file(req)
 
 
 def unwrap_fence(text: str) -> tuple[str, bool]:

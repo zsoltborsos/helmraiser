@@ -98,11 +98,15 @@ def test_batch_run_json_from_module(data_dir, fake_pi):
     assert fake_pi.calls() == calls
 
 
-def test_batch_run_passes_leading_at_prompt_literally(data_dir, fake_pi):
-    host_file = data_dir.parent / "not-a-prompt.txt"
-    host_file.write_text("not the submitted prompt", encoding="utf-8")
-    prompt = f"@{host_file}"
-    items = data_dir.parent / "at-input.jsonl"
+@pytest.mark.parametrize("file_like", [True, False], ids=["leading-at", "nul"])
+def test_batch_run_passes_special_prompt_literally(data_dir, fake_pi, file_like):
+    if file_like:
+        host_file = data_dir.parent / "not-a-prompt.txt"
+        host_file.write_text("not the submitted prompt", encoding="utf-8")
+        prompt = f"@{host_file}"
+    else:
+        prompt = "prompt with a \x00 in it"
+    items = data_dir.parent / "input.jsonl"
     items.write_text(json.dumps({"id": "a", "prompt": prompt}) + "\n", encoding="utf-8")
     submitted = runner.invoke(
         app, batch_args(data_dir, "submit", str(items), "--model", "example/judge:low")
@@ -110,7 +114,9 @@ def test_batch_run_passes_leading_at_prompt_literally(data_dir, fake_pi):
     job = one_object(submitted, 0)["job_id"]
 
     result = runner.invoke(app, batch_args(data_dir, "run", job))
-    assert one_object(result, 0)["outcome"] == "done"
+    payload = one_object(result, 0)
+    assert payload["outcome"] == "done"
+    assert payload["items_failed"] == 0
     (call,) = fake_pi.calls()
     assert call["prompt"] == prompt
 

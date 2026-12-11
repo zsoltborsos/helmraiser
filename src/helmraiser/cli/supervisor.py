@@ -210,6 +210,7 @@ class Child:
     start_token: str | None = None
     code_commit: str | None = None
     lens: str = "state"
+    job_id: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         payload = {
@@ -222,6 +223,8 @@ class Child:
         if self.kind == "scout":
             payload["scout_id"] = self.scout_id
             payload["lens"] = self.lens
+        elif self.kind == "batch":
+            payload["job_id"] = self.job_id
         return payload
 
     def restart_dict(self) -> dict[str, Any]:
@@ -262,7 +265,7 @@ def read_restart_children(data_dir: Path) -> list[Child]:
             continue
         pid, project = entry.get("pid"), entry.get("project")
         started_at, output = entry.get("started_at"), entry.get("output")
-        kind = entry.get("kind")
+        kind, job_id = entry.get("kind"), entry.get("job_id")
         if (
             type(pid) is not int
             or pid <= 1
@@ -277,7 +280,8 @@ def read_restart_children(data_dir: Path) -> list[Child]:
             or any(
                 c.project == project and (c.kind == "scout" or kind == "scout") for c in children
             )
-            or kind not in ("run", "scout")
+            or kind not in ("run", "scout", "batch")
+            or (kind == "batch" and (not isinstance(job_id, str) or not job_id))
             or not isinstance(entry.get("lens", "state"), str)
             or entry.get("lens", "state") not in LENSES
             or not isinstance(started_at, (int, float))
@@ -308,6 +312,7 @@ def read_restart_children(data_dir: Path) -> list[Child]:
                 start_token=entry.get("start_token"),
                 code_commit=entry.get("code_commit"),
                 lens=entry.get("lens", "state"),
+                job_id=job_id if kind == "batch" else None,
             )
         )
         pids.add(pid)

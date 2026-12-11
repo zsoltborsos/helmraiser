@@ -1146,6 +1146,29 @@ class TestHandoff:
         assert "HELMRAISER_RESTART_CHILDREN" not in os.environ
         assert set(children[0].as_dict()) == {"pid", "project", "run_id", "kind", "started_at"}
 
+    def test_batch_job_handoff_round_trip(self, data_dir, monkeypatch):
+        job_id = "batch-00000001"
+        child = self.child(data_dir, f"batch:{job_id}", "batch")
+        child.job_id = job_id
+        payload = child.restart_dict()
+        assert payload["job_id"] == child.as_dict()["job_id"] == job_id
+
+        def restore(entry):
+            monkeypatch.setenv(
+                supervisor.RESTART_CHILDREN_ENV,
+                json.dumps({"pid": os.getpid(), "children": [entry]}),
+            )
+            return supervisor.restore_children(data_dir)
+
+        (restored,) = restore(payload)
+        assert isinstance(restored.process, supervisor.AdoptedProcess)
+        assert (restored.kind, restored.job_id, restored.process.pid) == ("batch", job_id, 123)
+        assert restored.output == child.output
+        assert restored.restart_dict() == payload
+        assert restore({**payload, "job_id": ""}) == []
+        assert restore({**payload, "job_id": 7}) == []
+        assert restore({k: v for k, v in payload.items() if k != "job_id"}) == []
+
     def test_foreign_owner_and_malformed_entries(self, data_dir, monkeypatch):
         good = self.child(data_dir).restart_dict()
         record = {"pid": 1, "restart_children": [good]}

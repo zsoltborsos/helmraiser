@@ -7,6 +7,7 @@ from typing import Any
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir, restamp_summary
+from helmraiser.loop.budget import completed_active_minutes
 from helmraiser.loop.pairs import auto_pick
 from helmraiser.loop.status import write_status
 from helmraiser.storage.state import StateManager
@@ -35,8 +36,13 @@ def settle_run(
     ended_at: float | None = None,
     summary_note: str | None = None,
     pick: bool = True,
+    status_errors: list[OSError] | None = None,
 ) -> None:
-    """End or park a run, releasing its lock and publishing the outcome in order."""
+    """End or park a run, releasing its lock and publishing the outcome in order.
+
+    If supplied, collect status publication errors for the caller to report after
+    processing the rest of its batch. Other error handling is unchanged.
+    """
     if not ledger.close_run(run_id, status, failure_reason, ended_at=ended_at):
         return
 
@@ -50,6 +56,22 @@ def settle_run(
         finally:
             if lock_topic is not None:
                 state.release_lock(run_id, lock_topic)
+
+    # Record-landed preserves the old end time. Legacy abort/reconcile could leave
+    # an open segment; a minutes-free end today would count the entire wait to land.
+    if active_minutes is None and ended_at is not None:
+        segments = ledger.events(run_id, types=("run_start", "run_resume", "run_end"))
+        if segments and segments[-1]["type"] != "run_end":
+            run = ledger.get_run(run_id)
+            if run is not None:
+                started_at = float(run["started_at"])
+                previously_counted = completed_active_minutes(
+                    segments, started_at=started_at, ended_at=ended_at
+                )
+                completed_minutes = completed_active_minutes(
+                    segments, started_at=started_at, ended_at=None
+                )
+                active_minutes = previously_counted - completed_minutes
 
     payload: dict[str, Any] = {"status": status, "failure_reason": failure_reason}
     if active_minutes is not None:
@@ -69,4 +91,9 @@ def settle_run(
         restamp_summary(rundir, status, pr_url=pr_url, note=summary_note)
     except OSError:
         pass
-    write_status(ledger, data_dir)
+    try:
+        write_status(ledger, data_dir)
+    except OSError as exc:
+        if status_errors is None:
+            raise
+        status_errors.append(exc)

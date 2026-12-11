@@ -1,16 +1,20 @@
 """``helmraiser abort`` wiring: ``loop.abort.abort_run`` over the project state."""
 
 import json
+import os
 from uuid import uuid4
 
 import pytest
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
-from helmraiser.loop.abort import abort_run
+from helmraiser.loop.abort import abort_run, abort_runs
 from helmraiser.runner.process_control import ProcessIdentity
 from helmraiser.storage.state import ProcessLease, StateManager
+from helmraiser.task.loader import render_task
 from tests.ledger.test_db import make_spec, run_row
+from tests.loop.test_experiment_forking import start
+from tests.loop.test_pairs import claim_pair
 from tests.loop.test_reconcile import _dead_pid
 from tests.runner.test_abort import FakeProcessController
 
@@ -104,6 +108,52 @@ def test_abort_releases_dead_worker_lock(_ledger_abort_case):
     assert abort_run(project, run_id, FakeProcessController()) is True
 
     assert state.get_lock(task.id) is None
+
+
+@pytest.mark.parametrize("status_recovers", [False, True])
+def test_pair_abort_signals_live_arm_even_when_status_cannot_be_written(
+    tmp_project, tmp_path, configured_config, monkeypatch, status_recovers
+):
+    data_dir = tmp_path / "data"
+    runtime = tmp_path / "runtime"
+    monkeypatch.setenv("HELMRAISER_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    # An atomic status-file replacement fails against a directory, even as root.
+    status_file = runtime / "helmraiser" / "status.json"
+    status_file.mkdir(parents=True)
+    ledger = Ledger(data_dir / "helmraiser.db")
+    task = make_spec(tmp_project)
+    snapshot = render_task(task)
+    task.source_path.parent.mkdir()
+    task.source_path.write_text(snapshot, encoding="utf-8")
+    ledger.upsert_task(task, snapshot)
+    start(ledger)
+    pair = claim_pair(ledger, task, configured_config)
+    live, unstarted = pair["run_x"], pair["run_y"]
+    state = _state(tmp_project)
+    topic = f"{task.id}/{live}"
+    state.create_run(live, topic)
+    assert state.acquire_lock(live, topic, os.getpid())
+    state.register_process(ProcessLease(live, "attempt", 42, 42, "token"))
+    controller = FakeProcessController(running=False)
+    if status_recovers:
+        terminate = controller.terminate
+
+        def restore_status_path(identity):
+            status_file.rmdir()
+            return terminate(identity)
+
+        monkeypatch.setattr(controller, "terminate", restore_status_path)
+
+    with pytest.raises(IsADirectoryError, match="status.json"):
+        abort_runs(tmp_project, live, controller)
+
+    assert controller.terminated == [ProcessIdentity(42, 42, "token")]
+    assert state.get_run(live)["status"] == "aborted"
+    assert ledger.get_run(live)["status"] == "starting"  # the live worker settles itself
+    assert ledger.get_run(unstarted)["status"] == "aborted"
+    assert ledger.pair_for_run(live)["pick"] is None
+    assert status_file.is_file() == status_recovers
 
 
 @pytest.mark.parametrize("landed", [False, True])

@@ -132,7 +132,7 @@ def abort_run(
     return True
 
 
-def _abort_unstarted(ledger: Ledger, run_id: str) -> bool:
+def _abort_unstarted(ledger: Ledger, run_id: str, status_errors: list[OSError]) -> bool:
     """Close a ``resuming`` run that the project state does not know (a pair's second
     run before its start) as aborted, taking it from the worker first. False when the
     run is not resuming or a worker has just claimed it."""
@@ -148,6 +148,7 @@ def _abort_unstarted(ledger: Ledger, run_id: str) -> bool:
         data_dir=ledger.db_path.parent,
         active_minutes=0.0,
         pick=False,
+        status_errors=status_errors,
     )
     return True
 
@@ -190,11 +191,14 @@ def abort_runs(
     # first: a live arm's worker records its end later, and by then the other arm is
     # aborted and cannot win by failure.
     runs = sorted((str(pair["run_x"]), str(pair["run_y"])), key=live)
+    status_errors: list[OSError] = []
     aborted = [
         run_id
         for run_id in runs
         if abort_run(project_dir, run_id, *controller, settle_pair=False)
-        or _abort_unstarted(ledger, run_id)
+        or _abort_unstarted(ledger, run_id, status_errors)
     ]
     write_status(ledger, ledger_path.parent)
+    if status_errors:
+        raise status_errors[0]
     return aborted

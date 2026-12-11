@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -203,6 +204,29 @@ def test_reconcile_closes_run_releases_lock_keeps_worktree_and_rewrites_status(
     )
     status = json.loads((runtime_dir / "helmraiser" / "status.json").read_text())
     assert status["running"] == []
+
+
+def test_reconcile_finishes_batch_when_status_cannot_be_written(ledger, make_task, runtime_dir):
+    (runtime_dir / "helmraiser" / "status.json").mkdir(parents=True)
+    for task_id in ("first", "second"):
+        task = make_task(task_id=task_id)
+        _record_run(ledger, task, str(uuid4()))
+    phantoms = find_phantom_runs(ledger)
+    assert len(phantoms) == 2
+
+    with pytest.raises(IsADirectoryError, match="status.json"):
+        reconcile(ledger, phantoms, FakeController())
+
+    for phantom in phantoms:
+        assert ledger.get_run(phantom.run_id)["status"] == "failed"
+        assert ledger.get_task(phantom.task_id)["status"] == "failed"
+        ended, reconciled = ledger.events(phantom.run_id)
+        assert ended["type"] == "run_end"
+        assert reconciled["type"] == "reconciled"
+        assert reconciled["payload"] == {
+            "status": "failed",
+            "reason": "orphaned: worker unknown is gone",
+        }
 
 
 class KillingController(FakeController):

@@ -7,6 +7,8 @@ import json
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from typer.testing import CliRunner
@@ -342,6 +344,51 @@ def test_the_landed_outside_event_keeps_what_happened(
         "branch": outcome["branch_name"],
         "previous_head_commit": head_before,
     }
+
+
+@pytest.mark.parametrize("resumed, expected_minutes", [(False, 3.0), (True, 1.25)])
+def test_record_landed_preserves_active_time_of_legacy_run(
+    tmp_project, data_dir, monkeypatch, resumed, expected_minutes
+):
+    ledger = Ledger(data_dir / "helmraiser.db")
+    task = make_spec(tmp_project)
+    ledger.upsert_task(task, render_task(task))
+    run_id = str(uuid4())
+    status = "failed" if resumed else "aborted"
+    started_at = 1_700_000_000.0
+    ended_at = started_at + 180
+    row = run_row(run_id, task.task_id, str(tmp_project), status)
+    ledger.create_run(
+        {
+            **row,
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "base_branch": _git(tmp_project, "branch", "--show-current"),
+        }
+    )
+    ledger.set_task_status(task.task_id, status)
+    with monkeypatch.context() as clock:
+        now = started_at + 10
+        clock.setattr("helmraiser.ledger.db.time", SimpleNamespace(time=lambda: now))
+        ledger.append_event(run_id, "helmraiser", "run_start", {})
+        if resumed:
+            now = started_at + 85
+            ledger.append_event(run_id, "helmraiser", "run_end", {"active_minutes": 1.25})
+            now = started_at + 120
+            ledger.append_event(run_id, "helmraiser", "run_resume", {})
+
+    def shown_minutes():
+        shown = invoke("show", run_id, "--json", data_dir=data_dir)
+        assert shown.exit_code == 0, shown.output
+        return json.loads(shown.output)["limits"]["minutes"]["used"]
+
+    assert shown_minutes() == expected_minutes
+    commit = _git(tmp_project, "rev-parse", "HEAD")
+    result = invoke("record-landed", run_id, "--commit", commit, "--note", NOTE, data_dir=data_dir)
+
+    assert result.exit_code == 0, result.output
+    assert ledger.get_run(run_id)["ended_at"] == ended_at
+    assert shown_minutes() == expected_minutes
 
 
 def test_log_shows_the_landed_outside_event_readably(

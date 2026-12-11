@@ -125,6 +125,7 @@ def reconcile(
 ) -> list[dict[str, Any]]:
     """Stop leased children and close each phantom as a failed run."""
     reconciled: list[dict[str, Any]] = []
+    status_errors: list[OSError] = []
     for phantom in phantoms:
         state = StateManager(_state_path(phantom.project))
         lease = phantom.lease
@@ -159,6 +160,7 @@ def reconcile(
             data_dir=ledger.db_path.parent,
             lock_topic=phantom.lock_topic or phantom.topic_id,
             active_minutes=0.0,
+            status_errors=status_errors,
         )
         ledger.append_event(
             phantom.run_id,
@@ -170,6 +172,8 @@ def reconcile(
         item.update({"status": "failed", "reason": reason})
         reconciled.append(item)
 
+    if status_errors:
+        raise status_errors[0]
     return reconciled
 
 

@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 
 from helmraiser.config import WORK_MODEL_ROLES, missing_models, models_not_configured_message
-from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.leeboard import HoldGate
-from helmraiser.loop.experiments import Fork
+from helmraiser.loop.experiments import Fork, fork_decision
 from helmraiser.loop.routing import overflow_setting, route_dispatch
 from helmraiser.loop.spend import (
     caps_enforcement,
@@ -20,6 +21,7 @@ from helmraiser.loop.spend import (
     stop_block,
     usage,
 )
+from helmraiser.task.loader import parse_task
 from helmraiser.task.model import TaskSpec
 from helmraiser.task.schema import validate_task
 
@@ -41,6 +43,25 @@ class Skip:
 
     def to_json(self) -> dict[str, Any]:
         return {("task_id" if self.is_hold else "skipped"): self.task_id, **self.payload}
+
+
+@dataclass(frozen=True)
+class TaskError:
+    task_id: str
+    project: str
+    error: Exception
+
+
+@dataclass(frozen=True)
+class Decision:
+    next_task: dict[str, Any] | None = None
+    task: TaskSpec | None = None
+    routing: list[dict[str, Any]] = field(default_factory=list)
+    fork: Fork | None = None
+    paused: dict[str, Any] | None = None
+    skips: list[Skip] = field(default_factory=list)
+    errors: list[TaskError] = field(default_factory=list)
+    checked_projects: frozenset[str] = frozenset()
 
 
 class _AdmissionInputs:
@@ -182,3 +203,62 @@ def _check(
         if hold_check.status == "blocked":
             return Skip("leeboard", task_id, hold_check.skip_text(), hold_check.skip_payload())
     return None
+
+
+def decide(
+    ledger: Ledger,
+    config: dict[str, Any],
+    scope: ProjectScope,
+    *,
+    gate: HoldGate | None = None,
+    exclude: Collection[str] = (),
+    no_caps: bool = False,
+    forks: bool = True,
+    max_skips: int | None = None,
+) -> Decision:
+    """Find the first startable queued task and explain the tasks passed over."""
+    paused = ledger.is_paused()
+    if paused is not None:
+        return Decision(paused=paused)
+
+    next_task = None
+    task = None
+    routing: list[dict[str, Any]] = []
+    fork = None
+    skips: list[Skip] = []
+    errors: list[TaskError] = []
+    checked_projects: set[str] = set()
+    excluded = set(exclude)
+    active_scope = scope
+    inputs = _AdmissionInputs(ledger, config)
+    while max_skips is None or len(skips) + len(errors) < max_skips:
+        row = ledger.next_queued(scope=active_scope, exclude=excluded, config=config)
+        if row is None:
+            break
+        task_id, project = row["task_id"], row["project"]
+        excluded.add(task_id)
+        try:
+            parsed = parse_task(row["snapshot"], Path(row["source_path"]), config)
+            effective, records = _dispatch_task(parsed, inputs)
+            candidate_fork = fork_decision(effective, ledger, config, inputs.now) if forks else None
+            skip = _check(effective, inputs, gate=gate, no_caps=no_caps, fork=candidate_fork)
+        except Exception as exc:
+            errors.append(TaskError(task_id, project, exc))
+            active_scope = active_scope.without({project})
+            continue
+
+        checked_projects.add(project)
+        if skip is not None:
+            skips.append(skip)
+        else:
+            next_task, task, routing, fork = row, effective, records, candidate_fork
+            break
+    return Decision(
+        next_task=next_task,
+        task=task,
+        routing=routing,
+        fork=fork,
+        skips=skips,
+        errors=errors,
+        checked_projects=frozenset(checked_projects),
+    )

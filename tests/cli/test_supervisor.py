@@ -2425,7 +2425,18 @@ def test_held_pr_worker_exclusions(ledger, data_dir, harness, tmp_project, monke
         ledger.create_run(run_row("holder", dependent.task_id, str(tmp_project), exclusion))
         monkeypatch.setattr(Supervisor, "_reconcile", lambda *args: None)
     elif exclusion == "unknown":
-        holds = {dependent.task_id: {"reason": "depends_on", "unmet": [{"reason": "unknown"}]}}
+        holds = {
+            dependent.task_id: {
+                "reason": "depends_on",
+                "unmet": [
+                    {
+                        "id": "upstream",
+                        "reason": "unknown",
+                        "text": "upstream: unknown dependency id",
+                    }
+                ],
+            }
+        }
         monkeypatch.setattr(ledger, "held_tasks", lambda **kwargs: holds)
     calls = stub_sync(monkeypatch)
     harness.hooks[3] = lambda: (data_dir / "worker.stop").write_text("stop")

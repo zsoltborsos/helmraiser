@@ -2,8 +2,10 @@
 """Scripted stand-in for the ``pi`` CLI, installed as ``pi`` on PATH in tests.
 
 Driven by ``FAKE_PI_SCRIPT`` (JSON file) and logs every invocation to
-``FAKE_PI_LOG`` (JSONL: argv, cwd, session id, stdin, HELMRAISER_* env plus any
-names listed under the script's top-level ``log_env``).
+``FAKE_PI_LOG`` (JSONL: argv, cwd, session id, ``no_session``, ``system_prompt``
+path or null, ``prompt`` text, stdin, HELMRAISER_* env plus any names listed
+under the script's top-level ``log_env``). For a JSON-mode ``@path`` prompt,
+the log records the spill-file text when it can be read.
 
 Script shape::
 
@@ -55,6 +57,7 @@ import select
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 
@@ -64,7 +67,14 @@ def _emit(record: dict[str, Any]) -> None:
 
 
 def _parse_argv(argv: list[str]) -> dict[str, Any]:
-    opts: dict[str, Any] = {"session_id": None, "model": None, "prompt": None, "mode": "json"}
+    opts: dict[str, Any] = {
+        "session_id": None,
+        "model": None,
+        "prompt": None,
+        "mode": "json",
+        "no_session": False,
+        "system_prompt": None,
+    }
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -77,6 +87,14 @@ def _parse_argv(argv: list[str]) -> dict[str, Any]:
             continue
         if arg == "--session-id" and i + 1 < len(argv):
             opts["session_id"] = argv[i + 1]
+            i += 2
+            continue
+        if arg == "--no-session":
+            opts["no_session"] = True
+            i += 1
+            continue
+        if arg == "--system-prompt" and i + 1 < len(argv):
+            opts["system_prompt"] = argv[i + 1]
             i += 2
             continue
         if arg == "--model" and i + 1 < len(argv):
@@ -237,6 +255,12 @@ def main(argv: list[str]) -> int:
         opts["prompt"] = command["message"]
     else:
         stdin_text = "" if sys.stdin.isatty() else sys.stdin.read()
+    prompt = opts["prompt"]
+    if not rpc and prompt is not None and prompt.startswith("@") and argv[-2:] == ["--", prompt]:
+        try:
+            prompt = Path(prompt[1:]).read_bytes().decode("utf-8")
+        except (OSError, UnicodeError):
+            pass
     invocation = _previous_invocations(log_path, opts["session_id"])
     logged_env = set(script.get("log_env", []))
     if log_path:
@@ -248,6 +272,9 @@ def main(argv: list[str]) -> int:
                         "pid": os.getpid(),
                         "cwd": os.getcwd(),
                         "session_id": opts["session_id"],
+                        "no_session": opts["no_session"],
+                        "system_prompt": opts["system_prompt"],
+                        "prompt": prompt,
                         "invocation": invocation,
                         "stdin": stdin_text,
                         "env": {

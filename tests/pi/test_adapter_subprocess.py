@@ -193,6 +193,35 @@ async def test_streams_events_and_builds_result(
     assert call["env"]["HELMRAISER_EVIDENCE_DIR"] == str(req.run_dir / "evidence")
 
 
+async def test_no_session_call_runs_and_logs_flags(
+    tmp_path: Path, fake_pi: FakePi, process_controller: SingleProcessController
+):
+    replacement = tmp_path / "replacement system.md"
+    replacement.write_text("Reply briefly.\n", encoding="utf-8")
+    prompt = "Judge this item."
+    req = _request(
+        tmp_path,
+        prompt=prompt,
+        system_prompt_path=None,
+        system_prompt_replace=replacement,
+        no_session=True,
+    )
+    fake_pi.write_script({"default": {"text": "Item judged."}})
+
+    result = await _adapter(None, process_controller).run(req, _Recorder(), RUN_ID)
+
+    assert result.ok
+    assert result.final_text == "Item judged."
+    [call] = fake_pi.calls()
+    assert call["no_session"] is True
+    assert call["session_id"] is None
+    assert call["system_prompt"] == str(replacement)
+    assert call["prompt"] == prompt
+    assert "--no-session" in call["argv"]
+    assert "--session-id" not in call["argv"]
+    assert "--session-dir" not in call["argv"]
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 async def test_rpc_round_trip_matches_json(
     tmp_path: Path, fake_pi: FakePi, process_controller: SingleProcessController, wrapped

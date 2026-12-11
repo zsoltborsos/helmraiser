@@ -110,7 +110,6 @@ The review found run settlement written by hand in four places, holds answered b
 several readers that disagree, and intake's acceptance check copied into scout. Each
 line is one queued task; delete it once its run merges.
 
-- `widget-drafts-list-on-change`: the bar widget lists drafts only when counts change or on a full refresh (about a core of CPU, measured 2026-12-11).
 - Drafted, queued after the chains above: `preflight-checks-take-a-slot` (checks run one at a time and take a worker slot) and `cli-lazy-heavy-imports` (light commands skip the runner, supervisor, scout and eval imports).
 - `intake-prepare-and-queue`: the intake command's steps move behind `prepare` and `queue` in `loop/intake.py`.
 - `admission-decide`: one admission module decides which queued task starts and why others don't.

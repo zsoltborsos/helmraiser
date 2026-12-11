@@ -1463,11 +1463,11 @@ whole nested dictionaries.
 
 - **Worker settings.** `max_runs_per_project` (default 1) limits nonterminal runs per
   project (the two runs of an experiment's pair count as one); a top-level setting of
-  the same name in `project.toml` overrides it. Both
-  values must be positive integers. `max_parallel_runs` is how many child processes the long-running worker
-  (`work --watch`, `worker start`) runs at once; `--max-parallel N` overrides it for one
-  invocation. `worker_poll_seconds` is how often it re-checks the queue while nothing is
-  eligible. `base_sync_interval_seconds` (default 300) independently limits attempts
+  the same name in `project.toml` overrides it. Both values must be positive integers.
+  `max_parallel_runs` limits new starts by the long-running worker (`work --watch`,
+  `worker start`): it counts child processes plus one for a live preflight check.
+  `--max-parallel N` overrides the limit for one invocation. `worker_poll_seconds`
+  is how often it re-checks the queue while nothing is eligible. `base_sync_interval_seconds` (default 300) independently limits attempts
   to synchronize dependency-held PR bases per (project, local base branch), including
   failed or skipped attempts. Its cooldown lasts for the supervisor's lifetime.
   `worker_exclude_projects` lists repositories that `work` without
@@ -2080,6 +2080,11 @@ for one) is refused with exit 1, naming the primary checkout to use: preflight t
 primary checkout's HEAD and reads its `.helmraiser/project.toml`, which a run's worktree does
 not have.
 
+Preflight checks from `preflight`, `intake --check`, and scout run one at a time across
+projects on the same machine when they share a Helmraiser data directory. Separate data
+directories do not share the lock. A running check occupies one worker slot. Interactive
+text-mode `helmraiser preflight` reports a wait once on stderr.
+
 It adds a detached worktree of the repository's HEAD under
 `<worktree_root>/<repo-name>-<hash>` (or the project's explicit `worktree_dir`),
 runs the project's `setup` under
@@ -2572,6 +2577,7 @@ The `status.json` object has these fields:
 | `caps_enforced` | boolean | Whether `stop_at` enforcement is active: the `helmraiser caps on` / `off` switch, otherwise on |
 | `paused` | `null` or `{reason, until}` | Queue pause state; `until` is a Unix timestamp or `null` |
 | `held_providers` | object | Provider → `{until, detail}` for active provider holds; expired holds are omitted |
+| `preflight_check` | object or `null` | Live check in this data directory: `pid`, `process_start_token`, `repo` (repository root), and `started_at` (Unix seconds). An absent or stale record yields `null` |
 | `worker` | object | The background worker: its `worker.json` record (`pid`, `started_at`, `argv`, `log`, `projects`, `exclude_projects`, `max_parallel_runs`) with `state` `running` or `exited`, or `{"state": "none", "leeboard_holds": []}` without a record. A running worker also has `children`: one `{pid, project, run_id, kind, started_at}` per child in flight (`kind` is `run` or `scout`; scout children also have `scout_id`; `run_id` is available for fresh runs after registration via their task lock and child PID, and for selected resumptions), and `errors`: one `{project, stage, error, since, retry_at}` per project whose work currently fails (`stage` is `reconcile`, `task`, `start`, `run` or `scout`; `since` and `retry_at` are Unix timestamps). A running worker also has `skips: [{task_id, reason}]` for all current scheduler skip reasons (invalid tasks, quota, caps and optional [Leeboard holds](#leeboard-optional)), not skip history. The record also carries `code` (`{commit, snapshot}`: the commit of the code snapshot the worker runs, and its directory), `restarted` (`{at, from, to}`, the last restart on new code, commit hashes) after one, and `exit` (`{at, reason, error}`) once the worker has ended: `reason` is `stopped`, `max_runs`, or `error` with `error` saying why |
 
 `worker.leeboard_holds` is the last pass's survey from `worker.active.json`: rows have
@@ -3119,9 +3125,11 @@ serves only.
 
 `helmraiser work --watch` keeps running instead: it is the long-running worker. It runs
 each run in its own child process (`python -m helmraiser work --once --json --project
-<repo>` with the same data directory and caps flag), up to
-`max_parallel_runs` children at once globally. Independently, `max_runs_per_project`
-limits each project's nonterminal runs (default 1); higher limits permit only opted-in,
+<repo>` with the same data directory and caps flag). Before starting a child, it compares
+`max_parallel_runs` with the number of children plus one for a live preflight check in
+its data directory. A scout doing preflight counts in both roles, and already-running
+children continue. Independently, `max_runs_per_project` limits each project's
+nonterminal runs (default 1); higher limits permit only opted-in,
 disjoint, dependency-independent tasks. The two runs of an experiment's pair take one of
 those project slots together and a child each. A fresh child temporarily blocks further
 starts of its project until its run is registered through its task lock and PID. Each time a slot is

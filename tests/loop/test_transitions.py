@@ -424,6 +424,19 @@ def test_settle_run_without_state(ledger, data_dir, make_task, runtime_dir):
     assert status["awaiting_count"] == 0
 
 
+def test_settle_run_can_skip_status_publication(ledger, data_dir, make_task, runtime_dir):
+    task = make_task()
+    run_id = str(uuid4())
+    _record_run(ledger, task, run_id)
+
+    settle_run(ledger, run_id, "aborted", state=None, data_dir=data_dir, publish=False)
+
+    assert ledger.get_run(run_id)["status"] == ledger.get_task(task.task_id)["status"] == "aborted"
+    (event,) = ledger.events(run_id)
+    assert event["type"] == "run_end"
+    assert not (runtime_dir / "helmraiser" / "status.json").exists()
+
+
 def test_settle_run_unknown_run_is_noop(ledger, data_dir, make_task, runtime_dir):
     task = make_task()
     run_id = str(uuid4())

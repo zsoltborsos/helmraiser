@@ -88,8 +88,9 @@ def abort_run(
 ) -> bool:
     """Abort ``run_id`` recorded in ``project_dir``'s state; False if unknown.
 
-    ``settle_pair``: when this call closes the ledger run, let its pair's other arm win
-    by failure (``auto_pick``). ``abort_runs`` turns it off while it aborts both arms.
+    ``settle_pair``: when this call closes the ledger run, try a pick by failure and
+    publish status. ``abort_runs`` disables both while aborting a pair and publishes
+    once afterward.
 
     Raises ``ValueError`` when ``run_id`` is not a canonical UUID4.
     """
@@ -126,6 +127,7 @@ def abort_run(
                     lock_topic=str(run["topic_id"]),
                     active_minutes=0.0,
                     pick=settle_pair,
+                    publish=settle_pair,
                 )
         except (OSError, sqlite3.Error):
             pass
@@ -139,20 +141,17 @@ def _abort_unstarted(ledger: Ledger, run_id: str) -> bool:
     row = ledger.get_run(run_id)
     if row is None or row["status"] != RESUMING_RUN_STATUS or not ledger.claim_resumable(run_id):
         return False
-    try:
-        settle_run(
-            ledger,
-            run_id,
-            "aborted",
-            "aborted: before it started",
-            state=None,
-            data_dir=ledger.db_path.parent,
-            active_minutes=0.0,
-            pick=False,
-        )
-    except OSError:
-        # Retry status publication after the other arm has been handled.
-        pass
+    settle_run(
+        ledger,
+        run_id,
+        "aborted",
+        "aborted: before it started",
+        state=None,
+        data_dir=ledger.db_path.parent,
+        active_minutes=0.0,
+        pick=False,
+        publish=False,
+    )
     return True
 
 

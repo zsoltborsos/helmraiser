@@ -35,6 +35,7 @@ def settle_run(
     ended_at: float | None = None,
     summary_note: str | None = None,
     pick: bool = True,
+    publish: bool = True,
 ) -> None:
     """End or park a run; open a project state path only after closing the ledger run."""
     if not ledger.close_run(run_id, status, failure_reason, ended_at=ended_at):
@@ -72,4 +73,5 @@ def settle_run(
         restamp_summary(rundir, status, pr_url=pr_url, note=summary_note)
     except OSError:
         pass
-    write_status(ledger, data_dir)
+    if publish:
+        write_status(ledger, data_dir)

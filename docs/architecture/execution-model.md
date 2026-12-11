@@ -131,21 +131,24 @@ given a database path. It updates any existing state row through a single status
 mapping, releasing the run's lock in a `finally` when a lock topic is supplied. It
 then writes `run_end` to the ledger and `events.jsonl`, tries a pair pick
 by failure, restamps any existing summary, and refreshes `status.json`. `pick=False`
-skips the pick; `state=None` skips the project-state update and lock release. The
-runner writes its full summary after settlement.
+skips the pick; `state=None` skips the project-state update and lock release;
+`publish=False` skips the status refresh. The runner writes its full summary after
+settlement.
 
 Merge approval, rejection, `record-landed`, dead-worker and unstarted-arm abort, and
 reconciliation now also record `run_end`. Approval and rejection omit `active_minutes`.
 `record-landed` preserves the run's `ended_at` and records zero additional minutes,
-so an unmatched legacy start or resume does not accrue time until recording. Abort
-and reconcile also record zero rather than charging the time until recovery.
+so an unmatched legacy start or resume does not accrue time until recording. If the
+legacy run had no completed segment, the zero-minute `run_end` replaces the
+`ended_at - started_at` fallback, so `show` can report fewer minutes. Abort and
+reconcile also record zero rather than charging the time until recovery.
 
 Dead-worker abort releases the run's lock and changes a parked run's project state
-from `succeeded` to `aborted`. If an intermediate status write raises `OSError`, a
-pair abort still processes both arms before its final refresh. Reconcile refreshes
-`status.json` once per closed run and defers a status-file `OSError` until it has
-recorded the batch's `reconciled` events.
-Other status-building errors propagate without waiting for the batch.
+from `succeeded` to `aborted`. A pair abort processes both arms before refreshing
+`status.json` once, so a refresh error cannot prevent signaling the live arm.
+Reconcile refreshes `status.json` once per closed run and defers a status-file
+`OSError` until it has recorded the batch's `reconciled` events. Other status-building
+errors propagate without waiting for the batch.
 
 A fresh run first claims its task in project state;
 if another worker holds the lock, `work` skips that task without creating a run row or

@@ -167,7 +167,9 @@ def test_pair_abort_signals_live_arm_even_when_status_cannot_be_written(
 
 
 @pytest.mark.parametrize("parked", [False, True], ids=["unstarted-arm", "parked-arm"])
-def test_pair_abort_does_not_silence_invalid_status_config(tmp_project, live_pair, parked):
+def test_pair_abort_signals_live_arm_before_reporting_invalid_status_config(
+    tmp_project, live_pair, parked
+):
     ledger, live, other, state, _ = live_pair
     if parked:
         park(ledger, other)
@@ -180,8 +182,8 @@ def test_pair_abort_does_not_silence_invalid_status_config(tmp_project, live_pai
         abort_runs(tmp_project, live, controller)
 
     assert ledger.get_run(other)["status"] == "aborted"
-    assert controller.terminated == []
-    assert state.get_run(live)["status"] == "running"
+    assert controller.terminated == [ProcessIdentity(42, 42, "token")]
+    assert state.get_run(live)["status"] == "aborted"
     assert ledger.pair_for_run(live)["pick"] is None
 
 

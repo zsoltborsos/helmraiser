@@ -62,7 +62,6 @@ from helmraiser.loop.excerpt import DEFAULT_EXCERPT_CHARS, DEFAULT_EXCERPT_LINES
 from helmraiser.loop.experiments import RunArm, RunPair, apply_arm, arm_routing
 from helmraiser.loop.hints import SETUP_READONLY_HINT, setup_readonly_line
 from helmraiser.loop.merge import MergeDecision, decide
-from helmraiser.loop.pairs import auto_pick
 from helmraiser.loop.prompts import (
     NO_CHANGES_PROMPT,
     escalation_prompt,
@@ -89,7 +88,7 @@ from helmraiser.loop.services import RunningService, ServiceError, start_service
 from helmraiser.loop.shell import SANDBOX_HOST, UNCONFINED_NOTE, Wrap, run_shell, tail_lines
 from helmraiser.loop.spend import provider
 from helmraiser.loop.status import write_status
-from helmraiser.loop.transitions import STATE_STATUS as STATE_STATUS
+from helmraiser.loop.transitions import settle_run
 from helmraiser.loop.verify import VerifyResult, all_passed, last_verify_results, run_verify
 from helmraiser.pi.adapter import check_auth, session_id_for
 from helmraiser.pi.directives import (
@@ -2524,23 +2523,22 @@ class GovernedRun:
         self._stop_services()
         minutes = (self.clock() - self.started_at) / 60.0
         self.ledger.update_run(self.run_id, head_commit=self.head_commit, stage=None)
-        self.ledger.close_run(self.run_id, status, reason)
-        if (
-            status == "awaiting_approval"
-            and self.pending_approval in ("plan", "merge", "scope")
-            and self.ledger.pending_approval(self.run_id) is None
-        ):
-            self.ledger.record_approval(self.run_id, self.pending_approval, "pending")
-        try:
-            self.state.update_run_status(self.run_id, STATE_STATUS.get(status, "failed"))
-        finally:
-            if self.locked:
-                self.state.release_lock(self.run_id, self.lock_topic)
-        self._event(
-            "run_end",
-            {"status": status, "failure_reason": reason, "active_minutes": minutes},
+        pending_approval = (
+            self.pending_approval
+            if status == "awaiting_approval" and self.pending_approval in ("plan", "merge", "scope")
+            else None
         )
-        auto_pick(self.ledger, self.run_id)
+        settle_run(
+            self.ledger,
+            self.run_id,
+            status,
+            reason,
+            state=self.state,
+            data_dir=self.data_dir,
+            lock_topic=self.lock_topic if self.locked else None,
+            pending_approval=pending_approval,
+            active_minutes=minutes,
+        )
         outcome = RunOutcome(
             run_id=self.run_id,
             status=status,
@@ -2567,7 +2565,6 @@ class GovernedRun:
             scope_request=self.scope_request if status == "awaiting_approval" else None,
         )
         self._write_summary(outcome)
-        write_status(self.ledger, self.data_dir)
         return outcome
 
     def _write_summary(self, outcome: RunOutcome) -> None:

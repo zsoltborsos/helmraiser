@@ -125,6 +125,23 @@ The ledger is the source of truth. When a run is closed, the ledger writes its s
 and its task's status in the same transaction. For a pair, the task's status still
 accounts for the other run if it is nonterminal.
 
+**Settling a run.** `settle_run` in `loop/transitions.py` closes the ledger run and
+its task, records a pending approval if needed, and updates project state through a
+single status mapping, releasing the run's lock in a `finally` when a lock topic is
+supplied. It then writes `run_end` to the ledger and `events.jsonl`, tries a pair pick
+by failure, restamps any existing summary, and refreshes `status.json`. `pick=False`
+skips the pick; `state=None` skips the project-state update and lock release. The
+runner writes its full summary after settlement.
+
+Merge approval, rejection, `record-landed`, dead-worker and unstarted-arm abort, and
+reconciliation now also record `run_end`. Approval, rejection, and `record-landed`
+omit `active_minutes`; abort and reconcile record zero, so an open segment closed
+that way is not charged for the wall-clock time until recovery. The legacy
+elapsed-time fallback still applies to ended runs with no completed segment in
+their events. Dead-worker abort releases the run's lock and changes a parked run's
+project state from `succeeded` to `aborted`. Reconcile refreshes `status.json` once
+per closed run rather than once per batch.
+
 A fresh run first claims its task in project state;
 if another worker holds the lock, `work` skips that task without creating a run row or
 changing task status. Project state also allows a recorded run to be aborted from the

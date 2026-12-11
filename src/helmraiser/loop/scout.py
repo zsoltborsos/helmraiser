@@ -24,6 +24,8 @@ from helmraiser.loop.preflight import create_throwaway_worktree, remove_throwawa
 from helmraiser.loop.preflight import failed_scout_preflight as failed_scout_preflight
 from helmraiser.loop.preflight import normalize_scout_preflight as normalize_scout_preflight
 from helmraiser.loop.routing import calculate_headroom
+from helmraiser.loop.scout_state import DROP_CLASSES as DROP_CLASSES
+from helmraiser.loop.scout_state import draft_rows as draft_rows
 from helmraiser.pi.adapter import session_id_for
 from helmraiser.pi.directives import render_scout_directives
 from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest
@@ -34,7 +36,7 @@ from helmraiser.project_notes import (
     inside_without_symlinks,
     read_project_notes,
 )
-from helmraiser.task.loader import TaskLoadError, origin_from_text, parse_task, write_task
+from helmraiser.task.loader import parse_task, write_task
 from helmraiser.task.model import ID_PATTERN, ModelSpec, TaskSpec
 from helmraiser.task.paths import matches_paths, parse_paths
 from helmraiser.task.project import load_project_defaults, worktree_manager
@@ -42,7 +44,6 @@ from helmraiser.task.schema import validate_task
 from helmraiser.utils.markdown import parse_frontmatter, serialize_frontmatter
 
 SCOUT_TOOLS = ("read", "grep", "find", "ls")
-DROP_CLASSES = ("wrong", "unwanted", "duplicate", "unusable")
 PREPARATION_STOPPED_NOTE = "preparation stopped: the draft changed after Helmraiser last wrote it"
 _CANDIDATE_KEYS = frozenset(
     {
@@ -571,45 +572,6 @@ class ScoutOutcome:
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
-
-
-def draft_rows(
-    ledger: Ledger, *, project: str | None = None, now: float | None = None
-) -> list[dict[str, Any]]:
-    current = time.time() if now is None else now
-    rows = []
-    for row in ledger.list_tasks(status="draft", project=project):
-        parsed = parse_frontmatter(str(row["snapshot"]))
-        frontmatter = parsed.get("frontmatter") or {}
-        source = str(frontmatter.get("source") or "")
-        preparation = ledger.get_scout_draft(str(row["task_id"]))
-        scout = ledger.get_scout(preparation["scout_id"]) if preparation else None
-        path = Path(str(row["source_path"])).resolve()
-        try:
-            origin = origin_from_text(path.read_text(encoding="utf-8"))
-        except (OSError, TaskLoadError):
-            origin = None
-        rows.append(
-            {
-                "task_id": str(row["task_id"]),
-                "project": str(row["project"]),
-                "path": str(path),
-                "origin": origin,
-                "id": str(row["id"]),
-                "title": str(row["title"]),
-                "size": str(frontmatter.get("size") or "?"),
-                "lens": scout["lens"] if scout else "state",
-                "source": source,
-                "kind": "scout" if source.startswith("scout") else "manual",
-                "age": max(0, int(current - float(row["created_at"]))),
-                "intake_status": preparation["intake_status"] if preparation else "not_run",
-                "intake_error": preparation["intake_error"] if preparation else None,
-                "intake_notes": preparation["intake_notes"] if preparation else [],
-                "proposal": preparation["proposal"] if preparation else None,
-                "preflight": preparation["preflight"] if preparation else None,
-            }
-        )
-    return sorted(rows, key=lambda item: (item["project"], item["id"]))
 
 
 def resolve_draft(ledger: Ledger, task: str) -> dict[str, Any]:

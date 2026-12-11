@@ -22,19 +22,18 @@ from helmraiser.loop.intake import (
     run_intake,
 )
 from helmraiser.loop.scout import (
-    DROP_CLASSES,
     AcceptanceCallback,
     IntakeCallback,
     ScoutError,
     configured_focus_projects,
     configured_paused_projects,
-    draft_rows,
     drop_draft,
     effective_scout_limit,
     execute_scout,
     resolve_draft,
     scout_gate,
 )
+from helmraiser.loop.scout_state import DROP_CLASSES, draft_rows
 from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.task.model import TaskSpec
 from helmraiser.task.project import load_project_defaults

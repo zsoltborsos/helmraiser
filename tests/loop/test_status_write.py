@@ -76,6 +76,28 @@ def test_rewrites_meaningful_changes(tmp_path, payload, keys, value):
     assert json.loads(path.read_bytes()) == payload
 
 
+def test_replaces_numeric_boolean(tmp_path, payload):
+    path = tmp_path / "status.json"
+    existing = copy.deepcopy(payload)
+    existing["routing"]["headroom"]["codex"]["has_headroom"] = 1
+    path.write_text(json.dumps(existing), encoding="utf-8")
+
+    assert status.write_status_atomic(payload, path) == path
+    written = json.loads(path.read_bytes())
+    assert written["routing"]["headroom"]["codex"]["has_headroom"] is True
+
+
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+def test_replaces_invalid_constant_in_ignored_field(tmp_path, payload, number):
+    path = tmp_path / "status.json"
+    existing = copy.deepcopy(payload)
+    existing["routing"]["headroom"]["codex"]["weekly"]["elapsed"] = number
+    path.write_text(json.dumps(existing), encoding="utf-8")
+
+    assert status.write_status_atomic(payload, path) == path
+    assert json.loads(path.read_bytes()) == payload
+
+
 @pytest.mark.parametrize("invalid", [b"{broken", b"[]", b"\xff", b"[" * 2000])
 def test_replaces_invalid_snapshot(tmp_path, payload, invalid):
     path = tmp_path / "status.json"

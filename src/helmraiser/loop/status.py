@@ -8,7 +8,7 @@ import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from helmraiser.config import load_config
 from helmraiser.ledger.db import (
@@ -450,17 +450,35 @@ def _normalized_status(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _json_equal(left: Any, right: Any) -> bool:
+    """Compare JSON values without treating booleans as numbers."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _json_equal(v, right[k]) for k, v in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _json_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return bool(left == right)
+
+
+def _invalid_constant(value: str) -> NoReturn:
+    raise ValueError(f"non-JSON constant {value}")
+
+
 def write_status_atomic(payload: dict[str, Any], path: Path) -> Path:
     """Replace a missing, invalid or materially changed snapshot atomically."""
     try:
-        existing = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
-        pass
-    else:
-        if isinstance(existing, dict) and _normalized_status(existing) == _normalized_status(
-            payload
+        existing = json.loads(path.read_text(encoding="utf-8"), parse_constant=_invalid_constant)
+        if isinstance(existing, dict) and _json_equal(
+            _normalized_status(existing), _normalized_status(payload)
         ):
             return path
+    except (OSError, ValueError, RecursionError):
+        pass
 
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".status-", suffix=".json", dir=path.parent)

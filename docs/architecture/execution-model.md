@@ -169,8 +169,11 @@ variables expand and relative paths resolve from the repository. Per-project
 ## Intake: from draft to queued task
 
 `cli/commands.py` handles options, origin and model setup, opens the editor for
-interactive approval, and saves any proposed draft in check-only mode without
-opening the ledger. It renders text or JSON and chooses exit codes.
+interactive approval, and renders text or JSON and chooses exit codes. In check-only
+mode it saves the proposed draft only if the original task file still has the same
+bytes after preflight, so a task queued or edited during the check stays as it is.
+Check-only never opens the ledger, but archiving a model session can still create
+`<data-dir>/intake/<id>/sessions/`.
 
 In `loop/intake.py`, `prepare` calls the intake model only when an adapter is
 available and the task needs a valid acceptance block. It merges and validates the

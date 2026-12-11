@@ -22,7 +22,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Collection
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -393,7 +393,11 @@ def intake(
     if preview is not None:
         notes += preview.notes
         if prepared.proposal is not None:
-            write_task(prepared.spec, prepared.spec.source_path)
+            # Preflight may have taken long enough for the owner to edit or queue the task.
+            path = prepared.spec.source_path
+            with suppress(FileNotFoundError):
+                if path.read_bytes() == prepared.source_text.encode("utf-8"):
+                    write_task(prepared.spec, path)
 
     checked = prepared.check
     if checked is not None:

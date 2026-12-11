@@ -1298,6 +1298,36 @@ class TestIntakeCheck:
         assert fm["verify"][0].get("red_on_base", False) is red_on_base
         assert not (data_dir / "helmraiser.db").exists()
 
+    def test_check_only_does_not_overwrite_task_queued_during_preflight(
+        self, tmp_project, data_dir, ledger, monkeypatch
+    ):
+        path = write_task(tmp_project, DRAFT)
+        use_adapter(
+            monkeypatch,
+            ScriptedPiAdapter(
+                {
+                    "intake": PiScript(
+                        final_text=PROPOSAL.format(policy="review", isolation="process")
+                    )
+                }
+            ),
+        )
+
+        def run(repo, steps, **kwargs):
+            queued = invoke("intake", str(path), "--yes", "--json", data_dir=data_dir)
+            assert queued.exit_code == 0, queued.output
+            return {"commands": [{"name": step.name, "exit_code": 0} for step in steps]}
+
+        monkeypatch.setattr(intake_logic, "run_preflight_steps", run)
+        result = invoke("intake", str(path), "--check", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 0, result.output
+        out = json.loads(result.output)
+        assert out["check"]["summary"] == "green"
+        row = ledger.get_task(out["task_id"])
+        assert row["status"] == "queued"
+        assert path.read_bytes() == row["snapshot"].encode("utf-8")
+
     def test_proposal_failed_queue_check_leaves_original(self, tmp_project, data_dir, monkeypatch):
         self.preflight(monkeypatch, "fail")
         self.no_ledger(monkeypatch)
@@ -3393,6 +3423,27 @@ class TestIntakeSandbox:
         run_id = req.session_id.removesuffix("-intake")
         kept = data_dir / "intake" / run_id / "sessions" / "s.jsonl"
         assert kept.read_text() == "{}\n" and not req.session_dir.exists()
+
+    def test_check_only_keeps_session_files_without_creating_ledger(
+        self, tmp_project, data_dir, monkeypatch
+    ):
+        TestIntakeCheck.preflight(monkeypatch, "green")
+        TestIntakeCheck.no_ledger(monkeypatch)
+        adapter = _SessionWritingAdapter(
+            {"intake": PiScript(final_text=PROPOSAL.format(policy="review", isolation="process"))}
+        )
+        use_adapter(monkeypatch, adapter)
+        path = write_task(tmp_project, DRAFT)
+        assert not data_dir.exists()
+
+        result = invoke("intake", str(path), "--check", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 0, result.output
+        (req,) = adapter.calls
+        run_id = req.session_id.removesuffix("-intake")
+        kept = data_dir / "intake" / run_id / "sessions" / "s.jsonl"
+        assert kept.read_text() == "{}\n"
+        assert not (data_dir / "helmraiser.db").exists()
 
 
 @pytest.mark.parametrize(

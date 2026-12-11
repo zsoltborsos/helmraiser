@@ -86,6 +86,62 @@ async def test_mechanical_rebase_conflict_falls_back_to_implement(
     assert ledger.reworks(run_id)[0]["note"] == ledger.approvals(run_id)[0]["note"] == REBASE_NOTE
 
 
+@pytest.mark.parametrize("failure", ["integration", "diagnostics", "abort"])
+async def test_mechanical_rebase_checks_restoration_after_git_exceptions(
+    make_task, make_run, ledger, data_dir, config, monkeypatch, failure
+):
+    task, run_id, parked = await park_run(make_task, make_run)
+    tree = Path(parked.worktree_path)
+    move_base(task.project)
+    base = ledger.get_run(run_id)["base_branch"]
+    hand_back_rework(ledger, run_id, task, note=REBASE_NOTE, rebase=True, mechanical=True)
+    rebase_states = [
+        tree / _git(tree, "rev-parse", "--git-path", name)
+        for name in ("rebase-merge", "rebase-apply")
+    ]
+
+    def resolve(worktree):
+        assert _git(worktree, "rev-parse", "HEAD") == parked.head_commit
+        assert _git(worktree, "symbolic-ref", "--short", "HEAD") == parked.branch_name
+        assert _git(worktree, "status", "--porcelain") == ""
+        assert not any(state.exists() for state in rebase_states)
+        rebase_and_resolve(base)(worktree)
+
+    adapter = rework_adapter(PiScript(action=resolve))
+    resumed = resume_rework(run_id, adapter, config, ledger, data_dir)
+    git = resumed._git
+
+    def fail_git(*args):
+        if failure == "abort" and args == ("rebase", "--abort"):
+            raise subprocess.TimeoutExpired(args, 60)
+        if failure == "diagnostics" and "--diff-filter=U" in args:
+            raise OSError("cannot read conflict paths")
+        result = git(*args)
+        if failure == "integration" and "rebase" in args and args[-1] == f"refs/heads/{base}":
+            # The real integration has changed Git state before the timeout is reported.
+            assert result.returncode != 0 and any(state.is_dir() for state in rebase_states)
+            raise subprocess.TimeoutExpired(args, 60)
+        return result
+
+    monkeypatch.setattr(resumed, "_git", fail_git)
+    outcome = await resumed.run()
+
+    if failure == "abort":
+        assert outcome.status == "failed"
+        assert outcome.failure_reason.startswith("rebase_mechanical_cleanup:")
+        assert adapter.calls_for("implement") == []
+        assert any(state.is_dir() for state in rebase_states)
+        assert ledger.events(run_id, types=("rebase_mechanical_fallback",)) == []
+    else:
+        assert outcome.status == "awaiting_approval", outcome.failure_reason
+        assert len(adapter.calls_for("implement")) == 1
+        (fallback,) = ledger.events(run_id, types=("rebase_mechanical_fallback",))
+        assert fallback["payload"]["reason"] == "conflict"
+        assert fallback["payload"]["detail"]
+        (rebased,) = ledger.events(run_id, types=("rebased",))
+        assert "mechanical" not in rebased["payload"]
+
+
 async def test_mechanical_rebase_verify_failure_falls_back_to_implement(
     make_task, make_run, ledger, data_dir, config
 ):

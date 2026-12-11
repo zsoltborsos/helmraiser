@@ -1063,42 +1063,16 @@ class GovernedRun:
             raise _RunFailed(
                 "failed", f"rebase_mechanical: cannot read HEAD: {head.stderr.strip()}"
             )
-        ref = f"refs/heads/{base}"
-        operation = "merge" if self.pr_url else "rebase"
-        if operation == "merge":
-            result = self._git(
-                "merge", "--ff", "--commit", "--no-edit", "--no-squash", "--no-autostash", ref
-            )
-        else:
-            result = self._git("-c", "rebase.updateRefs=false", "rebase", "--no-autostash", ref)
-        if result.returncode != 0:
-            unmerged = self._git("diff", "--name-only", "--diff-filter=U", "-z").stdout
-            paths = unmerged.split("\0")[:-1]
-            detail = (
-                ", ".join(paths)
-                or result.stderr.strip()
-                or result.stdout.strip()
-                or f"git {operation} exited {result.returncode}"
-            )
-            aborted = self._git(operation, "--abort")
-            # Git may have refused to start, leaving nothing to abort.
-            if (
-                self._git("rev-parse", "--verify", "HEAD").stdout != head.stdout
-                or self._rebase_in_progress()
-                or self._merge_in_progress()
-            ):
-                raise _RunFailed(
-                    "failed",
-                    f"rebase_mechanical_cleanup: could not restore HEAD and clear Git state "
-                    f"after {operation}: {aborted.stderr.strip() or detail}",
-                )
+        failure = self._try_mechanical_rebase(base, head.stdout.strip())
+        if failure is not None:
+            detail, conflicted = failure
             self._event(
                 "rebase_mechanical_fallback",
                 {"reason": "conflict", "base_branch": base, "detail": detail},
                 stage="implement",
             )
             return await self._finish_from_rework(
-                plan, note=mechanical_rebase_conflict_note(detail, conflicted=bool(paths))
+                plan, note=mechanical_rebase_conflict_note(detail, conflicted=conflicted)
             )
 
         self._stage("verify")
@@ -1116,6 +1090,61 @@ class GovernedRun:
             note=mechanical_rebase_verify_note(base_adopted=self.rebase_onto is None),
             verify_results=self.last_results,
         )
+
+    def _try_mechanical_rebase(self, base: str, head: str) -> tuple[str, bool] | None:
+        """Integrate on a clean branch. On failure, restore it before returning a diagnostic."""
+        ref = f"refs/heads/{base}"
+        operation = "merge" if self.pr_url else "rebase"
+        try:
+            if operation == "merge":
+                result = self._git(
+                    "merge", "--ff", "--commit", "--no-edit", "--no-squash", "--no-autostash", ref
+                )
+            else:
+                result = self._git("-c", "rebase.updateRefs=false", "rebase", "--no-autostash", ref)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            # Git may already have changed the worktree before a timeout or read error.
+            detail = str(exc)
+        else:
+            if result.returncode == 0:
+                return None
+            detail = (
+                result.stderr.strip()
+                or result.stdout.strip()
+                or f"git {operation} exited {result.returncode}"
+            )
+        paths = []
+        try:
+            unmerged = self._git("diff", "--name-only", "--diff-filter=U", "-z")
+            if unmerged.returncode == 0:
+                paths = unmerged.stdout.split("\0")[:-1]
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            pass  # Diagnostics are best effort; keep the original Git error.
+        finally:
+            self._abort_mechanical_rebase(operation, head, detail)
+        return ", ".join(paths) or detail, bool(paths)
+
+    def _abort_mechanical_rebase(self, operation: str, head: str, detail: str) -> None:
+        try:
+            abort_detail = self._git(operation, "--abort").stderr.strip()
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            abort_detail = str(exc)
+        # Git may have refused to start, leaving nothing to abort. Trust the state,
+        # not the exit code of the abort, and never reset the worktree destructively.
+        error = f"rebase_mechanical_cleanup: could not restore the run branch after {operation}"
+        try:
+            restored = (
+                self._git("rev-parse", "--verify", "HEAD").stdout.strip() == head
+                and self._git("symbolic-ref", "--quiet", "HEAD").stdout.strip()
+                == f"refs/heads/{self.branch_name}"
+                and not self._merge_in_progress()
+                and not self._rebase_in_progress()
+                and not self._has_tracked_changes()
+            )
+        except (OSError, subprocess.SubprocessError, UnicodeError, RuntimeError) as exc:
+            raise _RunFailed("failed", f"{error}: {exc}") from exc
+        if not restored:
+            raise _RunFailed("failed", f"{error}: {abort_detail or detail}")
 
     def _verify_existing_head(self, *, mechanical: bool = False) -> bool:
         self.head_commit = self._git("rev-parse", "HEAD").stdout.strip()

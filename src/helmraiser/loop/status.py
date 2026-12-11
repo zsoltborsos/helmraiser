@@ -16,9 +16,11 @@ from helmraiser.ledger.db import (
     RESUMING_RUN_STATUS,
     TERMINAL_RUN_STATUSES,
     Ledger,
+    ProjectScope,
     default_data_dir,
 )
 from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop import admission
 from helmraiser.loop.pairs import awaiting_pick_count, run_pair
 from helmraiser.loop.routing import calculate_headroom
 from helmraiser.loop.spend import (
@@ -61,7 +63,9 @@ def _task_origin(task_row: dict[str, Any]) -> TaskOrigin | None:
 
 
 def held_task_text(task_id: str, hold: dict[str, Any]) -> str:
-    """Format project-run and/or dependency holds without inventing a holder."""
+    """Format an admission skip or a legacy project-run and/or dependency hold."""
+    if "kind" in hold:
+        return f"{task_id}: {hold['text']}"
     text = task_id
     if "run_id" in hold:
         wait = f"awaiting {hold['pending']} approval" if hold["pending"] else str(hold["status"])
@@ -117,9 +121,8 @@ def never_startable_rows(
     for task in queued:
         try:
             spec = parse_task(str(task["snapshot"]), Path(str(task["source_path"])), config)
-        except (TaskLoadError, ValueError, OSError):
-            # An invalid task or project.toml is reported where it is scheduled; a
-            # status write must never fail on it.
+        except Exception:
+            # Admission reports unloadable tasks; don't fail the projection list on them.
             continue
         block = never_startable(config, spec)
         if block is not None:
@@ -336,8 +339,18 @@ def build_status(
     for task in ledger.list_tasks(status="draft"):
         project = str(task["project"])
         draft_counts[project] = draft_counts.get(project, 0) + 1
+    caps_enforced = caps_enforcement(ledger, config)[0]
+    usage_payload = usage(ledger, config, now, live=live_for(ledger, config, now))
     queued = ledger.list_tasks(status="queued")
-    held_by = ledger.held_tasks(config=config)
+    decision = admission.decide(
+        ledger, config, ProjectScope.of(), survey=True, forks=False, readings=usage_payload
+    )
+    held_by = {skip.task_id: dict(skip.payload) for skip in decision.skips if skip.is_hold}
+    held_details = held_by | {
+        skip.task_id: {**skip.payload, "kind": skip.kind, "text": skip.text}
+        for skip in decision.skips
+        if skip.kind in ("invalid", "provider", "caps", "never_startable")
+    }
     queue_next = [
         {
             "task_id": task["task_id"],
@@ -357,13 +370,11 @@ def build_status(
             "title": task["title"],
             "project": task["project"],
             "origin": _task_origin(task),
-            **held_by[task["task_id"]],
+            **held_details[task["task_id"]],
         }
         for task in queued
-        if task["task_id"] in held_by
+        if task["task_id"] in held_details
     ]
-    caps_enforced = caps_enforcement(ledger, config)[0]
-    usage_payload = usage(ledger, config, now, live=live_for(ledger, config, now))
     return {
         "updated_at": datetime.fromtimestamp(now, tz=UTC).isoformat(),
         "queued_count": len(queued),

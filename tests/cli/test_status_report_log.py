@@ -6,7 +6,9 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -16,8 +18,11 @@ from helmraiser.cli import app, monitor
 from helmraiser.config import DEFAULT_CONFIG, SUBSCRIPTION_TEMPLATES
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop import admission
 from helmraiser.loop.report import parse_since
-from helmraiser.task.loader import parse_task
+from helmraiser.task.loader import parse_task, render_task
+from helmraiser.task.model import ModelSpec
+from tests.ledger.test_db import make_spec, run_row
 
 runner = CliRunner()
 
@@ -695,7 +700,7 @@ class TestStatus:
         ]
 
     def test_tasks_held_by_a_parked_run_are_marked(
-        self, ledger: Ledger, data_dir: Path, tmp_project: Path, cli_env: Path
+        self, ledger: Ledger, data_dir: Path, tmp_project: Path, cli_env: Path, git_init
     ):
         parked = seed_task(ledger, tmp_project, task_id="parked")
         ledger.set_task_status(parked, "awaiting_approval")
@@ -705,6 +710,8 @@ class TestStatus:
         held = seed_task(ledger, tmp_project, task_id="later", title="Later")
         ledger.set_task_status(held, "queued")
         other = tmp_project.parent / "other"
+        other.mkdir()
+        git_init(other)
         free = seed_task(ledger, other, task_id="free", priority="low")
         ledger.set_task_status(free, "queued")
 
@@ -730,6 +737,97 @@ class TestStatus:
         assert written["held"] == out["held"]
         human = "".join(invoke("status", data_dir=data_dir).output.split())
         assert f"Held:{held}byrunr-wait(awaitingmergeapproval)" in human
+
+    def test_status_held_lists_skipped_tasks(
+        self, ledger, data_dir, tmp_project, git_init, configured_config, fake_lb, monkeypatch
+    ):
+        monkeypatch.setattr(monitor, "load_config", lambda: configured_config)
+        monkeypatch.setattr(
+            admission, "fork_decision", lambda *args: pytest.fail("status must not evaluate forks")
+        )
+        other = tmp_project.parent / "other"
+        other.mkdir()
+        git_init(other)
+        holder = make_spec(other, "holder", status="running")
+        held = make_spec(other, "sibling", priority="high")
+        provider = make_spec(
+            tmp_project,
+            "quota",
+            priority="critical",
+            models={"implement": ModelSpec("held/impl", "high")},
+            origin={"kind": "fo", "session": "quota-session"},
+        )
+        invalid = make_spec(tmp_project, "invalid", verify=())
+        unloadable = make_spec(tmp_project, "unloadable", priority="low")
+        for spec in (holder, held, provider, invalid):
+            ledger.upsert_task(spec, render_task(spec))
+        snapshot = render_task(unloadable).replace("timeout: 300", "timeout: null")
+        ledger.upsert_task(unloadable, snapshot)
+        ledger.create_run(run_row("running-holder", holder.task_id, str(other)))
+        until = time.time() + 3600
+        ledger.hold_provider("held", until, "quota")
+        quota_text = f"held out of quota until {datetime.fromtimestamp(until):%H:%M}"
+        invalid_error = "at least one verify step is required for a queued task"
+        project_hold = {"run_id": "running-holder", "status": "running", "pending": None}
+        expected_rows = [
+            {
+                "task_id": provider.task_id,
+                "id": "quota",
+                "title": "Task quota",
+                "project": str(tmp_project),
+                "origin": {"kind": "fo", "session": "quota-session"},
+                "reason": "quota:held",
+                "until": until,
+                "kind": "provider",
+                "text": quota_text,
+            },
+            {
+                "task_id": held.task_id,
+                "id": "sibling",
+                "title": "Task sibling",
+                "project": str(other),
+                "origin": None,
+                **project_hold,
+            },
+            {
+                "task_id": invalid.task_id,
+                "id": "invalid",
+                "title": "Task invalid",
+                "project": str(tmp_project),
+                "origin": None,
+                "errors": [invalid_error],
+                "kind": "invalid",
+                "text": f"invalid: {invalid_error}",
+            },
+        ]
+        for paused in (None, {"reason": "maintenance", "until": None}):
+            if paused:
+                ledger.pause_queue("maintenance")
+            result = invoke("status", "--json", data_dir=data_dir)
+            assert result.exit_code == 0, result.output
+            out = json.loads(result.stdout)
+            assert out["paused"] == paused
+            written = json.loads(Path(out["status_path"]).read_text())
+            assert written["held"] == out["held"]
+            assert out["held"][:3] == expected_rows
+            (bad,) = out["held"][3:]
+            assert bad["task_id"] == unloadable.task_id
+            assert bad["kind"] == "invalid"
+            assert bad["errors"][0].startswith("task could not be loaded:")
+            assert [(row["task_id"], row["held_by"]) for row in out["queue_next"]] == [
+                (provider.task_id, None),
+                (held.task_id, project_hold),
+                (invalid.task_id, None),
+                (unloadable.task_id, None),
+            ]
+
+        result = invoke("status", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        human = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", result.stdout).split())
+        assert f"Held: {provider.task_id}: {quota_text}" in human
+        assert f"Held: {invalid.task_id}: invalid: {invalid_error}" in human
+        assert f"Held: {unloadable.task_id}: invalid: task could not be loaded:" in human
+        assert fake_lb.calls() == []
 
     def test_status_json_includes_subscription_usage(
         self, ledger, data_dir, tmp_project, cli_env, subscription_config

@@ -69,7 +69,7 @@ section) in your own commit on the base branch, **before** `intake`, so the run 
 from it. Remove the line yourself once the run has merged: after `land` for
 `delivery: pr` (`pick` and `approve` only open the PR), after `approve` or `pick` for
 merge delivery. Do not commit to the base branch while a `delivery: pr` run is in flight:
-`land` then refuses until `rework --rebase`. Keep `TASKS.md` out of the task's `paths`, or
+`land` then refuses until `rework <run> --rebase` (no `--note`; see §8). Keep `TASKS.md` out of the task's `paths`, or
 every sibling task overlaps.
 
 Diff guards must use `$HELMRAISER_BASE_SHA`, so scope checks use the captured base
@@ -121,6 +121,13 @@ While the PR remains OPEN, `helmraiser rework <run> --note '<feedback>'` restore
 its worktree and hands the same run back for implementation and governed checks;
 subsequent approval updates the original PR. Closed or merged PRs cannot be
 reworked. Plan/scope approvals instead resume work.
+When the base moved and nothing else needs changing, run
+`helmraiser rework <run> --rebase` with no `--note`. The worker then rebases (merges
+the base for a published PR), re-verifies and re-reviews with no implement session.
+On a conflict, uncommitted files or a failed verify, it records
+`rebase_mechanical_fallback` and hands the run to the implementer. Add `--note` only
+when the code must change too: a note always takes the implementer path, which costs
+a full implement session.
 Review each rework's own diff, from the head you reviewed to the new head, before
 approving again: gates and acceptance pass even when an assertion has been deleted.
 Count assertions per test file across that diff (some repos ship a script for this,

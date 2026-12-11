@@ -19,7 +19,7 @@ from helmraiser.cli import app, commands
 from helmraiser.config import DEFAULT_CONFIG
 from helmraiser.isolation import process as process_module
 from helmraiser.isolation.process import ProcessIsolation
-from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.db import Ledger, default_data_dir
 from helmraiser.loop import intake as intake_logic
 from helmraiser.loop import preflight as preflight_logic
 from helmraiser.loop.intake import _intake_model_overrides, build_intake_prompt
@@ -1417,6 +1417,34 @@ class TestIntakeCheck:
         assert srt_calls(intake_srt_log)
         if not queue:
             assert path.read_bytes() == original
+
+    @pytest.mark.parametrize("data_dir_override", [False, True])
+    def test_check_only_real_preflight_does_not_create_data_dir(
+        self, tmp_project, data_dir, intake_srt_log, monkeypatch, data_dir_override
+    ):
+        self.no_ledger(monkeypatch)
+        monkeypatch.setenv("HELMRAISER_DATA_DIR", str(data_dir))
+        args = []
+        if data_dir_override:
+            existing = data_dir.with_name("existing-data")
+            existing.mkdir()
+            args = ["--data-dir", str(existing)]
+        use_adapter(monkeypatch, ScriptedPiAdapter({}))
+        path = write_task(
+            tmp_project, COMPLETE.replace("pytest -q", "test -f .git && test -f README.md")
+        )
+        assert not data_dir.exists()
+
+        result = runner.invoke(app, ["intake", str(path), "--check", "--json", *args])
+
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert json.loads(result.output)["check"]["summary"] == "green"
+        (call,) = srt_calls(intake_srt_log)
+        worktree = Path(call["cwd"])
+        assert worktree != tmp_project
+        assert_cleaned_up(tmp_project, data_dir, worktree)
+        assert default_data_dir() == data_dir
+        assert not data_dir.exists()
 
     def test_cli_executes_on_head_with_setup_and_cleanup(
         self, tmp_project, tmp_path, data_dir, isolated_config, intake_srt_log, monkeypatch

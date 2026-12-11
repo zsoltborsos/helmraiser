@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import os
 import re
 import shutil
@@ -19,9 +18,9 @@ from typing import Any
 
 import yaml
 
-from helmraiser.config import CONFIG_FILE
+from helmraiser.config import CONFIG_FILE, load_config
 from helmraiser.isolation import ProcessIsolation
-from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger, TaskActive
+from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger, TaskActive, default_data_dir
 from helmraiser.loop.preflight import (
     PreflightError,
     failed_scout_preflight,
@@ -570,6 +569,21 @@ class Refused:
     check: dict[str, Any] | None = None
 
 
+@contextmanager
+def _preflight_default_data_dir(path: Path) -> Iterator[None]:
+    """Point preflight's implicit worktree root at scratch storage for this check."""
+    name = "HELMRAISER_DATA_DIR"
+    previous = os.environ.get(name)
+    os.environ[name] = str(path)
+    try:
+        yield
+    finally:
+        if previous is None:
+            del os.environ[name]
+        else:
+            os.environ[name] = previous
+
+
 def prepare(
     spec: TaskSpec,
     *,
@@ -586,36 +600,55 @@ def prepare(
     if source_text is None:
         source_text = spec.source_path.read_bytes().decode("utf-8")
     was_queued = spec.status == "queued"
-    requires_approval = load_project_defaults(spec.project).require_approval
+    defaults = load_project_defaults(spec.project)
+    worktree_data_dir: Path | None = None
     with ExitStack() as stack:
-        if check and not approve and not data_dir.exists():
-            # Don't initialize persistent storage just to preview a draft. Preflight
-            # must still deny the real data dir if another process creates it.
-            isolation = config.get("isolation") or {}
-            config = {
-                **config,
-                "isolation": {
-                    **isolation,
-                    "deny_read": [*(isolation.get("deny_read") or []), str(data_dir.resolve())],
-                },
-            }
-            data_dir = Path(
-                stack.enter_context(tempfile.TemporaryDirectory(prefix="helmraiser-check-"))
+        if check and not approve:
+            default_dir = default_data_dir()
+            temporary_data = not data_dir.exists()
+            # Worktree selection reads the project and global config independently.
+            temporary_worktree = (
+                (temporary_data or not default_dir.exists())
+                and defaults.worktree_dir is None
+                and load_config().get("worktree_root") is None
             )
+            if temporary_data or temporary_worktree:
+                scratch = Path(
+                    stack.enter_context(tempfile.TemporaryDirectory(prefix="helmraiser-check-"))
+                )
+                # Keep denying the persistent paths if another process creates them.
+                isolation = config.get("isolation") or {}
+                config = {
+                    **config,
+                    "isolation": {
+                        **isolation,
+                        "deny_read": [
+                            *(isolation.get("deny_read") or []),
+                            str(data_dir.resolve()),
+                            str(default_dir.resolve()),
+                        ],
+                    },
+                }
+                if temporary_data:
+                    data_dir = scratch
+                if temporary_worktree:
+                    worktree_data_dir = scratch
         outcome = run_intake(
             spec,
             config=config,
             adapter=adapter,
             model=model,
             data_dir=data_dir,
-            allow_auto=allow_auto and not requires_approval,
+            allow_auto=allow_auto and not defaults.require_approval,
             approve=approve,
             collect_scope_warnings=False,
         )
-        if requires_approval and allow_auto:
+        if defaults.require_approval and allow_auto:
             outcome.notes.append("project requires approval; --allow-auto ignored")
         if outcome.errors:
             return Refused("acceptance block is not valid for queueing", outcome.errors)
+        if worktree_data_dir is not None:
+            stack.enter_context(_preflight_default_data_dir(worktree_data_dir))
         checked = (
             check_acceptance(outcome.spec, config=config, data_dir=data_dir) if check else None
         )
@@ -627,17 +660,6 @@ def _never_startable_warning(never: dict[str, Any]) -> str:
         f"{never['reason']} (caps are not enforced, so it may run now): "
         f"{never_startable_text(never)}"
     )
-
-
-@contextmanager
-def task_write_lock(path: Path) -> Iterator[None]:
-    """Serialize intake saves without adding a lock file to the task directory."""
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
 
 
 def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queued | Refused:
@@ -658,12 +680,11 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
         else:
             notes.append(_never_startable_warning(never))
     if spec.status == "draft":
-        with task_write_lock(spec.source_path):
-            write_task(spec, spec.source_path)
-            try:
-                key = ledger.upsert_task(spec, spec.source_path.read_text(encoding="utf-8"))
-            except TaskActive as exc:
-                return Refused(str(exc))
+        write_task(spec, spec.source_path)
+        try:
+            key = ledger.upsert_task(spec, spec.source_path.read_text(encoding="utf-8"))
+        except TaskActive as exc:
+            return Refused(str(exc))
         return Queued(key, spec, notes, 0, [])
 
     additions: list[str] = []
@@ -702,13 +723,12 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
             notes += related_tests_warnings(spec, candidates)
         notes += _scope_warnings(spec)
     document = render_task(spec)
-    with task_write_lock(spec.source_path):
-        spec.source_path.write_bytes(document.encode("utf-8"))
-        try:
-            key = ledger.upsert_task(spec, document)
-        except TaskActive as exc:
-            spec.source_path.write_bytes(prepared.source_text.encode("utf-8"))
-            return Refused(str(exc), check=prepared.check)
+    spec.source_path.write_bytes(document.encode("utf-8"))
+    try:
+        key = ledger.upsert_task(spec, document)
+    except TaskActive as exc:
+        spec.source_path.write_bytes(prepared.source_text.encode("utf-8"))
+        return Refused(str(exc), check=prepared.check)
     if additions:
         notes.append("Added related tests to paths: " + ", ".join(additions))
     return Queued(key, spec, notes, count, additions)

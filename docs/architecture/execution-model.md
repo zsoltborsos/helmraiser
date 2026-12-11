@@ -171,12 +171,11 @@ variables expand and relative paths resolve from the repository. Per-project
 `cli/commands.py` handles options, origin and model setup, opens the editor for
 interactive approval, and renders text or JSON and chooses exit codes. In check-only
 mode it saves a proposed draft only if the file still matches the bytes it loaded.
-The comparison and save share a lock with intake queue writes, so a concurrent
-`intake --yes` cannot leave a queued ledger row pointing to a draft file. The
-lock is not held during the model call or preflight. Check-only never opens the
-ledger or creates the configured data directory. If that directory does not
-exist, model session files and the preflight setup cache use temporary storage
-for the duration of the check; otherwise the usual archive and cache are used.
+Check-only never opens the ledger or initializes a missing data directory. If the
+selected data directory does not exist, model session archives and the setup cache
+use temporary storage. The implicit preflight worktree also uses temporary storage
+if the selected or default data directory is missing; explicit worktree locations
+are unchanged.
 
 In `loop/intake.py`, `prepare` calls the intake model only when an adapter is
 available and the task needs a valid acceptance block. It merges and validates the

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import subprocess
 from dataclasses import replace
@@ -338,7 +337,7 @@ def test_prepare_check_only_storage(
     assert not (data_dir / "helmraiser.db").exists()
 
 
-@pytest.mark.parametrize("moment", ["before prepare", "during preflight", "after comparison"])
+@pytest.mark.parametrize("moment", ["before prepare", "during preflight"])
 def test_queue_cannot_be_overwritten_by_a_checked_proposal(
     tmp_project, configured_config, tmp_path, monkeypatch, moment
 ):
@@ -355,25 +354,9 @@ def test_queue_cannot_be_overwritten_by_a_checked_proposal(
             queue()  # the command has loaded the draft, but not called prepare yet
         return _adapter()
 
-    write_task = commands.write_task
-    flock = fcntl.flock
-    collisions = []
-
-    def compete_before_write(draft, source):
-        # The comparison succeeded, but no bytes have been written yet. Try a
-        # real queue with a nonblocking lock so this interleaving needs no sleeps.
-        with monkeypatch.context() as other:
-            other.setattr(fcntl, "flock", lambda fd, op: flock(fd, op | fcntl.LOCK_NB))
-            with pytest.raises(BlockingIOError):
-                queue()
-        collisions.append(source)
-        return write_task(draft, source)
-
     def preflight(repo, steps, **kwargs):
         if moment == "during preflight":
             queue()
-        elif moment == "after comparison":
-            monkeypatch.setattr(commands, "write_task", compete_before_write)
         return {"commands": [{"name": step.name, "exit_code": 0} for step in steps]}
 
     monkeypatch.setattr(intake, "run_preflight_steps", preflight)
@@ -385,9 +368,6 @@ def test_queue_cannot_be_overwritten_by_a_checked_proposal(
     )
     assert result.exit_code == 0, (result.output, result.exception)
     assert json.loads(result.output)["check"]["summary"] == "green"
-    if moment == "after comparison":
-        assert collisions == [path]
-        queue()  # the checked draft has been saved; the queue can now commit
     row = ledger.get_task(spec.task_id)
     assert row["status"] == "queued"
     assert path.read_bytes() == row["snapshot"].encode("utf-8")

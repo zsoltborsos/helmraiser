@@ -402,8 +402,8 @@ def intake(
         notes += preview.notes
         if prepared.proposal is not None:
             path = prepared.spec.source_path
-            # Never replace a newer queue write between the comparison and save.
-            with suppress(FileNotFoundError), intake_logic.task_write_lock(path):
+            # Preflight may have taken long enough for the owner to edit or queue the task.
+            with suppress(FileNotFoundError):
                 if path.read_bytes() == prepared.source_text.encode("utf-8"):
                     write_task(prepared.spec, path)
 

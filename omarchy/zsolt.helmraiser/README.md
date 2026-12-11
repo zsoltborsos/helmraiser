@@ -47,25 +47,26 @@ The panel lists the following:
 ## Where the data comes from
 
 `status.json` changes only when a helmraiser command writes it. The widget therefore runs
-`<helmraiserBin> status --json` every `refreshIntervalSec`, when the panel opens and on a
-right click. That command also rewrites the file. Its output includes the awaiting and
-failed rows, which the file does not have. The widget also watches the file for the
+`<helmraiserBin> status --json` every `refreshIntervalSec`, when the panel opens, and on a
+right click or `r`. That command also rewrites the file. Its output includes the
+awaiting and failed rows, which the file does not have. The widget also watches for
 writes that `work`, `approve` and `reject` make between ticks. It looks for the file at
 `$XDG_RUNTIME_DIR/helmraiser/status.json`, then `$HELMRAISER_DATA_DIR/status.json`, then
 `~/.helmraiser/status.json`. After the first successful poll it uses the `status_path`
 that the CLI reports.
 
-Both status sources include per-project draft counts. After a successful status read,
-the widget runs `<helmraiserBin> drafts list --json` only while drafts exist, and only if
-no list request is already running. A successful list read replaces the draft rows;
-a failed request keeps the previous rows. A zero draft count clears them without a
-list request.
+Both status sources include per-project draft counts. When drafts exist and no list
+request is already running, the widget runs `<helmraiserBin> drafts list --json` on the
+first status with drafts, when the per-project counts differ from the last successful
+list, or on a full refresh (timer, right click, `r`, or panel open). It does not list
+on every `status.json` write. A successful list read replaces the draft rows; a failed
+request keeps the previous rows. A zero draft count clears them without a list request.
 
 Drop runs `<helmraiserBin> drafts drop <task_id> --reason "dropped from the Helmraiser widget" --json`.
 It marks the draft dropped and keeps its file. Like other actions, it allows only one
-action at a time, shows the result or error, and refreshes status afterwards. Intake
-stays in agent sessions so someone reviews the acceptance block; the widget does not
-intake, edit or queue drafts.
+action at a time, shows the result or error, and uses the same full refresh afterwards.
+Intake stays in agent sessions so someone reviews the acceptance block; the widget does
+not intake, edit or queue drafts.
 
 The queue, worker and caps buttons run `<helmraiserBin> queue pause|resume --json`,
 `<helmraiserBin> worker start|stop --json` and `<helmraiserBin> caps on|off --json`.

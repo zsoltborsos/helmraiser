@@ -112,7 +112,7 @@ line is one queued task; delete it once its run merges.
 
 - `scout-shares-acceptance-check`: scout uses intake's acceptance check, not its own copy.
 - `admission-decide`: one admission module decides which queued task starts and why others don't.
-- `ledger-close-run-one-transaction`: run and task status in one ledger transaction.
+- `run-transitions-module`: one module settles a run (ledger, state.db, lock, `run_end`, pick, summary, status).
 
 ## Batch jobs (agreed 2026-12-10, after the admission tasks)
 

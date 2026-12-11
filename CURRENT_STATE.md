@@ -4,6 +4,8 @@
 
 The ledger is at schema version 12, with `experiments` and `pairs` tables for live experiments (tables and ledger lifecycle methods); a version 11 ledger is backed up beside itself (`helmraiser.db.v11-<UTC time>.bak`) and upgraded on the first open with no live run (`starting`, `running`, `verifying`, `reviewing`, `aborting`), and until then opens at 11 with `Ledger.upgrade_pending` saying why.
 
+`Ledger.close_run` writes a run's final or parked status and its task's status in one transaction; the runner's close, `approve`/`reject`/record-landed, abort and reconcile all use it.
+
 `helmraiser stats --json` provides read-only window/project outcome, quality, failure, cost, latency, scout-funnel and weekly aggregates, with scout acceptance/scope fingerprints and cooldown scheduling errors isolated per project.
 
 `helmraiser eval review|report` (`loop/eval_review.py`) replays past review stages from their stored prompts at the verified reviewed commit (withholding evidence files written after that review) under seven reviewer variants (baseline, no skills, curated skills, Spec plus Standards, both, and a review procedure on the single or Spec reviewer), optionally repeated (`--repeat`) or on another review model (`--review-model`), judges findings blind against labelled cases and reports recall (mean and spread across reps), severity, clean-case findings, reading effort and cost; nothing in the live loop changes. `helmraiser eval implement` (`loop/eval_implement.py`) queues a past experiment's tasks again in a separate eval data dir, each on a local `helmraiser-replay/<name>/<id>` branch at the base commit its pair started from, so a live experiment there compares implementation setups on known tasks.

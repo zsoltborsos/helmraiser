@@ -554,6 +554,38 @@ async def test_contract_failure_stops_admission_and_pauses_queue(ledger, tmp_pat
     assert ledger.batch_progress(job_id)["calls"] == 1
 
 
+@pytest.mark.parametrize("owner_pauses", [False, True])
+async def test_contract_queue_pause_error_surfaces(ledger, tmp_path, monkeypatch, owner_pauses):
+    job_id, results = seed_job(ledger, tmp_path, [{"id": i, "prompt": i} for i in "ab"])
+    error_type = OSError if owner_pauses else sqlite3.OperationalError
+    failure = error_type("cannot pause the queue")
+    statuses = []
+
+    def fail_pause(_reason):
+        statuses.append(ledger.get_batch_job(job_id)["status"])
+        if owner_pauses:
+            assert ledger.move_batch_job(job_id, "paused", from_=["running"], pause_kind="owner")
+        raise failure
+
+    monkeypatch.setattr(ledger, "pause_queue", fail_pause)
+    adapter = ScriptedPiAdapter(
+        {"batch": PiScript(ok=False, error_kind="contract", error_message="unreadable usage")}
+    )
+    with pytest.raises(error_type) as caught:
+        await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+
+    assert caught.value is failure
+    assert statuses == ["running"]
+    assert [req.prompt for req in adapter.calls] == ["a"]
+    assert ledger.batch_progress(job_id)["calls"] == 1
+    assert results.read_bytes() == b""
+    job = ledger.get_batch_job(job_id)
+    if owner_pauses:
+        assert job["status"] == "paused" and job["pause_kind"] == "owner"
+    else:
+        assert job["status"] == "failed" and job["error"] == "ledger: cannot pause the queue"
+
+
 async def test_executor_error_drains_active_items(ledger, tmp_path):
     job_id, results = seed_job(
         ledger, tmp_path, [{"id": item, "prompt": item} for item in "abc"], concurrency=2

@@ -262,6 +262,7 @@ async def run_job(
     system_path = directory / "system.txt"
     results_path = directory / "results.jsonl"
     stop_reason = None
+    queue_pause_error: Exception | None = None
     destination = None
     path = items_path
     try:
@@ -284,7 +285,8 @@ async def run_job(
             contract_broken = write_failed = False
 
             async def run_item(ordinal: int, item: dict[str, Any]) -> KeyboardInterrupt | None:
-                nonlocal stop_reason, done, failed, needs_separator, contract_broken, write_failed
+                nonlocal stop_reason, done, failed, needs_separator
+                nonlocal contract_broken, queue_pause_error, write_failed
                 async with slots:
                     try:
                         stop_reason = stop_reason or _stop_reason(job_id, ledger)
@@ -299,15 +301,19 @@ async def run_job(
                         if contract_error is not None and not contract_broken:
                             contract_broken = True
                             stop_reason = "contract"
+                            try:
+                                ledger.pause_queue(
+                                    f"pi broke the JSON usage contract (batch job {job_id}); "
+                                    "fix Helmraiser, then run helmraiser queue resume"
+                                )
+                            except Exception as exc:
+                                queue_pause_error = exc
+                                raise
                             ledger.move_batch_job(
                                 job_id,
                                 "failed",
                                 from_=["running"],
                                 error=f"pi_contract: {contract_error}",
-                            )
-                            ledger.pause_queue(
-                                f"pi broke the JSON usage contract (batch job {job_id}); "
-                                "fix Helmraiser, then run helmraiser queue resume"
                             )
                         async with append_lock:
                             if write_failed:
@@ -349,6 +355,8 @@ async def run_job(
                     except asyncio.CancelledError:
                         continue
                 raise
+            if queue_pause_error is not None:
+                raise queue_pause_error
             for error in errors:
                 if isinstance(error, BaseException):
                     raise error
@@ -358,21 +366,25 @@ async def run_job(
     except (KeyboardInterrupt, asyncio.CancelledError) as exc:
         pause_interrupted_job(ledger, job_id, exc)
         raise
-    except (OSError, ValueError, RecursionError) as exc:
-        ledger.move_batch_job(job_id, "failed", from_=["running"], error=f"{path}: {exc}")
     except Exception as exc:
-        # Unexpected executor errors surface as command errors, but must not strand
-        # the claim (or replace an owner's decision made while calls drained).
-        source = "ledger" if isinstance(exc, sqlite3.Error) else "executor"
-        try:
-            settled = ledger.move_batch_job(
-                job_id, "failed", from_=["running"], error=f"{source}: {exc}"
+        if exc is not queue_pause_error and isinstance(exc, (OSError, ValueError, RecursionError)):
+            ledger.move_batch_job(job_id, "failed", from_=["running"], error=f"{path}: {exc}")
+        else:
+            # Settle a live claim without replacing an owner's decision made while calls drained.
+            source = (
+                "ledger"
+                if exc is queue_pause_error or isinstance(exc, sqlite3.Error)
+                else "executor"
             )
-        except sqlite3.Error as transition_error:
-            exc.add_note(f"could not mark {job_id} failed: {transition_error}")
-            raise exc from transition_error
-        if settled:
-            raise
+            try:
+                settled = ledger.move_batch_job(
+                    job_id, "failed", from_=["running"], error=f"{source}: {exc}"
+                )
+            except sqlite3.Error as transition_error:
+                exc.add_note(f"could not mark {job_id} failed: {transition_error}")
+                raise exc from transition_error
+            if settled or exc is queue_pause_error:
+                raise
     if destination is not None:
         _copy_out(results_path, Path(destination))
     return _outcome(ledger, job_id, results_path)

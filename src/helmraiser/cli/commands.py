@@ -268,6 +268,7 @@ def add(
         key = ledger.upsert_task(spec, path.read_text(encoding="utf-8"))
     except TaskActive as exc:
         _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+    write_status(ledger, _data_dir(data_dir))
     if as_json:
         typer.echo(
             json.dumps({"task_id": key, "id": spec.id, "status": "draft", "path": str(path)})
@@ -472,7 +473,8 @@ def intake(
             edited = replace(edited, origin=requested_origin)
         prepared = replace(prepared, spec=edited, edited=True)
 
-    queued = intake_logic.queue(prepared, _ledger(data_dir), config=config)
+    ledger = _ledger(data_dir)
+    queued = intake_logic.queue(prepared, ledger, config=config)
     if isinstance(queued, intake_logic.Refused):
         _fail(
             queued.message,
@@ -481,6 +483,7 @@ def intake(
             errors=queued.errors,
             check=queued.check,
         )
+    write_status(ledger, _data_dir(data_dir))
     notes += queued.notes
     if as_json:
         payload: dict[str, Any] = {

@@ -110,7 +110,7 @@ The review found run settlement written by hand in four places, holds answered b
 several readers that disagree, and intake's acceptance check copied into scout. Each
 line is one queued task; delete it once its run merges.
 
-- `preflight-checks-take-a-slot` (checks run one at a time and take a worker slot) and `cli-lazy-heavy-imports` (light commands skip the runner, supervisor, scout and eval imports): queued 2026-12-11, owner-approved after the CPU survey.
+- `cli-lazy-heavy-imports` (light commands skip the runner, supervisor, scout and eval imports): queued 2026-12-11, owner-approved after the CPU survey. (`preflight-checks-take-a-slot` landed 2026-12-11; it made `helmraiser.loop` import the runner lazily.)
 - `status-json-quiet-and-prompt` (status.json is rewritten only when its content changes; every mutating command publishes it), from FunkyOctopus's status-cache work: queued 2026-12-11 after `cli-lazy-heavy-imports`.
 - `experiment-brake-shares-readings`: `fork_decision` takes admission's usage reading instead of reading codex usage per task (strict xfail `test_decide_shares_readings_with_experiment_brake` marks it).
 

@@ -13,7 +13,7 @@ import subprocess
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import typer
 from rich.markup import escape
@@ -40,9 +40,10 @@ from helmraiser.isolation.process import (
     tracked_denial_warnings,
     tracked_denials,
 )
-from helmraiser.ledger.db import PARKED_RUN_STATUSES, TERMINAL_RUN_STATUSES, Ledger
+from helmraiser.ledger.db import BATCH_TERMINAL, PARKED_RUN_STATUSES, TERMINAL_RUN_STATUSES, Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import blinding, pairs
+from helmraiser.loop.batch import JOB_ID_PATTERN, batch_payload
 from helmraiser.loop.blinding import Blind
 from helmraiser.loop.budget import completed_active_minutes, iteration_limit
 from helmraiser.loop.model_report import REPORT_GROUPINGS, build_model_report, render_models_section
@@ -914,16 +915,67 @@ def _print_wait_result(row: dict[str, Any]) -> None:
         typer.echo("Timed out waiting for the requested condition.", err=True)
 
 
+def _print_batch_wait_result(row: dict[str, Any]) -> None:
+    console.print(
+        f"{row['status']} {row['job_id']} — {row['items_done']}/{row['items_total']} items, "
+        f"${row['cost_usd']:.4f}",
+        markup=False,
+        soft_wrap=True,
+    )
+    reason = row["pause_reason"] or row["error"]
+    if reason:
+        console.print(f"  reason: {reason}", markup=False, soft_wrap=True)
+    if row["status"] == "paused" and row["pause_kind"] not in _BATCH_AUTO_RESUME_KINDS:
+        console.print(
+            f"  next: helmraiser batch resume {row['job_id']}", markup=False, soft_wrap=True
+        )
+
+
+def _wait_batch_job(
+    ledger: Ledger,
+    job_id: str,
+    *,
+    until: str,
+    deadline: float | None,
+    interval: float,
+    as_json: bool,
+) -> NoReturn:
+    while True:
+        with ledger.read_snapshot():
+            job = ledger.get_batch_job(job_id)
+            if job is None:
+                _fail(f"{job_id}: batch job no longer exists", as_json=as_json, code=2)
+            status = job["status"]
+            met = status in BATCH_TERMINAL or (
+                until == "attention"
+                and status == "paused"
+                and job["pause_kind"] not in _BATCH_AUTO_RESUME_KINDS
+            )
+            remaining = deadline - time.monotonic() if deadline is not None else None
+            timed_out = not met and remaining is not None and remaining <= 0
+            row = None
+            if met or timed_out:
+                row = batch_payload(ledger, ledger.db_path.parent, job_id)
+                row["timed_out"] = timed_out
+        if row is not None:
+            if as_json:
+                typer.echo(json.dumps(row))
+            else:
+                _print_batch_wait_result(row)
+            raise typer.Exit(124 if timed_out else (1 if status in ("failed", "cancelled") else 0))
+        time.sleep(min(interval, remaining) if remaining is not None else interval)
+
+
 def wait(
-    ref: str = typer.Argument(..., help="Run id, task id, or unique run prefix"),
+    ref: str = typer.Argument(..., help="Batch job id, run id, task id, or unique run prefix"),
     until: str = typer.Option("attention", "--until", help="Wait for attention or end"),
     timeout: str | None = typer.Option(None, "--timeout", help="Maximum seconds to wait"),
     interval: str = typer.Option("10", "--interval", help="Poll interval in seconds (at least 1)"),
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
-    """Wait silently until a run needs its owner or has ended (ledger reads only). A
-    task with an unpicked pair is waited for as one: until both of its runs can be
+    """Wait silently until a run or batch job needs its owner or has ended (ledger reads only).
+    A task with an unpicked pair is waited for as one: until both of its runs can be
     picked or have failed, or one awaits a plan or scope approval."""
     try:
         if until not in ("attention", "end"):
@@ -949,6 +1001,23 @@ def wait(
         except (OSError, sqlite3.Error, ValueError) as exc:
             _fail(f"{ref}: cannot read ledger: {exc}", as_json=as_json, code=2)
         with ledger:
+            if JOB_ID_PATTERN.fullmatch(ref):
+                if not ledger.batches_available:
+                    _fail(
+                        f"{ref}: upgrade_pending: {ledger.upgrade_pending}", as_json=as_json, code=2
+                    )
+                try:
+                    if ledger.get_batch_job(ref) is not None:
+                        _wait_batch_job(
+                            ledger,
+                            ref,
+                            until=until,
+                            deadline=deadline,
+                            interval=durations["interval"],
+                            as_json=as_json,
+                        )
+                except (OSError, sqlite3.Error, ValueError) as exc:
+                    _fail(f"{ref}: cannot read ledger: {exc}", as_json=as_json, code=2)
             kind, canonical_id = _resolve_wait_ref(ledger, ref, as_json=as_json)
             history: set[str] = set()
             if kind == "task":

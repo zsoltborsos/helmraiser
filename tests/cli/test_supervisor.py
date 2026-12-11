@@ -23,7 +23,7 @@ import pytest
 from typer.testing import CliRunner
 
 import helmraiser
-from helmraiser.cli import app, commands, supervisor
+from helmraiser.cli import app, commands, supervisor, worker_commands
 from helmraiser.cli.supervisor import (
     NO_RUN_BACKOFF_S,
     PROJECT_ERROR_BACKOFF_S,
@@ -1227,6 +1227,150 @@ def queue_real(ledger: Ledger, project: Path, task: str) -> str:
     """A queued task whose snapshot and project defaults admission parses."""
     project.mkdir(parents=True, exist_ok=True)
     return ledger.upsert_task(make_spec(project, task), TASK.format(task_id=task, project=project))
+
+
+def capture_survey_worker(ledger, data_dir, harness, monkeypatch, *, at_capacity):
+    """Wire the real worker callbacks, but leave polling to the test."""
+    harness.now = 100.0
+    children = []
+    if at_capacity:
+        busy = str(data_dir.parent / "busy")
+        process = FakeChild(harness, 999, lambda: 0, busy)
+        children.append(supervisor.Child(busy, process, data_dir / "busy.jsonl", harness.now))
+    worker_commands.write_record({"pid": os.getpid()}, data_dir)
+    monkeypatch.setattr(worker_commands, "pid_alive", lambda pid: pid == os.getpid())
+    captured = []
+
+    def capture(**options):
+        options["spawn"] = harness.spawn
+        instance = Supervisor(
+            **options,
+            controller=FakeController(),
+            clock=harness.clock,
+            wall_clock=harness.clock,
+            sleep=harness.sleep,
+        )
+        captured.append(instance)
+        return instance
+
+    with monkeypatch.context() as patch:
+        patch.setattr(commands, "Supervisor", capture)
+        patch.setattr(Supervisor, "run", lambda self: self.result)
+        commands._supervise(
+            ledger,
+            configured_test_config(),
+            data_dir,
+            ProjectScope.of(),
+            watch=False,
+            max_parallel_runs=1,
+            max_runs=None,
+            no_caps=True,
+            notify=False,
+            as_json=True,
+            data_dir=data_dir,
+            children=children,
+        )
+    return captured[0]
+
+
+def block_survey_project(fake_lb, project):
+    hold = {"id": "hold-one", "title": "Tunnel open", "release": "close tunnel"}
+    fake_lb.write_script({f"check@{project}": {"exit": 3, "stdout": json.dumps([hold])}})
+    return hold
+
+
+class TestLeeboardSurvey:
+    @pytest.mark.parametrize("at_capacity", [False, True], ids=["free", "full"])
+    def test_leeboard_survey_covers_queue(
+        self, ledger, data_dir, harness, tmp_path, git_init, monkeypatch, fake_lb, at_capacity
+    ):
+        higher = make_spec(tmp_path / "higher", "first", priority="high")
+        blocked = make_spec(tmp_path / "blocked", "later", priority="low")
+        for task in (higher, blocked):
+            task.project.mkdir()
+            git_init(task.project)
+            ledger.upsert_task(task, render_task(task))
+        task_id = blocked.task_id
+        blocked_project = blocked.project
+        hold = block_survey_project(fake_lb, blocked_project)
+        worker = capture_survey_worker(
+            ledger, data_dir, harness, monkeypatch, at_capacity=at_capacity
+        )
+
+        assert worker._fill() == (0 if at_capacity else 1)
+
+        active = json.loads((data_dir / "worker.active.json").read_text())
+        assert active["leeboard_holds"] == [
+            {
+                "task_id": task_id,
+                "leeboard_hold": [hold],
+                "text": "leeboard hold: [hold-one] Tunnel open (release: close tunnel)",
+                "checked_at": 100.0,
+            }
+        ]
+        assert active["skips"] == []
+        assert [child["project"] for child in active["children"]] == [
+            str(tmp_path / ("busy" if at_capacity else "higher"))
+        ]
+        assert [child["task_id"] for child in harness.spawned] == (
+            [] if at_capacity else [higher.task_id]
+        )
+        assert [call["argv"] for call in fake_lb.calls()] == [
+            ["check", "--blocks", "helmraiser-run", "--cwd", str(project), "--json"]
+            for project in (higher.project, blocked_project)
+        ]
+
+    def test_leeboard_survey_clears_on_pause(
+        self, ledger, data_dir, harness, tmp_path, monkeypatch, fake_lb
+    ):
+        project = tmp_path / "blocked"
+        queue_real(ledger, project, "later")
+        block_survey_project(fake_lb, project)
+        worker = capture_survey_worker(ledger, data_dir, harness, monkeypatch, at_capacity=True)
+        active_path = data_dir / "worker.active.json"
+        assert worker._fill() == 0
+        assert json.loads(active_path.read_text())["leeboard_holds"]
+        before = fake_lb.calls()
+
+        ledger.pause_queue("maintenance")
+        assert worker._fill() == 0
+
+        assert json.loads(active_path.read_text())["leeboard_holds"] == []
+        assert fake_lb.calls() == before
+
+    @pytest.mark.parametrize("publish_fails", [False, True])
+    def test_leeboard_survey_decision_failure_clears_rows(
+        self, ledger, data_dir, harness, tmp_path, monkeypatch, fake_lb, capsys, publish_fails
+    ):
+        project = tmp_path / "blocked"
+        queue_real(ledger, project, "later")
+        block_survey_project(fake_lb, project)
+        worker = capture_survey_worker(ledger, data_dir, harness, monkeypatch, at_capacity=True)
+        active_path = data_dir / "worker.active.json"
+        assert worker._fill() == 0
+        assert json.loads(active_path.read_text())["leeboard_holds"]
+        real_decide = admission.decide
+
+        def decide(*args, **kwargs):
+            if kwargs.get("survey") and kwargs.get("gate") is not None:
+                raise RuntimeError("survey read failed")
+            return real_decide(*args, **kwargs)
+
+        def write_status(*args):
+            raise RuntimeError("status write failed")
+
+        monkeypatch.setattr(admission, "decide", decide)
+        if publish_fails:
+            monkeypatch.setattr(supervisor, "write_status", write_status)
+
+        assert worker._fill() == 0
+
+        assert json.loads(active_path.read_text())["leeboard_holds"] == []
+        assert worker.backoff == {}
+        logged = events(capsys.readouterr().out)
+        assert {"leeboard_survey_error": "survey read failed"} in logged
+        if publish_fails:
+            assert {"leeboard_survey_publish_error": "status write failed"} in logged
 
 
 def break_project_toml(project: Path) -> Path:

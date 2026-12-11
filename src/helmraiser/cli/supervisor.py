@@ -382,6 +382,7 @@ class Supervisor:
         spawn_scout: ScoutSpawn | None = None,
         children: list[Child] | None = None,
         begin_pass: Callable[[], None] | None = None,
+        survey_holds: Callable[[ProjectScope, float], Decision] | None = None,
     ) -> None:
         self.ledger = ledger
         self.data_dir = data_dir
@@ -395,6 +396,7 @@ class Supervisor:
         self.spawn = spawn
         self.decide = decide
         self.begin_pass = begin_pass
+        self.survey_holds = survey_holds
         self.notify = notify
         self.alert = alert
         self.code_version = code_version
@@ -415,6 +417,7 @@ class Supervisor:
         self.stopping = False
         self.backoff: dict[str, float] = {}
         self.reported_skips: dict[str, str] = {}
+        self.leeboard_holds: list[dict[str, Any]] = []
         # project → its current error: {project, stage, error, since, retry_at}
         self.errors: dict[str, dict[str, Any]] = {}
         self.error_times: dict[str, float] = {}
@@ -477,6 +480,7 @@ class Supervisor:
                     self._ledger_busy("tick", exc)
                 self.sleep(self.tick)
         finally:
+            self.leeboard_holds = []
             self._publish()
         reason = (
             "stopped" if self.result.stopped else "max_runs" if self._limit_reached() else "drained"
@@ -685,6 +689,7 @@ class Supervisor:
             if self.paused is None:
                 self._say({"paused": paused}, f"queue paused: {paused.get('reason')}; waiting")
             self.paused = paused
+            self._report_leeboard_holds([])
             return 0
         self.paused = None
         self._sweep_worktrees()
@@ -693,6 +698,7 @@ class Supervisor:
             self._say({"base_sync": payload}, base_sync_text(payload))
         if self.begin_pass is not None:
             self.begin_pass()
+        checked_at = self.wall_clock()
         skips: dict[str, tuple[dict[str, Any], str]] = {}
         spawned = 0
         while self._may_start():
@@ -713,6 +719,24 @@ class Supervisor:
             if self._start(project, run_id):
                 spawned += 1
         self._report_skips(skips)
+        if self.survey_holds is not None:
+            rows: list[dict[str, Any]] = []
+            try:
+                survey = self.survey_holds(self.scope, checked_at)
+                if survey.paused is None:
+                    rows = [
+                        {
+                            **skip.payload,
+                            "task_id": skip.task_id,
+                            "text": skip.text,
+                            "checked_at": checked_at,
+                        }
+                        for skip in survey.skips
+                        if skip.kind == "leeboard"
+                    ]
+            except Exception as exc:
+                self._say({"leeboard_survey_error": str(exc)}, f"Leeboard survey failed: {exc}")
+            self._report_leeboard_holds(rows)
         if self.watch and self.spawn_scout is not None and self.scout_config is not None:
             spawned += self._fill_scouts()
         return spawned
@@ -816,6 +840,18 @@ class Supervisor:
         self.result.skipped = set(skips)
         if changed:
             self._publish()
+
+    def _report_leeboard_holds(self, rows: list[dict[str, Any]]) -> None:
+        if rows == self.leeboard_holds:
+            return
+        self.leeboard_holds = rows
+        try:
+            self._publish()
+        except Exception as exc:
+            self._say(
+                {"leeboard_survey_publish_error": str(exc)},
+                f"Leeboard survey publish failed: {exc}",
+            )
 
     def _start(self, project: str, run_id: str | None) -> bool:
         output = self.data_dir / "worker-children" / f"{uuid.uuid4().hex}.jsonl"
@@ -1154,6 +1190,7 @@ class Supervisor:
                     "max_parallel_runs": self.max_parallel,
                     "children": [child.as_dict() for child in self.children],
                     "errors": list(self.errors.values()),
+                    "leeboard_holds": self.leeboard_holds,
                     "skips": [
                         {"task_id": task_id, "reason": reason}
                         for task_id, reason in self.reported_skips.items()

@@ -1395,6 +1395,11 @@ def _supervise(
             output,
         )
 
+    def survey_holds(scope: ProjectScope, now: float) -> admission.Decision:
+        return admission.decide(
+            ledger, config, scope, gate=holds, no_caps=no_caps, survey=True, forks=False, now=now
+        )
+
     # Restart on new Helmraiser code: only a long-running worker, and not with --max,
     # whose count a restart would reset.
     restart = (
@@ -1423,6 +1428,7 @@ def _supervise(
             ledger, config, scope, gate=holds, exclude=exclude, no_caps=no_caps
         ),
         begin_pass=holds.clear,
+        survey_holds=survey_holds,
         notify=lambda outcome: _notify_run(outcome, notify),
         as_json=as_json,
         alert=lambda text: _notify_text(text, notify),

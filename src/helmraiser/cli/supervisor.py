@@ -70,7 +70,7 @@ from helmraiser.ledger.db import (
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.admission import Decision
 from helmraiser.loop.cleanup import clean_worktrees
-from helmraiser.loop.preflight import active_check
+from helmraiser.loop.preflight_slot import active_check
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile
 from helmraiser.loop.scout import ScoutError, configured_focus_projects, scout_gate
 from helmraiser.loop.status import write_status

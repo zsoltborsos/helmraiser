@@ -22,6 +22,7 @@ from helmraiser.ledger.db import (
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import admission
 from helmraiser.loop.pairs import awaiting_pick_count, run_pair
+from helmraiser.loop.preflight_slot import active_check
 from helmraiser.loop.routing import calculate_headroom
 from helmraiser.loop.spend import (
     caps_enforcement,
@@ -274,9 +275,6 @@ def build_status(
     from helmraiser.cli.worker_commands import (
         worker_payload,  # local import: avoids an import cycle
     )
-
-    # Preflight imports runner, which imports status.
-    from helmraiser.loop.preflight import active_check
 
     now = now if now is not None else time.time()
     config = config if config is not None else load_config()

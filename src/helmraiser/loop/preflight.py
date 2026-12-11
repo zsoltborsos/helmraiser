@@ -11,17 +11,11 @@ Ctrl-C. Nothing is written to the ledger.
 
 from __future__ import annotations
 
-import fcntl
-import json
-import math
-import os
 import re
 import shutil
 import subprocess
 import tempfile
-import time
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +23,8 @@ from helmraiser.isolation.process import ProcessIsolation, tracked_denial_warnin
 from helmraiser.isolation.setup import prepare_setup
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.hints import SETUP_READONLY_HINT, sandbox_hints, setup_readonly_line
+from helmraiser.loop.preflight_slot import PreflightError as PreflightError
+from helmraiser.loop.preflight_slot import _check_slot
 from helmraiser.loop.runner import (
     DEFAULT_SETUP_TIMEOUT,
     command_env,
@@ -43,98 +39,9 @@ from helmraiser.loop.verify import run_step
 from helmraiser.pipeline.run_identity import resolve_run_id
 from helmraiser.task.model import VerifyStep
 from helmraiser.task.project import ProjectDefaults, load_project_defaults, worktree_manager
-from helmraiser.utils.process import is_process_alive, process_start_token
 
 # Kept whole so the hints see every line; the report shows only the tail.
 FULL_OUTPUT_LINES = 1_000_000
-CHECK_SLOT_WAIT = "waiting for another preflight check"
-_ACTIVE_CHECK = "preflight.active.json"
-
-
-class PreflightError(Exception):
-    """Preflight cannot start."""
-
-
-def active_check(data_dir: Path) -> dict[str, Any] | None:
-    """Read the live check record without taking the slot or changing any files."""
-    try:
-        record = json.loads((data_dir / _ACTIVE_CHECK).read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
-        return None
-    if not isinstance(record, dict):
-        return None
-    pid = record.get("pid")
-    token = record.get("process_start_token")
-    repo = record.get("repo")
-    started_at = record.get("started_at")
-    if (
-        type(pid) is not int
-        or not 0 < pid < 2**22  # Linux's maximum pid_max is 2**22, exclusive.
-        or not isinstance(token, str)
-        or not token
-        or not isinstance(repo, str)
-        or not repo
-        or type(started_at) not in (int, float)
-        or (isinstance(started_at, float) and not math.isfinite(started_at))
-    ):
-        return None
-    return record if is_process_alive(pid, token) else None
-
-
-@contextmanager
-def _check_slot(data_dir: Path, repo: Path, progress: Callable[[str], None]) -> Iterator[None]:
-    lock_path = data_dir / "preflight.lock"
-    try:
-        data_dir.mkdir(parents=True, exist_ok=True)
-        lock = lock_path.open("a")
-    except OSError as exc:
-        raise PreflightError(f"cannot open preflight lock {lock_path}: {exc}") from exc
-
-    # Close to release; never unlink the lock file, as waiters are using the same inode.
-    with lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            holder = active_check(data_dir)
-            message = CHECK_SLOT_WAIT
-            if holder:
-                message += f" (pid {holder['pid']}, {holder['repo']})"
-            progress(message)
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            except OSError as exc:
-                raise PreflightError(f"cannot acquire preflight lock {lock_path}: {exc}") from exc
-        except OSError as exc:
-            raise PreflightError(f"cannot acquire preflight lock {lock_path}: {exc}") from exc
-
-        active = data_dir / _ACTIVE_CHECK
-        pending = data_dir / f".{_ACTIVE_CHECK}.tmp"
-        completed = False
-        try:
-            try:
-                pid = os.getpid()
-                record = {
-                    "pid": pid,
-                    "process_start_token": process_start_token(pid),
-                    "repo": str(repo),
-                    "started_at": time.time(),
-                }
-                pending.write_text(json.dumps(record), encoding="utf-8")
-                pending.replace(active)
-            except (OSError, IndexError) as exc:
-                raise PreflightError(f"cannot publish preflight check {active}: {exc}") from exc
-            yield
-            completed = True
-        finally:
-            # The replace may have succeeded even if publication was interrupted.
-            try:
-                active.unlink(missing_ok=True)
-            except OSError:
-                if completed:
-                    raise  # Don't hide cleanup failure unless another error is already in flight.
-            finally:
-                with suppress(OSError):
-                    pending.unlink(missing_ok=True)
 
 
 def _is_missing_target_diagnostic(line: str, path: str) -> bool:

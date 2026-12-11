@@ -37,6 +37,7 @@ from helmraiser.loop.preflight import (
     run_preflight,
     run_preflight_steps,
 )
+from helmraiser.loop.preflight_slot import active_check
 from helmraiser.loop.shell import ShellResult
 from helmraiser.task.loader import TaskLoadError, parse_task, render_task
 from helmraiser.task.model import EvidenceStep, VerifyStep, project_slug
@@ -1011,7 +1012,7 @@ class TestRunPreflight:
                 "started_at": record["started_at"],
             }
             assert started <= record["started_at"] <= time.time()
-            assert preflight.active_check(data_dir) == record
+            assert active_check(data_dir) == record
             if raises:
                 raise error
             return ShellResult(0, 0, "")
@@ -1024,7 +1025,7 @@ class TestRunPreflight:
         else:
             assert run_preflight(tmp_project, ["mocked"], config=config, data_dir=data_dir)["ok"]
         assert not record_path.exists()
-        assert preflight.active_check(data_dir) is None
+        assert active_check(data_dir) is None
         assert_cleaned_up(tmp_project, data_dir, seen[0])
 
     def test_check_slot_cleans_up_if_interrupted_during_publication(
@@ -1037,7 +1038,7 @@ class TestRunPreflight:
         def interrupt_after_replace(path, target):
             result = replace_path(path, target)
             if target == active:
-                assert preflight.active_check(data_dir) is not None
+                assert active_check(data_dir) is not None
                 raise KeyboardInterrupt
             return result
 
@@ -1050,7 +1051,7 @@ class TestRunPreflight:
 
         run_shell.assert_not_called()
         assert not active.exists()
-        assert preflight.active_check(data_dir) is None
+        assert active_check(data_dir) is None
 
     def test_check_slot_publication_error_is_not_masked(
         self, tmp_project, tmp_path, config, srt_log
@@ -1082,8 +1083,26 @@ class TestRunPreflight:
                 }
             )
             record_path.write_text(record)
-            assert preflight.active_check(tmp_path) is None
+            assert active_check(tmp_path) is None
             assert record_path.read_text() == record
+
+    def test_check_slot_rejects_zombie_record(self, tmp_project, tmp_path):
+        active = tmp_path / "preflight.active.json"
+        with subprocess.Popen(["true"]) as child:
+            # Wait for the exit without reaping the process, so its PID and token still exist.
+            exited = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            assert exited is not None and exited.si_status == 0
+            record = json.dumps(
+                {
+                    "pid": child.pid,
+                    "process_start_token": process_start_token(child.pid),
+                    "repo": str(tmp_project),
+                    "started_at": time.time(),
+                }
+            )
+            active.write_text(record)
+            assert active_check(tmp_path) is None
+            assert active.read_text() == record
 
     def test_unavailable_sandbox_is_refused_before_a_worktree_exists(
         self, tmp_project: Path, tmp_path: Path, config: dict, monkeypatch: pytest.MonkeyPatch

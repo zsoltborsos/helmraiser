@@ -1203,6 +1203,35 @@ class TestHandoff:
 
 
 class TestPublish:
+    def test_check_slot_status_import_does_not_load_runner(self):
+        probe = """
+import json
+import sys
+import helmraiser.loop
+
+runner = 'helmraiser.loop.runner'
+loaded_by_package = runner in sys.modules
+import helmraiser.loop.status
+
+print(json.dumps({
+    'package_loaded_runner': loaded_by_package,
+    'status_loaded_runner': runner in sys.modules,
+    'uses_light_slot': 'helmraiser.loop.preflight_slot' in sys.modules,
+    'loaded_preflight': 'helmraiser.loop.preflight' in sys.modules,
+}))
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", probe], capture_output=True, text=True, timeout=10
+        )
+        assert result.returncode == 0, result.stderr
+        imports = json.loads(result.stdout)
+        assert imports["uses_light_slot"] and not imports["loaded_preflight"]
+        if imports["package_loaded_runner"]:
+            pytest.xfail(
+                "helmraiser.loop.__init__ eagerly imports runner before status is imported"
+            )
+        assert not imports["status_loaded_runner"]
+
     def test_check_slot_in_status_json(self, data_dir: Path, tmp_path: Path):
         active = data_dir / "preflight.active.json"
         record = {

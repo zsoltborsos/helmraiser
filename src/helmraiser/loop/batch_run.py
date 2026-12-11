@@ -11,7 +11,7 @@ import shutil
 import sqlite3
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -131,6 +131,7 @@ async def _run_item(
     system: str | None,
     adapter: PiAdapter,
     clock: Callable[[], float],
+    sleep: Callable[[float], Awaitable[None]],
 ) -> tuple[dict[str, Any], str | None]:
     job_id = job["job_id"]
     model = ModelSpec.parse(job["model"])
@@ -142,7 +143,8 @@ async def _run_item(
     raw_texts: list[str] = []
     tokens_in = tokens_out = 0
     cost = 0.0
-    for parse_retries in range(2):
+    retries = parse_retries = 0
+    while True:
         start = time.monotonic()
         result, message = await _attempt(adapter, model, f"{job_id}-{ordinal}", prompt, system)
         latency_ms = int((time.monotonic() - start) * 1000)
@@ -160,6 +162,10 @@ async def _run_item(
         tokens_in += usage.tokens_in
         tokens_out += usage.tokens_out
         cost += usage.cost_usd
+        if classify_error(result) == "transient" and retries < MAX_TRANSIENT_RETRIES:
+            retries += 1
+            await sleep(retry_hint_seconds(result.error_message or "") or DEFAULT_RETRY_WAIT_S)
+            continue
         if not (expect_json and result.ok):
             break
         raw_texts.append(result.final_text)
@@ -169,8 +175,9 @@ async def _run_item(
         except (ValueError, RecursionError) as exc:
             if parse_retries:
                 parse_fields["parse_error"] = {"message": str(exc), "raw_texts": raw_texts}
-            else:
-                prompt += "\n\n" + PARSE_RETRY_NOTE
+                break
+            parse_retries += 1
+            prompt += "\n\n" + PARSE_RETRY_NOTE
         else:
             parse_fields.update(parsed_json=parsed, fenced=fenced)
             break
@@ -190,7 +197,7 @@ async def _run_item(
             if result.ok
             else f"{result.error_kind or 'protocol'}: {result.error_message or 'pi call failed'}"
         ),
-        "retries": 0,
+        "retries": retries,
         "parse_retries": parse_retries,
         **parse_fields,
     }
@@ -288,6 +295,7 @@ async def run_job(
     *,
     adapter: PiAdapter,
     clock: Callable[[], float] = time.time,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> dict[str, Any]:
     """Run a job already claimed by the caller."""
     executor = asyncio.current_task()
@@ -330,7 +338,7 @@ async def run_job(
                         if executor is not None and executor.cancelling():
                             raise asyncio.CancelledError
                         row, contract_error = await _run_item(
-                            ledger, job, item, ordinal, system, adapter, clock
+                            ledger, job, item, ordinal, system, adapter, clock, sleep
                         )
                         if contract_error is not None and not contract_broken:
                             contract_broken = True

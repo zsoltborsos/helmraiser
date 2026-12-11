@@ -251,6 +251,36 @@ async def test_script_by_prompt_selects_per_prompt_and_counts_calls(
     assert [call["prompt"] for call in fake_pi.calls()] == prompts
 
 
+@pytest.mark.parametrize("with_metadata", [False, True])
+async def test_response_model_and_thinking_reach_on_event(
+    tmp_path: Path, fake_pi: FakePi, process_controller: SingleProcessController, with_metadata
+):
+    spec = (
+        {"response_model": "concrete-model", "thinking_level": "high", "provider": "test-provider"}
+        if with_metadata
+        else {}
+    )
+    fake_pi.write_script({"default": spec})
+    recorder = _Recorder()
+
+    result = await _adapter(None, process_controller).run(_request(tmp_path), recorder, RUN_ID)
+
+    assert result.ok
+    [assistant] = [
+        event.raw["message"]
+        for event in recorder.events
+        if event.type == "message_end" and event.raw["message"]["role"] == "assistant"
+    ]
+    if with_metadata:
+        assert assistant["responseModel"] == "concrete-model"
+        assert assistant["thinkingLevel"] == "high"
+        assert assistant["provider"] == "test-provider"
+    else:
+        assert "responseModel" not in assistant
+        assert "thinkingLevel" not in assistant
+        assert assistant["provider"] == "openai-codex"
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 async def test_rpc_round_trip_matches_json(
     tmp_path: Path, fake_pi: FakePi, process_controller: SingleProcessController, wrapped

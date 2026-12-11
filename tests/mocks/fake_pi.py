@@ -35,6 +35,9 @@ Spec keys (all optional):
   ``tools`` list of tool names, or ``[name, args]`` pairs (one start/end pair
   each); ``settle`` (default
   true, emit ``agent_settled``);
+- ``response_model``, ``thinking_level``, and ``provider`` populate the
+  assistant message's ``responseModel``, ``thinkingLevel``, and ``provider``
+  fields; only ``provider`` has a default (``openai-codex``);
 - ``events`` raw records emitted instead of the synthesized sequence (the
   session header is still emitted first unless ``header`` is false);
   ``raw_lines`` strings written verbatim after the header (garbage tests);
@@ -203,12 +206,16 @@ def _synthesize(spec: dict[str, Any], opts: dict[str, Any]) -> list[dict[str, An
         "role": "assistant",
         "content": [{"type": "text", "text": text}] if text else [],
         "api": "openai-responses",
-        "provider": "openai-codex",
+        "provider": spec.get("provider", "openai-codex"),
         "model": opts.get("model") or "fake/model",
         "usage": _usage(spec),
         "stopReason": stop_reason,
         "timestamp": now_ms,
     }
+    if "response_model" in spec:
+        assistant["responseModel"] = spec["response_model"]
+    if "thinking_level" in spec:
+        assistant["thinkingLevel"] = spec["thinking_level"]
     if spec.get("error_message"):
         assistant["errorMessage"] = str(spec["error_message"])
     events: list[dict[str, Any]] = [

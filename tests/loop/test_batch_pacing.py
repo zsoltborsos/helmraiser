@@ -3,10 +3,11 @@ import os
 
 import pytest
 
+from helmraiser.loop import spend
 from helmraiser.loop.batch_run import PARSE_RETRY_NOTE, classify_error, retry_hint_seconds, run_job
 from helmraiser.loop.budget import PAUSE_SECONDS
 from helmraiser.pi.protocol import PiSessionResult, Usage
-from tests.loop.conftest import FakeSleep
+from tests.loop.conftest import FakeClock, FakeSleep
 from tests.loop.test_batch_run import NOW, HoldingAdapter, read_rows, seed_job
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
@@ -297,3 +298,106 @@ async def test_limit_rechecked_after_transient_wait(ledger, tmp_path):
     assert read_rows(results) == []
     assert outcome["outcome"] == "paused"
     assert ledger.get_batch_job(job_id)["pause_reason"] == "max_calls"
+
+
+@pytest.mark.parametrize("stop_at", [0.9, None])
+async def test_subscription_stop_at(ledger, tmp_path, monkeypatch, stop_at):
+    job_id, results = seed_job(ledger, tmp_path, [{"id": "a", "prompt": "judge this"}])
+    config = {"subscriptions": {"example": {"stop_at": stop_at, "warn_at": 0.8}}}
+    reads = []
+
+    def live_for(_ledger, _config, now):
+        reads.append(now)
+        return {"example": {"5h": {"fraction": 0.9 if stop_at else 1.0}}}
+
+    monkeypatch.setattr(spend, "live_for", live_for)
+    adapter = ScriptedPiAdapter()
+    outcome = await run_job(ledger, config, tmp_path, job_id, adapter=adapter, clock=lambda: NOW)
+
+    job = ledger.get_batch_job(job_id)
+    if stop_at is not None:
+        assert outcome["outcome"] == "paused"
+        assert job["pause_reason"] == "usage:example:5h" and job["pause_kind"] == "usage"
+        assert reads == [NOW]
+        assert adapter.calls == [] and read_rows(results) == []
+        assert ledger.batch_progress(job_id)["calls"] == 0
+    else:
+        assert outcome["outcome"] == "done"
+        assert job["pause_reason"] is None and job["pause_kind"] is None
+        assert reads == []
+        assert [req.prompt for req in adapter.calls] == ["judge this"]
+        assert ledger.batch_progress(job_id)["calls"] == 1
+
+
+async def test_subscription_usage_check_interval(ledger, tmp_path, monkeypatch):
+    prompts = ["first", "second", "third", "fourth"]
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": prompt, "prompt": prompt} for prompt in prompts]
+    )
+    config = {"subscriptions": {"example": {"stop_at": 0.9}}}
+    clock = FakeClock(NOW)
+    checks = []
+    usage = spend.usage
+
+    def record_usage(ledger, config, now, *, live):
+        checks.append(now)
+        return usage(ledger, config, now, live=live)
+
+    def live_for(_ledger, _config, now):
+        return {"example": {"week": {"fraction": 0.8 if now == NOW else 0.95}}}
+
+    monkeypatch.setattr(spend, "usage", record_usage)
+    monkeypatch.setattr(spend, "live_for", live_for)
+
+    def advance(seconds):
+        return PiScript(action=lambda _cwd: clock.advance(seconds))
+
+    adapter = ScriptedPiAdapter(
+        prompts={"first": advance(10), "second": advance(19), "third": advance(1)}
+    )
+    outcome = await run_job(ledger, config, tmp_path, job_id, adapter=adapter, clock=clock)
+
+    assert checks == [NOW, NOW + 30]
+    assert [req.prompt for req in adapter.calls] == prompts[:3]
+    assert [row["id"] for row in read_rows(results)] == prompts[:3]
+    assert outcome["outcome"] == "paused" and outcome["items_done"] == 3
+    job = ledger.get_batch_job(job_id)
+    assert job["pause_reason"] == "usage:example:week" and job["pause_kind"] == "usage"
+
+
+@pytest.mark.parametrize(("bypass", "max_calls"), [("switch", 1), ("flag", 1), (None, 0)])
+async def test_bypassing_subscription_caps_keeps_job_limits(
+    ledger, tmp_path, monkeypatch, bypass, max_calls
+):
+    job_id, results = seed_job(ledger, tmp_path, [{"id": i, "prompt": i} for i in "ab"])
+    assert ledger.set_batch_limits(
+        job_id, max_calls=max_calls, max_cost_usd=0 if not bypass else None
+    )
+    if bypass == "switch":
+        ledger.set_caps_switch("off")
+    config = {"subscriptions": {"example": {"stop_at": 0.9}}}
+    reads = []
+    usage = spend.usage
+
+    def record_usage(ledger, config, now, *, live):
+        reads.append(now)
+        return usage(ledger, config, now, live=live)
+
+    monkeypatch.setattr(spend, "usage", record_usage)
+    monkeypatch.setattr(spend, "live_for", lambda *_: {"example": {"5h": {"fraction": 1.0}}})
+    adapter = ScriptedPiAdapter()
+    outcome = await run_job(
+        ledger,
+        config,
+        tmp_path,
+        job_id,
+        adapter=adapter,
+        clock=lambda: NOW,
+        no_caps=bypass == "flag",
+    )
+
+    assert reads == []
+    assert len(adapter.calls) == len(read_rows(results)) == max_calls
+    assert outcome["outcome"] == "paused" and outcome["items_done"] == max_calls
+    job = ledger.get_batch_job(job_id)
+    assert job["pause_reason"] == "max_calls" and job["pause_kind"] == "limit"

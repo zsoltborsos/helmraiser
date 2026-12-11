@@ -18,6 +18,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any, BinaryIO, Literal
 
 from helmraiser.ledger.db import Ledger
+from helmraiser.loop import spend
 from helmraiser.loop.batch import UnknownBatchJob, batch_dir, load_batch_json, read_items
 from helmraiser.loop.budget import PAUSE_SECONDS
 from helmraiser.pi.adapter import PiJsonAdapter
@@ -226,7 +227,9 @@ def _get_job(ledger: Ledger, job_id: str) -> dict[str, Any]:
     return job
 
 
-def _stop_reason(job_id: str, ledger: Ledger) -> str | None:
+def _stop_reason(
+    job_id: str, ledger: Ledger, usage_reason: Callable[[str], str | None]
+) -> str | None:
     job = _get_job(ledger, job_id)
     if job["status"] != "running":
         return "owner"
@@ -237,7 +240,7 @@ def _stop_reason(job_id: str, ledger: Ledger) -> str | None:
             return "max_calls"
         if max_cost is not None and progress["cost_usd"] >= max_cost:
             return "max_cost"
-    return None
+    return usage_reason(job["provider"])
 
 
 def _outcome(ledger: Ledger, job_id: str, results_path: Path) -> dict[str, Any]:
@@ -316,6 +319,7 @@ async def run_job(
     adapter: PiAdapter,
     clock: Callable[[], float] = time.time,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    no_caps: bool = False,
 ) -> dict[str, Any]:
     """Run a job already claimed by the caller."""
     executor = asyncio.current_task()
@@ -327,6 +331,22 @@ async def run_job(
     queue_pause_error: Exception | None = None
     destination = None
     path = items_path
+    last_usage_check: float | None = None
+
+    def usage_reason(provider: str) -> str | None:
+        nonlocal last_usage_check
+        if no_caps or not spend.caps_enforcement(ledger, config)[0]:
+            return None
+        if spend.subscriptions(config).get(provider, {}).get("stop_at") is None:
+            return None
+        now = clock()
+        if last_usage_check is not None and now - last_usage_check < USAGE_CHECK_S:
+            return None
+        last_usage_check = now
+        payload = spend.usage(ledger, config, now, live=spend.live_for(ledger, config, now))
+        block = spend.batch_stop_block(payload, config, provider)
+        return str(block["reason"]) if block is not None else None
+
     try:
         job = _get_job(ledger, job_id)
         items = read_items(path)
@@ -353,14 +373,14 @@ async def run_job(
                 # Recovery can be interrupted before the caller reaches the shield.
                 if executor is not None and executor.cancelling():
                     raise asyncio.CancelledError
-                stop_reason = _stop_reason(job_id, ledger)
+                stop_reason = _stop_reason(job_id, ledger, usage_reason)
                 if stop_reason is not None and stop_reason != "owner":
                     ledger.move_batch_job(
                         job_id,
                         "paused",
                         from_=["running"],
                         pause_reason=stop_reason,
-                        pause_kind="limit",
+                        pause_kind="usage" if stop_reason.startswith("usage:") else "limit",
                     )
                 return stop_reason is not None
 

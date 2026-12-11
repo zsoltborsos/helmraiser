@@ -1153,8 +1153,9 @@ parse retry. The executor handles call errors as follows:
 
 - A transient rate limit or overload that pi reports as a quota error keeps the
   slot occupied and retries the same prompt after the message's retry hint, or
-  60 seconds if there is no usable hint. After five waits, another transient
-  failure produces an `error` row.
+  60 seconds if there is no usable hint. A stop detected by the executor wakes
+  slots waiting to retry without cancelling in-flight calls. After five waits,
+  another transient failure produces an `error` row.
 - A usage-limit error sets a 30-minute provider hold and pauses the job with
   reason `quota:<provider>` and kind `quota`. The item gets no row and can be
   retried on resume. Other calls already in flight finish.

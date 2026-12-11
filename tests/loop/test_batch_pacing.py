@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sqlite3
 
 import pytest
 
@@ -198,6 +199,120 @@ async def test_usage_limit_holds_provider_and_leaves_item_for_resume(ledger, tmp
     assert outcome["cost_usd"] == 0.25
 
 
+async def test_spend_write_error_surfaces_after_quota_pause(ledger, tmp_path, monkeypatch):
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": i, "prompt": i} for i in "abc"], concurrency=2
+    )
+    failure = sqlite3.OperationalError("cannot record spend")
+    paused = asyncio.Event()
+    move = ledger.move_batch_job
+    record_batch_call = ledger.record_batch_call
+
+    def track_pause(job_id, to, **kwargs):
+        moved = move(job_id, to, **kwargs)
+        if moved and to == "paused":
+            paused.set()
+        return moved
+
+    def fail_second_write(job_id, item_id, *args, **kwargs):
+        if item_id == "b":
+            assert ledger.get_batch_job(job_id)["status"] == "paused"
+            raise failure
+        return record_batch_call(job_id, item_id, *args, **kwargs)
+
+    class QuotaFirstAdapter(HoldingAdapter):
+        async def run(self, req, on_event, run_id):
+            result = await super().run(req, on_event, run_id)
+            if req.prompt == "b":
+                await asyncio.wait_for(paused.wait(), 5)
+            return result
+
+    monkeypatch.setattr(ledger, "move_batch_job", track_pause)
+    monkeypatch.setattr(ledger, "record_batch_call", fail_second_write)
+    adapter = QuotaFirstAdapter(prompts={"a": quota("usage limit reached")})
+    task = asyncio.create_task(run_job(ledger, {}, tmp_path, job_id, adapter=adapter))
+    try:
+        await asyncio.wait_for(adapter.two_active.wait(), 5)
+    finally:
+        adapter.release.set()
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            await asyncio.wait_for(task, 5)
+
+    assert caught.value is failure
+    assert adapter.started == ["a", "b"]
+    assert ledger.batch_progress(job_id)["calls"] == 1
+    assert read_rows(results) == []
+    job = ledger.get_batch_job(job_id)
+    assert job["status"] == "paused"
+    assert job["pause_kind"] == "quota" and job["pause_reason"] == "quota:example"
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["quota", "ctrl-c"])
+async def test_retry_sleep_wakes_when_invocation_stops(ledger, tmp_path, interrupt):
+    prompts = ["first", "second", "third"]
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": prompt, "prompt": prompt} for prompt in prompts], concurrency=2
+    )
+    sleep_started = asyncio.Event()
+    sleep_finished = asyncio.Event()
+    release_sleep = asyncio.Event()
+    call_started = asyncio.Event()
+    release_call = asyncio.Event()
+    started = []
+
+    async def sleep(seconds):
+        assert seconds == 900.0
+        sleep_started.set()
+        try:
+            await release_sleep.wait()
+        finally:
+            sleep_finished.set()
+
+    class GatedAdapter(ScriptedPiAdapter):
+        async def run(self, req, on_event, run_id):
+            started.append(req.prompt)
+            if req.prompt == "second":
+                call_started.set()
+                await release_call.wait()
+            return await super().run(req, on_event, run_id)
+
+    adapter = GatedAdapter(
+        prompts={
+            "first": quota("429; retry after 900 seconds"),
+            "second": PiScript() if interrupt else quota("usage limit reached"),
+        }
+    )
+    task = asyncio.create_task(run_job(ledger, {}, tmp_path, job_id, adapter=adapter, sleep=sleep))
+    try:
+        await asyncio.wait_for(call_started.wait(), 5)
+        await asyncio.wait_for(sleep_started.wait(), 5)
+        if interrupt:
+            task.cancel()
+        else:
+            release_call.set()
+        await asyncio.wait_for(sleep_finished.wait(), 5)
+        if interrupt:
+            # The retry sleep is drained even though the provider call still has to finish.
+            assert not task.done()
+    finally:
+        release_call.set()
+        release_sleep.set()
+        if interrupt:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+        else:
+            outcome = await asyncio.wait_for(task, 5)
+            assert outcome["outcome"] == "paused"
+
+    assert started == prompts[:2]
+    assert ledger.batch_progress(job_id)["calls"] == 2
+    assert [row["id"] for row in read_rows(results)] == (["second"] if interrupt else [])
+    job = ledger.get_batch_job(job_id)
+    assert job["status"] == "paused"
+    assert job["pause_kind"] == ("system" if interrupt else "quota")
+    assert job["pause_reason"] == ("interrupted" if interrupt else "quota:example")
+
+
 @pytest.mark.parametrize(
     ("max_calls", "max_cost_usd", "n_sent", "reason"),
     [
@@ -327,6 +442,23 @@ async def test_subscription_stop_at(ledger, tmp_path, monkeypatch, stop_at):
         assert reads == []
         assert [req.prompt for req in adapter.calls] == ["judge this"]
         assert ledger.batch_progress(job_id)["calls"] == 1
+
+
+async def test_owner_cancel_during_usage_refresh_stops_dispatch(ledger, tmp_path, monkeypatch):
+    job_id, results = seed_job(ledger, tmp_path, [{"id": "a", "prompt": "judge this"}])
+    config = {"subscriptions": {"example": {"stop_at": 0.9}}}
+
+    def live_for(ledger, _config, _now):
+        assert ledger.move_batch_job(job_id, "cancelled", from_=["running"])
+        return {"example": {"5h": {"fraction": 0.8}}}
+
+    monkeypatch.setattr(spend, "live_for", live_for)
+    adapter = ScriptedPiAdapter()
+    outcome = await run_job(ledger, config, tmp_path, job_id, adapter=adapter, clock=lambda: NOW)
+
+    assert outcome["outcome"] == "cancelled"
+    assert adapter.calls == [] and read_rows(results) == []
+    assert ledger.batch_progress(job_id)["calls"] == 0
 
 
 async def test_subscription_usage_check_interval(ledger, tmp_path, monkeypatch):

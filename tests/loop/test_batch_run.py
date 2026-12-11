@@ -586,6 +586,40 @@ async def test_contract_queue_pause_error_surfaces(ledger, tmp_path, monkeypatch
         assert job["status"] == "failed" and job["error"] == "ledger: cannot pause the queue"
 
 
+async def test_contract_queue_pause_error_surfaces_during_interrupt(ledger, tmp_path, monkeypatch):
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": i, "prompt": i} for i in "abc"], concurrency=2
+    )
+    failure = sqlite3.OperationalError("cannot pause the queue")
+    statuses = []
+
+    def fail_pause(_reason):
+        statuses.append(ledger.get_batch_job(job_id)["status"])
+        raise failure
+
+    monkeypatch.setattr(ledger, "pause_queue", fail_pause)
+    adapter = HoldingAdapter(
+        prompts={"a": PiScript(ok=False, error_kind="contract", error_message="unreadable usage")}
+    )
+    task = asyncio.create_task(run_job(ledger, {}, tmp_path, job_id, adapter=adapter))
+    try:
+        await asyncio.wait_for(adapter.two_active.wait(), 5)
+        task.cancel()
+        await asyncio.sleep(0)
+    finally:
+        adapter.release.set()
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            await asyncio.wait_for(task, 5)
+
+    assert caught.value is failure
+    assert statuses == ["running"]
+    assert adapter.started == ["a", "b"]
+    assert ledger.batch_progress(job_id)["calls"] == 2
+    assert [row["id"] for row in read_rows(results)] == ["b"]
+    job = ledger.get_batch_job(job_id)
+    assert job["status"] == "failed" and job["error"] == "ledger: cannot pause the queue"
+
+
 async def test_executor_error_drains_active_items(ledger, tmp_path):
     job_id, results = seed_job(
         ledger, tmp_path, [{"id": item, "prompt": item} for item in "abc"], concurrency=2

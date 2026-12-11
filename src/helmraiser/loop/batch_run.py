@@ -133,7 +133,7 @@ async def _run_item(
     system: str | None,
     adapter: PiAdapter,
     clock: Callable[[], float],
-    sleep: Callable[[float], Awaitable[None]],
+    wait_to_retry: Callable[[float], Awaitable[None]],
     stop_before_call: Callable[[], bool],
 ) -> tuple[dict[str, Any] | None, Literal["quota", "contract"] | None, str | None]:
     job_id = job["job_id"]
@@ -172,7 +172,9 @@ async def _run_item(
             if stop_before_call():
                 return None, None, None
             retries += 1
-            await sleep(retry_hint_seconds(result.error_message or "") or DEFAULT_RETRY_WAIT_S)
+            await wait_to_retry(
+                retry_hint_seconds(result.error_message or "") or DEFAULT_RETRY_WAIT_S
+            )
             if stop_before_call():
                 return None, None, None
             continue
@@ -228,7 +230,7 @@ def _get_job(ledger: Ledger, job_id: str) -> dict[str, Any]:
 
 
 def _stop_reason(
-    job_id: str, ledger: Ledger, usage_reason: Callable[[str], str | None]
+    job_id: str, ledger: Ledger, refresh_stop_reason: Callable[[str], str | None]
 ) -> str | None:
     job = _get_job(ledger, job_id)
     if job["status"] != "running":
@@ -240,7 +242,7 @@ def _stop_reason(
             return "max_calls"
         if max_cost is not None and progress["cost_usd"] >= max_cost:
             return "max_cost"
-    return usage_reason(job["provider"])
+    return refresh_stop_reason(job["provider"])
 
 
 def _outcome(ledger: Ledger, job_id: str, results_path: Path) -> dict[str, Any]:
@@ -327,13 +329,13 @@ async def run_job(
     items_path = directory / "items.jsonl"
     system_path = directory / "system.txt"
     results_path = directory / "results.jsonl"
-    stop_reason = None
+    stopping = asyncio.Event()
     queue_pause_error: Exception | None = None
     destination = None
     path = items_path
     last_usage_check: float | None = None
 
-    def usage_reason(provider: str) -> str | None:
+    def refresh_stop_reason(provider: str) -> str | None:
         nonlocal last_usage_check
         if no_caps or not spend.caps_enforcement(ledger, config)[0]:
             return None
@@ -345,6 +347,9 @@ async def run_job(
         last_usage_check = now
         payload = spend.usage(ledger, config, now, live=spend.live_for(ledger, config, now))
         block = spend.batch_stop_block(payload, config, provider)
+        # The live fetch can block while another invocation pauses or cancels this job.
+        if _get_job(ledger, job_id)["status"] != "running":
+            return "owner"
         return str(block["reason"]) if block is not None else None
 
     try:
@@ -368,25 +373,40 @@ async def run_job(
             consecutive_errors = 0
 
             def stop_before_call() -> bool:
-                nonlocal stop_reason
-                if stop_reason is not None:
+                if stopping.is_set():
                     return True
                 # Recovery can be interrupted before the caller reaches the shield.
                 if executor is not None and executor.cancelling():
                     raise asyncio.CancelledError
-                stop_reason = _stop_reason(job_id, ledger, usage_reason)
-                if stop_reason is not None and stop_reason != "owner":
+                reason = _stop_reason(job_id, ledger, refresh_stop_reason)
+                if reason is None:
+                    return False
+                stopping.set()
+                if reason != "owner":
                     ledger.move_batch_job(
                         job_id,
                         "paused",
                         from_=["running"],
-                        pause_reason=stop_reason,
-                        pause_kind="usage" if stop_reason.startswith("usage:") else "limit",
+                        pause_reason=reason,
+                        pause_kind="usage" if reason.startswith("usage:") else "limit",
                     )
-                return stop_reason is not None
+                return True
+
+            async def wait_to_retry(seconds: float) -> None:
+                # Race only the retry sleep against the stop, never a provider call.
+                delay = asyncio.ensure_future(sleep(seconds))
+                stopped = asyncio.create_task(stopping.wait())
+                try:
+                    await asyncio.wait((delay, stopped), return_when=asyncio.FIRST_COMPLETED)
+                    if delay.done():
+                        delay.result()
+                finally:
+                    delay.cancel()
+                    stopped.cancel()
+                    await asyncio.gather(delay, stopped, return_exceptions=True)
 
             async def run_item(ordinal: int, item: dict[str, Any]) -> KeyboardInterrupt | None:
-                nonlocal stop_reason, done, failed, needs_separator, consecutive_errors
+                nonlocal done, failed, needs_separator, consecutive_errors
                 nonlocal contract_broken, queue_pause_error, write_failed
                 async with slots:
                     try:
@@ -400,13 +420,13 @@ async def run_job(
                             system,
                             adapter,
                             clock,
-                            sleep,
+                            wait_to_retry,
                             stop_before_call,
                         )
                         if signal == "quota":
                             provider = job["provider"]
                             reason = f"quota:{provider}"
-                            stop_reason = stop_reason or reason
+                            stopping.set()
                             ledger.hold_provider(provider, clock() + PAUSE_SECONDS, detail)
                             ledger.move_batch_job(
                                 job_id,
@@ -419,7 +439,7 @@ async def run_job(
                             return None
                         if signal == "contract" and not contract_broken:
                             contract_broken = True
-                            stop_reason = "contract"
+                            stopping.set()
                             try:
                                 ledger.pause_queue(
                                     f"pi broke the JSON usage contract (batch job {job_id}); "
@@ -453,9 +473,9 @@ async def run_job(
                                 consecutive_errors += 1
                                 if (
                                     consecutive_errors == MAX_CONSECUTIVE_ERRORS
-                                    and stop_reason is None
+                                    and not stopping.is_set()
                                 ):
-                                    stop_reason = "consecutive_errors"
+                                    stopping.set()
                                     ledger.move_batch_job(
                                         job_id,
                                         "failed",
@@ -466,10 +486,10 @@ async def run_job(
                                 consecutive_errors = 0
                     except KeyboardInterrupt as exc:
                         # Raise in the caller only after the siblings have drained.
-                        stop_reason = "interrupted"
+                        stopping.set()
                         return exc
                     except (Exception, asyncio.CancelledError):
-                        stop_reason = "executor"
+                        stopping.set()
                         raise
                     return None
 
@@ -478,38 +498,43 @@ async def run_job(
                 *(run_item(n, item) for n, item in enumerate(items, 1) if item["id"] not in seen),
                 return_exceptions=True,
             )
+            interrupt: KeyboardInterrupt | asyncio.CancelledError | None = None
             try:
                 errors = await asyncio.shield(pending)
-            except (KeyboardInterrupt, asyncio.CancelledError):
-                stop_reason = "interrupted"
-                # Keep the output open until admitted items have recorded usage and results.
+            except (KeyboardInterrupt, asyncio.CancelledError) as exc:
+                interrupt = exc
+                stopping.set()
+                # Keep the output open until admitted calls have recorded usage and results.
                 while not pending.done():
                     try:
                         await asyncio.shield(pending)
                     except asyncio.CancelledError:
                         continue
-                raise
+                errors = pending.result()
+            # An interruption or another child error must not hide a failed ledger write.
             if queue_pause_error is not None:
                 raise queue_pause_error
             for error in errors:
+                if isinstance(error, sqlite3.Error):
+                    raise error
+            if interrupt is not None:
+                raise interrupt
+            for error in errors:
                 if isinstance(error, BaseException):
                     raise error
-        if stop_reason is None and done == len(items):
+        if not stopping.is_set() and done == len(items):
             if ledger.move_batch_job(job_id, "done", from_=["running"]):
                 destination = job["options"].get("out")
     except (KeyboardInterrupt, asyncio.CancelledError) as exc:
         pause_interrupted_job(ledger, job_id, exc)
         raise
     except Exception as exc:
-        if exc is not queue_pause_error and isinstance(exc, (OSError, ValueError, RecursionError)):
+        ledger_error = exc is queue_pause_error or isinstance(exc, sqlite3.Error)
+        if not ledger_error and isinstance(exc, (OSError, ValueError, RecursionError)):
             ledger.move_batch_job(job_id, "failed", from_=["running"], error=f"{path}: {exc}")
         else:
-            # Settle a live claim without replacing an owner's decision made while calls drained.
-            source = (
-                "ledger"
-                if exc is queue_pause_error or isinstance(exc, sqlite3.Error)
-                else "executor"
-            )
+            # Settle a live claim without replacing a pause or owner decision made during drain.
+            source = "ledger" if ledger_error else "executor"
             try:
                 settled = ledger.move_batch_job(
                     job_id, "failed", from_=["running"], error=f"{source}: {exc}"
@@ -517,7 +542,7 @@ async def run_job(
             except sqlite3.Error as transition_error:
                 exc.add_note(f"could not mark {job_id} failed: {transition_error}")
                 raise exc from transition_error
-            if settled or exc is queue_pause_error:
+            if settled or ledger_error:
                 raise
     if destination is not None:
         _copy_out(results_path, Path(destination))

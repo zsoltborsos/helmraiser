@@ -466,10 +466,10 @@ class Ledger:
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                     return SCHEMA_VERSION
         if version in UPGRADABLE_SCHEMA_VERSIONS:
-            return self._open_previous(version)
+            return self._open_previous()
         return version
 
-    def _open_previous(self, version: int) -> int:
+    def _open_previous(self) -> int:
         """Upgrade a version 11 or 12 ledger to 13, or report why it was deferred.
 
         The background worker restarts onto new code when main moves, but its running
@@ -483,18 +483,26 @@ class Ledger:
         ``BEGIN IMMEDIATE`` transaction, checking the version and the runs again under
         that lock; an opener that loses the race to another upgrader deletes its backup.
         """
-        with self.read_snapshot():
-            conn = self._get_conn()
-            # A run started after a concurrent upgrade must not defer this open.
-            if self._schema_version(conn) == SCHEMA_VERSION:
-                return SCHEMA_VERSION
-            if self.read_only:
-                self.upgrade_pending = (
-                    f"ledger upgrade to version {SCHEMA_VERSION} pending: opened read-only"
-                )
-                return version
-            if self._defer_upgrade(conn):
-                return version
+        conn = self._get_conn()
+        while True:
+            with self.read_snapshot():
+                version = self._schema_version(conn)
+                assert version is not None  # _init_db already found the schema.
+                if version == SCHEMA_VERSION:
+                    return version
+                if self.read_only:
+                    self.upgrade_pending = (
+                        f"ledger upgrade to version {SCHEMA_VERSION} pending: opened read-only"
+                    )
+                    return version
+                if self._defer_upgrade(conn):
+                    return version
+            opened_version = self._upgrade_if_unchanged(version)
+            if opened_version is not None:
+                return opened_version
+
+    def _upgrade_if_unchanged(self, version: int) -> int | None:
+        """Back up and migrate; retry from a fresh snapshot if another upgrader won."""
         now = datetime.now(UTC)
         stamp = now.strftime("%Y%m%dT%H%M%SZ")
         backup = self.db_path.with_name(f"{self.db_path.name}.v{version}-{stamp}.bak")
@@ -522,6 +530,8 @@ class Ledger:
                     with closing(sqlite3.connect(backup)) as target:
                         source.backup(target)
             except (OSError, sqlite3.Error) as exc:
+                if self._schema_version(self._get_conn()) != version:
+                    return None
                 self.upgrade_pending = (
                     f"ledger upgrade to version {SCHEMA_VERSION} pending: "
                     f"backup to {backup} failed: {exc}"
@@ -529,8 +539,10 @@ class Ledger:
                 return version
 
             with self._write() as conn:
-                if self._schema_version(conn) == SCHEMA_VERSION:
-                    return SCHEMA_VERSION
+                if self._schema_version(conn) != version:
+                    # An older Helmraiser may have upgraded 11 to 12. Back up
+                    # that version before migrating it, not our earlier snapshot.
+                    return None
                 if self._defer_upgrade(conn):
                     return version
                 if version == 11:

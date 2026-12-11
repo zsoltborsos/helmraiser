@@ -121,8 +121,13 @@ def make_v11_ledger(path: Path, run_status: str = "awaiting_approval") -> list[s
 def make_v12_ledger(path: Path, run_status: str = "awaiting_approval") -> list[str]:
     """A version 12 ledger with the same rows as the version 11 fixture."""
     make_v11_ledger(path, run_status)
+    return upgrade_to_v12(path)
+
+
+def upgrade_to_v12(path: Path) -> list[str]:
+    """Commit the previous Helmraiser's upgrade using a separate connection."""
     with closing(sqlite3.connect(path)) as conn:
-        conn.executescript(ledger_db._EXPERIMENT_SCHEMA)
+        conn.executescript("BEGIN IMMEDIATE;" + ledger_db._EXPERIMENT_SCHEMA)
         conn.execute("PRAGMA user_version = 12")
         conn.commit()
         assert frozen_shape(conn) == expected_shape(12)
@@ -554,6 +559,60 @@ class TestUpgradeFromVersion11:
             "helmraiser.db.v11-20261125T120001Z.bak"
         ]
 
+    def test_intermediate_upgrade_before_read_only_snapshot(self, tmp_path, monkeypatch):
+        path = tmp_path / "helmraiser.db"
+        make_v11_ledger(path)
+        real_snapshot = Ledger.read_snapshot
+
+        @contextmanager
+        def snapshot_after_legacy_upgrade(self):
+            upgrade_to_v12(path)
+            with real_snapshot(self):
+                yield
+
+        monkeypatch.setattr(Ledger, "read_snapshot", snapshot_after_legacy_upgrade)
+        with Ledger(path, read_only=True) as ledger:
+            assert ledger.schema_version == 12
+            assert ledger.experiments_available and not ledger.batches_available
+            assert (
+                ledger.upgrade_pending == "ledger upgrade to version 13 pending: opened read-only"
+            )
+
+    @pytest.mark.parametrize("start_run", [False, True])
+    def test_intermediate_upgrade_after_backup(self, tmp_path, monkeypatch, start_run):
+        path = tmp_path / "helmraiser.db"
+        make_v11_ledger(path)
+        real_write = Ledger._write
+
+        @contextmanager
+        def write_after_legacy_upgrade(self):
+            monkeypatch.setattr(Ledger, "_write", real_write)
+            upgrade_to_v12(path)
+            if start_run:
+                with closing(sqlite3.connect(path)) as conn:
+                    conn.execute("UPDATE runs SET status = 'running' WHERE run_id = 'run-1'")
+                    conn.commit()
+            with real_write(self) as conn:
+                yield conn
+
+        monkeypatch.setattr(Ledger, "_write", write_after_legacy_upgrade)
+        with Ledger(path) as ledger:
+            if start_run:
+                assert ledger.schema_version == 12
+                assert ledger.experiments_available and not ledger.batches_available
+                assert (
+                    ledger.upgrade_pending
+                    == "ledger upgrade to version 13 pending: 1 run still running"
+                )
+                assert backups(path, version=12) == []
+            else:
+                assert ledger.schema_version == SCHEMA_VERSION
+                assert ledger.upgrade_pending is None
+                (backup,) = backups(path, version=12)
+                with closing(sqlite3.connect(backup)) as conn:
+                    assert frozen_shape(conn) == expected_shape(12)
+        assert backups(path, version=11) == []
+
 
 class TestUpgradeFromVersion12:
     @staticmethod
@@ -664,6 +723,25 @@ class TestUpgradeFromVersion12:
             assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
         with closing(sqlite3.connect(path)) as conn:
             assert frozen_shape(conn) == expected_shape(13)
+
+    def test_concurrent_upgrade_during_failed_backup(self, tmp_path, monkeypatch, distinct_stamps):
+        path = tmp_path / "helmraiser.db"
+        make_v12_ledger(path)
+        real_connect = sqlite3.connect
+
+        def fail_backup_after_other_opener(target, *args, **kwargs):
+            if str(target).endswith(".bak"):
+                monkeypatch.setattr(sqlite3, "connect", real_connect)
+                Ledger(path).close()
+                raise sqlite3.OperationalError("cannot open backup")
+            return real_connect(target, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", fail_backup_after_other_opener)
+        with Ledger(path) as ledger:
+            assert ledger.schema_version == SCHEMA_VERSION
+            assert ledger.batches_available
+            assert ledger.upgrade_pending is None
+        assert len(backups(path, version=12)) == 1
 
     def test_concurrent_upgrade_followed_by_live_run_does_not_defer(
         self, tmp_path: Path, monkeypatch

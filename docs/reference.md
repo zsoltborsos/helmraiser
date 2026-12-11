@@ -126,7 +126,8 @@ queued earlier.
 
 A task does not fork, and runs as it does without experiments (one run, no arm), when:
 
-- no experiment is active, or the ledger's upgrade to version 12 is still pending;
+- no experiment is active, or the ledger is still at version 11 and lacks experiment
+  tables while the upgrade to version 13 is pending;
 - its project is in `exclude_projects` (resolved paths are compared);
 - its task file sets `experiment: false`;
 - its policy is `approve-plan-first`;
@@ -3232,14 +3233,16 @@ direct entry-file edits or deliberate `LEEBOARD_HARNESS` overrides. Explicit tas
 
 ## Troubleshooting
 
-- **Ledger schema version.** The ledger (`$HELMRAISER_DATA_DIR/helmraiser.db`) is at
-  schema version 12. A version 11 ledger is upgraded the first time it is opened
-  (not read-only) while no run is `starting`, `running`, `verifying`, `reviewing` or
-  `aborting`, after a backup beside it (`helmraiser.db.v11-<UTC time>.bak`). Until then
-  it opens at version 11, where everything but the experiment tables works, and the
-  ledger's experiment calls fail with `ledger upgrade to version 12 pending: N runs
-  still running`. Any other version is refused (`ledger … has schema
-  version N; this Helmraiser expects version 12`).
+- **Ledger schema version.** Schema version 13 adds `batch_jobs` and `batch_calls` to
+  the ledger (`$HELMRAISER_DATA_DIR/helmraiser.db`). Versions 11 and 12 upgrade
+  directly to 13 on the first writable open while no run is `starting`, `running`,
+  `verifying`, `reviewing` or `aborting`. The upgrade first saves a backup beside
+  the ledger as `helmraiser.db.v11-<UTC time>.bak` or `helmraiser.db.v12-<UTC time>.bak`.
+  While the upgrade is pending (for example, `ledger upgrade to version 13 pending:
+  N runs still running`), ordinary task and run operations still work. Version 11
+  lacks both experiment and batch tables; version 12 still supports experiments but
+  lacks batch tables. Versions other than 11, 12 and 13 are refused (`ledger … has
+  schema version N; this Helmraiser expects version 13`).
 - **Verify fails in the worktree but passes in your checkout.** A run's worktree
   (`<worktree_root>/<repo-name>-<hash>/worktree-<id>-<run>` by default) is a fresh checkout without
   `.venv`, and your editable install points at the primary `src`. Give the task or

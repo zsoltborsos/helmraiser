@@ -589,7 +589,10 @@ def queue_next(
     held = [skip.to_json() for skip in decision.skips if skip.is_hold]
     skips = [skip for skip in decision.skips if not skip.is_hold]
     if as_json:
-        payload = {"task": _task_row(row) if row is not None else None, "paused": None}
+        payload: dict[str, Any] = {
+            "task": _task_row(row) if row is not None else None,
+            "paused": None,
+        }
         if held:
             payload["held"] = held
         if skips:

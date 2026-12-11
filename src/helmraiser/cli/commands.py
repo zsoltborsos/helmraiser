@@ -3026,6 +3026,7 @@ def record_landed(
 
 
 def register_commands(app: typer.Typer) -> None:
+    from helmraiser.cli.batch_commands import batch_app
     from helmraiser.cli.caps_commands import caps_app
     from helmraiser.cli.clean_commands import clean
     from helmraiser.cli.compare_commands import compare
@@ -3060,3 +3061,4 @@ def register_commands(app: typer.Typer) -> None:
     app.add_typer(queue_app, name="queue")
     app.add_typer(caps_app, name="caps")
     app.add_typer(worker_app, name="worker")
+    app.add_typer(batch_app, name="batch")

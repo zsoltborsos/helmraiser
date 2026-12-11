@@ -1,0 +1,183 @@
+import json
+import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+
+from helmraiser.ledger.db import Ledger, default_db_path
+from helmraiser.loop.batch import new_job_id, snapshot_items
+from helmraiser.loop.batch_run import BATCH_OUTCOME_KEYS, run_job
+from helmraiser.pi.protocol import PiEvent, Usage
+from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
+
+MODEL = "example/judge:low"
+NOW = 1_700_000_000.0
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    with Ledger(default_db_path(tmp_path)) as db:
+        yield db
+
+
+def seed_job(ledger, data_dir, items, *, system=None, expect=None, concurrency=1, options=None):
+    job_id = new_job_id()
+    snapshot = snapshot_items(data_dir, job_id, items, system)
+    ledger.create_batch_job(
+        {
+            "job_id": job_id,
+            "priority": 1,
+            "model": MODEL,
+            "provider": "example",
+            "items_total": len(items),
+            "concurrency": concurrency,
+            "expect": expect,
+            "estimate": {},
+            "options": options or {},
+        }
+    )
+    assert ledger.claim_batch_job(job_id, os.getpid())
+    return job_id, snapshot.with_name("results.jsonl")
+
+
+def read_rows(path):
+    return [json.loads(line) for line in path.read_bytes().split(b"\n") if line.strip()]
+
+
+def message_end(role="assistant", **fields):
+    return PiEvent("message_end", {"message": {"role": role, **fields}})
+
+
+async def test_records_rows_calls_and_request_settings(ledger, tmp_path):
+    job_id, results = seed_job(
+        ledger,
+        tmp_path,
+        [
+            {"id": "a", "prompt": "first", "system": "override\r\n", "metadata": None},
+            {"id": "b", "prompt": "second", "system": "", "metadata": {"case": 2}},
+            {"id": "c", "prompt": "third"},
+        ],
+        system="snapshot\r\n",
+    )
+
+    def inspect_system(expected):
+        def check(cwd: Path):
+            assert list(cwd.iterdir()) == []
+            assert (cwd.parent / "run" / "sessions").is_dir()
+            assert (cwd.parent / "run" / "system.md").read_bytes() == expected
+
+        return check
+
+    adapter = ScriptedPiAdapter(
+        {
+            "batch": [
+                PiScript(
+                    ok=False,
+                    error_kind="provider",
+                    error_message="request failed",
+                    usage=Usage(2, 3, 0.25),
+                    final_text="partial answer",
+                    action=inspect_system(b"override\r\n"),
+                ),
+                PiScript(
+                    usage=Usage(4, 5, 0.5),
+                    events=[
+                        message_end(responseModel="old", thinkingLevel="high"),
+                        message_end(responseModel="served-v2", thinkingLevel="medium"),
+                        message_end("user", responseModel="ignored", thinkingLevel="high"),
+                    ],
+                    final_text="  reply\r\n",
+                    action=inspect_system(b""),
+                ),
+                PiScript(action=inspect_system(b"snapshot\r\n")),
+            ]
+        }
+    )
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter, clock=lambda: NOW)
+    assert outcome.keys() == BATCH_OUTCOME_KEYS
+    assert outcome == {
+        "job_id": job_id,
+        "outcome": "done",
+        "items_done": 3,
+        "items_failed": 1,
+        "cost_usd": 0.75,
+        "results_path": str(results),
+    }
+    rows = read_rows(results)
+    assert [row["id"] for row in rows] == ["a", "b", "c"]
+    assert rows[0]["error"] == "provider: request failed"
+    assert rows[0]["response_model"] is None
+    assert rows[0]["thinking"] == "low"
+    assert rows[0]["metadata"] is None
+    assert "metadata" not in rows[2]
+    assert rows[1] == {
+        "id": "b",
+        "model": MODEL,
+        "response_model": "served-v2",
+        "thinking": "medium",
+        "raw_text": "  reply\r\n",
+        "usage": {"tokens_in": 4, "tokens_out": 5},
+        "cost": 0.5,
+        "latency_ms": rows[1]["latency_ms"],
+        "started_at": "2023-11-14T22:13:20+00:00",
+        "error": None,
+        "retries": 0,
+        "parse_retries": 0,
+        "metadata": {"case": 2},
+    }
+    assert isinstance(rows[1]["latency_ms"], int) and rows[1]["latency_ms"] >= 0
+    assert [req.prompt for req in adapter.calls] == ["first", "second", "third"]
+    assert len({req.cwd for req in adapter.calls}) == 3
+    assert len(set(adapter.run_ids)) == 3
+    assert all(UUID(value).version == 4 for value in adapter.run_ids)
+    for ordinal, req in enumerate(adapter.calls, 1):
+        assert req.session_id == f"{job_id}-{ordinal}"
+        assert req.model.render() == MODEL
+        assert req.stage == "batch"
+        assert req.tools == ()
+        assert req.no_session and not req.context_files
+        assert req.extra_args == ("--no-skills",)
+        assert req.timeout_s == 900
+        assert req.system_prompt_path is None
+        assert req.system_prompt_replace == req.cwd.parent / "run" / "system.md"
+        assert not req.cwd.parent.exists()
+
+    with closing(sqlite3.connect(default_db_path(tmp_path))) as conn:
+        calls = conn.execute(
+            "SELECT item_id, model, tokens_in, tokens_out, cost_usd, ok, ts "
+            "FROM batch_calls WHERE job_id = ? ORDER BY id",
+            (job_id,),
+        )
+        assert [tuple(row) for row in calls] == [
+            ("a", MODEL, 2, 3, 0.25, 0, NOW),
+            ("b", MODEL, 4, 5, 0.5, 1, NOW),
+            ("c", MODEL, 0, 0, 0, 1, NOW),
+        ]
+
+
+async def test_no_system_override_when_none_was_submitted(ledger, tmp_path):
+    job_id, _ = seed_job(ledger, tmp_path, [{"id": "a", "prompt": "check"}])
+    adapter = ScriptedPiAdapter()
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+    assert outcome["outcome"] == "done"
+    assert adapter.calls[0].system_prompt_replace is None
+
+
+@pytest.mark.parametrize("contents", [None, b"not JSON\n", b"\xff"])
+async def test_unreadable_snapshot_fails_job(ledger, tmp_path, contents):
+    job_id, results = seed_job(ledger, tmp_path, [{"id": "a", "prompt": "check"}])
+    items = results.with_name("items.jsonl")
+    if contents is None:
+        items.unlink()
+    else:
+        items.write_bytes(contents)
+    adapter = ScriptedPiAdapter()
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+    assert outcome["outcome"] == "failed"
+    assert outcome["items_done"] == outcome["items_failed"] == 0
+    assert str(items) in ledger.get_batch_job(job_id)["error"]
+    assert adapter.calls == []
+    assert not results.exists()

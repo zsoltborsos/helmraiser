@@ -9,6 +9,7 @@ import pytest
 from helmraiser.cli import commands, supervisor
 from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.leeboard import HoldGate
+from helmraiser.loop import admission as admission_module
 from helmraiser.loop.status import status_path
 from helmraiser.storage.state import StateManager
 from tests.cli.test_supervisor import FakeChild, Harness, events, queue_real, supervise
@@ -61,10 +62,10 @@ def test_leeboard_earlier_skip_avoids_check(tmp_project, data_dir, fake_lb, monk
     assert commands._task_skip(task, ledger, {}, False) is not None
     assert fake_lb.calls() == []
     task = make_spec(tmp_project)
-    monkeypatch.setattr(commands, "caps_enforcement", lambda *a: (True, "test"))
-    monkeypatch.setattr(commands, "usage", lambda *a, **k: {})
-    monkeypatch.setattr(commands, "live_for", lambda *a: None)
-    monkeypatch.setattr(commands, "stop_block", lambda *a: {"reason": "cap"})
+    monkeypatch.setattr(admission_module, "caps_enforcement", lambda *a: (True, "test"))
+    monkeypatch.setattr(admission_module, "usage", lambda *a, **k: {})
+    monkeypatch.setattr(admission_module, "live_for", lambda *a: None)
+    monkeypatch.setattr(admission_module, "stop_block", lambda *a: {"reason": "cap"})
     assert commands._task_skip(task, ledger, configured_test_config(), False)[0] == {
         "reason": "cap"
     }

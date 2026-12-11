@@ -63,12 +63,7 @@ from helmraiser.code_snapshot import (
     snapshot_path,
     source_repo,
 )
-from helmraiser.config import (
-    WORK_MODEL_ROLES,
-    load_config,
-    missing_models,
-    models_not_configured_message,
-)
+from helmraiser.config import WORK_MODEL_ROLES, load_config
 from helmraiser.isolation import Isolation, ProcessIsolation, for_level
 from helmraiser.ledger.db import (
     NEW_RUN_STAGE,
@@ -106,8 +101,6 @@ from helmraiser.loop.spend import (
     live_for,
     never_startable,
     never_startable_text,
-    provider,
-    stop_block,
     subscription_warnings,
     usage,
 )
@@ -1097,69 +1090,10 @@ def _task_skip(
     holds: HoldGate | None = None,
     fork: Fork | None = None,
 ) -> tuple[dict[str, Any], str] | None:
-    """Why ``work`` skips a task (invalid, quota, caps or Leeboard hold).
-
-    ``fork``: the task's fork under the active experiment (``fork_decision``). The
-    models and provider holds are then checked for the task as each of its runs would
-    get it: both arms of a pair, or the control arm of an unpaired run.
-
-    Return (JSON fields, human text), or None when it may run; write nothing.
-    """
-    errors = validate_task(task)
-    if errors:
-        return {"errors": errors}, f"invalid: {'; '.join(errors)}"
-    armed = fork.tasks(task, config) if fork is not None else [task]
-    for candidate in armed:
-        missing = missing_models(config, WORK_MODEL_ROLES, candidate)
-        if missing:
-            return {
-                "reason": "models_not_configured",
-                "missing": missing,
-            }, models_not_configured_message(missing)
-    held_providers = ledger.provider_holds(datetime.now(UTC).timestamp())
-    held = next(
-        (
-            (name, held_providers[name])
-            for candidate in armed
-            for name in (
-                provider(candidate.models["implement"].render()),
-                provider(candidate.models["review"].render()),
-            )
-            if name in held_providers
-        ),
-        None,
-    )
-    if held is not None:
-        name, hold = held
-        until = float(hold["until"])
-        local = datetime.fromtimestamp(until).strftime("%H:%M")
-        return (
-            {"reason": f"quota:{name}", "until": until},
-            f"{name} out of quota until {local}",
-        )
-    enforced, _source = caps_enforcement(ledger, config)
-    if enforced and not no_caps:
-        now = datetime.now(UTC).timestamp()
-        block = stop_block(
-            usage(ledger, config, now, live=live_for(ledger, config, now)), config, task, now
-        )
-        if block is not None and str(block["reason"]).startswith("never_startable:"):
-            return block, f"{block['reason']}: {never_startable_text(block)}"
-        if block is not None:
-            detail = str(block["reason"])
-            if block.get("until"):
-                local = datetime.fromtimestamp(float(block["until"])).strftime("%H:%M")
-                detail += (
-                    f" ({block['fraction']:.0%} used + "
-                    f"${block.get('projection_usd', task.budget.max_cost_usd):g} "
-                    f"projected; fits again {local})"
-                )
-            return block, detail
+    """Adapt a per-task admission result to the current ``work`` output."""
     gate = holds if holds is not None else HoldGate(lambda text: typer.echo(f"[warn] {text}"))
-    check = gate.check(str(task.project))
-    if check.status == "blocked":
-        return check.skip_payload(), check.skip_text()
-    return None
+    skip = admission.check(task, ledger, config, gate=gate, no_caps=no_caps, fork=fork)
+    return (dict(skip.payload), skip.text) if skip is not None else None
 
 
 def _child_argv(project: str, *, data_dir: Path, no_caps: bool) -> list[str]:

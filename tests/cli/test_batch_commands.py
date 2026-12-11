@@ -2,16 +2,21 @@
 
 import json
 import re
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner, Result
 
-from helmraiser.cli import app
+from helmraiser.cli import app, batch_commands, caps_commands
 from helmraiser.ledger import db
 from helmraiser.ledger.db import Ledger, default_db_path
+from helmraiser.loop import spend
 from helmraiser.pi.adapter import PiJsonAdapter
+from tests.conftest import configured_test_config
+from tests.ledger.test_db import make_v12_ledger
 
 runner = CliRunner()
 
@@ -111,3 +116,266 @@ def test_batch_status_help(data_dir: Path) -> None:
     assert "--json" in output
     assert "--data-dir" in output
     assert not data_dir.exists()
+
+
+@pytest.fixture
+def config(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    value = configured_test_config()
+    monkeypatch.setattr(batch_commands, "load_config", lambda: value)
+    monkeypatch.setattr(caps_commands, "load_config", lambda: value)
+    return value
+
+
+@pytest.fixture(autouse=True)
+def live_usage(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    monkeypatch.setattr(spend, "live_for", lambda *args, **kwargs: value)
+    return value
+
+
+@pytest.fixture
+def source(tmp_path: Path) -> Path:
+    path = tmp_path / "input.jsonl"
+    path.write_bytes(b' { "id": "a", "prompt": "go" }')
+    return path
+
+
+def write_prices(agent_dir: Path, *, input_rate: float, output_rate: float) -> None:
+    price = {"input": input_rate, "output": output_rate}
+    store = {"provider": {"models": [{"id": "id", "cost": price}]}}
+    (agent_dir / "models-store.json").write_text(json.dumps(store), encoding="utf-8")
+
+
+def test_batch_submit_and_status(
+    data_dir: Path, source: Path, agent_dir: Path, config: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = source.parent
+    monkeypatch.setenv("HOME", str(home))
+    write_prices(agent_dir, input_rate=2, output_rate=6)
+    content = b' { "id": "a", "prompt": "go" }\r\n\n{"id":"b","prompt":"abcd","system":""}'
+    source.write_bytes(content)
+    system = home / "system.txt"
+    system.write_bytes(b"sys\r\n")
+    result = invoke(
+        data_dir,
+        "submit",
+        str(source),
+        "--model",
+        "provider/id:high",
+        "--expect",
+        "json",
+        "--system-file",
+        str(system),
+        "--max-output",
+        "3",
+        "--concurrency",
+        "4",
+        "--max-calls",
+        "0",
+        "--max-cost",
+        "0",
+        "--out",
+        "~/output/results.jsonl",
+        "--priority",
+        "low",
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "queued"
+    assert payload["model"] == "provider/id:high"
+    assert payload["expect"] == "json"
+    assert payload["priority"] == "low"
+    assert payload["concurrency"] == 4
+    assert payload["max_calls"] == payload["max_cost_usd"] == 0
+    assert payload["items_total"] == 2
+    assert payload["items_done"] == payload["items_failed"] == payload["calls"] == 0
+    assert payload["estimate"] == {
+        "items": 2,
+        "input_tokens": 3,
+        "output_tokens": 6,
+        "cost_usd": pytest.approx(42e-6),
+        "price_basis": "pi models store: provider/id",
+    }
+    assert payload.pop("notes") == []
+    assert payload.pop("warnings") == []
+    source.write_bytes(b"edited")
+    system.write_bytes(b"edited")
+    write_prices(agent_dir, input_rate=10, output_rate=20)
+    path = Path(payload["items_path"])
+    assert path.read_bytes() == content.replace(b"\r\n\n", b"\r\n")
+    assert path.with_name("system.txt").read_bytes() == b"sys\r\n"
+    assert not Path(payload["results_path"]).exists()
+    assert not (home / "output").exists()
+    with Ledger(default_db_path(data_dir), read_only=True) as ledger:
+        job = ledger.get_batch_job(payload["job_id"])
+        assert job is not None
+        assert job["provider"] == "provider"
+        assert job["options"] == {"max_output": 3, "out": str(home / "output" / "results.jsonl")}
+    status = invoke(data_dir, "status", payload["job_id"])
+    assert status.exit_code == 0, status.output
+    assert json.loads(status.stdout) == payload
+
+
+def assert_no_jobs(data_dir: Path) -> None:
+    assert json.loads(invoke(data_dir, "status").stdout) == {"jobs": []}
+    batches = data_dir / "batches"
+    assert not batches.exists() or not list(batches.iterdir())
+
+
+def test_batch_submit_reports_input_errors(data_dir: Path, source: Path, config: dict) -> None:
+    source.write_bytes(b'{broken\n\n{"id":"","prompt":false,"prompts":"wrong key"}\n')
+    result = invoke(data_dir, "submit", str(source), "--model", "provider/id")
+    assert result.exit_code == 2, result.output
+    error = json.loads(result.stdout)["error"].splitlines()
+    assert error[0].startswith("line 1: invalid JSON:")
+    assert error[1:] == [
+        "line 3: id must be a non-blank string",
+        "line 3: prompt must be a non-blank string",
+        "line 3: unknown key 'prompts'",
+    ]
+    assert_no_jobs(data_dir)
+    for items, options in (
+        (source.with_name("absent"), []),
+        (source, ["--system-file", "missing"]),
+    ):
+        source.write_bytes(b'{"id":"a","prompt":"go"}')
+        result = invoke(data_dir, "submit", str(items), "--model", "provider/id", *options)
+        assert result.exit_code == 2, result.output
+        assert set(json.loads(result.stdout)) == {"error"}
+        assert_no_jobs(data_dir)
+
+
+@pytest.mark.parametrize(
+    "options, text",
+    [
+        ([], "--model"),
+        (["--model", "profile"], "provider/id"),
+        (["--model", "provider/"], "provider/id"),
+        (["--model", "/id"], "provider/id"),
+        (["--model", "provider/id:"], "provider/id"),
+        (["--model", "provider/i d"], "provider/id"),
+        (["--model", "provider/id", "--expect", "xml"], "--expect"),
+        (["--model", "provider/id", "--priority", "urgent"], "--priority"),
+        (["--model", "provider/id", "--max-output", "0"], "--max-output"),
+        (["--model", "provider/id", "--concurrency", "0"], "--concurrency"),
+        (["--model", "provider/id", "--concurrency", "5"], "between 1 and 4"),
+        (["--model", "provider/id", "--concurrency", "bad"], "--concurrency"),
+        (["--model", "provider/id", "--max-calls", "-1"], "--max-calls"),
+        (["--model", "provider/id", "--max-cost", "nan"], "--max-cost"),
+        (["--model", "provider/id", "--max-cost", "inf"], "--max-cost"),
+        (["--model", "provider/id", "--max-cost", "-0.1"], "--max-cost"),
+        (["--model", "provider/id", "--unknown"], "--unknown"),
+    ],
+)
+def test_batch_submit_invalid_option(
+    data_dir: Path, source: Path, config: dict, options, text
+) -> None:
+    result = invoke(data_dir, "submit", str(source), *options)
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.stdout)
+    assert set(payload) == {"error"}
+    assert text in payload["error"]
+    assert_no_jobs(data_dir)
+
+
+def test_batch_submit_json_after_terminator_is_not_a_flag(data_dir: Path) -> None:
+    result = invoke(data_dir, "submit", "--", "--json", as_json=False)
+    assert result.exit_code == 2, result.output
+    assert result.stdout.startswith("Error: ")
+    assert "--model" in result.stdout
+
+
+def test_batch_submit_refusal_force_and_caps_off(
+    data_dir: Path, source: Path, agent_dir: Path, config: dict, live_usage: dict
+) -> None:
+    write_prices(agent_dir, input_rate=500_000, output_rate=1000)
+    config["subscriptions"] = {
+        "provider": {
+            "monthly_limit_usd": {"id": 8},
+            "window_share": {"5h": 0.5},
+            "stop_at": 0.75,
+            "warn_at": 0.5,
+        }
+    }
+    live_usage["provider"] = {"5h": {"fraction": 0.5, "resets_at": 1234}}
+    args = (str(source), "--model", "provider/id", "--max-cost", "0.01")
+    result = invoke(data_dir, "submit", *args)
+    assert result.exit_code == 3, result.output
+    payload = json.loads(result.stdout)
+    assert set(payload) == {"error", "block"}
+    assert "--force" in payload["error"]
+    assert payload["block"] == {
+        "reason": "usage:provider:5h",
+        "until": 1234.0,
+        "fraction": 0.5,
+        "projected": 0.25,
+        "stop_at": 0.75,
+    }
+    assert_no_jobs(data_dir)
+    forced = invoke(data_dir, "submit", *args, "--force")
+    assert forced.exit_code == 0, forced.output
+    forced_job = json.loads(forced.stdout)
+    assert forced_job["estimate"]["cost_usd"] == 1.0
+    assert forced_job["concurrency"] == 2
+    assert forced_job["notes"] == []
+    assert forced_job["warnings"] == ["provider 5h usage 50% (warn at 50%), resets Thu 00:20 UTC"]
+    caps = runner.invoke(app, ["caps", "off", "--json", "--data-dir", str(data_dir)])
+    assert caps.exit_code == 0, caps.output
+    assert json.loads(caps.stdout)["enforced"] is False
+    normal = invoke(data_dir, "submit", *args)
+    assert normal.exit_code == 0, normal.output
+    normal_job = json.loads(normal.stdout)
+    assert normal_job["warnings"] == forced_job["warnings"]
+    with Ledger(default_db_path(data_dir), read_only=True) as ledger:
+        jobs = {job["job_id"]: job for job in ledger.list_batch_jobs()}
+        assert len(jobs) == 2
+        assert jobs[forced_job["job_id"]]["options"] == {"max_output": 500, "forced": True}
+        assert jobs[normal_job["job_id"]]["options"] == {"max_output": 500}
+
+
+def test_batch_submit_unpriced(
+    data_dir: Path, source: Path, config: dict, live_usage: dict
+) -> None:
+    config["subscriptions"] = {"provider": {"default_monthly_limit_usd": 8, "stop_at": 0.75}}
+    live_usage["provider"] = {"5h": {"fraction": 1.0}}
+    result = invoke(data_dir, "submit", str(source), "--model", "provider/unknown:low")
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["estimate"] == {
+        "items": 1,
+        "input_tokens": 1,
+        "output_tokens": 500,
+        "cost_usd": None,
+        "price_basis": None,
+    }
+    assert payload["notes"] == [
+        "stop_at not checked: no price for provider/unknown:low in pi's models store"
+    ]
+    assert not Path(payload["items_path"]).with_name("system.txt").exists()
+
+
+def test_batch_submit_cleans_up_failed_insert(
+    data_dir: Path, source: Path, config: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_insert(self, job):
+        assert (data_dir / "batches" / job["job_id"] / "items.jsonl").is_file()
+        raise sqlite3.OperationalError("insert failed")
+
+    monkeypatch.setattr(Ledger, "create_batch_job", fail_insert)
+    result = invoke(data_dir, "submit", str(source), "--model", "provider/id")
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout) == {"error": "insert failed"}
+    assert_no_jobs(data_dir)
+
+
+def test_batch_submit_upgrade_pending(data_dir: Path, source: Path, config: dict) -> None:
+    data_dir.mkdir()
+    path = default_db_path(data_dir)
+    make_v12_ledger(path, run_status="running")
+    for command, args in (("submit", (str(source), "--model", "provider/id")), ("status", ())):
+        result = invoke(data_dir, command, *args)
+        assert result.exit_code == 2, result.output
+        assert json.loads(result.stdout)["error"].startswith("upgrade_pending: ledger upgrade")
+    with Ledger(path, read_only=True) as ledger:
+        assert ledger.schema_version == 12
+    assert not (data_dir / "batches").exists()

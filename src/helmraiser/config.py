@@ -137,6 +137,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "base_sync_interval_seconds": 300,
     "worker_exclude_projects": [],
     "worker_restart_on_code_change": True,
+    "batch_max_concurrency": 4,
     "pi_bin": "pi",
     "pi_rpc_implement": False,
     # Computed at runtime from default_data_dir() when unset.

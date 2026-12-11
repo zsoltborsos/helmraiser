@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
+import shutil
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,8 +16,11 @@ import typer
 from click.exceptions import UsageError
 from typer.core import TyperCommand
 
+from helmraiser.config import load_config
 from helmraiser.ledger.db import Ledger, default_data_dir, default_db_path
+from helmraiser.loop import batch, spend
 from helmraiser.loop.batch import JOB_ID_PATTERN, UnknownBatchJob, batch_payload
+from helmraiser.task.model import PRIORITY_RANK, ModelSpec
 
 try:
     from typer._click.exceptions import UsageError as TyperUsageError
@@ -79,7 +85,7 @@ def _batch_ledger(
             if not ledger.batches_available:
                 _fail(f"upgrade_pending: {ledger.upgrade_pending}", as_json=as_json, code=2)
             yield ledger
-    except (OSError, sqlite3.Error, ValueError) as exc:
+    except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
         _fail(str(exc), as_json=as_json)
     except UnknownBatchJob as exc:
         _fail(str(exc), as_json=as_json, code=4)
@@ -91,6 +97,120 @@ def _get_job(ledger: Ledger | None, job_id: str) -> dict[str, Any]:
         if job is not None:
             return job
     raise UnknownBatchJob(job_id)
+
+
+def _validate_limits(max_calls: int | None, max_cost: float | None, *, as_json: bool) -> None:
+    if max_calls is not None and max_calls < 0:
+        _fail("--max-calls must be nonnegative", as_json=as_json, code=2)
+    if max_cost is not None and (not math.isfinite(max_cost) or max_cost < 0):
+        _fail("--max-cost must be finite and nonnegative", as_json=as_json, code=2)
+
+
+@batch_app.command("submit", cls=_BatchCommand)
+def batch_submit(
+    source: Path = typer.Argument(..., metavar="ITEMS.jsonl"),
+    model: str = typer.Option(..., "--model", help="Exact provider/id[:thinking]"),
+    expect: str | None = typer.Option(None, "--expect"),
+    system_file: Path | None = typer.Option(None, "--system-file"),
+    max_output: int = typer.Option(batch.DEFAULT_OUTPUT_TOKENS, "--max-output"),
+    concurrency: int = typer.Option(batch.DEFAULT_CONCURRENCY, "--concurrency"),
+    max_calls: int | None = typer.Option(None, "--max-calls"),
+    max_cost: float | None = typer.Option(None, "--max-cost"),
+    out: Path | None = typer.Option(None, "--out"),
+    priority: str = typer.Option("normal", "--priority"),
+    force: bool = typer.Option(False, "--force", help="Skip the subscription stop_at check"),
+    as_json: bool = typer.Option(False, "--json"),
+    data_dir: Path | None = typer.Option(None, "--data-dir"),
+) -> None:
+    """Validate, estimate and queue a snapshot of a JSONL file."""
+    base = _base_dir(data_dir, as_json=as_json)
+    with _batch_ledger(base, as_json=as_json, create=True) as ledger:
+        assert ledger is not None  # create=True opens or fails.
+        spec = ModelSpec.parse(model)
+        provider, _, model_id = spec.model.partition("/")
+        if (
+            not provider
+            or not model_id
+            or any(char.isspace() for char in model)
+            or (":" in model and spec.thinking is None)
+        ):
+            _fail("--model must be an exact provider/id[:thinking]", as_json=as_json, code=2)
+        model = spec.render()
+        if expect not in (None, "json"):
+            _fail("--expect must be json", as_json=as_json, code=2)
+        if priority not in PRIORITY_RANK:
+            _fail(f"--priority must be one of {', '.join(PRIORITY_RANK)}", as_json=as_json, code=2)
+        if max_output < 1:
+            _fail("--max-output must be positive", as_json=as_json, code=2)
+        _validate_limits(max_calls, max_cost, as_json=as_json)
+        config = load_config()
+        concurrency_cap = config["batch_max_concurrency"]
+        if (
+            not isinstance(concurrency_cap, int)
+            or isinstance(concurrency_cap, bool)
+            or concurrency_cap < 1
+        ):
+            _fail("batch_max_concurrency must be a positive integer", as_json=as_json, code=2)
+        if not 1 <= concurrency <= concurrency_cap:
+            _fail(f"--concurrency must be between 1 and {concurrency_cap}", as_json=as_json, code=2)
+
+        options: dict[str, Any] = {"max_output": max_output}
+        try:
+            if out is not None:
+                options["out"] = str(out.expanduser().absolute())
+            items = batch.read_items(source.expanduser())
+            system_text = (
+                system_file.expanduser().read_bytes().decode("utf-8")
+                if system_file is not None
+                else None
+            )
+        except (batch.BatchInputError, OSError, UnicodeError, RuntimeError) as exc:
+            _fail(str(exc), as_json=as_json, code=2)
+        if force:
+            options["forced"] = True
+
+        estimate = batch.estimate(
+            items, system_text, max_output=max_output, prices=batch.model_prices(model)
+        )
+        now = time.time()
+        usage = spend.usage(ledger, config, now, live=spend.live_for(ledger, config, now))
+        cost = estimate["cost_usd"]
+        if spend.caps_enforcement(ledger, config)[0] and not force:
+            block = batch.refusal(config, usage, provider, model, cost)
+            if block is not None:
+                _fail(
+                    f"batch job refused by stop_at ({block['reason']}); use --force to submit",
+                    as_json=as_json,
+                    code=3,
+                    block=block,
+                )
+        notes, warnings = batch.notes_for(
+            config, usage, provider, unpriced_model=model if cost is None else None
+        )
+        job_id = batch.new_job_id()
+        items_path = batch.snapshot_items(base, job_id, items, system_text)
+        try:
+            ledger.create_batch_job(
+                {
+                    "job_id": job_id,
+                    "priority": PRIORITY_RANK[priority],
+                    "model": model,
+                    "provider": provider,
+                    "items_total": len(items),
+                    "concurrency": concurrency,
+                    "expect": expect,
+                    "max_calls": max_calls,
+                    "max_cost_usd": max_cost,
+                    "estimate": estimate,
+                    "options": options,
+                }
+            )
+        except Exception as exc:
+            shutil.rmtree(items_path.parent, ignore_errors=True)
+            _fail(str(exc), as_json=as_json)
+        with ledger.read_snapshot():
+            payload = batch_payload(ledger, base, job_id)
+    _emit({**payload, "notes": notes, "warnings": warnings}, as_json)
 
 
 @batch_app.command("status", cls=_BatchCommand)

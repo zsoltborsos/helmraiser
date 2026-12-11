@@ -11,17 +11,22 @@ Script shape::
 
     {
       "version": "0.87.1",                      # reply to --version
+      "prompts": {
+        "<fnmatch pattern>": {...spec...} | [{...spec 1...}, {...spec 2...}],
+      },
       "sessions": {
         "<session-id>": {...spec...} | [{...spec 1...}, {...spec 2...}],
         "*-review": {...spec...},               # fnmatch patterns are accepted
         "*-intake": [{...first draft...}, {...second draft...}],
       },
-      "default": {...spec...}                   # when the session id is unknown
+      "default": {...spec...}                   # when no prompt or session matches
     }
 
-A list scripts successive invocations of the same session id (retry with
-feedback); the last entry repeats once exhausted. Invocation counts come from
-the log file, so the script file itself is never mutated.
+The first matching prompt pattern wins before exact session id, session
+pattern, and default. A prompt list scripts successive calls with identical
+prompt text, not all calls matching its pattern. Session lists count calls
+by id or matching session pattern. The last entry repeats once exhausted;
+counts come from the log file, so the script file itself is never mutated.
 
 Spec keys (all optional):
 
@@ -106,7 +111,11 @@ def _parse_argv(argv: list[str]) -> dict[str, Any]:
 
 
 def _previous_invocations(
-    log_path: str | None, session_id: str | None, pattern: str | None = None
+    log_path: str | None,
+    session_id: str | None,
+    pattern: str | None = None,
+    *,
+    prompt: str | None = None,
 ) -> int:
     if not log_path or not os.path.exists(log_path):
         return 0
@@ -116,6 +125,10 @@ def _previous_invocations(
             try:
                 record = json.loads(line)
                 if "argv" not in record:
+                    continue
+                if prompt is not None:
+                    if record.get("prompt") == prompt:
+                        count += 1
                     continue
                 previous = record.get("session_id")
                 if (pattern is not None and fnmatch.fnmatchcase(previous or "", pattern)) or (
@@ -132,17 +145,32 @@ def _select(
     session_id: str | None,
     invocation: int,
     log_path: str | None,
+    *,
+    prompt: str | None = None,
 ) -> dict[str, Any]:
-    sessions = script.get("sessions", {})
-    entry = sessions.get(session_id)
-    if entry is None and session_id is not None:
-        for pattern, candidate in sessions.items():
-            if fnmatch.fnmatchcase(session_id, pattern):
+    # The current call is logged before selection; exclude it from list counts.
+    entry = None
+    if prompt is not None:
+        for pattern, candidate in script.get("prompts", {}).items():
+            if fnmatch.fnmatchcase(prompt, pattern):
                 entry = candidate
                 if isinstance(entry, list):
-                    # The current call is logged before selection; exclude it.
-                    invocation = max(0, _previous_invocations(log_path, session_id, pattern) - 1)
+                    invocation = max(
+                        0, _previous_invocations(log_path, session_id, prompt=prompt) - 1
+                    )
                 break
+    if entry is None:
+        sessions = script.get("sessions", {})
+        entry = sessions.get(session_id)
+        if entry is None and session_id is not None:
+            for pattern, candidate in sessions.items():
+                if fnmatch.fnmatchcase(session_id, pattern):
+                    entry = candidate
+                    if isinstance(entry, list):
+                        invocation = max(
+                            0, _previous_invocations(log_path, session_id, pattern) - 1
+                        )
+                    break
     if entry is None:
         entry = script.get("default", {})
     if isinstance(entry, list):
@@ -287,7 +315,7 @@ def main(argv: list[str]) -> int:
                 + "\n"
             )
 
-    spec = _select(script, opts["session_id"], invocation, log_path)
+    spec = _select(script, opts["session_id"], invocation, log_path, prompt=prompt)
     barrier = spec.get("wait_for_sessions")
     if barrier:
         deadline = time.monotonic() + float(barrier.get("timeout", 15))

@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from helmraiser.isolation.process import ProcessIsolation
-from helmraiser.pi.adapter import PiJsonAdapter, PiVersionError, pi_version
+from helmraiser.pi.adapter import LARGE_PROMPT_BYTES, PiJsonAdapter, PiVersionError, pi_version
 from helmraiser.pi.protocol import PiEvent, PiRequest
 from helmraiser.runner.engine import ExecutionEngine
 from helmraiser.runner.process_control import ProcessIdentity
@@ -220,6 +220,35 @@ async def test_no_session_call_runs_and_logs_flags(
     assert "--no-session" in call["argv"]
     assert "--session-id" not in call["argv"]
     assert "--session-dir" not in call["argv"]
+
+
+async def test_script_by_prompt_selects_per_prompt_and_counts_calls(
+    tmp_path: Path, fake_pi: FakePi, process_controller: SingleProcessController
+):
+    alpha = "Batch alpha " + "x" * LARGE_PROMPT_BYTES
+    beta = "Batch beta short"
+    fake_pi.write_script(
+        {
+            "prompts": {
+                "Batch beta *": {"text": "beta"},
+                "Batch *": [{"text": "alpha first"}, {"text": "alpha second"}],
+            },
+            "sessions": {SESSION: {"text": "wrong session response"}},
+            "default": {"text": "wrong default response"},
+        }
+    )
+    adapter = _adapter(None, process_controller)
+    prompts = [beta, alpha, beta, alpha, alpha]
+    texts = []
+    for i, prompt in enumerate(prompts):
+        # The second beta matches a session script too, but the prompt takes precedence.
+        req = _request(tmp_path, prompt=prompt, no_session=i != 2)
+        result = await adapter.run(req, _Recorder(), RUN_ID)
+        assert result.ok, result.error_message
+        texts.append(result.final_text)
+
+    assert texts == ["beta", "alpha first", "beta", "alpha second", "alpha second"]
+    assert [call["prompt"] for call in fake_pi.calls()] == prompts
 
 
 @pytest.mark.parametrize("wrapped", [False, True])

@@ -33,10 +33,16 @@ batch_app = typer.Typer(help="Submit and manage batch jobs.")
 
 
 def _emit(payload: dict[str, Any], as_json: bool) -> None:
-    if as_json:
-        typer.echo(json.dumps(payload, separators=(",", ":")))
-    else:
-        typer.echo(json.dumps(payload, indent=2))
+    try:
+        text = json.dumps(
+            payload,
+            allow_nan=False,
+            separators=(",", ":") if as_json else None,
+            indent=None if as_json else 2,
+        )
+    except ValueError as exc:
+        _fail(str(exc), as_json=as_json)
+    typer.echo(text)
 
 
 def _fail(
@@ -300,3 +306,48 @@ def batch_cancel(
 ) -> None:
     """Cancel a queued, running or paused batch job."""
     _move(job_id, "cancelled", data_dir, as_json=as_json)
+
+
+def _result_rows(raw: bytes) -> list[dict[str, Any]]:
+    rows = []
+    for number, line in enumerate(raw.split(b"\n"), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"results.jsonl line {number}: invalid JSON: {exc}") from exc
+        if not isinstance(row, dict):
+            raise ValueError(f"results.jsonl line {number}: expected an object")
+        rows.append(row)
+    return rows
+
+
+@batch_app.command("results", cls=_BatchCommand)
+def batch_results(
+    job_id: str = typer.Argument(..., metavar="JOB"),
+    as_json: bool = typer.Option(False, "--json"),
+    data_dir: Path | None = typer.Option(None, "--data-dir"),
+) -> None:
+    """Read a batch job's result rows, if any have been written."""
+    base = _base_dir(data_dir, as_json=as_json)
+    with _batch_ledger(base, as_json=as_json, read_only=True) as ledger:
+        job = _get_job(ledger, job_id)
+        path = batch.batch_dir(base, job_id) / "results.jsonl"
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            raw = b""
+        if as_json:
+            rows = _result_rows(raw)
+            payload = {
+                "job_id": job_id,
+                "status": job["status"],
+                "results_path": str(path),
+                "count": len(rows),
+                "rows": rows,
+            }
+    if as_json:
+        _emit(payload, as_json)
+    elif raw:
+        typer.echo(raw, nl=False)

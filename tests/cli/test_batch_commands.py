@@ -488,3 +488,65 @@ def test_batch_transition_reports_stale_source(
     assert result.exit_code == 5, result.output
     assert "status changed" in json.loads(result.stdout)["error"]
     assert json.loads(invoke(data_dir, "status", job).stdout)["status"] == "running"
+
+
+def test_batch_results(data_dir: Path) -> None:
+    job = "batch-00000001"
+    with Ledger(default_db_path(data_dir)) as ledger:
+        seed_job(ledger, job)
+        ledger.set_batch_items(job, 7, 2)
+    path = data_dir / "batches" / job / "results.jsonl"
+    expected = {
+        "job_id": job,
+        "status": "queued",
+        "results_path": str(path),
+        "count": 0,
+        "rows": [],
+    }
+    empty = invoke(data_dir, "results", job, as_json=False)
+    assert empty.exit_code == 0, empty.output
+    assert empty.stdout_bytes == b""
+    assert json.loads(invoke(data_dir, "results", job).stdout) == expected
+    assert not path.parent.exists()
+
+    path.parent.mkdir(parents=True)
+    content = ' {"id":"b", "text":"é"}\r\n\n\t{"id":"a","error":"bad"}'.encode()
+    path.write_bytes(content)
+    raw = invoke(data_dir, "results", job, as_json=False)
+    assert raw.exit_code == 0, raw.output
+    assert raw.stdout_bytes == content
+    result = invoke(data_dir, "results", job)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        **expected,
+        "count": 2,
+        "rows": [{"id": "b", "text": "é"}, {"id": "a", "error": "bad"}],
+    }
+    assert json.loads(invoke(data_dir, "status", job).stdout)["items_done"] == 7
+    unknown = invoke(data_dir, "results", "batch-00000002")
+    assert unknown.exit_code == 4, unknown.output
+    assert json.loads(unknown.stdout) == {"error": "unknown batch job: batch-00000002"}
+
+    for malformed in (b"{bad", b"[]", b'{"text":"\xff"}', b'{"value":NaN}'):
+        broken = b'{"id":"valid"}\n\n' + malformed
+        path.write_bytes(broken)
+        result = invoke(data_dir, "results", job)
+        assert result.exit_code == 1, result.output
+        assert set(json.loads(result.stdout)) == {"error"}
+        assert invoke(data_dir, "results", job, as_json=False).stdout_bytes == broken
+        assert path.read_bytes() == broken
+
+    path.unlink()
+    path.mkdir()
+    result = invoke(data_dir, "results", job)
+    assert result.exit_code == 1, result.output
+    assert set(json.loads(result.stdout)) == {"error"}
+
+
+def test_batch_group_help() -> None:
+    result = runner.invoke(app, ["batch", "--help"], env={"COLUMNS": "120"})
+    assert result.exit_code == 0, result.output
+    output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    for command in ("submit", "status", "pause", "resume", "cancel", "results"):
+        assert re.search(rf"\b{command}\b", output)
+    assert not re.search(r"\brun\b", output)

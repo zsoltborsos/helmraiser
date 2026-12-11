@@ -45,8 +45,11 @@ def active_check(data_dir: Path) -> dict[str, Any] | None:
         or (isinstance(started_at, float) and not math.isfinite(started_at))
     ):
         return None
-    if not is_process_alive(pid, token):
-        return None
+    try:
+        if not is_process_alive(pid, token):
+            return None
+    except UnicodeDecodeError:
+        return None  # A process name need not be UTF-8; the token could not be verified.
     # An unreaped process retains its PID and start token, but has released the lock.
     try:
         stat = (Path("/proc") / str(pid) / "stat").read_bytes()
@@ -98,7 +101,7 @@ def _check_slot(data_dir: Path, repo: Path, progress: Callable[[str], None]) -> 
                 }
                 pending.write_text(json.dumps(record), encoding="utf-8")
                 pending.replace(active)
-            except (OSError, IndexError) as exc:
+            except (OSError, IndexError, UnicodeDecodeError) as exc:
                 raise PreflightError(f"cannot publish preflight check {active}: {exc}") from exc
             yield
             completed = True

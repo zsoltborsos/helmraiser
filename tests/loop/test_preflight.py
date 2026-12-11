@@ -1066,6 +1066,42 @@ class TestRunPreflight:
         assert active.is_dir()
         assert not (data_dir / ".preflight.active.json.tmp").exists()
 
+    @pytest.mark.parametrize("publish", [False, True], ids=["read", "publish"])
+    def test_check_slot_handles_non_utf8_process_name(
+        self, tmp_project, tmp_path, config, srt_log, monkeypatch, publish
+    ):
+        pid = os.getpid()
+        proc_stat = Path("/proc") / str(pid) / "stat"
+        read_text = Path.read_text
+
+        def read_non_utf8_stat(path, *args, **kwargs):
+            if path == proc_stat:
+                return b"123 (non-UTF-8\xff) R".decode("utf-8")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read_non_utf8_stat)
+        active = tmp_path / "preflight.active.json"
+        if publish:
+            run_shell = Mock()
+            monkeypatch.setattr(verify, "run_shell", run_shell)
+            with pytest.raises(PreflightError, match="cannot publish preflight check") as caught:
+                run_preflight(tmp_project, ["mocked"], config=config, data_dir=tmp_path)
+            assert isinstance(caught.value.__cause__, UnicodeDecodeError)
+            run_shell.assert_not_called()
+            assert not active.exists()
+        else:
+            record = json.dumps(
+                {
+                    "pid": pid,
+                    "process_start_token": "stale-token",
+                    "repo": str(tmp_project),
+                    "started_at": time.time(),
+                }
+            )
+            active.write_text(record)
+            assert active_check(tmp_path) is None
+            assert active.read_text() == record
+
     def test_check_slot_rejects_stale_record(self, tmp_project, tmp_path):
         # Reap a real, short-lived process; never signal it.
         with subprocess.Popen(["true"]) as child:

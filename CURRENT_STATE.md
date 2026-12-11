@@ -11,6 +11,8 @@ The bar widget runs `drafts list --json` only on the first status with drafts, w
 
 `loop/admission.py` owns the per-task admission rules (`decide`, `check`, `dispatch_task`, `Skip` kinds) and reads provider holds and usage at most once per pass; `work` and the worker still walk the queue themselves. The experiment quota brake (`fork_decision`) still reads codex usage per task.
 
+`loop/intake.py` `prepare` and `queue` hold intake's logic (proposal, related-test augmentation, scope notes, acceptance check, save); the `intake` command parses options and prints. Check-only never opens the ledger.
+
 `helmraiser stats --json` provides read-only window/project outcome, quality, failure, cost, latency, scout-funnel and weekly aggregates, with scout acceptance/scope fingerprints and cooldown scheduling errors isolated per project.
 
 `helmraiser eval review|report` (`loop/eval_review.py`) replays past review stages from their stored prompts at the verified reviewed commit (withholding evidence files written after that review) under seven reviewer variants (baseline, no skills, curated skills, Spec plus Standards, both, and a review procedure on the single or Spec reviewer), optionally repeated (`--repeat`) or on another review model (`--review-model`), judges findings blind against labelled cases and reports recall (mean and spread across reps), severity, clean-case findings, reading effort and cost; nothing in the live loop changes. `helmraiser eval implement` (`loop/eval_implement.py`) queues a past experiment's tasks again in a separate eval data dir, each on a local `helmraiser-replay/<name>/<id>` branch at the base commit its pair started from, so a live experiment there compares implementation setups on known tasks.

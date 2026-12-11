@@ -76,8 +76,11 @@ A `delivery: pr` run is Landed once its PR is opened, so `land` records each att
 Parsed reviews with severe or minor findings receive bounded in-run feedback whatever the verdict (a chosen or forced `uncertain` included); review-driven fallback escalation remains severe-only.
 
 Rework resumes the same worktree with feedback and additional bounded allowances,
-then verifies and reviews again. `rework --rebase` lets the implementer resolve a
-moved base before those gates. See [the execution model](docs/architecture/execution-model.md).
+then verifies and reviews again. `rework --rebase` with a note lets the implementer resolve a
+moved base before those gates. `rework --rebase` alone is mechanical: the worker rebases
+(merges the base for a published PR), verifies and reviews with no implement session, and on
+a conflict, uncommitted files or a failed verify records `rebase_mechanical_fallback` and
+hands the run to the implementer. See [the execution model](docs/architecture/execution-model.md).
 Open PR-delivered runs can be reworked and approved back onto the same PR, with serialized per-run reopening, history-preserving base merges and dependent holds.
 
 A fresh install has no models and refuses model work until the required roles are configured.

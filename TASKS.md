@@ -112,7 +112,6 @@ line is one queued task; delete it once its run merges.
 
 - `preflight-checks-take-a-slot` (checks run one at a time and take a worker slot) and `cli-lazy-heavy-imports` (light commands skip the runner, supervisor, scout and eval imports): queued 2026-12-11, owner-approved after the CPU survey.
 - `status-json-quiet-and-prompt` (status.json is rewritten only when its content changes; every mutating command publishes it), from FunkyOctopus's status-cache work: queued 2026-12-11 after `cli-lazy-heavy-imports`.
-- `rework-rebase-mechanical`: a conflict-free `rework --rebase` rebases, verifies and reviews with no implement session (Mandy KI-388 finding 6).
 - `experiment-brake-shares-readings`: `fork_decision` takes admission's usage reading instead of reading codex usage per task (strict xfail `test_decide_shares_readings_with_experiment_brake` marks it).
 
 ## Batch jobs (agreed 2026-12-10, after the admission tasks)
@@ -152,6 +151,8 @@ Owner decisions from the grilling session:
 Bug (2026-12-11, caused a machine-wide I/O stall): the schema 12->13 upgrade backs up the whole ledger (3.25 GB) in every process that opens it while the upgrade is pending, before any process wins. About fifteen opens from the widget, the node server, `approve` and `retry` copied the ledger in parallel for about 17 minutes, and new opens kept starting more copies. Fix before the next schema bump: one upgrader under a lock taken before the backup, and openers that only read (`status`, `drafts list`) open at the old version without backing up. Also find out why the ledger is 3.25 GB.
 
 Known gap (found reviewing `admission-readers`, already on main): `ledger.held_tasks` runs before admission's per-task error handling, and dependency checks parse each queued snapshot. A malformed snapshot (for example a YAML `.inf` verify timeout, which raises `OverflowError`) makes `status`, `next` and status.json writes fail instead of reporting that one task.
+
+Known gaps (found reviewing `rework-rebase-mechanical`, landed 2026-12-11; none new to it): (1) a worker-run rebase or merge, mechanical or not, overwrites an ignored file in the worktree when the moved base starts tracking that path; (2) the implement loop has no clean-tree gate, so in a repo with `status.showUntrackedFiles=no` an untracked file the implementer leaves behind can pass verify without being in the reviewed commit (the mechanical path checks with `--untracked-files=normal`, but its fallback to implement does not); (3) if service startup fails after a mechanical rebase, the ledger keeps the old base and the rework request is spent: recover with `retry --adopt-base`.
 
 Known gap found on the way: scout spend is stored on `scouts` rows but not counted in the
 caps spend totals (`loop/spend.py` reads runs and iterations only).

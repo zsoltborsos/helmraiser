@@ -13,6 +13,7 @@ from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.task.loader import parse_task
 from helmraiser.task.model import TaskSpec
 
+
 def require_work_models(
     config: dict[str, Any],
     base: Path,

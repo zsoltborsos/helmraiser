@@ -365,6 +365,7 @@ async def run_job(
             slots = asyncio.Semaphore(job["concurrency"])
             append_lock = asyncio.Lock()
             contract_broken = write_failed = False
+            consecutive_errors = 0
 
             def stop_before_call() -> bool:
                 nonlocal stop_reason
@@ -385,7 +386,7 @@ async def run_job(
                 return stop_reason is not None
 
             async def run_item(ordinal: int, item: dict[str, Any]) -> KeyboardInterrupt | None:
-                nonlocal stop_reason, done, failed, needs_separator
+                nonlocal stop_reason, done, failed, needs_separator, consecutive_errors
                 nonlocal contract_broken, queue_pause_error, write_failed
                 async with slots:
                     try:
@@ -448,6 +449,21 @@ async def run_job(
                             done += 1
                             failed += bool(row["error"] or row.get("parse_error"))
                             ledger.set_batch_items(job_id, done, failed)
+                            if row["error"] is not None:
+                                consecutive_errors += 1
+                                if (
+                                    consecutive_errors == MAX_CONSECUTIVE_ERRORS
+                                    and stop_reason is None
+                                ):
+                                    stop_reason = "consecutive_errors"
+                                    ledger.move_batch_job(
+                                        job_id,
+                                        "failed",
+                                        from_=["running"],
+                                        error=f"{consecutive_errors} consecutive errors: {row['error']}",
+                                    )
+                            elif "parse_error" not in row:
+                                consecutive_errors = 0
                     except KeyboardInterrupt as exc:
                         # Raise in the caller only after the siblings have drained.
                         stop_reason = "interrupted"

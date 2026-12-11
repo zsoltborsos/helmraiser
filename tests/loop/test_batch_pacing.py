@@ -401,3 +401,75 @@ async def test_bypassing_subscription_caps_keeps_job_limits(
     assert outcome["outcome"] == "paused" and outcome["items_done"] == max_calls
     job = ledger.get_batch_job(job_id)
     assert job["pause_reason"] == "max_calls" and job["pause_kind"] == "limit"
+
+
+def call_errors(first, last):
+    return {
+        f"item {n:02d}": PiScript(
+            ok=False, error_kind="provider", error_message=f"invalid model {n}"
+        )
+        for n in range(first, last + 1)
+    }
+
+
+async def test_consecutive_errors_fail_job(ledger, tmp_path):
+    scripts = call_errors(1, 11)
+    prompts = list(scripts)
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": prompt, "prompt": prompt} for prompt in prompts]
+    )
+    adapter = ScriptedPiAdapter(prompts=scripts)
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+
+    assert [req.prompt for req in adapter.calls] == prompts[:10]
+    assert [row["id"] for row in read_rows(results)] == prompts[:10]
+    assert outcome["outcome"] == "failed"
+    assert outcome["items_done"] == outcome["items_failed"] == 10
+    assert (
+        ledger.get_batch_job(job_id)["error"] == "10 consecutive errors: provider: invalid model 10"
+    )
+
+
+async def test_success_resets_consecutive_errors(ledger, tmp_path):
+    scripts = call_errors(1, 9) | {"good item": PiScript()} | call_errors(10, 20)
+    prompts = list(scripts)
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": prompt, "prompt": prompt} for prompt in prompts]
+    )
+    adapter = ScriptedPiAdapter(prompts=scripts)
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+
+    assert [req.prompt for req in adapter.calls] == prompts[:-1]
+    rows = read_rows(results)
+    assert [row["id"] for row in rows] == prompts[:-1]
+    assert rows[9]["id"] == "good item" and rows[9]["error"] is None
+    assert outcome["outcome"] == "failed"
+    assert outcome["items_done"] == 20 and outcome["items_failed"] == 19
+    assert (
+        ledger.get_batch_job(job_id)["error"] == "10 consecutive errors: provider: invalid model 19"
+    )
+
+
+async def test_parse_failure_does_not_change_error_streak(ledger, tmp_path):
+    bad_json = "bad json item"
+    scripts = call_errors(1, 9) | {bad_json: PiScript(final_text="not JSON")} | call_errors(10, 11)
+    prompts = list(scripts)
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": prompt, "prompt": prompt} for prompt in prompts], expect="json"
+    )
+    adapter = ScriptedPiAdapter(prompts=scripts)
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+
+    assert [req.prompt for req in adapter.calls] == prompts[:10] + [
+        f"{bad_json}\n\n{PARSE_RETRY_NOTE}",
+        prompts[10],
+    ]
+    rows = read_rows(results)
+    assert [row["id"] for row in rows] == prompts[:-1]
+    assert rows[9]["error"] is None
+    assert rows[9]["parse_error"]["raw_texts"] == ["not JSON"] * 2
+    assert outcome["outcome"] == "failed"
+    assert outcome["items_done"] == outcome["items_failed"] == 11
+    assert (
+        ledger.get_batch_job(job_id)["error"] == "10 consecutive errors: provider: invalid model 10"
+    )

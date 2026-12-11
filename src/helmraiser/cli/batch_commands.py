@@ -179,7 +179,14 @@ def batch_submit(
             items, system_text, max_output=max_output, prices=batch.model_prices(model)
         )
         now = time.time()
-        usage = spend.usage(ledger, config, now, live=spend.live_for(ledger, config, now))
+        live = spend.live_for(ledger, config, now)
+        try:
+            usage = spend.usage(ledger, config, now, live=live)
+        except ZeroDivisionError:
+            _fail(
+                "invalid subscription allowance: monthly limits and window shares must be positive",
+                as_json=as_json,
+            )
         cost = estimate["cost_usd"]
         if spend.caps_enforcement(ledger, config)[0] and not force:
             block = batch.refusal(config, usage, provider, model, cost)

@@ -10,6 +10,7 @@ import shutil
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from fractions import Fraction
 from itertools import islice
 from pathlib import Path
 from typing import Any, NoReturn, cast
@@ -211,6 +212,8 @@ def estimate(
         if prices is not None:
             rates = next((tier for tier in tiers if tokens > tier["inputTokensAbove"]), prices)
             cost += (tokens * rates["input"] + max_output * rates["output"]) / 1e6
+    if not math.isfinite(cost):
+        raise ValueError("estimated batch cost is not finite")
     return {
         "items": len(items),
         "input_tokens": input_tokens,
@@ -234,19 +237,32 @@ def refusal(
         return None
     stop_at = float(sub["stop_at"])
     limit = spend.model_limit(sub, model)
+    if not math.isfinite(limit) or limit <= 0:
+        raise ValueError(
+            f"subscription {provider}: monthly limit for {model} must be finite and positive"
+        )
+    # Use the decimal representations of the reported values so equality is inclusive.
+    threshold = Fraction(str(stop_at))
+    cost = Fraction(str(cost_usd))
+    monthly = Fraction(str(limit))
     windows = usage_payload.get(provider) or {}
     for window in spend.SUBSCRIPTION_WINDOWS:
         data = windows.get(window)
         if data is None:
             continue
+        share = spend.window_share(sub, window)
+        if not math.isfinite(share) or share <= 0:
+            raise ValueError(
+                f"subscription {provider}: {window} window share must be finite and positive"
+            )
         fraction = float(data["fraction"])
-        projected = cost_usd / (limit * spend.window_share(sub, window))
-        if fraction + projected >= stop_at:
+        projected = cost / (monthly * Fraction(str(share)))
+        if Fraction(str(fraction)) + projected >= threshold:
             return {
                 "reason": f"usage:{provider}:{window}",
                 "until": data.get("resets_at"),
                 "fraction": fraction,
-                "projected": projected,
+                "projected": float(projected),
                 "stop_at": stop_at,
             }
     return None

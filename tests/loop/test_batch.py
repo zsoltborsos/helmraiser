@@ -269,6 +269,27 @@ def test_refusal() -> None:
     assert refusal(config, usage, "provider", model, 10.0) is None
 
 
+def test_refusal_at_decimal_boundary() -> None:
+    config = {
+        "subscriptions": {
+            "provider": {
+                "monthly_limit_usd": {"id": 20},
+                "window_share": {"5h": 0.5},
+                "stop_at": 0.8,
+            }
+        }
+    }
+    usage = {"provider": {"5h": {"fraction": 0.7, "resets_at": 800}}}
+    assert refusal(config, usage, "provider", "provider/id", 0.9999999999999999) is None
+    assert refusal(config, usage, "provider", "provider/id", 1.0) == {
+        "reason": "usage:provider:5h",
+        "until": 800,
+        "fraction": 0.7,
+        "projected": 0.1,
+        "stop_at": 0.8,
+    }
+
+
 def test_notes_for() -> None:
     config = {
         "subscriptions": {

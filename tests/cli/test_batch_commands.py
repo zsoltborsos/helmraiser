@@ -354,6 +354,52 @@ def test_batch_submit_unpriced(
     assert not Path(payload["items_path"]).with_name("system.txt").exists()
 
 
+def test_batch_submit_rejects_nonfinite_estimate(
+    data_dir: Path, source: Path, agent_dir: Path, config: dict
+) -> None:
+    write_prices(agent_dir, input_rate=1, output_rate=1e308)
+    result = invoke(data_dir, "submit", str(source), "--model", "provider/id")
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout) == {"error": "estimated batch cost is not finite"}
+    assert_no_jobs(data_dir)
+    assert not (data_dir / "batches").exists()
+
+
+@pytest.mark.parametrize("limit, share", [(0, 0.5), (10, 0)])
+@pytest.mark.parametrize("prior_spend", [False, True])
+def test_batch_submit_invalid_usage_allowance(
+    data_dir: Path,
+    source: Path,
+    agent_dir: Path,
+    config: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int,
+    share: float,
+    prior_spend: bool,
+) -> None:
+    write_prices(agent_dir, input_rate=1, output_rate=2)
+    config["subscriptions"] = {
+        "provider": {
+            "monthly_limit_usd": {"id": limit},
+            "window_share": {"5h": share},
+            "stop_at": 0.8,
+        }
+    }
+    if prior_spend:
+        now = 1_800_000_040.0
+        monkeypatch.setattr(batch_commands, "time", SimpleNamespace(time=lambda: now))
+        monkeypatch.setattr(spend, "cost_entries", lambda *args: [(now, "provider/id", 1.0)])
+    result = invoke(data_dir, "submit", str(source), "--model", "provider/id")
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert set(payload) == {"error"}
+    if prior_spend:
+        assert "invalid subscription allowance" in payload["error"]
+    else:
+        assert "subscription provider" in payload["error"]
+    assert_no_jobs(data_dir)
+
+
 def test_batch_submit_cleans_up_failed_insert(
     data_dir: Path, source: Path, config: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:

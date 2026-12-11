@@ -226,6 +226,14 @@ def test_reconcile_finishes_batch_when_status_cannot_be_written(
     with pytest.raises(error, match=match):
         reconcile(ledger, phantoms, FakeController())
 
+    if error is ValueError:
+        first, second = phantoms
+        assert ledger.get_run(first.run_id)["status"] == "failed"
+        assert [event["type"] for event in ledger.events(first.run_id)] == ["run_end"]
+        assert ledger.get_run(second.run_id)["status"] == "running"
+        assert ledger.events(second.run_id) == []
+        return
+
     for phantom in phantoms:
         assert ledger.get_run(phantom.run_id)["status"] == "failed"
         assert ledger.get_task(phantom.task_id)["status"] == "failed"

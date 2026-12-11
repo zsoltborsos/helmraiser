@@ -332,7 +332,7 @@ def test_the_landed_outside_event_keeps_what_happened(
     assert (ended["source"], ended["type"], ended["payload"]) == (
         "helmraiser",
         "run_end",
-        {"status": "landed", "failure_reason": None},
+        {"status": "landed", "failure_reason": None, "active_minutes": 0.0},
     )
     assert (recorded["source"], recorded["type"]) == ("helmraiser", "landed_outside")
     assert cleaned["type"] == "worktree_cleaned"  # the clean worktree went after the landing
@@ -389,9 +389,9 @@ def test_record_landed_does_not_invent_minutes_for_legacy_run(
     assert result.exit_code == 0, result.output
     assert ledger.get_run(run_id)["ended_at"] == ended_at
     end = ledger.events(run_id, types=("run_end",))[-1]
-    assert end["payload"] == {"status": "landed", "failure_reason": None}
-    # With no measurement, show applies its elapsed-time rule to the open segment.
-    assert shown_minutes() == (1.25 + 58 if resumed else 60)
+    assert end["payload"] == {"status": "landed", "failure_reason": None, "active_minutes": 0.0}
+    # An unmatched legacy segment now counts zero instead of using the row's fallback.
+    assert shown_minutes() == (1.25 if resumed else 0.0)
 
 
 def test_log_shows_the_landed_outside_event_readably(

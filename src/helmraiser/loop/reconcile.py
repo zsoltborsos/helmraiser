@@ -125,7 +125,7 @@ def reconcile(
 ) -> list[dict[str, Any]]:
     """Stop leased children and close each phantom as a failed run."""
     reconciled: list[dict[str, Any]] = []
-    status_errors: list[Exception] = []
+    status_error: OSError | None = None
     for phantom in phantoms:
         state = StateManager(_state_path(phantom.project))
         lease = phantom.lease
@@ -151,17 +151,21 @@ def reconcile(
 
         worker = str(phantom.worker_pid) if phantom.worker_pid is not None else "unknown"
         reason = f"orphaned: worker {worker} is gone"
-        settle_run(
-            ledger,
-            phantom.run_id,
-            "failed",
-            reason,
-            state=state,
-            data_dir=ledger.db_path.parent,
-            lock_topic=phantom.lock_topic or phantom.topic_id,
-            active_minutes=0.0,
-            status_errors=status_errors,
-        )
+        try:
+            settle_run(
+                ledger,
+                phantom.run_id,
+                "failed",
+                reason,
+                state=state,
+                data_dir=ledger.db_path.parent,
+                lock_topic=phantom.lock_topic or phantom.topic_id,
+                active_minutes=0.0,
+            )
+        except OSError as exc:
+            # Finish the audit and the batch before reporting a status-file error.
+            if status_error is None:
+                status_error = exc
         ledger.append_event(
             phantom.run_id,
             "helmraiser",
@@ -172,8 +176,8 @@ def reconcile(
         item.update({"status": "failed", "reason": reason})
         reconciled.append(item)
 
-    if status_errors:
-        raise status_errors[0]
+    if status_error is not None:
+        raise status_error
     return reconciled
 
 

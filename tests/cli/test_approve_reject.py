@@ -259,6 +259,26 @@ class TestApprove:
         )
         assert status["awaiting_count"] == 0
 
+    def test_state_open_failure_does_not_leave_delivered_run_parked(
+        self, tmp_project, data_dir, fake_pi, monkeypatch
+    ):
+        outcome = queue_and_run(tmp_project, data_dir, fake_pi)
+        run_id = outcome["run_id"]
+        ledger = Ledger(data_dir / "helmraiser.db")
+        task_id = ledger.get_run(run_id)["task_id"]
+        error = OSError("cannot open project state")
+
+        def fail_open(self):
+            raise error
+
+        monkeypatch.setattr(StateManager, "_init_db", fail_open)
+        result = invoke("approve", run_id, "--json", data_dir=data_dir)
+
+        assert result.exception is error
+        assert _git(tmp_project, "rev-parse", "HEAD") == outcome["head_commit"]
+        assert ledger.get_run(run_id)["status"] == "landed"
+        assert ledger.get_task(task_id)["status"] == "landed"
+
     def test_unique_prefix_and_human_output(self, tmp_project, data_dir, fake_pi):
         outcome = queue_and_run(tmp_project, data_dir, fake_pi)
         result = invoke("approve", outcome["run_id"][:8], data_dir=data_dir)

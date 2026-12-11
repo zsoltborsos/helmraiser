@@ -1864,15 +1864,16 @@ def _settle_run(
     *,
     ended_at: float | None = None,
     summary_note: str | None = None,
+    active_minutes: float | None = None,
 ) -> None:
-    state = StateManager(task.project / ".helmraiser" / "state.db")
     settle_run(
         ledger,
         run_id,
         status,
         failure_reason,
-        state=state,
+        state=task.project / ".helmraiser" / "state.db",
         data_dir=data_dir,
+        active_minutes=active_minutes,
         ended_at=ended_at,
         summary_note=summary_note,
         pick=False,
@@ -3140,14 +3141,14 @@ def record_landed(
             code=EXIT_ERROR,
         )
     ledger.update_run(run_id, head_commit=sha)
-    # The run's work ended when it failed; recording the landing later must not move that
-    # (spend windows and durations read ended_at).
+    # Preserve the original end time and do not charge for any unmatched legacy segment.
     _settle_run(
         ledger,
         task,
         run_id,
         "landed",
         _data_dir(data_dir),
+        active_minutes=0.0,
         ended_at=row["ended_at"],
         summary_note=(
             f"landed outside Helmraiser at `{sha[:12]}`: not verified or reviewed by Helmraiser"

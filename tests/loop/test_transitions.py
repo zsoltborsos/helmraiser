@@ -90,6 +90,7 @@ def _record_run(ledger, task, run_id: str, status: str = "running", **fields) ->
             False,
             {
                 "ended_at": 1_700_000_060.0,
+                "active_minutes": 0.0,
                 "summary_note": "Recorded after an outside merge",
                 "pick": False,
             },
@@ -363,7 +364,6 @@ def test_settle_run_releases_lock_when_state_write_raises(
             state=state,
             data_dir=data_dir,
             lock_topic=task.id,
-            status_errors=[],
         )
 
     assert ledger.get_run(run_id)["status"] == ledger.get_task(task.task_id)["status"] == "landed"
@@ -371,6 +371,24 @@ def test_settle_run_releases_lock_when_state_write_raises(
     assert ledger.events(run_id) == []
     assert not RunDir(run_id, data_dir).events_jsonl.exists()
     assert not (runtime_dir / "helmraiser" / "status.json").exists()
+
+
+def test_settle_run_does_not_update_missing_state_row(ledger, data_dir, make_task, monkeypatch):
+    task = make_task()
+    run_id = str(uuid4())
+    _record_run(ledger, task, run_id)
+    state_path = task.project / ".helmraiser" / "state.db"
+
+    def fail_update(self, run_id, status):
+        pytest.fail("no project state row to update")
+
+    monkeypatch.setattr(StateManager, "update_run_status", fail_update)
+    settle_run(ledger, run_id, "landed", state=state_path, data_dir=data_dir, pick=False)
+
+    assert state_path.is_file()
+    assert ledger.get_run(run_id)["status"] == "landed"
+    (event,) = ledger.events(run_id)
+    assert event["type"] == "run_end" and event["payload"]["status"] == "landed"
 
 
 def test_settle_run_without_state(ledger, data_dir, make_task, runtime_dir):

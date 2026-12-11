@@ -126,8 +126,6 @@ def abort_run(
                     lock_topic=str(run["topic_id"]),
                     active_minutes=0.0,
                     pick=settle_pair,
-                    # A pair abort publishes the final status after both arms.
-                    status_errors=None if settle_pair else [],
                 )
         except (OSError, sqlite3.Error):
             pass
@@ -141,17 +139,20 @@ def _abort_unstarted(ledger: Ledger, run_id: str) -> bool:
     row = ledger.get_run(run_id)
     if row is None or row["status"] != RESUMING_RUN_STATUS or not ledger.claim_resumable(run_id):
         return False
-    settle_run(
-        ledger,
-        run_id,
-        "aborted",
-        "aborted: before it started",
-        state=None,
-        data_dir=ledger.db_path.parent,
-        active_minutes=0.0,
-        pick=False,
-        status_errors=[],  # abort_runs retries publication after signaling the other arm
-    )
+    try:
+        settle_run(
+            ledger,
+            run_id,
+            "aborted",
+            "aborted: before it started",
+            state=None,
+            data_dir=ledger.db_path.parent,
+            active_minutes=0.0,
+            pick=False,
+        )
+    except OSError:
+        # Retry status publication after the other arm has been handled.
+        pass
     return True
 
 

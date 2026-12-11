@@ -27,7 +27,7 @@ def settle_run(
     status: str,
     failure_reason: str | None = None,
     *,
-    state: StateManager | None,
+    state: StateManager | Path | None,
     data_dir: Path | None,
     lock_topic: str | None = None,
     pending_approval: str | None = None,
@@ -35,13 +35,8 @@ def settle_run(
     ended_at: float | None = None,
     summary_note: str | None = None,
     pick: bool = True,
-    status_errors: list[Exception] | None = None,
 ) -> None:
-    """End or park a run, releasing its lock and publishing the outcome in order.
-
-    Batch callers can collect errors building or writing status.json and finish
-    their required actions. Errors from settlement itself are not deferred.
-    """
+    """End or park a run; open a project state path only after closing the ledger run."""
     if not ledger.close_run(run_id, status, failure_reason, ended_at=ended_at):
         return
 
@@ -49,9 +44,12 @@ def settle_run(
     if pending_approval is not None and ledger.pending_approval(run_id) is None:
         ledger.record_approval(run_id, pending_approval, "pending")
 
+    if isinstance(state, Path):
+        state = StateManager(state)
     if state is not None:
         try:
-            state.update_run_status(run_id, STATE_STATUS.get(status, "failed"))
+            if state.get_run(run_id) is not None:
+                state.update_run_status(run_id, STATE_STATUS.get(status, "failed"))
         finally:
             if lock_topic is not None:
                 state.release_lock(run_id, lock_topic)
@@ -74,9 +72,4 @@ def settle_run(
         restamp_summary(rundir, status, pr_url=pr_url, note=summary_note)
     except OSError:
         pass
-    try:
-        write_status(ledger, data_dir)
-    except Exception as exc:
-        if status_errors is None:
-            raise
-        status_errors.append(exc)
+    write_status(ledger, data_dir)

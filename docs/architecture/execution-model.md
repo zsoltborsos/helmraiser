@@ -126,26 +126,26 @@ and its task's status in the same transaction. For a pair, the task's status sti
 accounts for the other run if it is nonterminal.
 
 **Settling a run.** `settle_run` in `loop/transitions.py` closes the ledger run and
-its task, records a pending approval if needed, and updates project state through a
-single status mapping, releasing the run's lock in a `finally` when a lock topic is
-supplied. It then writes `run_end` to the ledger and `events.jsonl`, tries a pair pick
+its task, records a pending approval if needed, and only then opens project state if
+given a database path. It updates any existing state row through a single status
+mapping, releasing the run's lock in a `finally` when a lock topic is supplied. It
+then writes `run_end` to the ledger and `events.jsonl`, tries a pair pick
 by failure, restamps any existing summary, and refreshes `status.json`. `pick=False`
 skips the pick; `state=None` skips the project-state update and lock release. The
 runner writes its full summary after settlement.
 
 Merge approval, rejection, `record-landed`, dead-worker and unstarted-arm abort, and
-reconciliation now also record `run_end`. Approval, rejection, and `record-landed`
-omit `active_minutes`: they did not measure a segment. `record-landed` preserves the
-run's `ended_at`. If a legacy abort or reconcile left an unmatched start or resume,
-`show` counts elapsed time through the new end event; `stats` gets no new numeric
-sample. A segment that already has an end accrues no extra minutes.
+reconciliation now also record `run_end`. Approval and rejection omit `active_minutes`.
+`record-landed` preserves the run's `ended_at` and records zero additional minutes,
+so an unmatched legacy start or resume does not accrue time until recording. Abort
+and reconcile also record zero rather than charging the time until recovery.
 
-Abort and reconcile record zero for the open segment rather than charging the time
-until recovery. Dead-worker abort releases the run's lock and changes a parked
-run's project state from `succeeded` to `aborted`. A pair abort processes both arms
-and reports a status refresh failure only if its final refresh fails. Reconcile
-refreshes `status.json` once per closed run and defers refresh errors until it has
+Dead-worker abort releases the run's lock and changes a parked run's project state
+from `succeeded` to `aborted`. If an intermediate status write raises `OSError`, a
+pair abort still processes both arms before its final refresh. Reconcile refreshes
+`status.json` once per closed run and defers a status-file `OSError` until it has
 recorded the batch's `reconciled` events.
+Other status-building errors propagate without waiting for the batch.
 
 A fresh run first claims its task in project state;
 if another worker holds the lock, `work` skips that task without creating a run row or

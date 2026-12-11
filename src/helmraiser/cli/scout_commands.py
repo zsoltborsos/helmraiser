@@ -23,6 +23,7 @@ from helmraiser.loop.scout_state import (
     draft_rows,
     scout_gate,
 )
+from helmraiser.loop.status import write_status
 from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.task.project import load_project_defaults
 from helmraiser.task.schema import validate_task
@@ -84,6 +85,7 @@ def _settings(
                     ledger.set_scout_lens_override(
                         lens, auto=None if auto is None else auto == "on", cooldown_hours=cooldown
                     )
+                write_status(ledger, base)
             else:
                 settings = scout_lens_settings(config, ledger)
             payload = {"lenses": settings}
@@ -282,6 +284,8 @@ def drafts_request(
             phrases = (("requested", changed), ("already pending", unchanged))
     except (ScoutError, ValueError) as exc:
         _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+    if changed:
+        write_status(ledger, base)
     if as_json:
         typer.echo(json.dumps(payload))
         return
@@ -310,6 +314,7 @@ def drafts_drop(
         dropped = drop_draft(ledger, row, reason, drop_class=drop_class)
     except ScoutError as exc:
         _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+    write_status(ledger, base)
     payload = {
         "task_id": dropped["task_id"],
         "status": "dropped",

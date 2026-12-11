@@ -137,6 +137,42 @@ def test_caps_switch_publishes(cli_env, data_dir, switch, initial, expected):
     assert read_status(cli_env)["caps_enforced"] is expected
 
 
+def test_drafts_drop_publishes_count(cli_env, data_dir, tmp_project):
+    task = write_task(tmp_project, COMPLETE)
+    draft = invoke_json("add", str(task), data_dir=data_dir)
+    assert read_status(cli_env)["drafts"] == {str(tmp_project): 1}
+    invoke_json("drafts", "drop", draft["id"], "--reason", "not needed", data_dir=data_dir)
+    assert read_status(cli_env)["drafts"] == {}
+
+
+def test_drafts_request_and_cancel_publish_pending(
+    cli_env, data_dir, tmp_project, configured_config
+):
+    configured_config["routing"]["scout"]["focus_projects"] = [str(tmp_project)]
+    save_config(configured_config)
+    args = ("drafts", "request", str(tmp_project), "--lens", "docs")
+    invoke_json(*args, data_dir=data_dir)
+    (pending,) = read_status(cli_env)["scouts"]["pending"]
+    assert (pending["project"], pending["lens"]) == (str(tmp_project), "docs")
+    previous = stale_snapshot(cli_env)
+    invoke_json(*args, data_dir=data_dir)
+    assert file_state(cli_env) == previous
+
+    invoke_json(*args, "--cancel", data_dir=data_dir)
+    assert read_status(cli_env)["scouts"]["pending"] == []
+
+
+def test_drafts_settings_publish_lens(cli_env, data_dir):
+    invoke_json("drafts", "settings", "set", "docs", "--auto", "on", data_dir=data_dir)
+    docs = read_status(cli_env)["scouts"]["lenses"]["docs"]
+    assert docs["auto"] is True
+    assert docs["source"]["auto"] == "ledger"
+    invoke_json("drafts", "settings", "reset", "docs", data_dir=data_dir)
+    docs = read_status(cli_env)["scouts"]["lenses"]["docs"]
+    assert docs["auto"] is False
+    assert docs["source"]["auto"] == "default"
+
+
 def test_status_poll_does_not_rewrite(cli_env, data_dir, monkeypatch, configured_config):
     configured_config["subscriptions"] = {"openai-codex": SUBSCRIPTION_TEMPLATES["openai-codex"]}
     save_config(configured_config)

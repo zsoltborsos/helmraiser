@@ -149,6 +149,8 @@ Owner decisions from the grilling session:
   (`batch run <job>`, runnable by hand), `batch-job-pacing`, `batch-job-scheduling` (worker,
   admission, wait, spend totals; after `admission-leeboard-survey`) and `batch-job-status`.
 
+Bug (2026-12-11, caused a machine-wide I/O stall): the schema 12->13 upgrade backs up the whole ledger (3.25 GB) in every process that opens it while the upgrade is pending, before any process wins. About fifteen opens from the widget, the node server, `approve` and `retry` copied the ledger in parallel for about 17 minutes, and new opens kept starting more copies. Fix before the next schema bump: one upgrader under a lock taken before the backup, and openers that only read (`status`, `drafts list`) open at the old version without backing up. Also find out why the ledger is 3.25 GB.
+
 Known gap (found reviewing `admission-readers`, already on main): `ledger.held_tasks` runs before admission's per-task error handling, and dependency checks parse each queued snapshot. A malformed snapshot (for example a YAML `.inf` verify timeout, which raises `OverflowError`) makes `status`, `next` and status.json writes fail instead of reporting that one task.
 
 Known gap found on the way: scout spend is stored on `scouts` rows but not counted in the

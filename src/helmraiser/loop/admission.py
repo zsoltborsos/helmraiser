@@ -1,4 +1,4 @@
-"""Queued-task admission and fresh dispatch routing."""
+"""Queue admission and fresh task dispatch routing."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from helmraiser.config import WORK_MODEL_ROLES, missing_models, models_not_configured_message
 from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.leeboard import HoldGate
+from helmraiser.loop.batch import batch_dir
 from helmraiser.loop.routing import overflow_setting, route_dispatch
 from helmraiser.loop.spend import (
     caps_enforcement,
@@ -64,6 +65,8 @@ class Decision:
     skips: list[Skip] = field(default_factory=list)
     errors: list[TaskError] = field(default_factory=list)
     checked_projects: frozenset[str] = frozenset()
+    next_batch: dict[str, Any] | None = None
+    batch_skips: list[Skip] = field(default_factory=list)
 
 
 class _AdmissionInputs:
@@ -221,8 +224,9 @@ def decide(
     require_base_models: bool = False,
     readings: Mapping[str, Any] | None = None,
     now: float | None = None,
+    batches: bool = False,
 ) -> Decision:
-    """Find the first startable queued task and explain the tasks passed over.
+    """Find the first startable queue item and explain the items passed over.
 
     Survey walks one ordered queue and hold snapshot, even past a pause or selection.
     Experiment evaluation can end an expired experiment; use ``forks=False`` to omit it.
@@ -293,6 +297,34 @@ def decide(
             next_task, task, routing, fork = row, effective, records, candidate_fork
             if not survey:
                 break
+
+    next_batch = None
+    batch_skips: list[Skip] = []
+    if batches and scope.include is None:
+        for job in ledger.list_batch_jobs("queued"):
+            job_id = job["job_id"]
+            if job_id in exclude:
+                continue
+            if not (batch_dir(ledger.db_path.parent, job_id) / "items.jsonl").is_file():
+                message = "items file missing"
+                batch_skips.append(
+                    Skip("invalid", job_id, f"invalid: {message}", {"errors": [message]})
+                )
+            elif next_batch is None:
+                next_batch = job
+                if not survey:
+                    break
+        if (
+            paused is not None
+            or next_batch is not None
+            and next_task is not None
+            and (next_batch["priority"], next_batch["queued_at"])
+            >= (next_task["priority"], next_task["queued_at"])
+        ):
+            next_batch = None
+        if next_batch is not None:
+            next_task, task, routing, fork = None, None, [], None
+
     return Decision(
         next_task=next_task,
         task=task,
@@ -302,6 +334,8 @@ def decide(
         skips=skips,
         errors=errors,
         checked_projects=frozenset(checked_projects),
+        next_batch=next_batch,
+        batch_skips=batch_skips,
     )
 
 

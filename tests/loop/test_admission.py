@@ -1,6 +1,8 @@
 """Queued-task admission against a real queue and controlled external inputs."""
 
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime
 from types import MappingProxyType
 from unittest.mock import Mock
@@ -11,13 +13,14 @@ from typer.testing import CliRunner
 from helmraiser.cli import app, commands
 from helmraiser.cli.commands import _held_rows, _held_text
 from helmraiser.config import SUBSCRIPTION_TEMPLATES, models_not_configured_message
-from helmraiser.ledger.db import ProjectScope
+from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.leeboard import HoldGate
 from helmraiser.loop import admission, experiments
+from helmraiser.loop.batch import snapshot_items
 from helmraiser.loop.experiments import Fork, RunArm
 from helmraiser.task.loader import TaskLoadError, render_task
-from helmraiser.task.model import Budget, ModelSpec, VerifyStep
-from tests.ledger.test_db import make_spec, run_row
+from helmraiser.task.model import PRIORITY_RANK, Budget, ModelSpec, VerifyStep
+from tests.ledger.test_db import make_spec, make_v12_ledger, run_row
 
 NOW = 1_790_000_000.0
 HOLDS = [{"id": "hold-one", "title": "Wait", "release": "review the queue"}]
@@ -27,6 +30,27 @@ def queue_spec(ledger, project, name, **overrides):
     task = make_spec(project, name, **overrides)
     ledger.upsert_task(task, render_task(task))
     return task
+
+
+def queue_batch(ledger, number=1, *, priority="normal", queued_at=NOW, provider="a", snapshot=True):
+    job_id = f"batch-{number:08x}"
+    ledger.create_batch_job(
+        {
+            "job_id": job_id,
+            "priority": PRIORITY_RANK[priority],
+            "model": f"{provider}/model",
+            "provider": provider,
+            "items_total": 1,
+            "concurrency": 1,
+            "estimate": {},
+            "options": {},
+        }
+    )
+    with closing(sqlite3.connect(ledger.db_path)) as conn, conn:
+        conn.execute("UPDATE batch_jobs SET queued_at = ? WHERE job_id = ?", (queued_at, job_id))
+    if snapshot:
+        snapshot_items(ledger.db_path.parent, job_id, [{"id": "one", "prompt": "Judge this"}], None)
+    return job_id
 
 
 @pytest.mark.parametrize(
@@ -624,3 +648,91 @@ def test_decide_does_not_evaluate_held_tasks(
     assert [(s.kind, s.task_id) for s in result.skips] == (
         [("project", project.task_id), ("dependency", dependency.task_id)] if survey else []
     )
+
+
+def test_batch_job_opt_in_and_exclusions(ledger, config, tmp_project):
+    job = queue_batch(ledger)
+    scope = ProjectScope()
+    assert admission.decide(ledger, config, scope).next_batch is None
+    selected = admission.decide(ledger, config, scope, batches=True)
+    assert selected.next_batch == ledger.get_batch_job(job)
+    assert selected.next_task is None and selected.batch_skips == []
+    excluded = admission.decide(ledger, config, scope, batches=True, exclude={job})
+    assert excluded.next_batch is None and excluded.batch_skips == []
+    filtered = admission.decide(ledger, config, ProjectScope.of([tmp_project]), batches=True)
+    assert filtered.next_batch is None and filtered.batch_skips == []
+
+
+def test_batch_job_queue_pause(ledger, config, tmp_project):
+    queue_batch(ledger, priority="critical")
+    missing = queue_batch(ledger, 2, snapshot=False)
+    task = queue_spec(ledger, tmp_project, "preview")
+    ledger.pause_queue("maintenance")
+
+    stopped = admission.decide(ledger, config, ProjectScope(), batches=True)
+    assert stopped.paused == {"reason": "maintenance", "until": None}
+    assert stopped.next_batch is None and stopped.next_task is None and stopped.batch_skips == []
+    preview = admission.decide(ledger, config, ProjectScope(), batches=True, survey=True)
+    assert preview.paused == stopped.paused
+    assert preview.next_batch is None and preview.next_task == ledger.get_task(task.task_id)
+    assert [skip.task_id for skip in preview.batch_skips] == [missing]
+
+
+def test_batch_job_missing_snapshot(ledger, config):
+    missing = queue_batch(ledger, snapshot=False)
+    ready = queue_batch(ledger, 2)
+    result = admission.decide(ledger, config, ProjectScope(), batches=True)
+    assert result.next_batch == ledger.get_batch_job(ready)
+    assert result.skips == []
+    assert result.batch_skips == [
+        admission.Skip(
+            "invalid", missing, "invalid: items file missing", {"errors": ["items file missing"]}
+        )
+    ]
+
+
+def test_batch_job_v12_ledger(tmp_path, config):
+    path = tmp_path / "old.db"
+    make_v12_ledger(path, run_status="running")
+    with Ledger(path) as old:
+        result = admission.decide(old, config, ProjectScope(), batches=True)
+        assert result.next_batch is None and result.batch_skips == []
+        assert not old.batches_available
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
+
+
+@pytest.mark.parametrize(
+    "priority,batch_age,batch_first",
+    [
+        ("high", 1, True),
+        ("low", -1, False),
+        ("normal", -1, True),
+        ("normal", 1, False),
+        ("normal", 0, False),
+    ],
+)
+def test_batch_job_queue_order(
+    ledger, config, tmp_project, monkeypatch, priority, batch_age, batch_first
+):
+    task = queue_spec(ledger, tmp_project, "ranked")
+    with closing(sqlite3.connect(ledger.db_path)) as conn, conn:
+        conn.execute("UPDATE tasks SET queued_at = ? WHERE task_id = ?", (NOW, task.task_id))
+    job = queue_batch(ledger, priority=priority, queued_at=NOW + batch_age)
+    records = [{"lever": "test"}]
+    fork = Fork(1, {"A": RunArm("A"), "B": RunArm("B")}, paired=False)
+    monkeypatch.setattr(admission, "_dispatch_task", lambda parsed, inputs: (parsed, records))
+    monkeypatch.setattr(experiments, "fork_decision", lambda *args: fork)
+
+    result = admission.decide(ledger, config, ProjectScope(), batches=True)
+
+    assert result.checked_projects == {str(tmp_project)}
+    if batch_first:
+        assert result.next_batch == ledger.get_batch_job(job)
+        assert result.next_task is None and result.task is None
+        assert result.routing == [] and result.fork is None
+    else:
+        assert result.next_batch is None
+        assert result.next_task == ledger.get_task(task.task_id)
+        assert result.task.task_id == task.task_id
+        assert result.routing == records and result.fork is fork

@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from helmraiser.cli.commands import _held_rows, _held_text
 from helmraiser.config import SUBSCRIPTION_TEMPLATES, models_not_configured_message
 from helmraiser.ledger.db import ProjectScope
 from helmraiser.leeboard import HoldGate
@@ -353,3 +354,85 @@ def test_decide_experiment(ledger, tmp_project, config, monkeypatch, fixed_clock
         assert result.next_task == ledger.get_task(task.task_id)
         assert result.skips == []
         assert result.fork is (fork if forks else None)
+
+
+@pytest.fixture
+def project_holder(ledger, second_project):
+    holder = queue_spec(ledger, second_project, "holder", status="running")
+    ledger.create_run(run_row("running-holder", holder.task_id, str(second_project)))
+
+
+@pytest.mark.parametrize("max_skips", [None, 2])
+def test_decide_survey(
+    ledger, tmp_path, tmp_project, second_project, project_holder, config, monkeypatch, max_skips
+):
+    invalid = queue_spec(ledger, tmp_project, "invalid", verify=())
+    project_held = queue_spec(ledger, second_project, "project-held", depends_on=("missing",))
+    selected = queue_spec(ledger, tmp_project, "selected")
+    bad = queue_spec(ledger, tmp_project, "bad", extra={"env": "not-a-mapping"})
+    dependency_held = queue_spec(ledger, tmp_project, "dependency-held", depends_on=("missing",))
+    excluded = queue_spec(ledger, tmp_project, "excluded", depends_on=("missing",))
+    queue_spec(ledger, tmp_path / "out-of-scope", "out-of-scope", depends_on=("missing",))
+    later = queue_spec(ledger, tmp_project, "later")
+    later_invalid = queue_spec(ledger, tmp_project, "later-invalid", verify=())
+    trailing = queue_spec(ledger, second_project, "trailing")
+    scope = ProjectScope.of([tmp_project, second_project])
+    exclude = [excluded.task_id]
+    ledger.pause_queue("maintenance")
+    parse = Mock(wraps=admission.parse_task)
+    monkeypatch.setattr(admission, "parse_task", parse)
+
+    result = admission.decide(
+        ledger, config, scope, survey=True, exclude=exclude, max_skips=max_skips
+    )
+
+    assert exclude == [excluded.task_id]
+    assert result.paused == {"reason": "maintenance", "until": None}
+    assert result.errors == []
+    assert result.checked_projects == frozenset({str(tmp_project)})
+    expected = [("invalid", invalid.task_id), ("project", project_held.task_id)]
+    paths = [call.args[1] for call in parse.call_args_list]
+    held_rows = _held_rows(ledger, scope, exclude, config=config)
+    if max_skips is None:
+        expected += [
+            ("invalid", bad.task_id),
+            ("dependency", dependency_held.task_id),
+            ("invalid", later_invalid.task_id),
+            ("project", trailing.task_id),
+        ]
+        assert result.next_task == ledger.get_task(selected.task_id)
+        assert result.task.task_id == selected.task_id
+        assert paths == [s.source_path for s in (invalid, selected, bad, later, later_invalid)]
+        message = "task could not be loaded: env must be a mapping of KEY: VALUE"
+        bad_skip = next(s for s in result.skips if s.task_id == bad.task_id)
+        assert bad_skip.to_json() == {"skipped": bad.task_id, "errors": [message]}
+        assert bad_skip.text == f"invalid: {message}"
+    else:
+        assert result.next_task is None and result.task is None
+        assert paths == [invalid.source_path]
+        held_rows = held_rows[:1]
+    assert [(s.kind, s.task_id) for s in result.skips] == expected
+    holds = [s for s in result.skips if s.is_hold]
+    assert [s.to_json() for s in holds] == held_rows
+    assert [s.text for s in holds] == [_held_text(row) for row in held_rows]
+
+
+@pytest.mark.parametrize("survey", [False, True])
+def test_decide_does_not_evaluate_held_tasks(
+    ledger, tmp_project, second_project, project_holder, config, monkeypatch, survey
+):
+    bad = {"extra": {"env": "not-a-mapping"}}
+    project = queue_spec(ledger, second_project, "held", **bad)
+    dependency = queue_spec(ledger, tmp_project, "dependency", depends_on=("missing",), **bad)
+    ready = queue_spec(ledger, tmp_project, "ready")
+    parse = Mock(wraps=admission.parse_task)
+    monkeypatch.setattr(admission, "parse_task", parse)
+
+    result = admission.decide(ledger, config, ProjectScope(), survey=survey)
+
+    parse.assert_called_once_with(render_task(ready), ready.source_path, config)
+    assert result.next_task == ledger.get_task(ready.task_id)
+    assert result.errors == []
+    assert [(s.kind, s.task_id) for s in result.skips] == (
+        [("project", project.task_id), ("dependency", dependency.task_id)] if survey else []
+    )

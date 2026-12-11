@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -214,11 +215,16 @@ def decide(
     exclude: Collection[str] = (),
     no_caps: bool = False,
     forks: bool = True,
+    survey: bool = False,
     max_skips: int | None = None,
 ) -> Decision:
-    """Find the first startable queued task and explain the tasks passed over."""
+    """Find the first startable queued task and explain the tasks passed over.
+
+    Survey also reports ledger holds and evaluates past a pause or selection.
+    Experiment evaluation can end an expired experiment; use ``forks=False`` to omit it.
+    """
     paused = ledger.is_paused()
-    if paused is not None:
+    if (paused is not None and not survey) or (max_skips is not None and max_skips <= 0):
         return Decision(paused=paused)
 
     next_task = None
@@ -231,9 +237,24 @@ def decide(
     excluded = set(exclude)
     active_scope = scope
     inputs = _AdmissionInputs(ledger, config)
-    while max_skips is None or len(skips) + len(errors) < max_skips:
+    positions, pending_holds = (
+        _survey_holds(ledger, config, scope, exclude) if survey else ({}, deque())
+    )
+    excluded.update(skip.task_id for _, skip in pending_holds)
+
+    def limit_reached() -> bool:
+        return max_skips is not None and len(skips) + len(errors) >= max_skips
+
+    while not limit_reached():
         row = ledger.next_queued(scope=active_scope, exclude=excluded, config=config)
-        if row is None:
+        if pending_holds:
+            # Merge held rows into the walk, including any after the last eligible row.
+            position = (
+                len(positions) if row is None else positions.get(row["task_id"], len(positions))
+            )
+            while pending_holds and pending_holds[0][0] < position and not limit_reached():
+                skips.append(pending_holds.popleft()[1])
+        if row is None or limit_reached():
             break
         task_id, project = row["task_id"], row["project"]
         excluded.add(task_id)
@@ -243,22 +264,47 @@ def decide(
             candidate_fork = fork_decision(effective, ledger, config, inputs.now) if forks else None
             skip = _check(effective, inputs, gate=gate, no_caps=no_caps, fork=candidate_fork)
         except Exception as exc:
-            errors.append(TaskError(task_id, project, exc))
-            active_scope = active_scope.without({project})
+            if survey:
+                message = f"task could not be loaded: {exc}"
+                skips.append(Skip("invalid", task_id, f"invalid: {message}", {"errors": [message]}))
+            else:
+                errors.append(TaskError(task_id, project, exc))
+                active_scope = active_scope.without({project})
             continue
 
         checked_projects.add(project)
         if skip is not None:
             skips.append(skip)
-        else:
+        elif next_task is None:
             next_task, task, routing, fork = row, effective, records, candidate_fork
-            break
+            if not survey:
+                break
     return Decision(
         next_task=next_task,
         task=task,
         routing=routing,
         fork=fork,
+        paused=paused,
         skips=skips,
         errors=errors,
         checked_projects=frozenset(checked_projects),
     )
+
+
+def _survey_holds(
+    ledger: Ledger, config: dict[str, Any], scope: ProjectScope, exclude: Collection[str]
+) -> tuple[dict[str, int], deque[tuple[int, Skip]]]:
+    # Status readers can use admission without a module-level import cycle.
+    from helmraiser.loop.status import held_task_text
+
+    held = ledger.held_tasks(scope=scope, config=config)
+    positions: dict[str, int] = {}
+    skips: deque[tuple[int, Skip]] = deque()
+    for position, row in enumerate(ledger.list_tasks(status="queued")):
+        task_id = row["task_id"]
+        positions[task_id] = position
+        if task_id in held and task_id not in exclude and scope.matches(row["project"]):
+            hold = held[task_id]
+            kind: SkipKind = "project" if "run_id" in hold else "dependency"
+            skips.append((position, Skip(kind, task_id, held_task_text(task_id, hold), hold)))
+    return positions, skips

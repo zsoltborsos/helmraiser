@@ -18,7 +18,7 @@ from typing import Any
 
 import yaml
 
-from helmraiser.config import CONFIG_FILE, load_config
+from helmraiser.config import CONFIG_FILE
 from helmraiser.isolation import ProcessIsolation
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger, TaskActive, default_data_dir
 from helmraiser.loop.preflight import (
@@ -595,8 +595,9 @@ def prepare(
     allow_auto: bool = False,
     check: bool = False,
     source_text: str | None = None,
+    on_proposal: Callable[[TaskSpec], None] | None = None,
 ) -> Prepared | Refused:
-    """Prepare without saving. Use the caller's exact loaded snapshot when available."""
+    """Prepare without saving; notify the caller of a valid proposal before checking it."""
     if source_text is None:
         source_text = spec.source_path.read_bytes().decode("utf-8")
     was_queued = spec.status == "queued"
@@ -606,11 +607,10 @@ def prepare(
         if check and not approve:
             default_dir = default_data_dir()
             temporary_data = not data_dir.exists()
-            # Worktree selection reads the project and global config independently.
             temporary_worktree = (
                 (temporary_data or not default_dir.exists())
                 and defaults.worktree_dir is None
-                and load_config().get("worktree_root") is None
+                and config.get("worktree_root") is None
             )
             if temporary_data or temporary_worktree:
                 scratch = Path(
@@ -647,6 +647,8 @@ def prepare(
             outcome.notes.append("project requires approval; --allow-auto ignored")
         if outcome.errors:
             return Refused("acceptance block is not valid for queueing", outcome.errors)
+        if outcome.proposal is not None and on_proposal is not None:
+            on_proposal(outcome.spec)
         if worktree_data_dir is not None:
             stack.enter_context(_preflight_default_data_dir(worktree_data_dir))
         checked = (

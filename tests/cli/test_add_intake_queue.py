@@ -15,6 +15,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
+from helmraiser import config as config_module
 from helmraiser.cli import app, commands
 from helmraiser.config import DEFAULT_CONFIG
 from helmraiser.isolation import process as process_module
@@ -1298,6 +1299,30 @@ class TestIntakeCheck:
         assert fm["verify"][0].get("red_on_base", False) is red_on_base
         assert not (data_dir / "helmraiser.db").exists()
 
+    def test_check_only_saves_proposal_before_preflight_when_source_was_removed(
+        self, tmp_project, data_dir, monkeypatch
+    ):
+        self.no_ledger(monkeypatch)
+        path = write_task(tmp_project, DRAFT)
+        proposal = PROPOSAL.format(policy="review", isolation="process")
+        use_adapter(
+            monkeypatch,
+            ScriptedPiAdapter(
+                {"intake": PiScript(final_text=proposal, action=lambda _repo: path.unlink())}
+            ),
+        )
+
+        def preflight(repo, steps, **kwargs):
+            fm = parse_frontmatter(path.read_text())["frontmatter"]
+            assert fm["status"] == "draft"
+            assert [step["name"] for step in fm["verify"]] == [step.name for step in steps]
+            return {"commands": [{"name": step.name, "exit_code": 0} for step in steps]}
+
+        monkeypatch.setattr(intake_logic, "run_preflight_steps", preflight)
+        result = invoke("intake", str(path), "--check", "--propose", "--json", data_dir=data_dir)
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert path.read_text() == json.loads(result.output)["task"]
+
     def test_proposal_failed_queue_check_leaves_original(self, tmp_project, data_dir, monkeypatch):
         self.preflight(monkeypatch, "fail")
         self.no_ledger(monkeypatch)
@@ -1444,6 +1469,27 @@ class TestIntakeCheck:
         assert worktree != tmp_project
         assert_cleaned_up(tmp_project, data_dir, worktree)
         assert default_data_dir() == data_dir
+        assert not data_dir.exists()
+
+    def test_check_only_does_not_bootstrap_shared_config_with_project_worktrees(
+        self, tmp_project, data_dir, intake_srt_log, monkeypatch
+    ):
+        self.no_ledger(monkeypatch)
+        monkeypatch.setenv("HELMRAISER_DATA_DIR", str(data_dir))
+        monkeypatch.setattr(config_module, "CONFIG_DIR", data_dir)
+        monkeypatch.setattr(config_module, "CONFIG_FILE", data_dir / "config.json")
+        monkeypatch.setattr(commands, "load_config", config_module.load_config)
+        project_toml(tmp_project, '[defaults]\nworktree_dir = ".helmraiser/worktrees"\n')
+        use_adapter(monkeypatch, ScriptedPiAdapter({}))
+        path = write_task(tmp_project, COMPLETE.replace("pytest -q", "test -f .git"))
+        assert not data_dir.exists()
+
+        result = runner.invoke(app, ["intake", str(path), "--check", "--json"])
+
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert json.loads(result.output)["check"]["summary"] == "green"
+        (call,) = srt_calls(intake_srt_log)
+        assert_cleaned_up(tmp_project, data_dir, Path(call["cwd"]))
         assert not data_dir.exists()
 
     def test_cli_executes_on_head_with_setup_and_cleanup(

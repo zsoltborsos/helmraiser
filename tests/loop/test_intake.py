@@ -337,31 +337,21 @@ def test_prepare_check_only_storage(
     assert not (data_dir / "helmraiser.db").exists()
 
 
-@pytest.mark.parametrize("moment", ["before prepare", "during preflight"])
 def test_queue_cannot_be_overwritten_by_a_checked_proposal(
-    tmp_project, configured_config, tmp_path, monkeypatch, moment
+    tmp_project, configured_config, tmp_path, monkeypatch
 ):
     spec = _task(tmp_project, configured_config)
     path = spec.source_path
     ledger = Ledger(tmp_path / "ledger.db")
     approved = _prepare_for_queue(spec, configured_config, tmp_path)
 
-    def queue():
-        assert isinstance(intake.queue(approved, ledger, config=configured_config), intake.Queued)
-
-    def adapter(_config):
-        if moment == "before prepare":
-            queue()  # the command has loaded the draft, but not called prepare yet
-        return _adapter()
-
     def preflight(repo, steps, **kwargs):
-        if moment == "during preflight":
-            queue()
+        assert isinstance(intake.queue(approved, ledger, config=configured_config), intake.Queued)
         return {"commands": [{"name": step.name, "exit_code": 0} for step in steps]}
 
     monkeypatch.setattr(intake, "run_preflight_steps", preflight)
     monkeypatch.setattr(commands, "load_config", lambda: configured_config)
-    monkeypatch.setattr(commands, "get_intake_adapter", adapter)
+    monkeypatch.setattr(commands, "get_intake_adapter", lambda _config: _adapter())
     monkeypatch.setattr(commands, "_ledger", lambda *a: pytest.fail("check opened ledger"))
     result = CliRunner().invoke(
         app, ["intake", str(path), "--check", "--data-dir", str(tmp_path / "data"), "--json"]

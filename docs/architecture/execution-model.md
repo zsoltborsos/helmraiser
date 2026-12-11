@@ -170,10 +170,10 @@ variables expand and relative paths resolve from the repository. Per-project
 
 `cli/commands.py` handles options, origin and model setup, opens the editor for
 interactive approval, and renders text or JSON and chooses exit codes. In check-only
-mode it saves a proposed draft only if the file still matches the bytes it loaded.
-Check-only never opens the ledger or initializes a missing data directory. If the
-selected data directory does not exist, model session archives and the setup cache
-use temporary storage. The implicit preflight worktree also uses temporary storage
+mode it saves a valid proposed draft before preflight, without opening the ledger.
+When configuration and data share a missing directory, the command starts with
+in-memory defaults. If the selected data directory is missing at preparation time,
+model session archives and the setup cache use temporary storage. The implicit preflight worktree also uses temporary storage
 if the selected or default data directory is missing; explicit worktree locations
 are unchanged.
 

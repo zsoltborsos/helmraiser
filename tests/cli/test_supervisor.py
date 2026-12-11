@@ -1203,6 +1203,30 @@ class TestHandoff:
 
 
 class TestPublish:
+    def test_check_slot_in_status_json(self, data_dir: Path, tmp_path: Path):
+        active = data_dir / "preflight.active.json"
+        record = {
+            "pid": os.getpid(),
+            "process_start_token": process_start_token(os.getpid()),
+            "repo": str(tmp_path / "checking"),
+            "started_at": time.time(),
+        }
+        active.write_text(json.dumps(record))
+        argv = ["status", "--json", "--data-dir", str(data_dir)]
+
+        result = runner.invoke(app, argv)
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        assert payload["preflight_check"] == record
+        assert json.loads(Path(payload["status_path"]).read_text())["preflight_check"] == record
+
+        active.unlink()
+        result = runner.invoke(app, argv)
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["preflight_check"] is None
+
     def test_the_recorded_worker_lists_its_children(
         self, ledger: Ledger, data_dir: Path, harness: Harness, tmp_path: Path
     ):

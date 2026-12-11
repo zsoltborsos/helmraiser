@@ -275,6 +275,9 @@ def build_status(
         worker_payload,  # local import: avoids an import cycle
     )
 
+    # Preflight imports runner, which imports status.
+    from helmraiser.loop.preflight import active_check
+
     now = now if now is not None else time.time()
     config = config if config is not None else load_config()
     resume_holds = ledger.resume_holds(config=config)
@@ -424,6 +427,7 @@ def build_status(
         "paused": ledger.is_paused(),
         "held_providers": ledger.provider_holds(now),
         "worker": worker,
+        "preflight_check": active_check(data_dir if data_dir is not None else default_data_dir()),
     }
 
 

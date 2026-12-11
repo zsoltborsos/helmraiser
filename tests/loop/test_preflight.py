@@ -13,6 +13,7 @@ import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -513,7 +514,8 @@ class TestIntakeAcceptanceCheck:
             verify=(VerifyStep("green", "true"), VerifyStep("missing", "pytest tests/new.py")),
             evidence=(
                 EvidenceStep("failing", "echo broken", (), "works"),
-                EvidenceStep("sandboxed", "echo blocked", (), "works"),
+                # The reported name differs so command pairing must use position, not name.
+                EvidenceStep("blocked", "echo blocked", (), "works"),
             ),
         )
         tail = "x" * 2000
@@ -569,7 +571,12 @@ class TestIntakeAcceptanceCheck:
                 "services": [{"name": "postgres", "host_port": 54321}],
             },
         )
-        checked = intake.run_acceptance_check(self.spec(tmp_project), config={}, data_dir=tmp_path)
+        environment_values = Mock(wraps=intake.step_environment_values)
+        monkeypatch.setattr(intake, "step_environment_values", environment_values)
+        spec = self.spec(tmp_project)
+        checked = intake.run_acceptance_check(spec, config={}, data_dir=tmp_path)
+        assert intake.check_acceptance(spec, config={}, data_dir=tmp_path) == checked.result
+        environment_values.assert_not_called()
 
         feedback = checked.feedback()
 

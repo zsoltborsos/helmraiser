@@ -801,6 +801,28 @@ def test_batch_job_shares_task_admission_inputs(ledger, config, tmp_project, mon
     usage.assert_called_once_with(ledger, config, NOW, live=live.return_value)
 
 
+def test_batch_job_invalid_cap_does_not_hide_task_or_later_batch(ledger, tmp_project, config):
+    task = queue_spec(ledger, tmp_project, "ready", priority="high")
+    broken = queue_batch(ledger, priority="critical", provider="broken")
+    ready = queue_batch(ledger, 2)
+    config["subscriptions"]["broken"] = {"stop_at": "bogus"}
+    scope = ProjectScope()
+    opts = {"batches": True, "readings": {}}
+
+    task_first = admission.decide(ledger, config, scope, **opts)
+    batch_next = admission.decide(ledger, config, scope, exclude={task.task_id}, **opts)
+
+    assert task_first.next_task == ledger.get_task(task.task_id)
+    assert task_first.next_batch is None
+    assert batch_next.next_batch == ledger.get_batch_job(ready)
+    assert task_first.errors == task_first.skips == batch_next.errors == batch_next.skips == []
+    assert task_first.batch_skips == batch_next.batch_skips
+    (skip,) = batch_next.batch_skips
+    assert (skip.kind, skip.task_id) == ("batch_error", broken)
+    assert "bogus" in skip.payload["error"]
+    assert ledger.get_batch_job(broken)["status"] == "queued"
+
+
 def test_batch_job_resumable_quota(ledger, config):
     job = queue_batch(ledger, provider="held", snapshot=False)
     until = NOW + 1800

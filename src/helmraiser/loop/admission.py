@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,7 +30,15 @@ if TYPE_CHECKING:
     from helmraiser.loop.experiments import Fork
 
 SkipKind = Literal[
-    "project", "dependency", "invalid", "models", "provider", "caps", "never_startable", "leeboard"
+    "project",
+    "dependency",
+    "invalid",
+    "models",
+    "provider",
+    "caps",
+    "never_startable",
+    "leeboard",
+    "batch_error",
 ]
 
 
@@ -327,9 +335,17 @@ def decide(
     batch_skips: list[Skip] = []
     if batches and scope.include is None:
         for job in ledger.list_batch_jobs("queued"):
-            if job["job_id"] in exclude:
+            job_id = job["job_id"]
+            if job_id in exclude:
                 continue
-            if batch_skip := _check_batch(job, inputs, no_caps=no_caps):
+            try:
+                batch_skip = _check_batch(job, inputs, no_caps=no_caps)
+            except Exception as exc:
+                error = str(exc)
+                batch_skip = Skip(
+                    "batch_error", job_id, f"batch check failed: {error}", {"error": error}
+                )
+            if batch_skip is not None:
                 batch_skips.append(batch_skip)
             elif next_batch is None:
                 next_batch = job
@@ -361,23 +377,33 @@ def decide(
 
 
 def resumable_batches(
-    ledger: Ledger, config: dict[str, Any], now: float, *, no_caps: bool
+    ledger: Ledger,
+    config: dict[str, Any],
+    now: float,
+    *,
+    no_caps: bool,
+    on_error: Callable[[str, str], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Find automatically resumable jobs without changing their status."""
+    """Find automatically resumable jobs; report a failed check without resuming it."""
     paused = ledger.list_batch_jobs("paused")
     if not paused:
         return []
     inputs = _AdmissionInputs(ledger, config, None, now)
-    enforced = not no_caps and caps_enforcement(ledger, config)[0]
+    enforced = False if no_caps else None
     ready = []
     for job in paused:
         kind, name = job["pause_kind"], job["provider"]
-        if kind == "quota" and name not in inputs.provider_holds():
-            ready.append(job)
-        elif kind == "usage" and (
-            not enforced or batch_stop_block(inputs.readings(), config, name) is None
-        ):
-            ready.append(job)
+        try:
+            if kind == "quota" and name not in inputs.provider_holds():
+                ready.append(job)
+            elif kind == "usage":
+                if enforced is None:
+                    enforced = caps_enforcement(ledger, config)[0]
+                if not enforced or batch_stop_block(inputs.readings(), config, name) is None:
+                    ready.append(job)
+        except Exception as exc:
+            if on_error is not None:
+                on_error(job["job_id"], str(exc))
     return ready
 
 

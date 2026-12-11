@@ -152,7 +152,20 @@ def batch_pid_alive(pid: int, job_id: str) -> bool:
         cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return True
-    return b"\0batch\0run\0" + job_id.encode() + b"\0" in cmdline
+    _, command, tail = cmdline.partition(b"\0batch\0run\0")
+    if not command:
+        return False
+    args = iter(tail.split(b"\0"))
+    expected = job_id.encode()
+    # Find the first positional argument, not an option value containing the ID.
+    for arg in args:
+        if arg == b"--data-dir":
+            next(args, None)
+        elif arg == b"--":
+            return next(args, None) == expected
+        elif not arg.startswith(b"-"):
+            return arg == expected
+    return False
 
 
 def worker_state(data_dir: Path | None) -> str:

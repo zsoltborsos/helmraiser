@@ -1067,7 +1067,9 @@ class TestBatchSupervisor:
         assert not child.output.exists()
 
     @pytest.mark.parametrize("output_kind", ["missing", "wrong-id", "multiple"])
-    def test_batch_job_crash_pauses_running_job(self, ledger, data_dir, harness, output_kind):
+    def test_batch_job_crash_pauses_running_job(
+        self, ledger, data_dir, harness, output_kind, capsys
+    ):
         job_id = queue_batch(ledger)
         line = json.dumps(
             {
@@ -1091,7 +1093,50 @@ class TestBatchSupervisor:
             "system",
             "child exited (7) without an outcome",
         )
+        assert events(capsys.readouterr().out) == [
+            {
+                "batch_child_error": {
+                    **child.as_dict(),
+                    "exit_code": 7,
+                    "error": "child exited (7) without an outcome",
+                }
+            }
+        ]
         assert result.outcomes == notices == ledger.list_runs() == []
+        assert not child.output.exists()
+
+    @pytest.mark.parametrize("exit_code,as_json", [(7, True), (7, False), (5, True)])
+    def test_batch_job_child_error_is_reported_unless_refused(
+        self, ledger, data_dir, harness, capsys, exit_code, as_json
+    ):
+        job_id = queue_batch(ledger)
+        child = self.child(
+            data_dir,
+            harness,
+            job_id,
+            exit_code=exit_code,
+            lines=("not JSON", '{"error": "cannot load batch adapter"}'),
+        )
+        before = ledger.get_batch_job(job_id)
+
+        supervise(ledger, data_dir, harness, children=[child], as_json=as_json)
+
+        output = capsys.readouterr().out
+        if exit_code == 5:
+            assert output == ""
+        elif as_json:
+            assert events(output) == [
+                {
+                    "batch_child_error": {
+                        **child.as_dict(),
+                        "exit_code": 7,
+                        "error": "cannot load batch adapter",
+                    }
+                }
+            ]
+        else:
+            assert output.strip() == f"batch {job_id}: child exited (7): cannot load batch adapter"
+        assert ledger.get_batch_job(job_id) == before
         assert not child.output.exists()
 
     @pytest.mark.parametrize("status", ["running", "paused"])
@@ -1254,6 +1299,29 @@ class TestBatchSupervisor:
             )
         assert ledger.get_batch_job(quota)["status"] == "paused"
 
+    @pytest.mark.parametrize(
+        "args,alive",
+        [
+            (b"--json\0batch-00000001\0", True),
+            (b"--data-dir\0/a/data\0--no-caps\0batch-00000001\0--json\0", True),
+            (b"--data-dir=/a/data\0batch-00000001\0", True),
+            (b"--\0batch-00000001\0", True),
+            (b"batch-000000010\0", False),
+            (b"--data-dir\0batch-00000001\0batch-00000002\0", False),
+        ],
+    )
+    def test_batch_job_pid_matches_manual_argv(self, monkeypatch, args, alive):
+        def probe(pid, signal):
+            assert (pid, signal) == (123, 0)
+
+        def cmdline(path):
+            assert str(path) == "/proc/123/cmdline"
+            return b"/bin/helmraiser\0batch\0run\0" + args
+
+        monkeypatch.setattr(os, "kill", probe)
+        monkeypatch.setattr(Path, "read_bytes", cmdline)
+        assert worker_commands.batch_pid_alive(123, "batch-00000001") is alive
+
     @pytest.mark.parametrize("denied", ["probe", "cmdline"])
     def test_batch_job_pid_permission_fallback(self, monkeypatch, denied):
         def probe(pid, signal):
@@ -1300,6 +1368,63 @@ class TestBatchSupervisor:
             assert [entry["job_id"] for entry in harness.batch_spawned] == [quota]
             assert output[0] == {"batch_resumed": {"job_id": quota, "reason": "provider quota"}}
             assert output[1]["batch_started"]["job_id"] == quota
+
+    def test_batch_job_usage_scan_does_not_override_new_owner_pause(
+        self, ledger, data_dir, harness, monkeypatch, capsys
+    ):
+        job_id = queue_batch(ledger)
+        assert ledger.move_batch_job(job_id, "paused", pause_kind="usage", pause_reason="stop_at")
+        config = configured_test_config()
+        config["subscriptions"]["a"] = {"stop_at": 0.9}
+        monkeypatch.setattr(admission, "live_for", lambda *args: {})
+
+        def read_usage(*args, **kwargs):
+            for command in ("resume", "pause"):
+                moved = runner.invoke(
+                    app, ["batch", command, job_id, "--json", "--data-dir", str(data_dir)]
+                )
+                assert moved.exit_code == 0, moved.output
+            return {"a": {"5h": {"fraction": 0.1}}}
+
+        monkeypatch.setattr(admission, "usage", read_usage)
+        instance, _ = make_supervisor(ledger, data_dir, harness, batches=True, run_config=config)
+
+        assert instance._fill() == 0
+        job = ledger.get_batch_job(job_id)
+        assert (job["status"], job["pause_kind"], job["pause_reason"]) == (
+            "paused",
+            "owner",
+            "owner",
+        )
+        assert harness.batch_spawned == []
+        assert capsys.readouterr().out == ""
+
+    def test_batch_job_reports_broken_caps_and_starts_later_job(
+        self, ledger, data_dir, harness, monkeypatch, capsys
+    ):
+        paused = queue_batch(ledger, 1, provider="broken")
+        queued = queue_batch(ledger, 2, provider="broken")
+        ready = queue_batch(ledger, 3)
+        for job_id in (paused, ready):
+            assert ledger.move_batch_job(job_id, "paused", pause_kind="usage")
+        config = configured_test_config()
+        config["subscriptions"]["broken"] = {"stop_at": "bogus"}
+        monkeypatch.setattr(admission, "live_for", lambda *args: {})
+        monkeypatch.setattr(admission, "usage", lambda *args, **kwargs: {})
+        instance, _ = make_supervisor(ledger, data_dir, harness, batches=True, run_config=config)
+
+        assert instance._fill() == 1
+        assert [row["job_id"] for row in harness.batch_spawned] == [ready]
+        assert ledger.get_batch_job(paused)["status"] == "paused"
+        assert ledger.get_batch_job(queued)["status"] == "queued"
+        output = events(capsys.readouterr().out)
+        assert not any("skipped" in event for event in output)
+        failures = [event["batch_check_error"] for event in output if "batch_check_error" in event]
+        assert [(issue["job_id"], issue["stage"]) for issue in failures] == [
+            (paused, "resume"),
+            (queued, "admission"),
+        ]
+        assert all("bogus" in issue["error"] for issue in failures)
 
 
 class TestStop:

@@ -715,12 +715,31 @@ class Supervisor:
                     continue
             self._pause_lost_batch(job_id, pid, "worker lost")
 
+    def _batch_check_error(self, job_id: str, stage: str, error: str) -> None:
+        self._say(
+            {"batch_check_error": {"job_id": job_id, "stage": stage, "error": error}},
+            f"batch {job_id}: {stage} check failed: {error}",
+        )
+
     def _resume_batches(self, now: float) -> None:
         for job in admission.resumable_batches(
-            self.ledger, self.run_config, now, no_caps=self.no_caps
+            self.ledger,
+            self.run_config,
+            now,
+            no_caps=self.no_caps,
+            on_error=lambda job_id, error: self._batch_check_error(job_id, "resume", error),
         ):
             job_id = job["job_id"]
-            if self.ledger.move_batch_job(job_id, "queued", from_=["paused"]):
+            # The owner may have resumed and paused the job again during the
+            # eligibility check. Match the old kind in the UPDATE, not a prior read.
+            with self.ledger._write() as conn:
+                cursor = conn.execute(
+                    "UPDATE batch_jobs SET status = 'queued', pause_kind = NULL, "
+                    "pause_reason = NULL, error = NULL "
+                    "WHERE job_id = ? AND status = 'paused' AND pause_kind = ?",
+                    (job_id, job["pause_kind"]),
+                )
+            if cursor.rowcount == 1:
                 reason = job["pause_reason"] or job["pause_kind"]
                 self._say(
                     {"batch_resumed": {"job_id": job_id, "reason": reason}},
@@ -752,6 +771,7 @@ class Supervisor:
         if batches_enabled:
             self._resume_batches(checked_at)
         skips: dict[str, tuple[dict[str, Any], str]] = {}
+        batch_errors: set[str] = set()
         spawned = 0
         while self._may_start():
             # Recomputed each time: a start, or a project error, changes it.
@@ -764,7 +784,7 @@ class Supervisor:
             if resumable is not None:
                 project, run_id = str(resumable["project"]), str(resumable["run_id"])
             else:
-                item = self._next_task(scope, skips)
+                item = self._next_task(scope, skips, batch_errors)
                 if item is None:
                     break
                 kind, row = item
@@ -875,7 +895,10 @@ class Supervisor:
         return {project for project in projects if self.backoff.get(project, 0.0) > now}
 
     def _next_task(
-        self, scope: ProjectScope, skips: dict[str, tuple[dict[str, Any], str]]
+        self,
+        scope: ProjectScope,
+        skips: dict[str, tuple[dict[str, Any], str]],
+        batch_errors: set[str],
     ) -> tuple[Literal["task", "batch"], dict[str, Any]] | None:
         excluded = set(skips)
         batches_enabled = self._batches_enabled()
@@ -885,6 +908,7 @@ class Supervisor:
                 job_id: until for job_id, until in self.batch_backoff.items() if until > now
             }
             excluded.update(self.batch_backoff)
+            excluded.update(batch_errors)
             excluded.update(
                 c.job_id for c in self.children if c.kind == "batch" and c.job_id is not None
             )
@@ -895,8 +919,13 @@ class Supervisor:
             self._project_error(error.project, "task", error.error)
         for skip in decision.skips:
             skips[skip.task_id] = (dict(skip.payload), skip.text)
-        if batches_enabled and decision.next_batch is not None:
-            return "batch", decision.next_batch
+        if batches_enabled:
+            for skip in decision.batch_skips:
+                if skip.kind == "batch_error":
+                    batch_errors.add(skip.task_id)
+                    self._batch_check_error(skip.task_id, "admission", str(skip.payload["error"]))
+            if decision.next_batch is not None:
+                return "batch", decision.next_batch
         if decision.next_task is not None:
             return "task", decision.next_task
         return None
@@ -1209,13 +1238,17 @@ class Supervisor:
             return
 
         outcomes = []
+        child_error = None
         for line in lines:
             try:
                 data: Any = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
-            if isinstance(data, dict) and BATCH_OUTCOME_KEYS <= data.keys():
-                outcomes.append(data)
+            if isinstance(data, dict):
+                if BATCH_OUTCOME_KEYS <= data.keys():
+                    outcomes.append(data)
+                elif isinstance(data.get("error"), str) and data["error"]:
+                    child_error = data["error"]
         if len(outcomes) == 1 and outcomes[0]["job_id"] == job_id:
             outcome = outcomes[0]
             try:
@@ -1233,13 +1266,23 @@ class Supervisor:
                     self.alert(text)
                 return
         if exit_code != 0:
+            reason = f"child exited ({exit_code}) without an outcome"
+            text = f"child exited ({exit_code}): {child_error}" if child_error else reason
+            self._say(
+                {
+                    "batch_child_error": {
+                        **child.as_dict(),
+                        "exit_code": exit_code,
+                        "error": child_error or reason,
+                    }
+                },
+                f"batch {job_id}: {text}",
+            )
             job = self.ledger.get_batch_job(job_id)
             if job is not None and job["status"] == "queued":
                 self.batch_backoff[job_id] = self.clock() + BATCH_RETRY_BACKOFF_S
             elif job is not None and job["status"] == "running" and job["pid"] == child.process.pid:
-                self._pause_lost_batch(
-                    job_id, child.process.pid, f"child exited ({exit_code}) without an outcome"
-                )
+                self._pause_lost_batch(job_id, child.process.pid, reason)
 
     def _finish_scout(self, child: Child, exit_code: int) -> None:
         try:

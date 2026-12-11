@@ -168,6 +168,22 @@ variables expand and relative paths resolve from the repository. Per-project
 
 ## Intake: from draft to queued task
 
+`cli/commands.py` handles options, origin and model setup, opens the editor for
+interactive approval, and saves any proposed draft in check-only mode without
+opening the ledger. It renders text or JSON and chooses exit codes.
+
+In `loop/intake.py`, `prepare` calls the intake model only when an adapter is
+available and the task needs a valid acceptance block. It merges and validates the
+proposal, optionally checks acceptance, and exposes scope notes and a read-only
+preview of related-test additions. `queue` applies the never-startable gate,
+adds related tests to declared paths when eligible, writes the task file and
+upserts its ledger row. If an active run prevents the upsert, `queue` restores
+the original file for a queued task but leaves a rewritten draft in place.
+
+The pattern: a command module parses and renders; a loop module takes the adapter
+and ledger as arguments, returns a result or `Refused`, and is tested with
+`ScriptedPiAdapter`, a temporary repository and a real `Ledger`.
+
 `loop/intake.py` owns the shared acceptance check. `run_acceptance_check` preflights
 verify then evidence on the task's base branch (or `HEAD` if none is set).
 `check_acceptance` returns the normalized result for `intake --check`. Both intake

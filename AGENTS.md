@@ -35,7 +35,7 @@ Update them in the commit that lands a slice.
 | `loop/runner.py` | `GovernedRun`, the outer loop |
 | `loop/admission.py` | Queued-task selection, dispatch routing, and skip reasons |
 | `loop/transitions.py` | `settle_run`, the shared path for ending or parking a run |
-| `loop/intake.py` | Intake prompt, proposal parsing, acceptance merge and validation |
+| `loop/intake.py` | Intake preparation, acceptance checking, scope notes, related-test augmentation, and file and ledger queueing |
 | `loop/compare.py` | Run selection, blind prompt, verdict parsing and comparison rendering |
 | `loop/{verify,evidence,review,merge,delivery,budget,prompts,status,report,shell,excerpt,redact}.py` | Loop pieces |
 | `loop/reconcile.py`, `loop/model_report.py` | Closing ledger runs whose worker died; `report --models` efficiency view |

@@ -111,7 +111,7 @@ several readers that disagree, and intake's acceptance check copied into scout. 
 line is one queued task; delete it once its run merges.
 
 - Drafted, queued after the chains above: `preflight-checks-take-a-slot` (checks run one at a time and take a worker slot) and `cli-lazy-heavy-imports` (light commands skip the runner, supervisor, scout and eval imports).
-- `admission-readers`: `status`, `next` and `explain` read the queue through `admission.decide(survey=True)`.
+- `admission-leeboard-survey`: the worker surveys Leeboard holds once per pass through admission.
 - `experiment-brake-shares-readings`: `fork_decision` takes admission's usage reading instead of reading codex usage per task (strict xfail `test_decide_shares_readings_with_experiment_brake` marks it).
 
 ## Batch jobs (agreed 2026-12-10, after the admission tasks)
@@ -147,6 +147,8 @@ Owner decisions from the grilling session:
   then `batch-job-submit` (snapshot, estimate, commands; nothing runs), `batch-job-executor`
   (`batch run <job>`, runnable by hand), `batch-job-pacing`, `batch-job-scheduling` (worker,
   admission, wait, spend totals; after `admission-leeboard-survey`) and `batch-job-status`.
+
+Known gap (found reviewing `admission-readers`, already on main): `ledger.held_tasks` runs before admission's per-task error handling, and dependency checks parse each queued snapshot. A malformed snapshot (for example a YAML `.inf` verify timeout, which raises `OverflowError`) makes `status`, `next` and status.json writes fail instead of reporting that one task.
 
 Known gap found on the way: scout spend is stored on `scouts` rows but not counted in the
 caps spend totals (`loop/spend.py` reads runs and iterations only).

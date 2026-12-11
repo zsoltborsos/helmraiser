@@ -136,7 +136,7 @@ def test_identity_proven_dead_worker_override(ledger, make_task, monkeypatch, st
     _record_run(ledger, task, run_id, status=status)
     state = StateManager(task.project / ".helmraiser" / "state.db")
     state.acquire_lock(run_id, task.id, 123)
-    monkeypatch.setattr("helmraiser.loop.reconcile.is_process_alive", lambda pid, token: True)
+    monkeypatch.setattr("helmraiser.storage.state.is_process_alive", lambda pid, token: True)
     assert find_phantom_runs(ledger) == []
     assert find_phantom_runs(ledger, dead_worker_pids={456}) == []
     assert find_phantom_runs(ledger, ProjectScope.of(["/elsewhere"]), dead_worker_pids={123}) == []

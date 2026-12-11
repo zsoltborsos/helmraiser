@@ -946,7 +946,7 @@ class TestAdoptedCompletion:
         ledger.create_run(run_row("r", task_id, str(project), status=status))
         state = StateManager(project / ".helmraiser" / "state.db")
         state.acquire_lock("r", "task", 123)
-        monkeypatch.setattr("helmraiser.loop.reconcile.is_process_alive", lambda pid, token: True)
+        monkeypatch.setattr("helmraiser.storage.state.is_process_alive", lambda pid, token: True)
         monkeypatch.setattr(supervisor, "_read_child_stat", lambda pid: identity)
         monkeypatch.setattr(os, "waitpid", lambda pid, flags: (pid, 256))
         child = TestHandoff().child(data_dir, str(project))

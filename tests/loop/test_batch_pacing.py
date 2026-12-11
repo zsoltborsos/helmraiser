@@ -1,8 +1,10 @@
 import asyncio
+import os
 
 import pytest
 
 from helmraiser.loop.batch_run import PARSE_RETRY_NOTE, classify_error, retry_hint_seconds, run_job
+from helmraiser.loop.budget import PAUSE_SECONDS
 from helmraiser.pi.protocol import PiSessionResult, Usage
 from tests.loop.conftest import FakeSleep
 from tests.loop.test_batch_run import NOW, read_rows, seed_job
@@ -155,3 +157,41 @@ async def test_transient_during_parse_retry(ledger, tmp_path):
     assert row["retries"] == row["parse_retries"] == 1
     assert row["parsed_json"] == 42 and row["error"] is None
     assert outcome["items_done"] == 1 and outcome["items_failed"] == 0
+
+
+async def test_usage_limit_holds_provider_and_leaves_item_for_resume(ledger, tmp_path):
+    prompts = ["first", "second", "third"]
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": prompt, "prompt": prompt} for prompt in prompts]
+    )
+    message = "429 usage limit reached"
+    adapter = ScriptedPiAdapter(prompts={"second": quota(message, usage=Usage(2, 3, 0.25))})
+    sleep = FakeSleep()
+
+    outcome = await run_job(
+        ledger, {}, tmp_path, job_id, adapter=adapter, clock=lambda: NOW, sleep=sleep
+    )
+
+    assert sleep.calls == []
+    assert outcome["outcome"] == "paused"
+    assert (outcome["items_done"], outcome["items_failed"], outcome["cost_usd"]) == (1, 0, 0.25)
+    assert [req.prompt for req in adapter.calls] == prompts[:2]
+    assert [row["id"] for row in read_rows(results)] == prompts[:1]
+    assert ledger.batch_progress(job_id)["calls"] == 2
+    job = ledger.get_batch_job(job_id)
+    assert job["pause_reason"] == "quota:example" and job["pause_kind"] == "quota"
+    assert ledger.provider_holds(NOW) == {
+        "example": {"until": NOW + PAUSE_SECONDS, "detail": message}
+    }
+    assert ledger.is_paused() is None
+
+    assert ledger.move_batch_job(job_id, "queued", from_=["paused"])
+    assert ledger.claim_batch_job(job_id, os.getpid())
+    resumed = ScriptedPiAdapter()
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=resumed, clock=lambda: NOW)
+
+    assert [req.prompt for req in resumed.calls] == prompts[1:]
+    assert [row["id"] for row in read_rows(results)] == prompts
+    assert ledger.batch_progress(job_id)["calls"] == 4
+    assert outcome["outcome"] == "done" and outcome["items_done"] == 3
+    assert outcome["cost_usd"] == 0.25

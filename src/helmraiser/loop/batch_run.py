@@ -19,6 +19,7 @@ from typing import Any, BinaryIO, Literal
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop.batch import UnknownBatchJob, batch_dir, load_batch_json, read_items
+from helmraiser.loop.budget import PAUSE_SECONDS
 from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.pi.events import is_assistant_message_end
 from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest, PiSessionResult
@@ -132,7 +133,7 @@ async def _run_item(
     adapter: PiAdapter,
     clock: Callable[[], float],
     sleep: Callable[[float], Awaitable[None]],
-) -> tuple[dict[str, Any], str | None]:
+) -> tuple[dict[str, Any] | None, Literal["quota", "contract"] | None, str | None]:
     job_id = job["job_id"]
     model = ModelSpec.parse(job["model"])
     started_at = datetime.fromtimestamp(clock(), UTC).isoformat()
@@ -162,7 +163,10 @@ async def _run_item(
         tokens_in += usage.tokens_in
         tokens_out += usage.tokens_out
         cost += usage.cost_usd
-        if classify_error(result) == "transient" and retries < MAX_TRANSIENT_RETRIES:
+        classification = classify_error(result)
+        if classification == "usage_limit":
+            return None, "quota", result.error_message
+        if classification == "transient" and retries < MAX_TRANSIENT_RETRIES:
             retries += 1
             await sleep(retry_hint_seconds(result.error_message or "") or DEFAULT_RETRY_WAIT_S)
             continue
@@ -203,10 +207,9 @@ async def _run_item(
     }
     if "metadata" in item:
         row["metadata"] = item["metadata"]
-    contract_error = None
     if not result.ok and result.error_kind == "contract":
-        contract_error = result.error_message or "pi call failed"
-    return row, contract_error
+        return row, "contract", result.error_message or "pi call failed"
+    return row, None, None
 
 
 def _get_job(ledger: Ledger, job_id: str) -> dict[str, Any]:
@@ -337,10 +340,24 @@ async def run_job(
                         # Recovery can be interrupted before the caller reaches the shield.
                         if executor is not None and executor.cancelling():
                             raise asyncio.CancelledError
-                        row, contract_error = await _run_item(
+                        row, signal, detail = await _run_item(
                             ledger, job, item, ordinal, system, adapter, clock, sleep
                         )
-                        if contract_error is not None and not contract_broken:
+                        if signal == "quota":
+                            provider = job["provider"]
+                            reason = f"quota:{provider}"
+                            stop_reason = stop_reason or reason
+                            ledger.hold_provider(provider, clock() + PAUSE_SECONDS, detail)
+                            ledger.move_batch_job(
+                                job_id,
+                                "paused",
+                                from_=["running"],
+                                pause_reason=reason,
+                                pause_kind="quota",
+                            )
+                        if row is None:
+                            return None
+                        if signal == "contract" and not contract_broken:
                             contract_broken = True
                             stop_reason = "contract"
                             try:
@@ -355,7 +372,7 @@ async def run_job(
                                 job_id,
                                 "failed",
                                 from_=["running"],
-                                error=f"pi_contract: {contract_error}",
+                                error=f"pi_contract: {detail}",
                             )
                         async with append_lock:
                             if write_failed:

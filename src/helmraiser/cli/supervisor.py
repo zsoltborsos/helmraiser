@@ -56,7 +56,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 import typer
 
 from helmraiser.cli.base_sync import HeldBaseSync, base_sync_text
-from helmraiser.cli.worker_commands import read_record, update_record, write_active
+from helmraiser.cli.worker_commands import batch_pid_alive, read_record, update_record, write_active
 from helmraiser.code_snapshot import PACKAGE_PATH, source_repo
 from helmraiser.config import load_config
 from helmraiser.ledger.db import (
@@ -69,6 +69,7 @@ from helmraiser.ledger.db import (
     is_busy,
 )
 from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop import admission
 from helmraiser.loop.batch_run import BATCH_OUTCOME_KEYS
 from helmraiser.loop.cleanup import clean_worktrees
 from helmraiser.loop.preflight_slot import active_check
@@ -392,6 +393,7 @@ class Supervisor:
         scout_config: dict[str, Any] | None = None,
         spawn_scout: ScoutSpawn | None = None,
         spawn_batch: Callable[[str, Path], ChildProcess] | None = None,
+        no_caps: bool = False,
         children: list[Child] | None = None,
         begin_pass: Callable[[], None] | None = None,
         survey_holds: Callable[[ProjectScope, float], Decision] | None = None,
@@ -425,6 +427,7 @@ class Supervisor:
         self.scout_config = scout_config
         self.spawn_scout = spawn_scout
         self.spawn_batch = spawn_batch
+        self.no_caps = no_caps
         self.children = list(children or [])
         self.started = sum(child.kind == "run" for child in self.children)
         self.stopping = False
@@ -700,7 +703,34 @@ class Supervisor:
                     f"git maintenance failed for {project}: {exc}",
                 )
 
+    def _batches_enabled(self) -> bool:
+        return self.spawn_batch is not None and self.scope.include is None
+
+    def _reconcile_batches(self) -> None:
+        child_pids = {child.process.pid for child in self.children}
+        for job in self.ledger.list_batch_jobs("running"):
+            pid, job_id = job["pid"], job["job_id"]
+            if type(pid) is int and pid > 1:
+                if pid in child_pids or batch_pid_alive(pid, job_id):
+                    continue
+            self._pause_lost_batch(job_id, pid, "worker lost")
+
+    def _resume_batches(self, now: float) -> None:
+        for job in admission.resumable_batches(
+            self.ledger, self.run_config, now, no_caps=self.no_caps
+        ):
+            job_id = job["job_id"]
+            if self.ledger.move_batch_job(job_id, "queued", from_=["paused"]):
+                reason = job["pause_reason"] or job["pause_kind"]
+                self._say(
+                    {"batch_resumed": {"job_id": job_id, "reason": reason}},
+                    f"batch resumed {job_id}: {reason}",
+                )
+
     def _fill(self) -> int:
+        batches_enabled = self._batches_enabled()
+        if batches_enabled:
+            self._reconcile_batches()
         self._identify_children()
         in_flight = {child.project for child in self.children}
         self._reconcile(self.scope.without(self._backing_off(set(self.errors))))
@@ -719,6 +749,8 @@ class Supervisor:
         if self.begin_pass is not None:
             self.begin_pass()
         checked_at = self.wall_clock()
+        if batches_enabled:
+            self._resume_batches(checked_at)
         skips: dict[str, tuple[dict[str, Any], str]] = {}
         spawned = 0
         while self._may_start():
@@ -846,7 +878,8 @@ class Supervisor:
         self, scope: ProjectScope, skips: dict[str, tuple[dict[str, Any], str]]
     ) -> tuple[Literal["task", "batch"], dict[str, Any]] | None:
         excluded = set(skips)
-        if self.spawn_batch is not None and self.scope.include is None:
+        batches_enabled = self._batches_enabled()
+        if batches_enabled:
             now = self.clock()
             self.batch_backoff = {
                 job_id: until for job_id, until in self.batch_backoff.items() if until > now
@@ -862,11 +895,7 @@ class Supervisor:
             self._project_error(error.project, "task", error.error)
         for skip in decision.skips:
             skips[skip.task_id] = (dict(skip.payload), skip.text)
-        if (
-            self.spawn_batch is not None
-            and self.scope.include is None
-            and decision.next_batch is not None
-        ):
+        if batches_enabled and decision.next_batch is not None:
             return "batch", decision.next_batch
         if decision.next_task is not None:
             return "task", decision.next_task

@@ -140,6 +140,21 @@ def pid_alive(pid: int) -> bool:
     return b"work" in cmdline
 
 
+def batch_pid_alive(pid: int, job_id: str) -> bool:
+    """True while the PID belongs to this batch job (or cannot be inspected)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return True
+    return b"\0batch\0run\0" + job_id.encode() + b"\0" in cmdline
+
+
 def worker_state(data_dir: Path | None) -> str:
     record = read_record(data_dir)
     if record is None:

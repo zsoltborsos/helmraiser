@@ -1205,6 +1205,102 @@ class TestBatchSupervisor:
             capsys.readouterr().out
         )
 
+    def test_batch_job_orphan(self, ledger, data_dir, harness, monkeypatch):
+        dead, live, local, reused, missing = (queue_batch(ledger, i) for i in range(1, 6))
+        attached = self.child(data_dir, harness, local)
+        for job_id, pid in [
+            (dead, 800),
+            (live, 801),
+            (local, attached.process.pid),
+            (reused, 803),
+            (missing, None),
+        ]:
+            assert ledger.claim_batch_job(job_id, pid)
+        quota = queue_batch(ledger, 6)
+        assert ledger.move_batch_job(quota, "paused", pause_kind="quota")
+        ledger.pause_queue("maintenance")
+        probes = []
+
+        def probe(pid, signal):
+            assert signal == 0 and pid in (800, 801, 803)
+            probes.append(pid)
+            if pid == 800:
+                raise ProcessLookupError
+
+        def cmdline(path):
+            assert str(path) in ("/proc/801/cmdline", "/proc/803/cmdline")
+            return b"python\0-m\0helmraiser\0batch\0run\0" + live.encode() + b"\0--json\0"
+
+        monkeypatch.setattr(os, "kill", probe)
+        monkeypatch.setattr(Path, "read_bytes", cmdline)
+        instance, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            batches=True,
+            children=[attached],
+            max_parallel=1,
+        )
+
+        assert instance._fill() == 0  # Reconcile even at capacity and while paused.
+        assert probes == [800, 801, 803]
+        assert [job["job_id"] for job in ledger.list_batch_jobs("running")] == [live, local]
+        for job_id in (dead, reused, missing):
+            job = ledger.get_batch_job(job_id)
+            assert (job["status"], job["pause_kind"], job["pause_reason"]) == (
+                "paused",
+                "system",
+                "worker lost",
+            )
+        assert ledger.get_batch_job(quota)["status"] == "paused"
+
+    @pytest.mark.parametrize("denied", ["probe", "cmdline"])
+    def test_batch_job_pid_permission_fallback(self, monkeypatch, denied):
+        def probe(pid, signal):
+            assert (pid, signal) == (123, 0)
+            if denied == "probe":
+                raise PermissionError
+
+        def cmdline(path):
+            assert denied == "cmdline" and str(path) == "/proc/123/cmdline"
+            raise OSError("unreadable cmdline")
+
+        monkeypatch.setattr(os, "kill", probe)
+        monkeypatch.setattr(Path, "read_bytes", cmdline)
+        assert worker_commands.batch_pid_alive(123, "batch-00000001")
+
+    @pytest.mark.parametrize("filtered", [False, True])
+    def test_batch_job_auto_resumes_only_expired_quota_without_project_filter(
+        self, ledger, data_dir, harness, tmp_project, capsys, filtered
+    ):
+        quota = queue_batch(ledger, provider="held")
+        owner = queue_batch(ledger, 2)
+        ledger.hold_provider("held", 30.0, "quota")
+        assert ledger.move_batch_job(
+            quota, "paused", pause_kind="quota", pause_reason="provider quota"
+        )
+        assert ledger.move_batch_job(owner, "paused", pause_kind="owner")
+        before = ledger.get_batch_job(quota)
+        scope = ProjectScope.of([tmp_project]) if filtered else ProjectScope()
+        instance, _ = make_supervisor(ledger, data_dir, harness, batches=True, scope=scope)
+
+        assert instance._fill() == 0
+        assert ledger.get_batch_job(quota) == before
+        harness.now = 30.0
+        assert instance._fill() == (0 if filtered else 1)
+
+        after = ledger.get_batch_job(quota)
+        assert after["queued_at"] == before["queued_at"]
+        assert ledger.get_batch_job(owner)["status"] == "paused"
+        output = events(capsys.readouterr().out)
+        if filtered:
+            assert after == before and harness.batch_spawned == [] and output == []
+        else:
+            assert after["status"] == "queued"  # The child has not claimed it yet.
+            assert [entry["job_id"] for entry in harness.batch_spawned] == [quota]
+            assert output[0] == {"batch_resumed": {"job_id": quota, "reason": "provider quota"}}
+            assert output[1]["batch_started"]["job_id"] == quota
+
 
 class TestStop:
     def test_stop_lets_running_children_finish_and_starts_no_more(

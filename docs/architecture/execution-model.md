@@ -141,6 +141,20 @@ An explicit project `worktree_dir` bypasses this root and suffix; its environmen
 variables expand and relative paths resolve from the repository. Per-project
 `.helmraiser/state.db`, tasks and `finalize.lock` remain in the repository.
 
+## Intake: from draft to queued task
+
+`loop/intake.py` owns the shared acceptance check. `run_acceptance_check` preflights
+verify then evidence on the task's base branch (or `HEAD` if none is set).
+`check_acceptance` returns the normalized result for `intake --check`. Both intake
+and scout use the same expected-red rule, considering eligible literal paths from
+both the task's `paths` and its body.
+
+Scout uses `IntakeCallback` to propose an acceptance block and `AcceptanceCallback`
+to check it. The callbacks stay separate so scout can check that the draft is
+unchanged and record the proposal before running the acceptance check.
+`cli/scout_commands.py` wires both callbacks; `loop/scout.py` does not import
+`loop/intake.py`.
+
 ## Abort
 
 `helmraiser abort <run-id> --project-dir <repo>` goes through `loop/abort.py`, which builds

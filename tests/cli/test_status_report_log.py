@@ -18,7 +18,7 @@ from helmraiser.cli import app, monitor, worker_commands
 from helmraiser.config import DEFAULT_CONFIG, SUBSCRIPTION_TEMPLATES
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
-from helmraiser.loop import admission
+from helmraiser.loop import experiments
 from helmraiser.loop.report import parse_since
 from helmraiser.loop.status import build_status
 from helmraiser.task.loader import parse_task, render_task
@@ -747,7 +747,9 @@ class TestStatus:
     ):
         monkeypatch.setattr(monitor, "load_config", lambda: configured_config)
         monkeypatch.setattr(
-            admission, "fork_decision", lambda *args: pytest.fail("status must not evaluate forks")
+            experiments,
+            "fork_decision",
+            lambda *args: pytest.fail("status must not evaluate forks"),
         )
         other = tmp_project.parent / "other"
         other.mkdir()

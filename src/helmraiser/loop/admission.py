@@ -6,12 +6,11 @@ from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from helmraiser.config import WORK_MODEL_ROLES, missing_models, models_not_configured_message
 from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.leeboard import HoldGate
-from helmraiser.loop.experiments import Fork, fork_decision
 from helmraiser.loop.routing import overflow_setting, route_dispatch
 from helmraiser.loop.spend import (
     caps_enforcement,
@@ -24,6 +23,9 @@ from helmraiser.loop.spend import (
 from helmraiser.task.loader import parse_task
 from helmraiser.task.model import TaskSpec
 from helmraiser.task.schema import validate_task
+
+if TYPE_CHECKING:
+    from helmraiser.loop.experiments import Fork
 
 SkipKind = Literal[
     "project", "dependency", "invalid", "models", "provider", "caps", "never_startable", "leeboard"
@@ -267,9 +269,11 @@ def decide(
                 skip = _invalid_skip(task_id, parsed) or skip
             else:
                 effective, records = _dispatch_task(parsed, inputs)
-                candidate_fork = (
-                    fork_decision(effective, ledger, config, inputs.now) if forks else None
-                )
+                candidate_fork: Fork | None = None
+                if forks:
+                    from helmraiser.loop.experiments import fork_decision
+
+                    candidate_fork = fork_decision(effective, ledger, config, inputs.now)
                 skip = _check(
                     task_id, effective, inputs, gate=gate, no_caps=no_caps, fork=candidate_fork
                 )

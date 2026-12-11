@@ -497,7 +497,7 @@ def test_decide_experiment(ledger, tmp_project, config, monkeypatch, fixed_clock
         paired=paired,
     )
     choose = Mock(return_value=fork)
-    monkeypatch.setattr(admission, "fork_decision", choose)
+    monkeypatch.setattr(experiments, "fork_decision", choose)
 
     result = admission.decide(ledger, config, ProjectScope(), forks=forks)
 

@@ -12,7 +12,6 @@ import typer
 from helmraiser.config import load_config
 from helmraiser.ledger.db import Ledger, default_data_dir, default_db_path
 from helmraiser.loop.experiment_report import build_experiment_report
-from helmraiser.loop.experiments import validate_experiment
 
 experiment_app = typer.Typer(help="Manage live experiments")
 
@@ -73,6 +72,8 @@ def experiment_start(
     data_dir: Path | None = typer.Option(None, "--data-dir"),
 ) -> None:
     """Validate config and freeze a new active experiment in the ledger."""
+    from helmraiser.loop.experiments import validate_experiment
+
     try:
         with _ledger(data_dir) as ledger:
             _available(ledger)

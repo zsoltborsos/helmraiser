@@ -13,7 +13,7 @@ import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
 import typer
 from click.exceptions import UsageError
@@ -388,6 +388,10 @@ def batch_run(
     job_id: str = typer.Argument(..., metavar="JOB"),
     as_json: bool = typer.Option(False, "--json"),
     data_dir: Path | None = typer.Option(None, "--data-dir"),
+    no_caps: Annotated[
+        bool,
+        typer.Option("--no-caps", help="Skip subscription stop_at checks for this invocation."),
+    ] = False,
 ) -> None:
     """Claim and execute a queued batch job."""
     from helmraiser.loop.batch_run import pause_interrupted_job, run_job
@@ -418,7 +422,9 @@ def batch_run(
                 if not ledger.claim_batch_job(job_id, os.getpid()):
                     _fail(f"could not claim {job_id}: not queued", as_json=as_json, code=5)
                 # If startup is interrupted before the coroutine runs, close it here.
-                with closing(run_job(ledger, config, base, job_id, adapter=adapter)) as execution:
+                with closing(
+                    run_job(ledger, config, base, job_id, adapter=adapter, no_caps=no_caps)
+                ) as execution:
                     outcome = asyncio.run(execution)
             except (KeyboardInterrupt, asyncio.CancelledError) as exc:
                 pause_interrupted_job(ledger, job_id, exc)

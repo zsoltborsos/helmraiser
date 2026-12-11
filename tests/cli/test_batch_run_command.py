@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from helmraiser.cli import app, batch_commands
 from helmraiser.ledger.db import Ledger, default_db_path
+from helmraiser.loop import batch_run
 from helmraiser.loop.batch import batch_dir
 from helmraiser.loop.batch_run import BATCH_OUTCOME_KEYS
 from tests.ledger.test_db import make_v12_ledger
@@ -96,6 +97,30 @@ def test_batch_run_json_from_module(data_dir, fake_pi):
 
     assert set(one_object(runner.invoke(app, batch_args(data_dir, "run", job)), 5)) == {"error"}
     assert fake_pi.calls() == calls
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_batch_run_passes_no_caps(data_dir, monkeypatch, flag):
+    job = submit(data_dir)
+    adapter = ScriptedPiAdapter()
+    monkeypatch.setattr(batch_commands, "get_batch_adapter", lambda _config: adapter)
+    run_job = batch_run.run_job
+    forwarded = []
+
+    async def observe_run_job(*args, **kwargs):
+        forwarded.append(kwargs["no_caps"])
+        return await run_job(*args, **kwargs)
+
+    monkeypatch.setattr(batch_run, "run_job", observe_run_job)
+    args = ["--no-caps"] if flag else []
+    outcome = one_object(runner.invoke(app, batch_args(data_dir, "run", job, *args)), 0)
+
+    (no_caps,) = forwarded
+    assert no_caps is flag
+    assert outcome.keys() == BATCH_OUTCOME_KEYS
+    assert outcome["job_id"] == job and outcome["outcome"] == "done"
+    assert outcome["items_done"] == 2 and outcome["items_failed"] == 0
+    assert [req.prompt for req in adapter.calls] == ["first item", "second item"]
 
 
 @pytest.mark.parametrize("file_like", [True, False], ids=["leading-at", "nul"])

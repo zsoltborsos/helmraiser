@@ -574,6 +574,49 @@ class TestStatus:
         assert result.exit_code == 0, result.output
         assert json.loads(result.output)["batches"] == batches
 
+    def test_batch_job_wait_reason(self, ledger, data_dir, tmp_project, monkeypatch):
+        for spec in (
+            make_spec(tmp_project, "dependent", depends_on=("prerequisite",)),
+            make_spec(tmp_project, "prerequisite"),
+        ):
+            ledger.upsert_task(spec, render_task(spec))
+        result = invoke("status", "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        before = json.loads(result.output)
+        assert before["held"][0]["reason"] == "depends_on"
+        assert before["queued_count"] == 2
+
+        ready, held, missing = "batch-00000001", "batch-00000002", "batch-00000003"
+        for job_id, provider in ((ready, "openai-codex"), (held, "opencode-go")):
+            directory = _seed_batch_job(ledger, job_id, provider=provider)
+            directory.mkdir(parents=True)
+            (directory / "items.jsonl").touch()
+        _seed_batch_job(ledger, missing)
+        until = time.time() + 600
+        ledger.hold_provider("opencode-go", until, "429 quota")
+        local = datetime.fromtimestamp(until).strftime("%H:%M")
+        child = {"kind": "batch", "job_id": "batch-00000004", "pid": 3457}
+        monkeypatch.setattr(worker_commands, "pid_alive", lambda pid: pid == 3456)
+        worker_commands.write_record({"pid": 3456}, data_dir)
+        worker_commands.write_active(
+            {"pid": 3456, "max_parallel_runs": 1, "children": [child]}, data_dir
+        )
+
+        for reason in ("slots busy", "queue paused"):
+            if reason == "queue paused":
+                ledger.pause_queue("maintenance")
+            result = invoke("status", "--json", data_dir=data_dir)
+            assert result.exit_code == 0, result.output
+            payload = json.loads(result.output)
+            assert {row["job_id"]: row["wait_reason"] for row in payload["batches"]["active"]} == {
+                ready: reason,
+                held: f"opencode-go out of quota until {local}",
+                missing: "invalid: items file missing",
+            }
+            assert payload["worker"]["children"] == [child]
+            for key in ("held", "queue_next", "never_startable", "queued_count", "queue"):
+                assert payload[key] == before[key]
+
     def test_batch_job_status_v12(self, data_dir):
         data_dir.mkdir()
         path = data_dir / "helmraiser.db"

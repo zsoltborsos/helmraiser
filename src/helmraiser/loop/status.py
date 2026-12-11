@@ -267,25 +267,38 @@ def build_scout_status(
     }
 
 
-def build_batch_status(ledger: Ledger, now: float) -> dict[str, Any]:
+def build_batch_status(
+    ledger: Ledger, now: float, worker: dict[str, Any], batch_skips: list[admission.Skip]
+) -> dict[str, Any]:
     """Project active and recently ended jobs without reading items or results."""
+    skip_text = {skip.task_id: skip.text for skip in batch_skips}
+    children = worker.get("children") or []
+    maximum = worker.get("max_parallel_runs")
+    slots_busy = (
+        worker.get("state") == "running" and isinstance(maximum, int) and len(children) >= maximum
+    )
     data_dir = ledger.db_path.parent
     counts = {"queued_count": 0, "running_count": 0, "paused_count": 0}
     active = []
     ended = []
     with ledger.read_snapshot():
+        fallback = (
+            "queue paused"
+            if ledger.is_paused() is not None
+            else "slots busy" if slots_busy else None
+        )
         for job in ledger.list_batch_jobs():
-            status = job["status"]
+            job_id, status = job["job_id"], job["status"]
             count_key = f"{status}_count"
             if count_key in counts:
                 counts[count_key] += 1
-                active.append(
-                    {**batch_payload(ledger, data_dir, job["job_id"]), "wait_reason": None}
-                )
+                row = batch_payload(ledger, data_dir, job_id)
+                row["wait_reason"] = skip_text.get(job_id, fallback) if status == "queued" else None
+                active.append(row)
             elif status in BATCH_TERMINAL and job["ended_at"] is not None:
                 end = float(job["ended_at"])
                 if end >= now - 24 * 3600:
-                    ended.append((end, job["job_id"]))
+                    ended.append((end, job_id))
         ended.sort(key=lambda row: row[0], reverse=True)
         recent = [batch_payload(ledger, data_dir, job_id) for _, job_id in ended]
     return {**counts, "active": active, "recent": recent}
@@ -369,7 +382,14 @@ def build_status(
     usage_payload = usage(ledger, config, now, live=live_for(ledger, config, now))
     queued = ledger.list_tasks(status="queued")
     decision = admission.decide(
-        ledger, config, ProjectScope.of(), survey=True, forks=False, readings=usage_payload, now=now
+        ledger,
+        config,
+        ProjectScope.of(),
+        survey=True,
+        forks=False,
+        readings=usage_payload,
+        now=now,
+        batches=True,
     )
     held_by = {skip.task_id: dict(skip.payload) for skip in decision.skips if skip.is_hold}
     held_details = held_by | {
@@ -446,7 +466,7 @@ def build_status(
         "usage": usage_payload,
         "routing": {"headroom": calculate_headroom(usage_payload, config, now)},
         "scouts": build_scout_status(ledger, config, now, worker),
-        "batches": build_batch_status(ledger, now),
+        "batches": build_batch_status(ledger, now, worker, decision.batch_skips),
         "caps_enforced": caps_enforced,
         "paused": ledger.is_paused(),
         "held_providers": ledger.provider_holds(now),

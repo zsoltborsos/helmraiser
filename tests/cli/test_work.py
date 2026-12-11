@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 from helmraiser.cli import app, commands, resources
 from helmraiser.isolation import process as process_module
 from helmraiser.ledger.db import Ledger
+from helmraiser.loop import runner as runner_module
 from helmraiser.pi import skills
 from helmraiser.storage.state import StateManager
 from helmraiser.task.project import worktree_manager
@@ -517,14 +518,14 @@ class TestCoreDumps:
         )
         events: list[str] = []
         monkeypatch.setattr(commands, "disable_core_dumps", lambda: events.append("disable"))
-        real = commands.GovernedRun
+        real = runner_module.GovernedRun
 
         class RecordingRun(real):
             def __init__(self, *args: object, **kwargs: object) -> None:
                 events.append("run")
                 super().__init__(*args, **kwargs)  # type: ignore[arg-type]
 
-        monkeypatch.setattr(commands, "GovernedRun", RecordingRun)
+        monkeypatch.setattr(runner_module, "GovernedRun", RecordingRun)
         result = work("--once", "--json", data_dir=data_dir)
         assert result.exit_code == 0, result.output
         assert events == ["disable", "run"]
@@ -1267,7 +1268,7 @@ def recorded_runs(monkeypatch):
             self.ledger.set_task_status(self.task.task_id, "landed")
             return RunOutcome(self.run_id, "landed", task_id=self.task.task_id)
 
-    monkeypatch.setattr(commands, "GovernedRun", Recorder)
+    monkeypatch.setattr(runner_module, "GovernedRun", Recorder)
     return calls
 
 
@@ -1294,6 +1295,7 @@ def test_held_pr_foreground_drain_checks_once(
 ):
     from dataclasses import replace
 
+    from helmraiser.cli.base_sync import HeldBaseSync
     from helmraiser.task.loader import render_task
 
     ledger = Ledger(data_dir / "helmraiser.db")
@@ -1301,13 +1303,13 @@ def test_held_pr_foreground_drain_checks_once(
     second = replace(dependent, id="second")
     ledger.upsert_task(second, render_task(second))
     calls = []
-    real = commands.HeldBaseSync.check
+    real = HeldBaseSync.check
 
     def check(self, ledger, scope, **kwargs):
         calls.append(scope)
         return real(self, ledger, scope, **kwargs)
 
-    monkeypatch.setattr(commands.HeldBaseSync, "check", check)
+    monkeypatch.setattr(HeldBaseSync, "check", check)
     result = work("--json", "--no-notify", data_dir=data_dir)
     assert result.exit_code == 0, result.output
     assert recorded_runs == [dependent.task_id, second.task_id]

@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 
 from helmraiser.cli import app, commands, monitor, worker_commands
 from helmraiser.ledger.db import Ledger
+from helmraiser.loop import runner as runner_module
 from tests.conftest import FakePi
 
 runner = CliRunner()
@@ -593,7 +594,7 @@ def patch_run_to_write_stop(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path, *, once: bool = False
 ) -> None:
     """Make every (or the first) governed run write a pending stop request."""
-    original = commands.GovernedRun.run
+    original = runner_module.GovernedRun.run
     state = {"written": False}
 
     async def write_stop(self: Any) -> Any:
@@ -602,7 +603,7 @@ def patch_run_to_write_stop(
             (data_dir / "worker.stop").write_text("stop\n", encoding="utf-8")
         return await original(self)
 
-    monkeypatch.setattr(commands.GovernedRun, "run", write_stop)
+    monkeypatch.setattr(runner_module.GovernedRun, "run", write_stop)
 
 
 class TestWorkHonoursStopRequest:
@@ -661,7 +662,7 @@ class TestWorkHonoursStopRequest:
     ):
         task_id = queue_task(tmp_project, data_dir, task_id="first")
         second = queue_task(tmp_project, data_dir, task_id="second")
-        real = commands.GovernedRun
+        real = runner_module.GovernedRun
         original = real.run
 
         class StopWritingRun(real):  # type: ignore[misc]
@@ -669,7 +670,7 @@ class TestWorkHonoursStopRequest:
                 (data_dir / "worker.stop").write_text("stop\n", encoding="utf-8")
                 return await original(self)
 
-        monkeypatch.setattr(commands, "GovernedRun", StopWritingRun)
+        monkeypatch.setattr(runner_module, "GovernedRun", StopWritingRun)
 
         result = run_work("--max", "2", "--json", data_dir=data_dir)
 
@@ -729,7 +730,7 @@ class TestWorkHonoursStopRequest:
     ):
         queue_task(tmp_project, data_dir, task_id="first")
         queue_task(tmp_project, data_dir, task_id="second")
-        real = commands.GovernedRun
+        real = runner_module.GovernedRun
         original = real.run
 
         class StopWritingRun(real):  # type: ignore[misc]
@@ -737,7 +738,7 @@ class TestWorkHonoursStopRequest:
                 (data_dir / "worker.stop").write_text("stop\n", encoding="utf-8")
                 return await original(self)
 
-        monkeypatch.setattr(commands, "GovernedRun", StopWritingRun)
+        monkeypatch.setattr(runner_module, "GovernedRun", StopWritingRun)
 
         result = run_work("--max", "2", data_dir=data_dir)
 

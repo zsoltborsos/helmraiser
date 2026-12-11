@@ -10,6 +10,7 @@ from helmraiser.cli import commands, supervisor
 from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.leeboard import HoldGate
 from helmraiser.loop import admission as admission_module
+from helmraiser.loop import runner as runner_module
 from helmraiser.loop.status import status_path
 from helmraiser.storage.state import StateManager
 from helmraiser.task.loader import render_task
@@ -223,7 +224,7 @@ def test_leeboard_foreground_cache_refresh_after_run(
 ):
     first = queue_task(tmp_project, data_dir, task_id="first")
     second = queue_task(tmp_project, data_dir, task_id="second")
-    original = commands.GovernedRun.run
+    original = runner_module.GovernedRun.run
 
     async def run(self):
         result = await original(self)
@@ -233,7 +234,7 @@ def test_leeboard_foreground_cache_refresh_after_run(
         block(fake_lb)
         return result
 
-    monkeypatch.setattr(commands.GovernedRun, "run", run)
+    monkeypatch.setattr(runner_module.GovernedRun, "run", run)
     result = work("--json", data_dir=data_dir)
     assert result.exit_code == 0, result.output
     assert f'"skipped": "{second}"' in result.output

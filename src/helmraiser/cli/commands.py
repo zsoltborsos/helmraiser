@@ -26,14 +26,13 @@ from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import click
 import typer
 from rich.console import Console
 from rich.table import Table
 
-from helmraiser.cli.base_sync import HeldBaseSync, base_sync_text
 from helmraiser.cli.model_setup import require_models, require_work_models
 from helmraiser.cli.resources import disable_core_dumps
 from helmraiser.cli.supervisor import (
@@ -88,7 +87,6 @@ from helmraiser.loop.prompts import REBASE_NOTE, initial_prompt
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile, remove_orphaned_services
 from helmraiser.loop.report import pending_scope_request
 from helmraiser.loop.review import parse_verdict
-from helmraiser.loop.runner import GovernedRun, RunOutcome, TaskLocked
 from helmraiser.loop.spend import live_for, subscription_warnings, usage
 from helmraiser.loop.status import held_task_text, write_status
 from helmraiser.loop.transitions import settle_run
@@ -123,6 +121,9 @@ from helmraiser.task.paths import add_paths_to_frontmatter
 from helmraiser.task.project import load_project_defaults, worktree_manager
 from helmraiser.task.schema import validate_task
 from helmraiser.utils.markdown import serialize_frontmatter
+
+if TYPE_CHECKING:
+    from helmraiser.loop.runner import RunOutcome
 
 console = Console()
 
@@ -1119,6 +1120,8 @@ def work(
         )
         return
 
+    from helmraiser.loop.runner import GovernedRun, TaskLocked
+
     holds = HoldGate(
         lambda text: typer.echo(json.dumps({"warning": text}) if as_json else f"[warn] {text}")
     )
@@ -1165,6 +1168,8 @@ def work(
                 held_providers=ledger.provider_holds(datetime.now(UTC).timestamp()),
             )
         if not base_sync_checked and not dry_run and not supervised:
+            from helmraiser.cli.base_sync import HeldBaseSync, base_sync_text
+
             base_sync_checked = True
             for payload in HeldBaseSync().check(ledger, scope, config=config):
                 typer.echo(

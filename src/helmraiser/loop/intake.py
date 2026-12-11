@@ -1,4 +1,4 @@
-"""Intake prompts, proposal parsing, acceptance merging, and validation."""
+"""Intake preparation, acceptance checking, and task queueing."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import yaml
 
 from helmraiser.config import CONFIG_FILE
 from helmraiser.isolation import ProcessIsolation
+from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger, TaskActive
 from helmraiser.loop.preflight import (
     PreflightError,
     failed_scout_preflight,
@@ -25,11 +26,19 @@ from helmraiser.loop.preflight import (
     run_preflight_steps,
 )
 from helmraiser.loop.redact import redact_output, step_environment_values
+from helmraiser.loop.spend import caps_enforcement, never_startable, never_startable_text
 from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest
 from helmraiser.pi.skills import stage_skill_args
 from helmraiser.project_notes import project_notes_for_body, project_notes_section
-from helmraiser.task.loader import TaskLoadError, parse_task, profile_models, spec_to_frontmatter
+from helmraiser.task.loader import (
+    TaskLoadError,
+    parse_task,
+    profile_models,
+    render_task,
+    spec_to_frontmatter,
+    write_task,
+)
 from helmraiser.task.model import ISOLATIONS, ModelSpec, TaskSpec, VerifyStep
 from helmraiser.task.project import effective_env, effective_setup, load_project_defaults
 from helmraiser.task.schema import protected_path_errors, validate_task
@@ -543,6 +552,15 @@ class Prepared:
 
 
 @dataclass(frozen=True)
+class Queued:
+    task_id: str
+    spec: TaskSpec
+    notes: list[str]
+    related_tests_count: int
+    related_tests_added: list[str]
+
+
+@dataclass(frozen=True)
 class Refused:
     message: str
     errors: list[str] | None = None
@@ -580,6 +598,85 @@ def prepare(
         return Refused("acceptance block is not valid for queueing", outcome.errors)
     checked = check_acceptance(outcome.spec, config=config, data_dir=data_dir) if check else None
     return Prepared(outcome.spec, outcome.proposal, outcome.notes, checked, source_text, was_queued)
+
+
+def _never_startable_warning(never: dict[str, Any]) -> str:
+    return (
+        f"{never['reason']} (caps are not enforced, so it may run now): "
+        f"{never_startable_text(never)}"
+    )
+
+
+def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queued | Refused:
+    """Save the prepared draft or queued task to its file and the ledger."""
+    spec = prepared.spec
+    notes: list[str] = []
+    never = never_startable(config, spec)
+    if never is not None:
+        if caps_enforcement(ledger, config)[0]:
+            if spec.status != "draft":
+                return Refused(
+                    f"refusing to queue {spec.id}: {never['reason']}: {never_startable_text(never)}",
+                    check=prepared.check,
+                )
+            notes.append(
+                f"{never['reason']}: {never_startable_text(never)}; intake --yes will refuse it"
+            )
+        else:
+            notes.append(_never_startable_warning(never))
+    if spec.status == "draft":
+        write_task(spec, spec.source_path)
+        try:
+            key = ledger.upsert_task(spec, spec.source_path.read_text(encoding="utf-8"))
+        except TaskActive as exc:
+            return Refused(str(exc))
+        return Queued(key, spec, notes, 0, [])
+
+    additions: list[str] = []
+    count = 0
+    if not prepared.edited:
+        existing = ledger.get_task(spec.task_id)
+        active = any(
+            run["status"] not in TERMINAL_RUN_STATUSES
+            for run in ledger.list_runs(task_id=spec.task_id)
+        )
+        candidates = related_tests_outside_scope(spec.paths, spec.project)
+        count = len(candidates)
+        if (
+            candidates
+            and count <= RELATED_TESTS_AUTO_ADD_LIMIT
+            and not prepared.was_queued
+            and (existing is None or existing["status"] != "queued")
+            and not active
+        ):
+            additions = candidates
+            stamp = dict(spec.extra["intake"])
+            recorded = stamp.get("related_tests_added")
+            previous = (
+                [p for p in recorded if isinstance(p, str)] if isinstance(recorded, list) else []
+            )
+            stamp["related_tests_added"] = list(dict.fromkeys([*previous, *additions]))
+            spec = replace(
+                spec,
+                paths=(*(spec.paths or ()), *additions),
+                extra={**spec.extra, "intake": stamp},
+            )
+            errors = validate_task(spec)
+            if errors:
+                return Refused("augmented task is not valid", errors)
+        else:
+            notes += related_tests_warnings(spec, candidates)
+        notes += _scope_warnings(spec)
+    document = render_task(spec)
+    spec.source_path.write_bytes(document.encode("utf-8"))
+    try:
+        key = ledger.upsert_task(spec, document)
+    except TaskActive as exc:
+        spec.source_path.write_bytes(prepared.source_text.encode("utf-8"))
+        return Refused(str(exc), check=prepared.check)
+    if additions:
+        notes.append("Added related tests to paths: " + ", ".join(additions))
+    return Queued(key, spec, notes, count, additions)
 
 
 def run_intake(

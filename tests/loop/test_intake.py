@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from helmraiser.ledger.db import Ledger, TaskActive
 from helmraiser.loop import intake
 from helmraiser.loop.preflight import PreflightError
-from helmraiser.task.loader import load_task
+from helmraiser.task.loader import load_task, render_task
 from helmraiser.task.model import TaskSpec
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
@@ -255,3 +257,201 @@ def test_prepare_preview(widget_project, configured_config, tmp_path, status):
         ]
     assert spec.source_path.read_bytes() == source
     assert not data_dir.exists()
+
+
+def _prepare_for_queue(spec, config, tmp_path, *, approve=True, check=False) -> intake.Prepared:
+    prepared = intake.prepare(
+        spec,
+        adapter=_adapter(),
+        model=spec.models["intake"],
+        config=config,
+        data_dir=tmp_path / "data",
+        approve=approve,
+        check=check,
+    )
+    assert isinstance(prepared, intake.Prepared), prepared
+    return prepared
+
+
+@pytest.fixture
+def green_check(monkeypatch):
+    monkeypatch.setattr(
+        intake,
+        "run_preflight_steps",
+        lambda repo, steps, **kw: {
+            "commands": [{"name": step.name, "exit_code": 0} for step in steps]
+        },
+    )
+
+
+def test_queue_writes_matching_file_and_row_and_adds_related_tests_once(
+    widget_project, configured_config, tmp_path
+):
+    spec = _task(widget_project, configured_config, body=f"Update `{TEST_PATH}` too.")
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path)
+    ledger = Ledger(tmp_path / "ledger.db")
+    merged = render_task(prepared.spec)
+    prepared_notes = list(prepared.notes)
+
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    assert isinstance(result, intake.Queued)
+    assert result.task_id == spec.task_id
+    assert result.spec.paths == ("src/widget.py", TEST_PATH)
+    assert result.related_tests_count == 1
+    assert result.related_tests_added == [TEST_PATH]
+    assert result.notes == [f"Added related tests to paths: {TEST_PATH}"]
+    row = ledger.get_task(result.task_id)
+    assert row is not None and row["status"] == "queued"
+    assert row["snapshot"].encode("utf-8") == spec.source_path.read_bytes()
+    saved = load_task(spec.source_path, configured_config)
+    assert saved.paths == result.spec.paths
+    stamp = saved.extra["intake"]
+    assert stamp["approved_at"] == prepared.spec.extra["intake"]["approved_at"]
+    assert stamp["model"] == spec.models["intake"].render()
+    assert stamp["related_tests_added"] == [TEST_PATH]
+    assert render_task(prepared.spec) == merged
+    assert prepared.notes == prepared_notes
+
+    prepared_again = _prepare_for_queue(saved, configured_config, tmp_path)
+    again = intake.queue(prepared_again, ledger, config=configured_config)
+    assert isinstance(again, intake.Queued)
+    assert again.related_tests_count == 0
+    assert again.related_tests_added == []
+    assert again.spec.paths == saved.paths
+    assert again.spec.extra["intake"]["related_tests_added"] == [TEST_PATH]
+
+
+@pytest.mark.parametrize("queued_in", ["file", "ledger"])
+def test_queue_does_not_add_tests_to_already_queued_task(
+    widget_project, configured_config, tmp_path, queued_in
+):
+    status = "queued" if queued_in == "file" else "draft"
+    spec = _task(widget_project, configured_config, status=status, acceptance=ACCEPTANCE)
+    ledger = Ledger(tmp_path / "ledger.db")
+    if queued_in == "ledger":
+        ledger.upsert_task(
+            replace(spec, status="queued"), spec.source_path.read_text(encoding="utf-8")
+        )
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path)
+
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    assert isinstance(result, intake.Queued)
+    assert result.related_tests_count == 1
+    assert result.related_tests_added == []
+    assert result.spec.paths == spec.paths
+    assert result.notes == [RELATED_NOTE, VERIFY_NOTE]
+    assert "related_tests_added" not in result.spec.extra["intake"]
+
+
+def test_queue_skips_related_tests_when_edited(widget_project, configured_config, tmp_path):
+    spec = _task(widget_project, configured_config, acceptance=ACCEPTANCE)
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path)
+    ledger = Ledger(tmp_path / "ledger.db")
+    assert prepared.preview.would_add == [TEST_PATH]
+
+    result = intake.queue(replace(prepared, edited=True), ledger, config=configured_config)
+
+    assert isinstance(result, intake.Queued)
+    assert result.related_tests_count == 0
+    assert result.related_tests_added == []
+    assert result.spec.paths == spec.paths
+    assert result.notes == []
+
+
+@pytest.mark.parametrize(("approve", "enforced"), [(True, True), (True, False), (False, True)])
+def test_queue_never_startable(
+    tmp_project, configured_config, tmp_path, monkeypatch, green_check, approve, enforced
+):
+    spec = _task(tmp_project, configured_config, acceptance=ACCEPTANCE)
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path, approve=approve, check=True)
+    ledger = Ledger(tmp_path / "ledger.db")
+    monkeypatch.setattr(intake, "never_startable", lambda *a: {"reason": "over cap"})
+    monkeypatch.setattr(intake, "never_startable_text", lambda *a: "will never start")
+    monkeypatch.setattr(intake, "caps_enforcement", lambda *a: (enforced, "test"))
+
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    if approve and enforced:
+        assert prepared.check is not None
+        assert result == intake.Refused(
+            "refusing to queue widget: over cap: will never start", check=prepared.check
+        )
+        assert spec.source_path.read_bytes() == prepared.source_text.encode("utf-8")
+        assert ledger.get_task(spec.task_id) is None
+    else:
+        assert isinstance(result, intake.Queued)
+        assert result.notes == [
+            (
+                "over cap: will never start; intake --yes will refuse it"
+                if enforced
+                else "over cap (caps are not enforced, so it may run now): will never start"
+            )
+        ]
+        row = ledger.get_task(spec.task_id)
+        assert row is not None and row["status"] == prepared.spec.status
+
+
+def test_queue_refuses_invalid_augmented_paths(
+    tmp_project, configured_config, tmp_path, monkeypatch, green_check
+):
+    spec = _task(tmp_project, configured_config, acceptance=ACCEPTANCE)
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path, check=True)
+    ledger = Ledger(tmp_path / "ledger.db")
+    monkeypatch.setattr(intake, "related_tests_outside_scope", lambda *a: ["../test_widget.py"])
+
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    assert isinstance(result, intake.Refused)
+    assert result.message == "augmented task is not valid"
+    assert result.errors and "../test_widget.py" in result.errors[0]
+    assert prepared.check is not None and result.check is None
+    assert spec.source_path.read_bytes() == prepared.source_text.encode("utf-8")
+    assert ledger.get_task(spec.task_id) is None
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_queue_task_active_restores_only_queued_writes(
+    widget_project, configured_config, tmp_path, monkeypatch, green_check, approve
+):
+    spec = _task(widget_project, configured_config, body="Improve the widget’s behaviour.")
+    source = spec.source_path.read_bytes().replace(b"\n", b"\r\n")
+    spec.source_path.write_bytes(source)
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path, approve=approve, check=True)
+    ledger = Ledger(tmp_path / "ledger.db")
+    ledger.upsert_task(spec, prepared.source_text)
+    before = ledger.get_task(spec.task_id)
+
+    def refuse(self, spec, snapshot):
+        assert spec.source_path.read_bytes() == snapshot.encode("utf-8") != source
+        raise TaskActive("task already active")
+
+    monkeypatch.setattr(Ledger, "upsert_task", refuse)
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    assert prepared.check is not None
+    assert result == intake.Refused(
+        "task already active", check=prepared.check if approve else None
+    )
+    expected = source if approve else render_task(prepared.spec).encode("utf-8")
+    assert spec.source_path.read_bytes() == expected
+    assert ledger.get_task(spec.task_id) == before
+
+
+def test_queue_saves_draft_without_an_intake_stamp(widget_project, configured_config, tmp_path):
+    spec = _task(widget_project, configured_config)
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path, approve=False)
+    ledger = Ledger(tmp_path / "ledger.db")
+
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    assert isinstance(result, intake.Queued)
+    assert result.spec == prepared.spec
+    assert result.related_tests_count == 0
+    assert result.related_tests_added == []
+    row = ledger.get_task(result.task_id)
+    assert row is not None and row["status"] == "draft"
+    assert row["queued_at"] is None
+    assert row["snapshot"] == spec.source_path.read_text(encoding="utf-8")
+    assert "intake" not in load_task(spec.source_path, configured_config).extra

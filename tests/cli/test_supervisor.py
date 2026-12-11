@@ -24,6 +24,7 @@ import pytest
 from typer.testing import CliRunner
 
 import helmraiser
+from helmraiser import config as config_module
 from helmraiser import leeboard
 from helmraiser.cli import app, commands, supervisor, worker_commands
 from helmraiser.cli.supervisor import (
@@ -1251,6 +1252,25 @@ class TestBatchSupervisor:
         assert {"batch_start_error": {"job_id": first, "error": "spawn failed"}} in events(
             capsys.readouterr().out
         )
+
+    def test_batch_job_spawn_cleanup_failure_keeps_backoff(self, ledger, data_dir, harness, capsys):
+        job_id = queue_batch(ledger)
+        output_dir = data_dir / "worker-children"
+        output_dir.write_text("not a directory")
+        with pytest.raises(FileExistsError) as mkdir_error:
+            output_dir.mkdir(exist_ok=True)
+        instance, _ = make_supervisor(ledger, data_dir, harness, batches=True)
+
+        assert instance._fill() == 0
+        assert instance.batch_backoff == {job_id: 60.0}
+        assert events(capsys.readouterr().out) == [
+            {"batch_start_error": {"job_id": job_id, "error": str(mkdir_error.value)}}
+        ]
+        assert instance._fill() == 0
+        assert capsys.readouterr().out == ""
+        assert output_dir.read_text() == "not a directory"
+        assert ledger.get_batch_job(job_id)["status"] == "queued"
+        assert harness.batch_spawned == []
 
     def test_batch_job_orphan_pid_reused_by_local_batch(self, ledger, data_dir, harness):
         orphan, local = queue_batch(ledger), queue_batch(ledger, 2)
@@ -3109,6 +3129,45 @@ class TestWorkCommand:
         assert instance._fill() == 1
         assert ledger.get_batch_job(first)["status"] == "queued"
         assert [entry["job_id"] for entry in harness.batch_spawned] == [first, other, first]
+
+    @pytest.mark.parametrize(
+        "contents", [b'{"subscriptions":', b'{"subscriptions": null}', b"[]", None]
+    )
+    def test_batch_job_worker_defers_pass_without_writing_invalid_config(
+        self, ledger, data_dir, harness, fake_pi, fake_supervisor, monkeypatch, capsys, contents
+    ):
+        config = configured_test_config()
+        config["subscriptions"] = {"a": {"stop_at": 0.75}}
+        save_config(config)
+        result = work("--watch", "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        (options,) = fake_supervisor
+        instance = Supervisor(**{**options, "spawn_batch": harness.spawn_batch})
+        subscriptions = instance.run_config["subscriptions"]
+        job_id = queue_batch(ledger)
+        assert ledger.move_batch_job(job_id, "paused", pause_kind="usage")
+        paused = ledger.get_batch_job(job_id)
+        monkeypatch.setattr(admission, "live_for", lambda *args: {})
+        monkeypatch.setattr(
+            admission, "usage", lambda *args, **kwargs: {"a": {"5h": {"fraction": 0.8}}}
+        )
+        path = config_module.CONFIG_FILE
+        if contents is None:
+            path.unlink()
+        else:
+            path.write_bytes(contents)
+
+        spawned = instance._fill()
+
+        if contents is None:
+            assert not path.exists()
+        else:
+            assert path.read_bytes() == contents
+        assert instance.run_config["subscriptions"] is subscriptions
+        assert ledger.get_batch_job(job_id) == paused
+        assert spawned == 0 and harness.batch_spawned == []
+        (event,) = events(capsys.readouterr().out)
+        assert event["scheduling_error"]
 
     def test_child_argv(self, tmp_path: Path):
         argv = commands._child_argv("/p1", data_dir=tmp_path, no_caps=True)

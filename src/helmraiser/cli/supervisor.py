@@ -1007,7 +1007,10 @@ class Supervisor:
             output.parent.mkdir(parents=True, exist_ok=True)
             process = self.spawn_batch(job_id, output)
         except Exception as exc:
-            output.unlink(missing_ok=True)
+            try:
+                output.unlink(missing_ok=True)
+            except OSError:
+                pass  # Cleanup must not hide the start error or skip backoff.
             self.batch_backoff[job_id] = self.clock() + BATCH_RETRY_BACKOFF_S
             self._say(
                 {"batch_start_error": {"job_id": job_id, "error": str(exc)}},

@@ -9,6 +9,7 @@ Every command accepts ``--json`` and ``--data-dir``. Exit codes: 0 ok, 1 error,
 from __future__ import annotations
 
 import asyncio
+import copy
 import fcntl
 import functools
 import json
@@ -33,6 +34,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from helmraiser import config as config_module
 from helmraiser.cli.model_setup import require_models, require_work_models
 from helmraiser.cli.resources import disable_core_dumps
 from helmraiser.cli.worker_commands import (
@@ -1131,6 +1133,7 @@ def work(
             data_dir=data_dir,
             running_code=running_code,
             children=children,
+            config_path=config_module.CONFIG_FILE,
         )
         return
 
@@ -1392,9 +1395,12 @@ def _supervise(
     data_dir: Path | None,
     running_code: CodeVersion | None = None,
     children: list[Child] | None = None,
+    config_path: Path | None = None,
 ) -> None:
-    """``work --watch`` / ``--max-parallel``: run the supervisor, then print the summary
-    of every run it saw finish."""
+    """Run the supervisor and print its run summary.
+
+    Reload subscription policy from ``config_path`` when using a file-backed config.
+    """
     from helmraiser.cli.supervisor import Supervisor, code_version
 
     holds = HoldGate(
@@ -1424,8 +1430,23 @@ def _supervise(
 
     def begin_pass() -> None:
         holds.clear()
-        if scope.include is None:
-            scheduling_config["subscriptions"] = load_config().get("subscriptions", {})
+        if scope.include is None and config_path is not None:
+            # A concurrent in-place save can leave partial JSON. Let the supervisor
+            # defer this pass without repairing the file or replacing the old policy.
+            raw = json.loads(config_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("config must be a JSON object")
+            subscriptions = raw.get("subscriptions", {})
+            if not isinstance(subscriptions, dict):
+                raise ValueError("config subscriptions must be a JSON object")
+            scheduling_config["subscriptions"] = {
+                name: (
+                    {**copy.deepcopy(config_module.SUBSCRIPTION_TEMPLATES.get(name, {})), **block}
+                    if isinstance(block, dict)
+                    else block
+                )
+                for name, block in subscriptions.items()
+            }
 
     def survey_holds(scope: ProjectScope, now: float) -> admission.Decision:
         decision = admission.decide(

@@ -1037,6 +1037,12 @@ class GovernedRun:
     async def _finish_from_mechanical_rebase(self, plan: str | None) -> tuple[str, str | None]:
         base = self.rebase_onto
         assert base is not None
+        if self._merge_in_progress() or self._rebase_in_progress():
+            raise _RunFailed(
+                "failed",
+                "blocked: a merge or rebase is already in progress; left it untouched. "
+                "Finish integrating the base in the worktree before retrying.",
+            )
         head = self._git("rev-parse", "--verify", "HEAD")
         if head.returncode != 0:
             raise _RunFailed(

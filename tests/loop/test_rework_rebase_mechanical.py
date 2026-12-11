@@ -1,6 +1,9 @@
 """Worker-led rebase reworks exercise real Git and scripted model sessions."""
 
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from helmraiser.loop.prompts import REBASE_NOTE
 from helmraiser.task.project import worktree_manager
@@ -151,6 +154,34 @@ async def test_mechanical_rebase_merges_a_published_pr_without_an_implement_sess
     (rebased,) = ledger.events(run_id, types=("rebased",))
     assert rebased["payload"]["mechanical"] is True
     assert rebased["payload"]["base_commit"] == moved
+
+
+async def test_mechanical_rebase_leaves_an_existing_merge_untouched(
+    make_task, make_run, ledger, data_dir, config
+):
+    task, run_id, parked = await park_run(make_task, make_run)
+    tree = Path(parked.worktree_path)
+    ledger.update_run(run_id, pr_url="https://example/pr/1")
+    moved = move_base(task.project)
+    base = ledger.get_run(run_id)["base_branch"]
+    hand_back_rework(ledger, run_id, task, note=REBASE_NOTE, rebase=True, mechanical=True)
+    # An owner starts resolving the merge after hand-back but before worker pickup.
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(tree, "merge", "--no-edit", base)
+    (tree / "done.txt").write_text("owner's staged resolution\n")
+    _git(tree, "add", "done.txt")
+    staged = _git(tree, "diff", "--cached")
+
+    adapter = rework_adapter(PiScript())
+    outcome = await resume_rework(run_id, adapter, config, ledger, data_dir).run()
+
+    assert _git(tree, "rev-parse", "--verify", "MERGE_HEAD") == moved
+    assert _git(tree, "rev-parse", "HEAD") == parked.head_commit
+    assert _git(tree, "diff", "--cached") == staged
+    assert (tree / "done.txt").read_text() == "owner's staged resolution\n"
+    assert adapter.calls_for("implement") == []
+    assert outcome.status == "failed"
+    assert "already in progress" in outcome.failure_reason
 
 
 async def test_rebase_without_the_mechanical_marker_still_implements(

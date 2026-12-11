@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime
+from types import MappingProxyType
 from unittest.mock import Mock
 
 import pytest
@@ -410,6 +411,31 @@ def test_decide_shares_readings(
         dispatch.assert_not_called()
         stop.assert_not_called()
         assert result.routing == []
+
+
+def test_decide_readings_given_does_not_fetch_usage(ledger, tmp_project, config, monkeypatch):
+    task = queue_spec(ledger, tmp_project, "first")
+    config["routing"]["plan"]["enabled"] = True
+    readings = MappingProxyType({})
+    live = Mock(return_value={})
+    usage = Mock(return_value={})
+    dispatch = Mock(wraps=admission.route_dispatch)
+    stop = Mock(wraps=admission.stop_block)
+    monkeypatch.setattr(admission, "live_for", live)
+    monkeypatch.setattr(admission, "usage", usage)
+    monkeypatch.setattr(admission, "route_dispatch", dispatch)
+    monkeypatch.setattr(admission, "stop_block", stop)
+
+    result = admission.decide(ledger, config, ProjectScope(), forks=False, readings=readings)
+
+    assert result.next_task == ledger.get_task(task.task_id)
+    assert not result.errors and not result.skips
+    live.assert_not_called()
+    usage.assert_not_called()
+    dispatch.assert_called_once()
+    stop.assert_called_once()
+    assert dispatch.call_args.args[2] == readings
+    assert stop.call_args.args[0] == readings
 
 
 @pytest.mark.xfail(

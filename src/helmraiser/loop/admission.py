@@ -68,12 +68,16 @@ class Decision:
 class _AdmissionInputs:
     """Read provider holds and subscription usage lazily, once per pass."""
 
-    def __init__(self, ledger: Ledger, config: dict[str, Any]) -> None:
+    def __init__(
+        self, ledger: Ledger, config: dict[str, Any], readings: Mapping[str, Any] | None
+    ) -> None:
         self.ledger = ledger
         self.config = config
         self.now = datetime.now(UTC).timestamp()
         self._holds: dict[str, dict[str, Any]] | Exception | None = None
-        self._readings: dict[str, dict[str, Any]] | Exception | None = None
+        self._readings: dict[str, Any] | Exception | None = (
+            dict(readings) if readings is not None else None
+        )
 
     def provider_holds(self) -> dict[str, dict[str, Any]]:
         if self._holds is None:
@@ -85,7 +89,7 @@ class _AdmissionInputs:
             raise self._holds
         return self._holds
 
-    def readings(self) -> dict[str, dict[str, Any]]:
+    def readings(self) -> dict[str, Any]:
         if self._readings is None:
             try:
                 live = live_for(self.ledger, self.config, self.now)
@@ -210,12 +214,14 @@ def decide(
     survey: bool = False,
     max_skips: int | None = None,
     require_base_models: bool = False,
+    readings: Mapping[str, Any] | None = None,
 ) -> Decision:
     """Find the first startable queued task and explain the tasks passed over.
 
     Survey also reports ledger holds and evaluates past a pause or selection.
     Experiment evaluation can end an expired experiment; use ``forks=False`` to omit it.
     Foreground work requires the queued task's models before routing or applying arms.
+    Supplied usage readings are reused for routing and caps instead of being fetched.
     """
     paused = ledger.is_paused()
     if (paused is not None and not survey) or (max_skips is not None and max_skips <= 0):
@@ -230,7 +236,7 @@ def decide(
     checked_projects: set[str] = set()
     excluded = set(exclude)
     active_scope = scope
-    inputs = _AdmissionInputs(ledger, config)
+    inputs = _AdmissionInputs(ledger, config, readings)
     positions, pending_holds = (
         _survey_holds(ledger, config, scope, exclude) if survey else ({}, deque())
     )

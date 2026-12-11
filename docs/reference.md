@@ -2420,8 +2420,8 @@ The `status.json` object has these fields:
 | `drafts_counted_kinds` | array | `["scout", "manual"]`: both kinds count toward `drafts` and safety caps |
 | `scouts.lenses` | object | Per-lens `auto`, `cooldown_hours`, and `source.auto` / `source.cooldown_hours` (`ledger`, `config`, `default`), as in drafts settings |
 | `drafts` | object | Sorted mapping of project paths to counts of tasks with status `draft`; dropped tasks are excluded |
-| `queue_next` | list | The first five queued tasks in dispatch order: `task_id`, `id`, `title`, `priority`, `project`, and `held_by`: `null`, or a hold payload. Project-run holds contain `{run_id, status, pending}` (`pending` is `plan`, `merge` or `scope` for a run awaiting approval, else `null`). Dependency holds contain `{reason: "depends_on", unmet: [{id, reason, text}]}`; combined holds retain both sets of fields |
-| `held` | list | Every held queued task: `task_id`, `id`, `title`, `project`, plus the same hold payload as `queue_next[].held_by`; dependency-only holds have no holder run fields |
+| `queue_next` | list | The first five queued tasks in dispatch order, not just startable tasks: `task_id`, `id`, `title`, `priority`, `project`, `origin`, and `held_by`. `held_by` is `null` or a project/dependency hold payload. Project-run holds contain `{run_id, status, pending}` (`pending` is `plan`, `merge` or `scope` for a run awaiting approval, else `null`). Dependency holds contain `{reason: "depends_on", unmet: [{id, reason, text}]}`; combined holds retain both sets of fields. Other admission skips do not affect this list or its `held_by` values |
+| `held` | list | Admission skips in queue order, reported even while paused. Every row has `task_id`, `id`, `title`, `project`, and `origin`. Project and dependency holds have the unchanged `queue_next[].held_by` payload and no `kind` or top-level `text`. Other reported skips carry their skip payload plus `kind` (`invalid`, `provider`, `caps`, or `never_startable`) and `text` |
 | `never_startable` | list | With caps enforced, every queued task whose projected usage alone reaches `stop_at`, so `work` never starts it: `task_id`, `id`, `title`, `project`, `reason` (`never_startable:<provider>:<window>`), `model` (whose monthly limit is used), `projected` (fraction of the window), `projection_usd`, `stop_at`, and `text` (what to change). Empty with caps off |
 | `running` | list | One object per run that is neither terminal, awaiting approval nor resuming: `run_id`, `task`, `project`, `id`, `title`, `stage`, `iteration` (count so far), `cost_usd`, `minutes` since start. `id` and `title` are the task's short id and title from the ledger, or `null` when the task row is missing |
 | `resuming` | list | One object per run handed back to the worker (see [Resuming runs](#resuming-runs)): `run_id`, `task`, `project`, `id`, `title`, and `stage`, where the worker resumes it (`start`, `implement` or `verify`; `new` for a pair's second run that has not started, see [Forking a task into a pair](#forking-a-task-into-a-pair)). `held_by` is `null` when no project-admission hold prevents resuming, otherwise the hold preventing this run from resuming now, using the same shape as `queue_next[].held_by` |
@@ -2438,6 +2438,11 @@ The `status.json` object has these fields:
 | `paused` | `null` or `{reason, until}` | Queue pause state; `until` is a Unix timestamp or `null` |
 | `held_providers` | object | Provider → `{until, detail}` for active provider holds; expired holds are omitted |
 | `worker` | object | The background worker: its `worker.json` record (`pid`, `started_at`, `argv`, `log`, `projects`, `exclude_projects`, `max_parallel_runs`) with `state` `running` or `exited`, or `{"state": "none"}` without a record. A running worker also has `children`: one `{pid, project, run_id, kind, started_at}` per child in flight (`kind` is `run` or `scout`; scout children also have `scout_id`; `run_id` is available for fresh runs after registration via their task lock and child PID, and for selected resumptions), and `errors`: one `{project, stage, error, since, retry_at}` per project whose work currently fails (`stage` is `reconcile`, `task`, `start`, `run` or `scout`; `since` and `retry_at` are Unix timestamps). A running worker also has `skips: [{task_id, reason}]` for all current scheduler skip reasons (invalid tasks, quota, caps and optional [Leeboard holds](#leeboard-optional)), not skip history. The record also carries `code` (`{commit, snapshot}`: the commit of the code snapshot the worker runs, and its directory), `restarted` (`{at, from, to}`, the last restart on new code, commit hashes) after one, and `exit` (`{at, reason, error}`) once the worker has ended: `reason` is `stopped`, `max_runs`, or `error` with `error` saying why |
+
+Status does not check Leeboard or report missing model configuration in `held`. It uses the
+[reader limits below](#why-a-task-is-not-starting). `worker.skips` still reports the worker's
+own reasons, and `never_startable` still lists projection warnings separately. A `never_startable`
+row in `held` repeats that warning when it is the admission reason; it does not replace the list.
 
 The `scouts` object also includes `lenses` as described above; its activity fields have this shape:
 
@@ -2513,8 +2518,11 @@ capacity or missing paths, `paths_overlap`, or `depends_on`), `other_task_id`, a
 include `unmet` explanations naming the sibling. When only held tasks are left, `work` exits as
 for an empty queue and names them: `no eligible task` and one `held: <task> by run
 <run8> (awaiting merge approval)` line each, or `"held"` rows (`task_id`, `run_id`,
-`status`, `pending`) in the `--json` object and in the batch summary. `queue next` does
-the same. `approve` and `reject`, once they settle a run, list that project's queued
+`status`, `pending`) in the `--json` object and in the batch summary. `queue next` previews
+the fresh queued task ordinary `work` would pick under the reader's inputs. It keeps the
+legacy `held` output and adds non-hold admission reasons as `skips` in JSON (`task_id`,
+`kind`, `text`, and skip payload) or `skipped <task_id>: <text>` lines in text, even when
+it names a task to start. `approve` and `reject`, once they settle a run, list that project's queued
 tasks that are now eligible (`"eligible": {"task_ids", "worker", "worker_serves_project",
 "project"}` with `--json`) and say whether a running background worker serves that
 project; they do not start one. Provider quota
@@ -2582,6 +2590,29 @@ identity in `held`) is:
   ]
 }
 ```
+
+### Why a task is not starting
+
+A hold is a reason a queued task is skipped for now while later tasks may start.
+In `queue next --json`, `held` is reserved for the legacy project and dependency rows;
+`skips` can also contain holds, such as provider quota or Leeboard. `work` reports reasons
+it encounters; it does not survey the whole queue.
+
+| Kind | `work` | `queue next --json` | `status.json` |
+|---|---|---|---|
+| `project` | Hold in held output | `held` | Untagged `held`, `queue_next[].held_by` |
+| `dependency` | Hold in held output | `held` | Untagged `held`, `queue_next[].held_by` |
+| `invalid` | Validation skip; an unloadable snapshot is an error | `skips` | Tagged `held` |
+| `models` | Configuration error | `skips` | Omitted |
+| `provider` | Skip for provider quota | `skips` | Tagged `held` |
+| `caps` | Skip when spend caps are enforced | `skips` | Tagged `held` |
+| `never_startable` | Skip when the projection alone reaches the enforced cap | `skips` | Tagged `held` when this is the admission reason; legacy `never_startable` remains |
+| `leeboard` | Skip when the optional check blocks | `skips` | No admission row; worker-reported skips can still appear in `worker.skips` |
+
+Both readers use the persistent caps switch, not a `work --no-caps` override. Neither
+applies the running worker's project scope, worker-only in-flight exclusions or error
+backoff, or experiment arms. Ledger-visible project holds still count. Neither reader
+resumes runs or performs base catch-up. Only `queue next` checks Leeboard.
 
 ### Resuming runs
 

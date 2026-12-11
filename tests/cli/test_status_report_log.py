@@ -19,11 +19,12 @@ from helmraiser.config import DEFAULT_CONFIG, SUBSCRIPTION_TEMPLATES
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import experiments
+from helmraiser.loop.batch import batch_dir
 from helmraiser.loop.report import parse_since
 from helmraiser.loop.status import build_status
 from helmraiser.task.loader import parse_task, render_task
 from helmraiser.task.model import ModelSpec
-from tests.ledger.test_db import make_spec, run_row
+from tests.ledger.test_db import make_spec, make_v12_ledger, run_row
 
 runner = CliRunner()
 
@@ -171,6 +172,24 @@ def seed_run(
         }
     )
     return run_id
+
+
+def _seed_batch_job(
+    ledger: Ledger, job_id: str, *, priority: int = 1, provider: str = "openai-codex"
+) -> Path:
+    ledger.create_batch_job(
+        {
+            "job_id": job_id,
+            "priority": priority,
+            "model": f"{provider}/judge",
+            "provider": provider,
+            "items_total": 3,
+            "concurrency": 1,
+            "estimate": {"cost_usd": 0.3},
+            "options": {},
+        }
+    )
+    return batch_dir(ledger.db_path.parent, job_id)
 
 
 @pytest.mark.parametrize("status", ["resuming", "running", "awaiting_approval", "failed", "landed"])
@@ -474,6 +493,107 @@ def test_log_scope_decline_and_approval(ledger, data_dir, tmp_path):
 
 
 class TestStatus:
+    def test_batch_job_status_payload(self, ledger, data_dir, monkeypatch):
+        running, queued, paused = "batch-00000001", "batch-00000002", "batch-00000003"
+        directory = _seed_batch_job(ledger, running, priority=2)
+        directory.mkdir(parents=True)
+        results = directory / "results.jsonl"
+        results.write_text('{"id":"item-1","ok":true,"response":"ok"}\n')
+        assert ledger.claim_batch_job(running, 3456)
+        ledger.set_batch_items(running, done=1, failed=0)
+        ledger.record_batch_call(
+            running,
+            "item-1",
+            "openai-codex/judge",
+            tokens_in=20,
+            tokens_out=5,
+            cost_usd=0.125,
+            ok=True,
+        )
+        queued_dir = _seed_batch_job(ledger, queued, priority=0)
+        queued_dir.mkdir(parents=True)
+        (queued_dir / "items.jsonl").write_text('{"id":"item-1","prompt":"judge"}\n')
+        _seed_batch_job(ledger, paused)
+        assert ledger.claim_batch_job(paused, 3456)
+        assert ledger.move_batch_job(paused, "paused", pause_kind="owner", pause_reason="review")
+        done, cancelled, old = "batch-00000004", "batch-00000005", "batch-00000006"
+        now = time.time()
+        for job_id, status, age in (
+            (done, "done", 60),
+            (cancelled, "cancelled", 15),
+            (old, "done", 25 * 3600),
+        ):
+            _seed_batch_job(ledger, job_id)
+            assert ledger.claim_batch_job(job_id, 3456)
+            with monkeypatch.context() as clock:
+                clock.setattr("helmraiser.ledger.db.time.time", lambda end=now - age: end)
+                assert ledger.move_batch_job(job_id, status)
+
+        result = invoke("status", "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output)
+        batches = payload["batches"]
+        assert json.loads(Path(payload["status_path"]).read_text())["batches"] == batches
+        assert (batches["queued_count"], batches["running_count"], batches["paused_count"]) == (
+            1,
+            1,
+            1,
+        )
+        assert [
+            (row["job_id"], row["status"], row["wait_reason"]) for row in batches["active"]
+        ] == [
+            (queued, "queued", None),
+            (paused, "paused", None),
+            (running, "running", None),
+        ]
+        assert batches["active"][1]["pause_reason"] == "review"
+        assert batches["active"][1]["pause_kind"] == "owner"
+        row = batches["active"][2]
+        expected = {
+            "model": "openai-codex/judge",
+            "items_total": 3,
+            "items_done": 1,
+            "items_failed": 0,
+            "calls": 1,
+            "tokens_in": 20,
+            "tokens_out": 5,
+            "cost_usd": 0.125,
+            "estimate": {"cost_usd": 0.3},
+            "items_path": str(directory / "items.jsonl"),
+            "results_path": str(results),
+        }
+        assert {key: row[key] for key in expected} == expected
+        assert [(row["job_id"], row["status"]) for row in batches["recent"]] == [
+            (cancelled, "cancelled"),
+            (done, "done"),
+        ]
+        assert all("wait_reason" not in row for row in batches["recent"])
+
+        results.unlink()
+        result = invoke("status", "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output)["batches"] == batches
+
+    def test_batch_job_status_v12(self, data_dir):
+        data_dir.mkdir()
+        path = data_dir / "helmraiser.db"
+        make_v12_ledger(path, run_status="running")
+
+        result = invoke("status", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output)
+        assert payload["batches"] == {
+            "queued_count": 0,
+            "running_count": 0,
+            "paused_count": 0,
+            "active": [],
+            "recent": [],
+        }
+        assert json.loads(Path(payload["status_path"]).read_text())["batches"] == payload["batches"]
+        with Ledger(path, read_only=True) as ledger:
+            assert ledger.schema_version == 12
+
     def test_writes_status_json_atomically_with_spec_shape(
         self, ledger: Ledger, data_dir: Path, tmp_project: Path, cli_env: Path
     ):
@@ -536,6 +656,7 @@ class TestStatus:
             "usage",
             "routing",
             "scouts",
+            "batches",
             "caps_enforced",
             "paused",
             "held_providers",

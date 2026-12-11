@@ -12,6 +12,7 @@ from typing import Any, NoReturn
 
 from helmraiser.config import load_config
 from helmraiser.ledger.db import (
+    BATCH_TERMINAL,
     IDLE_RUN_STATUSES,
     RESUMING_RUN_STATUS,
     TERMINAL_RUN_STATUSES,
@@ -21,6 +22,7 @@ from helmraiser.ledger.db import (
 )
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import admission
+from helmraiser.loop.batch import batch_payload
 from helmraiser.loop.pairs import awaiting_pick_count, run_pair
 from helmraiser.loop.preflight_slot import active_check
 from helmraiser.loop.routing import calculate_headroom
@@ -265,6 +267,30 @@ def build_scout_status(
     }
 
 
+def build_batch_status(ledger: Ledger, now: float) -> dict[str, Any]:
+    """Project active and recently ended jobs without reading items or results."""
+    data_dir = ledger.db_path.parent
+    counts = {"queued_count": 0, "running_count": 0, "paused_count": 0}
+    active = []
+    ended = []
+    with ledger.read_snapshot():
+        for job in ledger.list_batch_jobs():
+            status = job["status"]
+            count_key = f"{status}_count"
+            if count_key in counts:
+                counts[count_key] += 1
+                active.append(
+                    {**batch_payload(ledger, data_dir, job["job_id"]), "wait_reason": None}
+                )
+            elif status in BATCH_TERMINAL and job["ended_at"] is not None:
+                end = float(job["ended_at"])
+                if end >= now - 24 * 3600:
+                    ended.append((end, job["job_id"]))
+        ended.sort(key=lambda row: row[0], reverse=True)
+        recent = [batch_payload(ledger, data_dir, job_id) for _, job_id in ended]
+    return {**counts, "active": active, "recent": recent}
+
+
 def build_status(
     ledger: Ledger,
     now: float | None = None,
@@ -420,6 +446,7 @@ def build_status(
         "usage": usage_payload,
         "routing": {"headroom": calculate_headroom(usage_payload, config, now)},
         "scouts": build_scout_status(ledger, config, now, worker),
+        "batches": build_batch_status(ledger, now),
         "caps_enforced": caps_enforced,
         "paused": ledger.is_paused(),
         "held_providers": ledger.provider_holds(now),

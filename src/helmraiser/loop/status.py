@@ -428,8 +428,40 @@ def build_status(
     }
 
 
+def _normalized_status(payload: dict[str, Any]) -> dict[str, Any]:
+    """Ignore the timestamp and paced values that can drift without a state change."""
+    result = payload.copy()
+    result.pop("updated_at", None)
+    routing = result.get("routing")
+    if not isinstance(routing, dict) or not isinstance(headroom := routing.get("headroom"), dict):
+        return result
+
+    normalized_headroom = headroom.copy()
+    for provider, windows in headroom.items():
+        if not isinstance(windows, dict):
+            continue
+        normalized_headroom[provider] = windows.copy()
+        for window, values in windows.items():
+            if isinstance(values, dict):
+                normalized_headroom[provider][window] = {
+                    k: v for k, v in values.items() if k not in ("elapsed", "headroom")
+                }
+    result["routing"] = {**routing, "headroom": normalized_headroom}
+    return result
+
+
 def write_status_atomic(payload: dict[str, Any], path: Path) -> Path:
-    """Write via a temp file in the same directory and ``os.replace``."""
+    """Replace a missing, invalid or materially changed snapshot atomically."""
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        pass
+    else:
+        if isinstance(existing, dict) and _normalized_status(existing) == _normalized_status(
+            payload
+        ):
+            return path
+
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".status-", suffix=".json", dir=path.parent)
     try:

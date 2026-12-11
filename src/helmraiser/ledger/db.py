@@ -17,7 +17,7 @@ import weakref
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -25,10 +25,11 @@ from helmraiser.config import load_config
 from helmraiser.task.model import PRIORITY_RANK, TaskSpec
 
 # Bump on schema changes: a new ledger is created at this ``user_version``, a ledger at
-# ``PREVIOUS_SCHEMA_VERSION`` is upgraded when it is opened (``Ledger._open_previous``),
-# and a ledger at any other version is refused.
-SCHEMA_VERSION = 12
-PREVIOUS_SCHEMA_VERSION = 11
+# one of ``UPGRADABLE_SCHEMA_VERSIONS`` is upgraded when opened if no run is live
+# (``Ledger._open_previous``), and a ledger at any other version is refused.
+SCHEMA_VERSION = 13
+PREVIOUS_SCHEMA_VERSION = 12
+UPGRADABLE_SCHEMA_VERSIONS = (11, 12)
 
 # The tables of version 11.
 _SCHEMA = """
@@ -158,6 +159,47 @@ CREATE TABLE IF NOT EXISTS pairs (
   UNIQUE (experiment_id, task_id)
 );
 """
+# Added in version 13: batch jobs and their finished calls, without result text.
+_BATCH_SCHEMA = """
+CREATE TABLE IF NOT EXISTS batch_jobs (
+  job_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  priority INTEGER NOT NULL,
+  model TEXT NOT NULL, provider TEXT NOT NULL,
+  items_total INTEGER NOT NULL, concurrency INTEGER NOT NULL,
+  expect TEXT,
+  max_calls INTEGER, max_cost_usd REAL,
+  estimate TEXT NOT NULL, options TEXT NOT NULL DEFAULT '{}',
+  items_done INTEGER NOT NULL DEFAULT 0, items_failed INTEGER NOT NULL DEFAULT 0,
+  pause_reason TEXT, pause_kind TEXT,
+  error TEXT, pid INTEGER,
+  queued_at REAL NOT NULL, started_at REAL, ended_at REAL
+);
+CREATE INDEX IF NOT EXISTS batch_jobs_status ON batch_jobs(status);
+CREATE TABLE IF NOT EXISTS batch_calls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id TEXT NOT NULL REFERENCES batch_jobs(job_id), item_id TEXT NOT NULL,
+  model TEXT NOT NULL, ts REAL NOT NULL, ok INTEGER NOT NULL,
+  tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS batch_calls_job ON batch_calls(job_id);
+CREATE INDEX IF NOT EXISTS batch_calls_ts ON batch_calls(ts);
+"""
+BATCH_STATUSES = frozenset({"queued", "running", "paused", "done", "failed", "cancelled"})
+BATCH_TERMINAL = frozenset({"done", "failed", "cancelled"})
+# Pause kinds: owner (manual pause), quota (provider usage limit or hold), usage
+# (stop_at), limit (max_calls or max_cost), system (child crash or worker lost).
+# The intended worker policy is to resume quota and usage pauses automatically only.
+BATCH_PAUSE_KINDS = frozenset({"owner", "quota", "usage", "limit", "system"})
+BATCH_TRANSITIONS: dict[str, frozenset[str]] = {
+    "queued": frozenset({"running", "paused", "cancelled"}),
+    "running": frozenset({"paused", "done", "failed", "cancelled"}),
+    "paused": frozenset({"queued", "cancelled"}),  # paused -> queued is resume
+    "done": frozenset(),
+    "failed": frozenset(),
+    "cancelled": frozenset(),
+}
 PAIR_PICKS = frozenset({"X", "Y", "tie"})
 PAIR_DECISIONS = frozenset({"judged", "failure", "tie"})
 TERMINAL_RUN_STATUSES = frozenset({"landed", "failed", "aborted"})
@@ -362,10 +404,10 @@ class Ledger:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._write_lock = threading.Lock()
-        # Why a version 11 ledger was left un-upgraded; the experiment tables need 12.
+        # Why the ledger was left at an older schema version, if so.
         self.upgrade_pending: str | None = None
         try:
-            self._init_db()
+            self.schema_version = self._init_db()
         except Exception:
             self.close()
             raise
@@ -405,9 +447,8 @@ class Ledger:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
-    def _init_db(self) -> None:
-        """Create the schema in a new ledger, upgrade one at ``PREVIOUS_SCHEMA_VERSION``
-        (see ``_open_previous``), and refuse a ledger at another version.
+    def _init_db(self) -> int:
+        """Create or upgrade the schema if possible, and return the opened version.
 
         A ledger at ``SCHEMA_VERSION`` is only read, so opening it takes no write lock
         and never queues behind other writers. Creation runs under ``BEGIN IMMEDIATE``
@@ -421,20 +462,20 @@ class Ledger:
             with self._write() as conn:
                 version = self._schema_version(conn)
                 if version is None:
-                    self._execute_schema(conn, _SCHEMA + _EXPERIMENT_SCHEMA)
+                    self._execute_schema(conn, _SCHEMA + _EXPERIMENT_SCHEMA + _BATCH_SCHEMA)
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-                    return
-        if version == PREVIOUS_SCHEMA_VERSION:
-            self._open_previous()
+                    return SCHEMA_VERSION
+        if version in UPGRADABLE_SCHEMA_VERSIONS:
+            return self._open_previous(version)
+        return version
 
-    def _open_previous(self) -> None:
-        """Upgrade a version 11 ledger to 12, or leave it at 11 while runs are live.
+    def _open_previous(self, version: int) -> int:
+        """Upgrade a version 11 or 12 ledger to 13, or report why it was deferred.
 
         The background worker restarts onto new code when main moves, but its running
-        ``work --once`` children stay on their old code snapshot, and old code refuses
-        any ledger version but 11 whenever it opens the ledger again. So upgrade only
-        when no run is in a ``LIVE_RUN_STATUSES`` status; otherwise open at 11, where
-        everything but the experiment tables works, and say why in ``upgrade_pending``.
+        ``work --once`` children stay on their old code snapshot, which cannot open a
+        newer ledger. So upgrade only when no run is in a ``LIVE_RUN_STATUSES`` status;
+        otherwise open at the old version and say why in ``upgrade_pending``.
         A later open upgrades. The upgrade backs the ledger up beside it first, outside
         any lock: a ledger can be gigabytes, and holding the write lock for the copy
         would make every other opener time out. The backup is one read transaction, a
@@ -446,36 +487,56 @@ class Ledger:
             self.upgrade_pending = (
                 f"ledger upgrade to version {SCHEMA_VERSION} pending: opened read-only"
             )
-            return
+            return version
         if self._defer_upgrade(self._get_conn()):
-            return
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        backup = self.db_path.with_name(
-            f"{self.db_path.name}.v{PREVIOUS_SCHEMA_VERSION}-{stamp}.bak"
-        )
-        try:
-            with closing(sqlite3.connect(self.db_path, timeout=30)) as source:
-                with closing(sqlite3.connect(backup)) as target:
-                    source.backup(target)
-        except (OSError, sqlite3.Error) as exc:
-            if backup.is_file():
-                backup.unlink()
-            self.upgrade_pending = (
-                f"ledger upgrade to version {SCHEMA_VERSION} pending: "
-                f"backup to {backup} failed: {exc}"
-            )
-            return
+            return version
+        now = datetime.now(UTC)
+        stamp = now.strftime("%Y%m%dT%H%M%SZ")
+        backup = self.db_path.with_name(f"{self.db_path.name}.v{version}-{stamp}.bak")
+        reserved = False
         upgraded = False
         try:
+            try:
+                # Never overwrite or clean up another opener's backup, even if it
+                # chose the same timestamp.
+                while True:
+                    try:
+                        backup.touch(mode=0o600, exist_ok=False)
+                    except FileExistsError:
+                        if backup.is_dir():
+                            raise
+                        now += timedelta(microseconds=1)
+                        stamp = now.strftime("%Y%m%dT%H%M%S.%fZ")
+                        backup = self.db_path.with_name(
+                            f"{self.db_path.name}.v{version}-{stamp}.bak"
+                        )
+                    else:
+                        reserved = True
+                        break
+                with closing(sqlite3.connect(self.db_path, timeout=30)) as source:
+                    with closing(sqlite3.connect(backup)) as target:
+                        source.backup(target)
+            except (OSError, sqlite3.Error) as exc:
+                self.upgrade_pending = (
+                    f"ledger upgrade to version {SCHEMA_VERSION} pending: "
+                    f"backup to {backup} failed: {exc}"
+                )
+                return version
+
             with self._write() as conn:
-                if self._schema_version(conn) == SCHEMA_VERSION or self._defer_upgrade(conn):
-                    return
-                self._execute_schema(conn, _EXPERIMENT_SCHEMA)
+                if self._schema_version(conn) == SCHEMA_VERSION:
+                    return SCHEMA_VERSION
+                if self._defer_upgrade(conn):
+                    return version
+                if version == 11:
+                    self._execute_schema(conn, _EXPERIMENT_SCHEMA)
+                self._execute_schema(conn, _BATCH_SCHEMA)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-                upgraded = True
+            upgraded = True
+            return SCHEMA_VERSION
         finally:
-            if not upgraded and backup.is_file():
-                backup.unlink()
+            if reserved and not upgraded:
+                backup.unlink(missing_ok=True)
 
     def _defer_upgrade(self, conn: sqlite3.Connection) -> bool:
         """Set ``upgrade_pending`` and return True while runs are live."""
@@ -501,15 +562,14 @@ class Ledger:
                 conn.execute(statement)
 
     def _schema_version(self, conn: sqlite3.Connection) -> int | None:
-        """``SCHEMA_VERSION`` or ``PREVIOUS_SCHEMA_VERSION``, None for an empty file;
-        any other version raises.
+        """The current or an upgradable version, None for an empty file; otherwise raise.
 
         One statement reads both, so another process creating the schema in between
         cannot make a new file look like a ledger at version 0."""
         version, has_schema = conn.execute(
             "SELECT user_version, EXISTS (SELECT 1 FROM sqlite_master) FROM pragma_user_version"
         ).fetchone()
-        if version in (SCHEMA_VERSION, PREVIOUS_SCHEMA_VERSION):
+        if version == SCHEMA_VERSION or version in UPGRADABLE_SCHEMA_VERSIONS:
             return int(version)
         if version == 0 and not has_schema:
             return None
@@ -520,11 +580,20 @@ class Ledger:
 
     @property
     def experiments_available(self) -> bool:
-        """The ledger is at version 12; ``upgrade_pending`` says why when it is not."""
-        return self.upgrade_pending is None
+        """Whether the opened schema includes the experiment tables."""
+        return self.schema_version >= 12
 
     def _require_experiments(self) -> None:
-        if self.upgrade_pending is not None:
+        if not self.experiments_available:
+            raise ValueError(self.upgrade_pending)
+
+    @property
+    def batches_available(self) -> bool:
+        """Whether the opened schema includes the batch tables."""
+        return self.schema_version >= 13
+
+    def _require_batches(self) -> None:
+        if not self.batches_available:
             raise ValueError(self.upgrade_pending)
 
     @contextmanager

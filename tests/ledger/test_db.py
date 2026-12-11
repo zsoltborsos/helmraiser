@@ -20,8 +20,8 @@ import pytest
 import helmraiser.ledger.db as ledger_db
 from helmraiser.ledger.db import (
     LIVE_RUN_STATUSES,
-    PREVIOUS_SCHEMA_VERSION,
     SCHEMA_VERSION,
+    UPGRADABLE_SCHEMA_VERSIONS,
     Ledger,
     ProjectScope,
     RunUnavailable,
@@ -245,12 +245,12 @@ class TestSchema:
         assert "run_events_run" in indexes
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
-    def test_new_ledger_schema_matches_version_12(self, ledger: Ledger, tmp_path: Path):
-        assert SCHEMA_VERSION == 12
+    def test_new_ledger_schema_matches_version_13(self, ledger: Ledger, tmp_path: Path):
+        assert SCHEMA_VERSION == 13
         assert ledger.experiments_available and ledger.upgrade_pending is None
         conn = sqlite3.connect(tmp_path / "helmraiser.db")
         try:
-            assert frozen_shape(conn) == expected_shape(12)
+            assert frozen_shape(conn) == expected_shape(13)
         finally:
             conn.close()
 
@@ -259,7 +259,7 @@ class TestSchema:
         [
             v
             for v in range(1, SCHEMA_VERSION + 2)
-            if v not in (PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION)
+            if v not in (*UPGRADABLE_SCHEMA_VERSIONS, SCHEMA_VERSION)
         ],
     )
     def test_other_version_is_refused_unchanged(self, tmp_path: Path, version: int):
@@ -382,7 +382,7 @@ class TestUpgradeFromVersion11:
         conn = sqlite3.connect(path)
         saved = sqlite3.connect(backup)
         try:
-            assert frozen_shape(conn) == expected_shape(12)
+            assert frozen_shape(conn) == expected_shape(13)
             # Every version 11 row is still there, and the backup is the ledger as it was.
             dump = list(conn.iterdump())
             assert set(before) <= set(dump)
@@ -401,7 +401,7 @@ class TestUpgradeFromVersion11:
     ):
         path = tmp_path / "helmraiser.db"
         make_v11_ledger(path, run_status=status)
-        message = "ledger upgrade to version 12 pending: 1 run still running"
+        message = "ledger upgrade to version 13 pending: 1 run still running"
 
         with Ledger(path) as ledger:
             assert not ledger.experiments_available
@@ -418,7 +418,7 @@ class TestUpgradeFromVersion11:
             assert ledger._get_conn().execute("PRAGMA user_version").fetchone()[0] == 11
             with Ledger(path) as again:
                 assert again.upgrade_pending == (
-                    "ledger upgrade to version 12 pending: 2 runs still running"
+                    "ledger upgrade to version 13 pending: 2 runs still running"
                 )
             ledger.finish_run("run-1", "failed")
             ledger.finish_run("run-2", "landed")
@@ -430,7 +430,7 @@ class TestUpgradeFromVersion11:
         assert len(backups(path)) == 1
         conn = sqlite3.connect(path)
         try:
-            assert frozen_shape(conn) == expected_shape(12)
+            assert frozen_shape(conn) == expected_shape(13)
         finally:
             conn.close()
 
@@ -447,7 +447,7 @@ class TestUpgradeFromVersion11:
         before = make_v11_ledger(path)
         with Ledger(path, read_only=True) as ledger:
             assert ledger.upgrade_pending == (
-                "ledger upgrade to version 12 pending: opened read-only"
+                "ledger upgrade to version 13 pending: opened read-only"
             )
             assert ledger.get_run("run-1") is not None
         conn = sqlite3.connect(path)
@@ -484,7 +484,7 @@ class TestUpgradeFromVersion11:
         assert len(backups(path)) == 1
         conn = sqlite3.connect(path)
         try:
-            assert frozen_shape(conn) == expected_shape(12)
+            assert frozen_shape(conn) == expected_shape(13)
         finally:
             conn.close()
 

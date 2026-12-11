@@ -12,6 +12,7 @@ from helmraiser.leeboard import HoldGate
 from helmraiser.loop import admission as admission_module
 from helmraiser.loop.status import status_path
 from helmraiser.storage.state import StateManager
+from helmraiser.task.loader import render_task
 from tests.cli.test_supervisor import FakeChild, Harness, events, queue_real, supervise
 from tests.cli.test_work import REVIEW_PASS, queue_task, work
 from tests.conftest import configured_test_config
@@ -44,31 +45,50 @@ def data_dir(tmp_path):
     return tmp_path / "data"
 
 
-def test_leeboard_task_skip_default_gate_and_no_caps(tmp_project, data_dir, fake_lb):
+def test_leeboard_admission_with_and_without_caps(tmp_project, data_dir, fake_lb):
     block(fake_lb)
     ledger = Ledger(data_dir / "helmraiser.db")
     task = make_spec(tmp_project)
+    ledger.upsert_task(task, render_task(task))
     for no_caps in (True, False):
-        payload, text = commands._task_skip(task, ledger, configured_test_config(), no_caps)
-        assert payload == {"leeboard_hold": HOLDS}
-        assert "close tunnel" in text
+        decision = admission_module.decide(
+            ledger,
+            configured_test_config(),
+            ProjectScope(),
+            gate=HoldGate(pytest.fail),
+            no_caps=no_caps,
+            forks=False,
+        )
+        (skip,) = decision.skips
+        assert (skip.kind, skip.task_id) == ("leeboard", task.task_id)
+        assert skip.payload == {"leeboard_hold": HOLDS}
+        assert "close tunnel" in skip.text
     assert not ledger.list_runs()
 
 
 def test_leeboard_earlier_skip_avoids_check(tmp_project, data_dir, fake_lb, monkeypatch):
     block(fake_lb)
     ledger = Ledger(data_dir / "helmraiser.db")
-    task = replace(make_spec(tmp_project), verify=())
-    assert commands._task_skip(task, ledger, {}, False) is not None
-    assert fake_lb.calls() == []
     task = make_spec(tmp_project)
+    invalid = replace(task, verify=())
+    ledger.upsert_task(invalid, render_task(invalid))
+    decision = admission_module.decide(
+        ledger, {}, ProjectScope(), gate=HoldGate(pytest.fail), forks=False
+    )
+    (skip,) = decision.skips
+    assert (skip.kind, skip.task_id) == ("invalid", task.task_id)
+    assert fake_lb.calls() == []
+
+    ledger.upsert_task(task, render_task(task))
     monkeypatch.setattr(admission_module, "caps_enforcement", lambda *a: (True, "test"))
     monkeypatch.setattr(admission_module, "usage", lambda *a, **k: {})
     monkeypatch.setattr(admission_module, "live_for", lambda *a: None)
     monkeypatch.setattr(admission_module, "stop_block", lambda *a: {"reason": "cap"})
-    assert commands._task_skip(task, ledger, configured_test_config(), False)[0] == {
-        "reason": "cap"
-    }
+    decision = admission_module.decide(
+        ledger, configured_test_config(), ProjectScope(), gate=HoldGate(pytest.fail), forks=False
+    )
+    (skip,) = decision.skips
+    assert (skip.kind, skip.task_id, skip.payload) == ("caps", task.task_id, {"reason": "cap"})
     assert fake_lb.calls() == []
 
 

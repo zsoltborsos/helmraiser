@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sqlite3
@@ -109,6 +110,7 @@ async def test_records_rows_calls_and_request_settings(ledger, tmp_path):
     rows = read_rows(results)
     assert [row["id"] for row in rows] == ["a", "b", "c"]
     assert rows[0]["error"] == "provider: request failed"
+    assert ledger.is_paused() is None
     assert rows[0]["response_model"] is None
     assert rows[0]["thinking"] == "low"
     assert rows[0]["metadata"] is None
@@ -329,3 +331,111 @@ async def test_expect_json(ledger, tmp_path, replies, parsed, fenced, retry_fail
         assert row["parsed_json"] == parsed
         assert "parse_error" not in row
         assert outcome["items_failed"] == 0
+
+
+class HoldingAdapter(ScriptedPiAdapter):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.started = []
+        self.active = self.peak = 0
+        self.two_active = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def run(self, req, on_event, run_id):
+        self.started.append(req.prompt)
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        if self.active == 2:
+            self.two_active.set()
+        try:
+            await asyncio.wait_for(self.release.wait(), 5)
+            return await super().run(req, on_event, run_id)
+        finally:
+            self.active -= 1
+
+
+async def test_concurrency_reaches_but_never_exceeds_limit(ledger, tmp_path):
+    ids = ["a", "b", "c", "d", "e"]
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": item, "prompt": item} for item in ids], concurrency=2
+    )
+    adapter = HoldingAdapter()
+    task = asyncio.create_task(run_job(ledger, {}, tmp_path, job_id, adapter=adapter))
+    try:
+        await asyncio.wait_for(adapter.two_active.wait(), 5)
+        assert adapter.started == ids[:2]
+    finally:
+        adapter.release.set()
+        outcome = await asyncio.wait_for(task, 5)
+    assert adapter.peak == 2
+    assert adapter.started == ids
+    assert {row["id"] for row in read_rows(results)} == set(ids)
+    assert outcome["outcome"] == "done" and outcome["items_done"] == 5
+
+
+@pytest.mark.parametrize(
+    ("status", "ids"),
+    [("paused", "abc"), ("cancelled", "ab"), ("cancelled", "abc"), ("queued", "abc")],
+)
+async def test_owner_stop_drains_active_items(ledger, tmp_path, status, ids):
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": item, "prompt": item} for item in ids], concurrency=2
+    )
+    adapter = HoldingAdapter(scripts={"batch": PiScript(usage=Usage(1, 2, 0.25))})
+    task = asyncio.create_task(run_job(ledger, {}, tmp_path, job_id, adapter=adapter))
+    try:
+        await asyncio.wait_for(adapter.two_active.wait(), 5)
+        with Ledger(default_db_path(tmp_path)) as owner:
+            if status == "cancelled":
+                assert owner.move_batch_job(job_id, "cancelled", from_=["running"])
+            else:
+                assert owner.move_batch_job(job_id, "paused", from_=["running"], pause_kind="owner")
+                if status == "queued":
+                    assert owner.move_batch_job(job_id, "queued", from_=["paused"])
+    finally:
+        adapter.release.set()
+        outcome = await asyncio.wait_for(task, 5)
+    assert adapter.started == ["a", "b"]
+    assert {row["id"] for row in read_rows(results)} == {"a", "b"}
+    assert outcome["outcome"] == ("paused" if status == "queued" else status)
+    assert outcome["items_done"] == 2 and outcome["cost_usd"] == 0.5
+    assert ledger.get_batch_job(job_id)["status"] == status
+
+
+async def test_contract_failure_stops_admission_and_pauses_queue(ledger, tmp_path):
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": item, "prompt": item} for item in ("a", "b")], expect="json"
+    )
+    adapter = ScriptedPiAdapter(
+        {"batch": PiScript(ok=False, error_kind="contract", error_message="unreadable usage")}
+    )
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+    assert outcome["outcome"] == "failed"
+    assert (outcome["items_done"], outcome["items_failed"]) == (1, 1)
+    assert ledger.get_batch_job(job_id)["error"] == "pi_contract: unreadable usage"
+    pause = ledger.is_paused()
+    assert pause["until"] is None
+    assert job_id in pause["reason"] and "helmraiser queue resume" in pause["reason"]
+    assert [req.prompt for req in adapter.calls] == ["a"]
+    (row,) = read_rows(results)
+    assert row["id"] == "a" and row["error"] == "contract: unreadable usage"
+    assert row["parse_retries"] == 0 and row["fenced"] is False
+    assert ledger.batch_progress(job_id)["calls"] == 1
+
+
+async def test_executor_error_drains_active_items(ledger, tmp_path):
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": item, "prompt": item} for item in "abc"], concurrency=2
+    )
+    adapter = HoldingAdapter(prompts={"a": PiScript(side_effect=OSError("unavailable"))})
+    task = asyncio.create_task(run_job(ledger, {}, tmp_path, job_id, adapter=adapter))
+    try:
+        await asyncio.wait_for(adapter.two_active.wait(), 5)
+    finally:
+        adapter.release.set()
+        outcome = await asyncio.wait_for(task, 5)
+    assert outcome["outcome"] == "failed"
+    assert outcome["items_done"] == 1
+    assert [row["id"] for row in read_rows(results)] == ["b"]
+    assert adapter.started == ["a", "b"]
+    assert "unavailable" in ledger.get_batch_job(job_id)["error"]

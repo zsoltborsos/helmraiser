@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -86,7 +87,7 @@ async def _run_item(
     system: str | None,
     adapter: PiAdapter,
     clock: Callable[[], float],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str | None]:
     job_id = job["job_id"]
     model = ModelSpec.parse(job["model"])
     started_at = datetime.fromtimestamp(clock(), UTC).isoformat()
@@ -154,7 +155,10 @@ async def _run_item(
     }
     if "metadata" in item:
         row["metadata"] = item["metadata"]
-    return row
+    contract_error = None
+    if not result.ok and result.error_kind == "contract":
+        contract_error = result.error_message or "pi call failed"
+    return row, contract_error
 
 
 def _get_job(ledger: Ledger, job_id: str) -> dict[str, Any]:
@@ -164,11 +168,16 @@ def _get_job(ledger: Ledger, job_id: str) -> dict[str, Any]:
     return job
 
 
+def _stop_reason(job_id: str, ledger: Ledger) -> str | None:
+    return "owner" if _get_job(ledger, job_id)["status"] != "running" else None
+
+
 def _outcome(ledger: Ledger, job_id: str, results_path: Path) -> dict[str, Any]:
     job = _get_job(ledger, job_id)
     return {
         "job_id": job_id,
-        "outcome": job["status"],
+        # The owner can resume while the previous invocation is still draining.
+        "outcome": "paused" if job["status"] == "queued" else job["status"],
         "items_done": job["items_done"],
         "items_failed": job["items_failed"],
         "cost_usd": ledger.batch_progress(job_id)["cost_usd"],
@@ -219,6 +228,7 @@ async def run_job(
     items_path = directory / "items.jsonl"
     system_path = directory / "system.txt"
     results_path = directory / "results.jsonl"
+    stop_reason = None
     path = items_path
     try:
         items = read_items(path)
@@ -232,19 +242,63 @@ async def run_job(
             seen, failed, needs_separator = _recover_results(output, {item["id"] for item in items})
             done = len(seen)
             ledger.set_batch_items(job_id, done, failed)
-            for ordinal, item in enumerate(items, 1):
-                if item["id"] in seen:
-                    continue
-                row = await _run_item(ledger, job, item, ordinal, system, adapter, clock)
-                line = json.dumps(row, allow_nan=False).encode("utf-8") + b"\n"
-                output.write(b"\n" + line if needs_separator else line)
-                output.flush()
-                needs_separator = False
-                done += 1
-                failed += bool(row["error"] or row.get("parse_error"))
-                ledger.set_batch_items(job_id, done, failed)
+            slots = asyncio.Semaphore(job["concurrency"])
+            append_lock = asyncio.Lock()
+            contract_broken = write_failed = False
+
+            async def run_item(ordinal: int, item: dict[str, Any]) -> None:
+                nonlocal stop_reason, done, failed, needs_separator, contract_broken, write_failed
+                async with slots:
+                    try:
+                        stop_reason = stop_reason or _stop_reason(job_id, ledger)
+                        if stop_reason is not None:
+                            return
+                        row, contract_error = await _run_item(
+                            ledger, job, item, ordinal, system, adapter, clock
+                        )
+                        if contract_error is not None and not contract_broken:
+                            contract_broken = True
+                            stop_reason = "contract"
+                            ledger.move_batch_job(
+                                job_id,
+                                "failed",
+                                from_=["running"],
+                                error=f"pi_contract: {contract_error}",
+                            )
+                            ledger.pause_queue(
+                                f"pi broke the JSON usage contract (batch job {job_id}); "
+                                "fix Helmraiser, then run helmraiser queue resume"
+                            )
+                        async with append_lock:
+                            if write_failed:
+                                # The last write may have left a torn tail. Do not append to it.
+                                return
+                            line = json.dumps(row, allow_nan=False).encode("utf-8") + b"\n"
+                            try:
+                                output.write(b"\n" + line if needs_separator else line)
+                                output.flush()
+                            except OSError:
+                                write_failed = True
+                                raise
+                            needs_separator = False
+                            done += 1
+                            failed += bool(row["error"] or row.get("parse_error"))
+                            ledger.set_batch_items(job_id, done, failed)
+                    except (Exception, asyncio.CancelledError):
+                        stop_reason = "executor"
+                        raise
+
+            # Drain already-started items before closing their output, even on errors.
+            errors = await asyncio.gather(
+                *(run_item(n, item) for n, item in enumerate(items, 1) if item["id"] not in seen),
+                return_exceptions=True,
+            )
+            for error in errors:
+                if isinstance(error, BaseException):
+                    raise error
     except (OSError, ValueError, RecursionError) as exc:
         ledger.move_batch_job(job_id, "failed", from_=["running"], error=f"{path}: {exc}")
     else:
-        ledger.move_batch_job(job_id, "done", from_=["running"])
+        if stop_reason is None and done == len(items):
+            ledger.move_batch_job(job_id, "done", from_=["running"])
     return _outcome(ledger, job_id, results_path)

@@ -276,7 +276,7 @@ async def run_job(
                     try:
                         stop_reason = stop_reason or _stop_reason(job_id, ledger)
                         if stop_reason is not None:
-                            return
+                            return None
                         row, contract_error = await _run_item(
                             ledger, job, item, ordinal, system, adapter, clock
                         )
@@ -296,7 +296,7 @@ async def run_job(
                         async with append_lock:
                             if write_failed:
                                 # The last write may have left a torn tail. Do not append to it.
-                                return
+                                return None
                             line = json.dumps(row, allow_nan=False).encode("utf-8") + b"\n"
                             try:
                                 output.write(b"\n" + line if needs_separator else line)

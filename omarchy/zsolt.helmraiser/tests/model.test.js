@@ -199,6 +199,52 @@ test("draft counts are read from plain objects and replaced on file reloads", ()
   }
 })
 
+test("drafts list decision skips an empty status even on a full refresh", () => {
+  const s = Model.parseStatus({ ...filePayload, drafts: {} })
+  assert.equal(Model.shouldListDrafts(null, s, true), false)
+})
+
+test("drafts list decision lists on the first status with drafts", () => {
+  const s = Model.parseStatus({ ...filePayload, drafts: { alpha: 1 } })
+  assert.equal(Model.shouldListDrafts(null, s, false), true)
+})
+
+test("drafts list decision skips a newer file status with the same counts", () => {
+  const listed = Model.parseStatus({ ...filePayload, drafts: { alpha: 2, beta: 1 } })
+  const s = Model.parseStatus({ ...filePayload, updated_at: "2026-09-23T10:06:00+00:00", drafts: { alpha: 2, beta: 1 } })
+  assert.equal(Model.shouldListDrafts(listed.draftCounts, s, false), false)
+})
+
+test("drafts list decision lists when project counts change but the total stays the same", () => {
+  const listed = Model.parseStatus({ ...filePayload, drafts: { alpha: 2, beta: 1 } })
+  const s = Model.parseStatus({ ...filePayload, drafts: { alpha: 1, beta: 2 } })
+  assert.equal(Model.shouldListDrafts(listed.draftCounts, s, false), true)
+})
+
+test("drafts list decision lists when a project is added", () => {
+  const listed = Model.parseStatus({ ...filePayload, drafts: { alpha: 1 } })
+  const s = Model.parseStatus({ ...filePayload, drafts: { alpha: 1, beta: 1 } })
+  assert.equal(Model.shouldListDrafts(listed.draftCounts, s, false), true)
+})
+
+test("drafts list decision lists when a project is removed and drafts remain", () => {
+  const listed = Model.parseStatus({ ...filePayload, drafts: { alpha: 1, beta: 1 } })
+  const s = Model.parseStatus({ ...filePayload, drafts: { alpha: 1 } })
+  assert.equal(Model.shouldListDrafts(listed.draftCounts, s, false), true)
+})
+
+test("drafts list decision lists on a full refresh with the same counts", () => {
+  const listed = Model.parseStatus({ ...filePayload, drafts: { alpha: 1 } })
+  const s = Model.parseStatus({ ...cliPayload, drafts: { alpha: 1 } })
+  assert.equal(Model.shouldListDrafts(listed.draftCounts, s, true), true)
+})
+
+test("drafts list decision ignores project key order", () => {
+  const listed = Model.parseStatus({ ...filePayload, drafts: { alpha: 2, beta: 1 } })
+  const s = Model.parseStatus({ ...filePayload, drafts: { beta: 1, alpha: 2 } })
+  assert.equal(Model.shouldListDrafts(listed.draftCounts, s, false), false)
+})
+
 test("drafts appear after held counts and lines, without adding urgency", () => {
   const s = Model.parseStatus({ ...heldPayload, drafts: { "/home/user/alpha": 3 }, paused: { reason: "manual" } })
   assert.equal(Model.labelText(s), Model.GLYPH + " 1▶ 2? 2⊘ 3✎ ‖")

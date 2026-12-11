@@ -153,6 +153,20 @@ function mergeStatus(previous, incoming) {
   return merged
 }
 
+// A full refresh catches draft row changes that leave the counts unchanged.
+function shouldListDrafts(lastListedCounts, status, fromTimer) {
+  if (status.draftCount === 0) return false
+  if (fromTimer || lastListedCounts === null) return true
+
+  var counts = status.draftCounts
+  var projects = Object.keys(counts)
+  if (projects.length !== Object.keys(lastListedCounts).length) return true
+  return projects.some(function(project) {
+    return !Object.prototype.hasOwnProperty.call(lastListedCounts, project)
+      || counts[project] !== lastListedCounts[project]
+  })
+}
+
 function isUrgent(status) {
   return !!status && (!!status.paused || status.awaitingCount > 0)
 }
@@ -479,6 +493,7 @@ if (typeof module !== "undefined") {
     statusPath: statusPath,
     parseStatus: parseStatus,
     mergeStatus: mergeStatus,
+    shouldListDrafts: shouldListDrafts,
     isUrgent: isUrgent,
     labelText: labelText,
     tooltipText: tooltipText,

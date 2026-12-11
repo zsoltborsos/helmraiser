@@ -15,6 +15,7 @@ from rich.table import Table
 from helmraiser.config import load_config
 from helmraiser.ledger.db import Ledger, default_data_dir, default_db_path
 from helmraiser.loop.spend import WINDOWS, caps_payload, subscription_warnings
+from helmraiser.loop.status import write_status
 
 console = Console()
 caps_app = typer.Typer(help="Inspect and control subscription usage")
@@ -114,6 +115,7 @@ def _set_switch(value: str | None, as_json: bool, data_dir: Path | None) -> None
     config = load_config()
     ledger = _ledger(data_dir)
     ledger.set_caps_switch(value)
+    write_status(ledger, Path(ledger.db_path).parent)
     _show(caps_payload(ledger, config, time.time()), config, as_json)
 
 

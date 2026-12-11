@@ -121,6 +121,22 @@ def test_alternate_data_dir_preserves_runtime_snapshot(cli_env, data_dir, tmp_pa
     assert file_state(cli_env) == previous
 
 
+@pytest.mark.parametrize(
+    ("switch", "initial", "expected"),
+    [
+        ("on", "off", True),
+        ("off", "on", False),
+        ("reset", "off", True),
+    ],
+)
+def test_caps_switch_publishes(cli_env, data_dir, switch, initial, expected):
+    Ledger(data_dir / "helmraiser.db").set_caps_switch(initial)
+    invoke_json("queue", "pause", data_dir=data_dir)
+    assert read_status(cli_env)["caps_enforced"] is not expected
+    invoke_json("caps", switch, data_dir=data_dir)
+    assert read_status(cli_env)["caps_enforced"] is expected
+
+
 def test_status_poll_does_not_rewrite(cli_env, data_dir, monkeypatch, configured_config):
     configured_config["subscriptions"] = {"openai-codex": SUBSCRIPTION_TEMPLATES["openai-codex"]}
     save_config(configured_config)

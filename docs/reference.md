@@ -3047,18 +3047,23 @@ checked against the adopted base. If verify passes, the worker runs evidence and
 review and returns the run to merge approval without an implement session or a
 new iteration. Failed evidence makes the verdict `uncertain` without starting implement.
 
-Before integrating, the worker checks the worktree. If a merge or rebase is already
-in progress, it fails the run as blocked and leaves the operation untouched. If there
-are staged or unstaged tracked edits, it hands off to implement without changing them.
+The worker checks that the expected worktree is on the run branch before setup and
+again before integrating. If a merge or rebase is already in progress, it fails the
+run as blocked and leaves the operation untouched, including a rebase with detached
+HEAD. If the worktree has staged edits, unstaged edits or non-ignored untracked files,
+it hands them to implement without changing them. The base update instructions still
+come first; the rework note in the prompt asks the implementer to preserve the work.
 If Git integration fails or times out, the worker aborts its attempt and checks that
-it restored the original branch, commit and clean tracked state with no integration
+it restored the original branch, commit and clean worktree with no integration
 in progress. It hands off the conflict paths or Git diagnostic only after successful
 restoration; otherwise the run fails rather than starting implement.
 
 If integration succeeds but verify fails, the worker hands the implementer the failed
-verify results without undoing the integration. The ledger records
-`rebase_mechanical_fallback` with the base branch, a detail, and reason `conflict`
-(integration failed or was skipped due to tracked edits) or `verify_failed`. If the
+verify results without undoing the integration. Verify checks cleanliness again before
+running acceptance commands: for example, a base update that exposes a previously
+ignored file fails `worktree-clean`. The ledger records `rebase_mechanical_fallback`
+with the base branch, a detail, and reason `conflict` (integration failed or was
+skipped due to uncommitted work) or `verify_failed`. If the
 verify gate has not adopted the base (for example, it moved again), the prompt still
 includes the base update instructions.
 

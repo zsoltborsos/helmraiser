@@ -205,10 +205,11 @@ def mechanical_rebase_conflict_note(detail: str, *, conflicted: bool) -> str:
     )
 
 
-def mechanical_rebase_dirty_prompt(detail: str) -> str:
+def mechanical_rebase_dirty_note(detail: str) -> str:
     return (
-        f"## Preserve existing work\n\n{detail} Helmraiser did not attempt integration. "
-        "Inspect and preserve those edits before following the base update instructions below. "
+        f"{REBASE_NOTE}\n\n## Preserve existing work\n\n{detail}\n\n"
+        "Helmraiser did not attempt integration. Inspect and preserve the existing work "
+        "before following the base update instructions above. "
         "Commit the intended task changes so verify and review assess the same code."
     )
 

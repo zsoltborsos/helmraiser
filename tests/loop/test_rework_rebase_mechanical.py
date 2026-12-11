@@ -9,7 +9,13 @@ from helmraiser.loop.prompts import REBASE_NOTE
 from helmraiser.task.project import worktree_manager
 from tests.loop.test_evidence_review_merge import _git
 from tests.loop.test_rework import hand_back_rework, resume_rework
-from tests.loop.test_rework_rebase import move_base, park_run, rebase_and_resolve, rework_adapter
+from tests.loop.test_rework_rebase import (
+    move_base,
+    park_run,
+    rebase_and_resolve,
+    rework_adapter,
+    start_rebase,
+)
 from tests.mocks.scripted_pi_adapter import PiScript
 
 
@@ -246,7 +252,11 @@ async def test_mechanical_rebase_hands_tracked_edits_to_implement(
     outcome = await resume_rework(run_id, adapter, config, ledger, data_dir).run()
 
     (implement,) = adapter.calls_for("implement")
+    assert implement.prompt.startswith("## Published pull request")
+    assert f"## Approver's rework note\n\n{REBASE_NOTE}" in implement.prompt
+    assert "Preserve existing work" in implement.prompt
     assert "uncommitted tracked changes" in implement.prompt
+    assert ledger.reworks(run_id)[0]["note"] == REBASE_NOTE
     (fallback,) = ledger.events(run_id, types=("rebase_mechanical_fallback",))
     assert fallback["payload"]["reason"] == "conflict"
     assert "uncommitted tracked changes" in fallback["payload"]["detail"]
@@ -255,6 +265,114 @@ async def test_mechanical_rebase_hands_tracked_edits_to_implement(
     assert "mechanical" not in rebased["payload"]
     assert rebased["payload"]["base_commit"] == moved
     assert _git(tree, "show", "HEAD:done.txt") == "task version fixed"
+
+
+@pytest.mark.parametrize("visible", ["before", "after"])
+async def test_mechanical_rebase_hands_untracked_work_to_implement(
+    make_task, make_run, ledger, data_dir, config, tmp_project, visible
+):
+    def task_with_verify(*, paths, **kwargs):
+        return make_task(
+            paths=(*paths, "compat.txt"),
+            verify=[("compatible", "test ! -f upstream.txt || test -f compat.txt")],
+            **kwargs,
+        )
+
+    if visible == "after":
+        # The integration itself can expose a previously ignored file.
+        (tmp_project / ".gitignore").write_text("compat.txt\n")
+        _git(tmp_project, "add", ".gitignore")
+        _git(tmp_project, "commit", "-m", "ignore local compatibility file")
+    task, run_id, parked = await park_run(task_with_verify, make_run)
+    tree = Path(parked.worktree_path)
+    if visible == "after":
+        _git(tmp_project, "rm", ".gitignore")
+    moved = move_base_cleanly(tmp_project)
+    base = ledger.get_run(run_id)["base_branch"]
+    hand_back_rework(ledger, run_id, task, note=REBASE_NOTE, rebase=True, mechanical=True)
+    (tree / "compat.txt").write_text("owner's work\n")
+    _git(tree, "config", "status.showUntrackedFiles", "no")
+
+    def preserve(worktree):
+        assert (worktree / "compat.txt").read_text() == "owner's work\n"
+        if visible == "before":
+            assert _git(worktree, "rev-parse", "HEAD") == parked.head_commit
+            _git(worktree, "rebase", base)
+        else:
+            _git(worktree, "merge-base", "--is-ancestor", moved, "HEAD")
+        _git(worktree, "add", "compat.txt")
+        _git(worktree, "commit", "-m", "record compatibility file")
+
+    adapter = rework_adapter(PiScript(action=preserve))
+    outcome = await resume_rework(run_id, adapter, config, ledger, data_dir).run()
+
+    (implement,) = adapter.calls_for("implement")
+    assert "compat.txt" in implement.prompt
+    (fallback,) = ledger.events(run_id, types=("rebase_mechanical_fallback",))
+    (rebased,) = ledger.events(run_id, types=("rebased",))
+    if visible == "before":
+        assert implement.prompt.startswith("## Rebase request")
+        assert "Preserve existing work" in implement.prompt
+        assert fallback["payload"]["reason"] == "conflict"
+        assert "compat.txt" in fallback["payload"]["detail"]
+        assert "mechanical" not in rebased["payload"]
+    else:
+        assert "## Rebase request" not in implement.prompt
+        assert fallback["payload"]["reason"] == "verify_failed"
+        assert rebased["payload"]["mechanical"] is True
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert _git(tree, "show", "HEAD:compat.txt") == "owner's work"
+
+
+@pytest.mark.parametrize("switch_at", ["before_resume", "during_setup"])
+async def test_mechanical_rebase_never_integrates_on_another_branch(
+    make_task, make_run, ledger, data_dir, config, tmp_path, monkeypatch, switch_at
+):
+    task, run_id, parked = await park_run(make_task, make_run)
+    tree = Path(parked.worktree_path)
+    move_base_cleanly(task.project)
+    hand_back_rework(ledger, run_id, task, note=REBASE_NOTE, rebase=True, mechanical=True)
+    adapter = rework_adapter(PiScript())
+    resumed = resume_rework(run_id, adapter, config, ledger, data_dir)
+
+    def switch_checkout():
+        _git(tree, "switch", "-c", "other-branch")
+        _git(task.project, "worktree", "add", str(tmp_path / "elsewhere"), parked.branch_name)
+
+    if switch_at == "before_resume":
+        switch_checkout()
+    else:
+        resumed.rework_request["worktree_recreated"] = True
+        monkeypatch.setattr(resumed, "_run_setup", switch_checkout)
+    outcome = await resumed.run()
+
+    assert _git(tree, "rev-parse", "other-branch") == parked.head_commit
+    assert _git(tree, "rev-parse", parked.branch_name) == parked.head_commit
+    assert outcome.status == "failed" and parked.branch_name in outcome.failure_reason
+    assert adapter.calls == []
+    assert ledger.events(run_id, types=("rebased", "rebase_mechanical_fallback")) == []
+
+
+async def test_mechanical_rebase_blocks_on_a_detached_rebase(
+    make_task, make_run, ledger, data_dir, config
+):
+    task, run_id, parked = await park_run(make_task, make_run)
+    tree = Path(parked.worktree_path)
+    moved = move_base(task.project)
+    hand_back_rework(ledger, run_id, task, note=REBASE_NOTE, rebase=True, mechanical=True)
+    start_rebase(tree, ledger.get_run(run_id)["base_branch"])
+    (tree / "done.txt").write_text("owner's resolution\n")
+    _git(tree, "add", "done.txt")
+    staged = _git(tree, "diff", "--cached")
+    adapter = rework_adapter(PiScript())
+    outcome = await resume_rework(run_id, adapter, config, ledger, data_dir).run()
+
+    assert outcome.status == "failed" and outcome.failure_reason.startswith("blocked:")
+    assert "already in progress" in outcome.failure_reason
+    assert adapter.calls == []
+    assert _git(tree, "rev-parse", "REBASE_HEAD") == parked.head_commit
+    assert _git(tree, "rev-parse", "HEAD") == moved
+    assert _git(tree, "diff", "--cached") == staged
 
 
 async def test_mechanical_rebase_leaves_an_existing_merge_untouched(

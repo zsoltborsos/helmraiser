@@ -68,7 +68,7 @@ from helmraiser.loop.prompts import (
     feedback_prompt,
     initial_prompt,
     mechanical_rebase_conflict_note,
-    mechanical_rebase_dirty_prompt,
+    mechanical_rebase_dirty_note,
     mechanical_rebase_verify_note,
     plan_prompt,
     retry_implement_prompt,
@@ -852,6 +852,16 @@ class GovernedRun:
         reason: str | None = None
         try:
             self._check_arm_models()
+            mechanical = (
+                self.rework_request is not None
+                and self.rework_request.get("mechanical") is True
+                and self.rebase_onto is not None
+            )
+            if mechanical:
+                # A stopped rebase detaches HEAD: a lookup by registered branch would
+                # misreport a missing worktree. Check the expected path before setup.
+                self.worktree = self.worktrees.path_for(task.id, self.run_id)
+                self._require_mechanical_checkout()
             try:
                 self.worktree = self.worktrees.create(task.id, self.run_id, resume=True)
             except RuntimeError as exc:
@@ -877,11 +887,7 @@ class GovernedRun:
                     )
             elif stage == "verify":
                 status, reason = await self._finish_from_verify(plan)
-            elif (
-                self.rework_request is not None
-                and self.rework_request.get("mechanical") is True
-                and self.rebase_onto is not None
-            ):
+            elif mechanical:
                 status, reason = await self._finish_from_mechanical_rebase(plan)
             elif self.rework_request is not None:
                 status, reason = await self._finish_from_rework(plan)
@@ -931,7 +937,6 @@ class GovernedRun:
         *,
         note: str | None = None,
         verify_results: list[VerifyResult] | None = None,
-        before_integration: str | None = None,
     ) -> tuple[str, str | None]:
         assert self.rework_request is not None
         approved = self._plan_approved()
@@ -942,8 +947,6 @@ class GovernedRun:
             rebase_onto=self.rebase_onto,
             published_pr=bool(self.pr_url),
         )
-        if before_integration is not None:
-            prompt = f"{before_integration}\n\n{prompt}"
         if plan is not None:
             heading = "Approved plan" if approved else "Plan"
             prompt += f"\n\n## {heading}\n\n{plan}"
@@ -1038,26 +1041,35 @@ class GovernedRun:
             raise _RunFailed("failed", f"verify_failed: {failed}")
         return await self._finish_after_verify(plan)
 
-    async def _finish_from_mechanical_rebase(self, plan: str | None) -> tuple[str, str | None]:
-        base = self.rebase_onto
-        assert base is not None
+    def _require_mechanical_checkout(self) -> None:
+        assert self.worktree is not None
+        if not (self.worktree / ".git").is_file():
+            raise _RunFailed("failed", f"worktree: missing linked worktree at {self.worktree}")
         if self._merge_in_progress() or self._rebase_in_progress():
             raise _RunFailed(
                 "failed",
                 "blocked: a merge or rebase is already in progress; left it untouched. "
                 "Finish integrating the base in the worktree before retrying.",
             )
-        # A merge can succeed with unstaged changes that verify would see but review would not.
-        if self._has_tracked_changes():
-            detail = "The worktree has uncommitted tracked changes."
+        if not self._on_run_branch():
+            raise _RunFailed("failed", f"worktree: {self.worktree} is not on {self.branch_name}")
+
+    def _on_run_branch(self) -> bool:
+        branch = self._git("symbolic-ref", "--quiet", "HEAD")
+        return branch.returncode == 0 and branch.stdout.strip() == f"refs/heads/{self.branch_name}"
+
+    async def _finish_from_mechanical_rebase(self, plan: str | None) -> tuple[str, str | None]:
+        base = self.rebase_onto
+        assert base is not None
+        # Setup in a recreated worktree may have changed the checkout.
+        self._require_mechanical_checkout()
+        if detail := self._uncommitted_changes():
             self._event(
                 "rebase_mechanical_fallback",
                 {"reason": "conflict", "base_branch": base, "detail": detail},
                 stage="implement",
             )
-            return await self._finish_from_rework(
-                plan, before_integration=mechanical_rebase_dirty_prompt(detail)
-            )
+            return await self._finish_from_rework(plan, note=mechanical_rebase_dirty_note(detail))
         head = self._git("rev-parse", "--verify", "HEAD")
         if head.returncode != 0:
             raise _RunFailed(
@@ -1135,11 +1147,10 @@ class GovernedRun:
         try:
             restored = (
                 self._git("rev-parse", "--verify", "HEAD").stdout.strip() == head
-                and self._git("symbolic-ref", "--quiet", "HEAD").stdout.strip()
-                == f"refs/heads/{self.branch_name}"
+                and self._on_run_branch()
                 and not self._merge_in_progress()
                 and not self._rebase_in_progress()
-                and not self._has_tracked_changes()
+                and not self._uncommitted_changes()
             )
         except (OSError, subprocess.SubprocessError, UnicodeError, RuntimeError) as exc:
             raise _RunFailed("failed", f"{error}: {exc}") from exc
@@ -1627,6 +1638,8 @@ class GovernedRun:
         self, session_id: str, n: int, *, stage: str = "implement", mechanical: bool = False
     ) -> list[VerifyResult]:
         assert self.worktree is not None
+        if mechanical:
+            self._require_mechanical_checkout()
         rebase_failure = self._rebase_result(mechanical=mechanical)
         if rebase_failure is not None:
             self._event(
@@ -1645,6 +1658,14 @@ class GovernedRun:
                 session_id=session_id,
             )
             return [scope_failure]
+        if mechanical and (detail := self._uncommitted_changes()):
+            # Integration can expose previously ignored files. Verify and review must
+            # assess the same committed work, not depend on local edits or files.
+            return [
+                VerifyResult(
+                    name="worktree-clean", passed=False, exit_code=1, seconds=0, tail=detail
+                )
+            ]
         results = run_verify(
             self.task.verify,
             self.worktree,
@@ -2844,13 +2865,18 @@ class GovernedRun:
         status = self._git("status", "--porcelain").stdout.strip()
         return head, status
 
-    def _has_tracked_changes(self) -> bool:
+    def _uncommitted_changes(self) -> str | None:
         status = self._git(
-            "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"
+            "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"
         )
         if status.returncode != 0:
-            raise RuntimeError(f"cannot check for tracked changes: {status.stderr.strip()}")
-        return bool(status.stdout)
+            raise RuntimeError(f"cannot check worktree status: {status.stderr.strip()}")
+        if status.stdout:
+            return (
+                "The worktree has uncommitted tracked changes or untracked files:\n"
+                + status.stdout.rstrip()
+            )
+        return None
 
     def _commit_timeout_work(self, iteration: int) -> str | None:
         """Commit edits left by a timed-out implement session for inspection or fallback."""

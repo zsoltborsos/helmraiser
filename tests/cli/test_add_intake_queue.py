@@ -1351,7 +1351,9 @@ class TestIntakeCheck:
         assert "--propose and --yes are exclusive" in result.output
 
     def test_without_flag_never_executes_check(self, tmp_project, data_dir, monkeypatch):
-        monkeypatch.setattr(commands, "check_acceptance", lambda *a, **kw: pytest.fail("checked"))
+        monkeypatch.setattr(
+            intake_logic, "check_acceptance", lambda *a, **kw: pytest.fail("checked")
+        )
         use_adapter(monkeypatch, ScriptedPiAdapter({}))
         path = write_task(tmp_project, COMPLETE)
         result = invoke("intake", str(path), "--yes", "--json", data_dir=data_dir)
@@ -1364,9 +1366,9 @@ class TestIntakeCheck:
         use_adapter(monkeypatch, ScriptedPiAdapter({}))
         path = write_task(tmp_project, COMPLETE)
         if refusal == "caps":
-            monkeypatch.setattr(commands, "never_startable", lambda *a: {"reason": "over cap"})
-            monkeypatch.setattr(commands, "never_startable_text", lambda *a: "will never start")
-            monkeypatch.setattr(commands, "caps_enforcement", lambda *a: (True, "test"))
+            monkeypatch.setattr(intake_logic, "never_startable", lambda *a: {"reason": "over cap"})
+            monkeypatch.setattr(intake_logic, "never_startable_text", lambda *a: "will never start")
+            monkeypatch.setattr(intake_logic, "caps_enforcement", lambda *a: (True, "test"))
         else:
 
             def active(*args, **kwargs):
@@ -2453,7 +2455,7 @@ class TestRelatedTestsOutsidePaths:
         TestIntakeCheck.preflight(monkeypatch, "green")
         TestIntakeCheck.no_ledger(monkeypatch)
         names = [f"tests/other{n}.test.tsx" for n in range(count)]
-        monkeypatch.setattr(commands, "related_tests_outside_scope", lambda *a: names)
+        monkeypatch.setattr(intake_logic, "related_tests_outside_scope", lambda *a: names)
         original = task.read_bytes()
         result = invoke(
             "intake",
@@ -2617,9 +2619,9 @@ class TestRelatedTestsOutsidePaths:
         elif refusal == "active":
             ledger.create_run(run_row("holder", spec.task_id, str(spec.project)))
         elif refusal == "caps":
-            monkeypatch.setattr(commands, "never_startable", lambda *a: {"reason": "over cap"})
-            monkeypatch.setattr(commands, "never_startable_text", lambda *a: "will never start")
-            monkeypatch.setattr(commands, "caps_enforcement", lambda *a: (True, "test"))
+            monkeypatch.setattr(intake_logic, "never_startable", lambda *a: {"reason": "over cap"})
+            monkeypatch.setattr(intake_logic, "never_startable_text", lambda *a: "will never start")
+            monkeypatch.setattr(intake_logic, "caps_enforcement", lambda *a: (True, "test"))
         else:
 
             def refuse(*args, **kwargs):

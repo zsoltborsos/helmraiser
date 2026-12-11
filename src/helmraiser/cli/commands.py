@@ -67,7 +67,6 @@ from helmraiser.config import WORK_MODEL_ROLES, load_config
 from helmraiser.isolation import Isolation, ProcessIsolation, for_level
 from helmraiser.ledger.db import (
     NEW_RUN_STAGE,
-    TERMINAL_RUN_STATUSES,
     Ledger,
     ProjectScope,
     RunUnavailable,
@@ -79,31 +78,19 @@ from helmraiser.ledger.db import (
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.leeboard import HoldGate
 from helmraiser.loop import admission, landing
+from helmraiser.loop import intake as intake_logic
 from helmraiser.loop.budget import completed_active_minutes
 from helmraiser.loop.cleanup import discard_landed_worktree
 from helmraiser.loop.delivery import open_pull_request, pr_body
 from helmraiser.loop.experiments import Fork, fork_decision
-from helmraiser.loop.intake import (
-    IntakeOutcome,
-    _intake_model_overrides,
-    check_acceptance,
-    get_intake_adapter,
-    run_intake,
-)
+from helmraiser.loop.intake import _intake_model_overrides, get_intake_adapter
 from helmraiser.loop.pairs import FAILED_RUN_STATUSES, arms, auto_pick, task_pair
 from helmraiser.loop.prompts import REBASE_NOTE, initial_prompt
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile, remove_orphaned_services
 from helmraiser.loop.report import pending_scope_request
 from helmraiser.loop.review import parse_verdict
 from helmraiser.loop.runner import GovernedRun, RunOutcome, TaskLocked
-from helmraiser.loop.spend import (
-    caps_enforcement,
-    live_for,
-    never_startable,
-    never_startable_text,
-    subscription_warnings,
-    usage,
-)
+from helmraiser.loop.spend import live_for, subscription_warnings, usage
 from helmraiser.loop.status import held_task_text, write_status
 from helmraiser.loop.transitions import settle_run
 from helmraiser.loop.verify import last_verify_results
@@ -136,14 +123,6 @@ from helmraiser.task.model import (
 from helmraiser.task.paths import add_paths_to_frontmatter
 from helmraiser.task.project import load_project_defaults, worktree_manager
 from helmraiser.task.schema import validate_task
-from helmraiser.task.structural import (
-    RELATED_TESTS_AUTO_ADD_LIMIT,
-    body_outside_paths_warnings,
-    large_budget_warnings,
-    outside_paths_warnings,
-    related_tests_outside_scope,
-    related_tests_warnings,
-)
 from helmraiser.utils.markdown import serialize_frontmatter
 
 console = Console()
@@ -305,18 +284,19 @@ def add(
 
 
 def _edit_proposal(
-    outcome: IntakeOutcome,
+    spec: TaskSpec,
     config: dict[str, Any],
     *,
+    notes: list[str],
     allow_auto: bool,
     original_models: dict[str, Any],
 ) -> TaskSpec:
     """Open the merged task in ``$EDITOR`` and return the edited task, validated as queued."""
-    edited = click.edit(render_task(outcome.spec), extension=".md")
+    edited = click.edit(render_task(spec), extension=".md")
     if edited is None:
         _fail("intake cancelled", as_json=False, code=EXIT_ERROR)
     try:
-        spec = parse_task(edited, outcome.spec.source_path, config)
+        spec = parse_task(edited, spec.source_path, config)
         frontmatter = spec_to_frontmatter(spec)
         models = _intake_model_overrides(
             original_models, frontmatter.get("models", {}), config, spec.project
@@ -331,7 +311,7 @@ def _edit_proposal(
     spec = replace(spec, status="queued")
     if spec.policy == "auto" and not allow_auto:
         spec = replace(spec, policy="review")
-        outcome.notes.append("proposal asked for policy auto; set to review (pass --allow-auto)")
+        notes.append("proposal asked for policy auto; set to review (pass --allow-auto)")
     errors = validate_task(spec)
     if errors:
         _fail(
@@ -341,13 +321,6 @@ def _edit_proposal(
             errors=errors,
         )
     return spec
-
-
-def _never_startable_warning(never: dict[str, Any]) -> str:
-    return (
-        f"{never['reason']} (caps are not enforced, so it may run now): "
-        f"{never_startable_text(never)}"
-    )
 
 
 def intake(
@@ -378,7 +351,6 @@ def intake(
     requested_origin = _parse_origin_option(origin, as_json=as_json) if origin is not None else None
     config = load_config()
     spec = _load(file.expanduser(), config, as_json=as_json)
-    original_text = spec.source_path.read_bytes().decode("utf-8")
     if requested_origin is not None:
         spec = replace(spec, origin=requested_origin)
     requires_approval = load_project_defaults(spec.project).require_approval
@@ -395,62 +367,37 @@ def intake(
         )
         require_models(config, ("intake",), task=effective, as_json=as_json)
     try:
-        outcome = run_intake(
+        prepared = intake_logic.prepare(
             spec,
             config=config,
             adapter=get_intake_adapter(config),
             model=intake_model,
             data_dir=_data_dir(data_dir),
-            allow_auto=allow_auto and not requires_approval,
+            allow_auto=allow_auto,
             approve=not (propose or check_only),
-            collect_scope_warnings=not (yes or check_only),
+            check=check,
         )
     except ValueError as exc:
         _fail(str(exc), as_json=as_json, code=EXIT_ERROR)
-    if requires_approval and allow_auto:
-        outcome.notes.append("project requires approval; --allow-auto ignored")
-
-    if outcome.errors:
+    if isinstance(prepared, intake_logic.Refused):
         _fail(
-            "acceptance block is not valid for queueing",
+            prepared.message,
             as_json=as_json,
             code=EXIT_VALIDATION,
-            errors=outcome.errors,
+            errors=prepared.errors,
+            check=prepared.check,
         )
 
-    related_output: dict[str, Any] = {
-        "related_tests_added": [],
-        "related_tests_would_add": [],
-        "related_tests_count": 0,
-    }
-    if check_only:
-        candidates = related_tests_outside_scope(outcome.spec.paths, outcome.spec.project)
-        related_output["related_tests_count"] = len(candidates)
-        outcome.notes += outside_paths_warnings(outcome.spec)
-        outcome.notes += body_outside_paths_warnings(outcome.spec)
-        outcome.notes += large_budget_warnings(outcome.spec)
-        if (
-            candidates
-            and len(candidates) <= RELATED_TESTS_AUTO_ADD_LIMIT
-            and spec.status != "queued"
-        ):
-            related_output["related_tests_would_add"] = candidates
-            outcome.notes.append("Would add related tests to paths: " + ", ".join(candidates))
-            outcome.notes.append(
-                "Preview only: additions require a task that is neither queued nor active "
-                "in the ledger; check-only does not inspect ledger state."
-            )
-        else:
-            outcome.notes += related_tests_warnings(outcome.spec, candidates)
+    notes = list(prepared.notes)
+    preview = prepared.preview if check_only else None
+    if preview is not None:
+        notes += preview.notes
+        if prepared.proposal is not None:
+            write_task(prepared.spec, prepared.spec.source_path)
 
-    checked: dict[str, Any] | None = None
-    if check:
-        if check_only and outcome.proposal is not None:
-            write_task(outcome.spec, outcome.spec.source_path)
-        checked = check_acceptance(outcome.spec, config=config, data_dir=_data_dir(data_dir))
-        passed = not checked.get("error") and all(
-            step["class"] in ("green", "expected red") for step in checked["steps"]
-        )
+    checked = prepared.check
+    if checked is not None:
+        passed = prepared.passed
         if not as_json:
             for step in checked["steps"]:
                 typer.echo(f"{step['name']}: {step['class']}")
@@ -462,189 +409,114 @@ def intake(
             if checked.get("error"):
                 typer.echo(checked["error"])
         if not passed or check_only:
-            if not as_json:
-                for note in outcome.notes:
-                    console.print(note, markup=False, highlight=False)
             if as_json:
                 typer.echo(
                     json.dumps(
                         {
-                            "task_id": outcome.spec.task_id,
-                            "id": outcome.spec.id,
+                            "task_id": prepared.spec.task_id,
+                            "id": prepared.spec.id,
                             "status": spec.status,
-                            "path": str(outcome.spec.source_path),
-                            "proposal": outcome.proposal,
-                            "task": render_task(outcome.spec),
-                            "notes": outcome.notes,
+                            "path": str(prepared.spec.source_path),
+                            "proposal": prepared.proposal,
+                            "task": render_task(prepared.spec),
+                            "notes": notes,
                             "check": checked,
-                            **related_output,
+                            "related_tests_added": [],
+                            "related_tests_would_add": preview.would_add if preview else [],
+                            "related_tests_count": preview.count if preview else 0,
                             **({"error": "acceptance check failed"} if not passed else {}),
                         }
                     )
                 )
+            else:
+                for note in notes:
+                    console.print(note, markup=False, highlight=False)
             if not passed:
                 raise typer.Exit(code=EXIT_VALIDATION)
             return
 
-    if propose:
-        ledger = _ledger(data_dir)
-        never = never_startable(config, outcome.spec)
-        if never is not None:
-            enforced, _source = caps_enforcement(ledger, config)
-            outcome.notes.append(
-                f"{never['reason']}: {never_startable_text(never)}; intake --yes will refuse it"
-                if enforced
-                else _never_startable_warning(never)
-            )
-        write_task(outcome.spec, outcome.spec.source_path)
-        try:
-            key = ledger.upsert_task(
-                outcome.spec, outcome.spec.source_path.read_text(encoding="utf-8")
-            )
-        except TaskActive as exc:
-            _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
-        if as_json:
-            typer.echo(
-                json.dumps(
-                    {
-                        "task_id": key,
-                        "id": outcome.spec.id,
-                        "status": "draft",
-                        "path": str(outcome.spec.source_path),
-                        "proposal": outcome.proposal,
-                        "task": render_task(outcome.spec),
-                        "notes": outcome.notes,
-                    }
-                )
-            )
-        else:
-            for note in outcome.notes:
-                console.print(f"[dim]{note}[/dim]")
-            console.print(render_task(outcome.spec), markup=False, highlight=False)
-            typer.echo(
-                f"{key} proposed; queue it with "
-                f"helmraiser intake {outcome.spec.source_path} --yes"
-            )
-        return
-
     shown = 0
-    if not yes and not as_json and _is_tty():
+    if not yes:
+        notes += prepared.scope_notes
+    if not (yes or propose):
+        if as_json or not _is_tty():
+            rendered = render_task(prepared.spec)
+            if as_json:
+                typer.echo(
+                    json.dumps(
+                        {
+                            "error": "interactive intake is not available; re-run with --yes",
+                            "proposal": prepared.proposal,
+                            "task": rendered,
+                            "notes": notes,
+                        }
+                    )
+                )
+            else:
+                for note in notes:
+                    console.print(f"[dim]{note}[/dim]")
+                console.print(rendered, markup=False, highlight=False)
+                console.print(
+                    "[yellow]Not a terminal, so no editor was opened; re-run with --yes to accept.[/yellow]"
+                )
+            raise typer.Exit(code=EXIT_ERROR)
+
         # The notes (a structure check, for one) must be seen before the task is queued.
-        for note in outcome.notes:
+        for note in notes:
             console.print(f"[dim]{note}[/dim]")
-        shown = len(outcome.notes)
-        outcome.spec = _edit_proposal(
-            outcome,
+        shown = len(notes)
+        edited = _edit_proposal(
+            prepared.spec,
             config,
+            notes=notes,
             allow_auto=allow_auto and not requires_approval,
             original_models=spec_to_frontmatter(spec).get("models", {}),
         )
         if requested_origin is not None:
-            outcome.spec = replace(outcome.spec, origin=requested_origin)
-    elif not yes:
-        rendered = render_task(outcome.spec)
-        if as_json:
-            typer.echo(
-                json.dumps(
-                    {
-                        "error": "interactive intake is not available; re-run with --yes",
-                        "proposal": outcome.proposal,
-                        "task": rendered,
-                        "notes": outcome.notes,
-                    }
-                )
-            )
-        else:
-            for note in outcome.notes:
-                console.print(f"[dim]{note}[/dim]")
-            console.print(rendered, markup=False, highlight=False)
-            console.print(
-                "[yellow]Not a terminal, so no editor was opened; re-run with --yes to accept.[/yellow]"
-            )
-        raise typer.Exit(code=EXIT_ERROR)
+            edited = replace(edited, origin=requested_origin)
+        prepared = replace(prepared, spec=edited, edited=True)
 
-    ledger = _ledger(data_dir)
-    never = never_startable(config, outcome.spec)
-    if never is not None:
-        if caps_enforcement(ledger, config)[0]:
-            _fail(
-                f"refusing to queue {outcome.spec.id}: {never['reason']}: "
-                f"{never_startable_text(never)}",
-                as_json=as_json,
-                code=EXIT_VALIDATION,
-                check=checked,
-            )
-        outcome.notes.append(_never_startable_warning(never))
-    additions: list[str] = []
-    if yes:
-        existing = ledger.get_task(outcome.spec.task_id)
-        active = any(
-            run["status"] not in TERMINAL_RUN_STATUSES
-            for run in ledger.list_runs(task_id=outcome.spec.task_id)
+    queued = intake_logic.queue(prepared, _ledger(data_dir), config=config)
+    if isinstance(queued, intake_logic.Refused):
+        _fail(
+            queued.message,
+            as_json=as_json,
+            code=EXIT_VALIDATION,
+            errors=queued.errors,
+            check=queued.check,
         )
-        candidates = related_tests_outside_scope(outcome.spec.paths, outcome.spec.project)
-        related_output["related_tests_count"] = len(candidates)
-        if (
-            candidates
-            and len(candidates) <= RELATED_TESTS_AUTO_ADD_LIMIT
-            and spec.status != "queued"
-            and (existing is None or existing["status"] != "queued")
-            and not active
-        ):
-            additions = candidates
-            stamp = dict(outcome.spec.extra["intake"])
-            recorded = stamp.get("related_tests_added")
-            previous = (
-                [p for p in recorded if isinstance(p, str)] if isinstance(recorded, list) else []
-            )
-            stamp["related_tests_added"] = list(dict.fromkeys([*previous, *additions]))
-            outcome.spec = replace(
-                outcome.spec,
-                paths=(*(outcome.spec.paths or ()), *additions),
-                extra={**outcome.spec.extra, "intake": stamp},
-            )
-            errors = validate_task(outcome.spec)
-            if errors:
-                _fail(
-                    "augmented task is not valid",
-                    as_json=as_json,
-                    code=EXIT_VALIDATION,
-                    errors=errors,
-                )
-        else:
-            outcome.notes += related_tests_warnings(outcome.spec, candidates)
-        outcome.notes += outside_paths_warnings(outcome.spec)
-        outcome.notes += body_outside_paths_warnings(outcome.spec)
-        outcome.notes += large_budget_warnings(outcome.spec)
-    document = render_task(outcome.spec)
-    outcome.spec.source_path.write_bytes(document.encode("utf-8"))
-    try:
-        key = ledger.upsert_task(outcome.spec, document)
-    except TaskActive as exc:
-        outcome.spec.source_path.write_bytes(original_text.encode("utf-8"))
-        _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION, check=checked)
-    related_output["related_tests_added"] = additions
-    if additions:
-        outcome.notes.append("Added related tests to paths: " + ", ".join(additions))
+    notes += queued.notes
     if as_json:
-        typer.echo(
-            json.dumps(
-                {
-                    "task_id": key,
-                    "id": outcome.spec.id,
-                    "status": "queued",
-                    "path": str(outcome.spec.source_path),
-                    "proposal": outcome.proposal,
-                    "notes": outcome.notes,
-                    **related_output,
-                    **({"check": checked} if checked is not None else {}),
-                }
+        payload: dict[str, Any] = {
+            "task_id": queued.task_id,
+            "id": queued.spec.id,
+            "status": queued.spec.status,
+            "path": str(queued.spec.source_path),
+            "proposal": prepared.proposal,
+        }
+        if propose:
+            payload.update(task=render_task(queued.spec), notes=notes)
+        else:
+            payload.update(
+                notes=notes,
+                related_tests_added=queued.related_tests_added,
+                related_tests_would_add=[],
+                related_tests_count=queued.related_tests_count,
             )
-        )
+            if checked is not None:
+                payload["check"] = checked
+        typer.echo(json.dumps(payload))
     else:
-        for note in outcome.notes[shown:]:
+        for note in notes[shown:]:
             console.print(f"[dim]{note}[/dim]")
-        typer.echo(f"{key} queued")
+        if propose:
+            console.print(render_task(queued.spec), markup=False, highlight=False)
+            typer.echo(
+                f"{queued.task_id} proposed; queue it with "
+                f"helmraiser intake {queued.spec.source_path} --yes"
+            )
+        else:
+            typer.echo(f"{queued.task_id} queued")
 
 
 queue_app = typer.Typer(help="Inspect and control the cross-project task queue")

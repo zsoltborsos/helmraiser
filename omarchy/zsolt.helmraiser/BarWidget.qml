@@ -32,6 +32,8 @@ BarWidget {
 
   property var status: null
   property var draftRows: []
+  property var lastListedCounts: null
+  property var listingDraftCounts: null
   property string lastError: ""
   property string actionMessage: ""
   property bool actionOk: true
@@ -49,12 +51,17 @@ BarWidget {
     if (!statusProcess.running) statusProcess.running = true
   }
 
-  function applyStatus(parsed) {
+  function applyStatus(parsed, fullRefresh) {
     root.status = Model.mergeStatus(root.status, parsed)
     if (parsed && parsed.statusPath !== "") root.reportedStatusPath = parsed.statusPath
-    if (parsed) {
-      if (parsed.draftCount === 0) root.draftRows = []
-      else if (!draftsProcess.running) draftsProcess.running = true
+    if (!parsed) return
+    if (parsed.draftCount === 0) {
+      root.draftRows = []
+      root.lastListedCounts = null
+      root.listingDraftCounts = null
+    } else if (!draftsProcess.running && Model.shouldListDrafts(root.lastListedCounts, parsed, fullRefresh)) {
+      root.listingDraftCounts = parsed.draftCounts
+      draftsProcess.running = true
     }
   }
 
@@ -141,7 +148,7 @@ BarWidget {
     onLoaded: {
       var parsed = Model.parseStatus(text())
       // A torn read keeps the last good status; the next write fixes it.
-      if (parsed) root.applyStatus(parsed)
+      if (parsed) root.applyStatus(parsed, false)
     }
     onLoadFailed: {
       // Missing file and no fresh CLI answer: nothing to show.
@@ -168,7 +175,7 @@ BarWidget {
       var parsed = exitCode === 0 ? Model.parseStatus(statusOut.text) : null
       if (parsed) {
         root.lastError = ""
-        root.applyStatus(parsed)
+        root.applyStatus(parsed, true)
         statusFile.reload()
       } else {
         var detail = String(statusErr.text || "").trim().split("\n").pop()
@@ -189,9 +196,13 @@ BarWidget {
     }
 
     onExited: function(exitCode) {
-      // A newer status with no drafts wins over an in-flight list response.
-      if (exitCode === 0 && root.status && root.status.draftCount > 0)
+      // A zero-draft status invalidates an in-flight list response.
+      var listedCounts = root.listingDraftCounts
+      root.listingDraftCounts = null
+      if (exitCode === 0 && listedCounts !== null && root.status && root.status.draftCount > 0) {
         root.draftRows = Model.parseDrafts(draftsOut.text)
+        root.lastListedCounts = listedCounts
+      }
     }
   }
 

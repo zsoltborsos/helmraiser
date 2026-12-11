@@ -1,16 +1,22 @@
 """Queued-task admission against a real queue and controlled external inputs."""
 
+import json
 from datetime import datetime
 from unittest.mock import Mock
 
 import pytest
 
-from helmraiser.config import models_not_configured_message
+from helmraiser.config import SUBSCRIPTION_TEMPLATES, models_not_configured_message
 from helmraiser.ledger.db import ProjectScope
+from helmraiser.leeboard import HoldGate
 from helmraiser.loop import admission
+from helmraiser.loop.experiments import Fork, RunArm
 from helmraiser.task.loader import TaskLoadError, render_task
-from helmraiser.task.model import ModelSpec
-from tests.ledger.test_db import make_spec
+from helmraiser.task.model import Budget, ModelSpec
+from tests.ledger.test_db import make_spec, run_row
+
+NOW = 1_790_000_000.0
+HOLDS = [{"id": "hold-one", "title": "Wait", "release": "review the queue"}]
 
 
 def queue_spec(ledger, project, name, **overrides):
@@ -121,3 +127,229 @@ def test_decide_task_error(ledger, tmp_project, second_project, config, max_skip
         assert paths == [bad.source_path]
         assert result.next_task is None and result.task is None
         assert result.checked_projects == frozenset()
+
+
+@pytest.fixture
+def fixed_clock(monkeypatch):
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime.fromtimestamp(NOW)
+    monkeypatch.setattr(admission, "datetime", clock)
+
+
+@pytest.mark.parametrize("kind,budget", [("caps", 0.3), ("never_startable", 5.0)])
+@pytest.mark.parametrize("no_caps", [False, True])
+def test_decide_caps(ledger, tmp_project, config, fixed_clock, kind, budget, no_caps):
+    model = "opencode-go/mystery"
+    config["subscriptions"]["opencode-go"] = {
+        **SUBSCRIPTION_TEMPLATES["opencode-go"],
+        "live": None,
+        "stop_at": 0.9,
+        "projection_usd": budget,
+    }
+    if kind == "caps":
+        spent = queue_spec(ledger, tmp_project, "spent", status="landed")
+        ledger.create_run(
+            {
+                **run_row("spent", spent.task_id, str(tmp_project), "landed"),
+                "model_review": model,  # Without an iteration, spend is attributed to review.
+                "cost_usd": 2.85,
+                "started_at": NOW - 60,
+                "ended_at": NOW - 60,
+            }
+        )
+    task = queue_spec(
+        ledger,
+        tmp_project,
+        "first",
+        models={"implement": ModelSpec(model, "high")},
+        budget=Budget(budget, 90, 4),
+    )
+
+    result = admission.decide(ledger, config, ProjectScope(), no_caps=no_caps)
+
+    assert not result.errors
+    if no_caps:
+        assert result.next_task == ledger.get_task(task.task_id)
+        assert result.skips == []
+        return
+    assert result.next_task is None
+    (skip,) = result.skips
+    assert (skip.kind, skip.task_id, skip.is_hold) == (kind, task.task_id, False)
+    reason = f"{'usage' if kind == 'caps' else kind}:opencode-go:5h"
+    if kind == "caps":
+        until = NOW - 60 + 5 * 3600
+        assert skip.to_json() == {
+            "skipped": task.task_id,
+            "reason": reason,
+            "fraction": 0.95,
+            "projection_usd": 0.3,
+            "until": until,
+        }
+        assert skip.text == (
+            f"{reason} (95% used + $0.3 projected; fits again {datetime.fromtimestamp(until):%H:%M})"
+        )
+    else:
+        assert skip.to_json() == {
+            "skipped": task.task_id,
+            "reason": reason,
+            "model": model,
+            "projected": 1.6667,
+            "stop_at": 0.9,
+            "projection_usd": 5.0,
+        }
+        assert skip.text == (
+            f"{reason}: will never start: projected $5 on {model} is 167% of the opencode-go "
+            "5h window, at or over stop_at 90%; lower budget.max_cost_usd or opencode-go "
+            "projection_usd, raise stop_at, or pick a model with a larger monthly limit"
+        )
+
+
+@pytest.mark.parametrize("mode", ["blocked", "no-gate", "invalid-first"])
+def test_decide_leeboard(ledger, tmp_project, second_project, config, fake_lb, mode):
+    fake_lb.write_script({"check": {"exit": 3, "stdout": json.dumps(HOLDS)}})
+    invalid = {"verify": ()} if mode == "invalid-first" else {}
+    first = queue_spec(ledger, tmp_project, "first", **invalid)
+    second = queue_spec(ledger, second_project, "second")
+    sibling = queue_spec(ledger, tmp_project, "sibling")
+    gate = None if mode == "no-gate" else HoldGate(pytest.fail)
+    max_skips = 1 if mode == "invalid-first" else None
+
+    result = admission.decide(ledger, config, ProjectScope(), gate=gate, max_skips=max_skips)
+
+    assert not result.errors
+    if mode == "no-gate":
+        assert result.next_task == ledger.get_task(first.task_id)
+        assert result.skips == []
+        assert fake_lb.calls() == []
+    elif mode == "invalid-first":
+        assert result.next_task is None
+        assert [(s.kind, s.task_id) for s in result.skips] == [("invalid", first.task_id)]
+        assert fake_lb.calls() == []
+    else:
+        assert result.next_task is None
+        assert [(s.kind, s.task_id) for s in result.skips] == [
+            ("leeboard", task.task_id) for task in (first, second, sibling)
+        ]
+        for skip in result.skips:
+            assert not skip.is_hold
+            assert skip.to_json() == {"skipped": skip.task_id, "leeboard_hold": HOLDS}
+            assert skip.text == "leeboard hold: [hold-one] Wait (release: review the queue)"
+        assert [call["argv"] for call in fake_lb.calls()] == [
+            ["check", "--blocks", "helmraiser-run", "--cwd", str(project), "--json"]
+            for project in (tmp_project, second_project)
+        ]
+
+
+@pytest.mark.parametrize("routing_enabled", [True, False])
+def test_decide_shares_readings(
+    ledger, tmp_project, second_project, config, fake_lb, monkeypatch, fixed_clock, routing_enabled
+):
+    config["routing"]["plan"]["enabled"] = routing_enabled
+    fake_lb.write_script({f"check@{tmp_project}": {"exit": 3, "stdout": json.dumps(HOLDS)}})
+    first = queue_spec(ledger, tmp_project, "first")
+    second = queue_spec(ledger, tmp_project, "second")
+    other = queue_spec(ledger, second_project, "other")
+    readings = {}
+    holds = Mock(wraps=ledger.provider_holds)
+    live = Mock(return_value={})
+    usage = Mock(return_value=readings)
+    dispatch = Mock(wraps=admission.route_dispatch)
+    stop = Mock(wraps=admission.stop_block)
+    monkeypatch.setattr(ledger, "provider_holds", holds)
+    monkeypatch.setattr(admission, "live_for", live)
+    monkeypatch.setattr(admission, "usage", usage)
+    monkeypatch.setattr(admission, "route_dispatch", dispatch)
+    monkeypatch.setattr(admission, "stop_block", stop)
+
+    result = admission.decide(
+        ledger, config, ProjectScope(), gate=HoldGate(pytest.fail), no_caps=not routing_enabled
+    )
+
+    assert not result.errors
+    assert [(s.kind, s.task_id) for s in result.skips] == [
+        ("leeboard", first.task_id),
+        ("leeboard", second.task_id),
+    ]
+    assert result.next_task == ledger.get_task(other.task_id)
+    holds.assert_called_once_with(NOW)
+    if routing_enabled:
+        live.assert_called_once_with(ledger, config, NOW)
+        usage.assert_called_once_with(ledger, config, NOW, live=live.return_value)
+        assert [call.args[3] for call in dispatch.call_args_list] == [NOW] * 3
+        assert [call.args[3] for call in stop.call_args_list] == [NOW] * 3
+        assert all(call.args[2] is readings for call in dispatch.call_args_list)
+        assert all(call.args[0] is readings for call in stop.call_args_list)
+        assert result.routing == [
+            {
+                "lever": "plan",
+                "from": False,
+                "to": False,
+                "reason": "no_plan_headroom",
+                "headroom": {"openai-codex": {"has_headroom": False}},
+            }
+        ]
+    else:
+        live.assert_not_called()
+        usage.assert_not_called()
+        dispatch.assert_not_called()
+        stop.assert_not_called()
+        assert result.routing == []
+
+
+def test_decide_does_not_retry_a_failed_usage_read(
+    ledger, tmp_project, second_project, config, monkeypatch
+):
+    first = queue_spec(ledger, tmp_project, "first")
+    second = queue_spec(ledger, second_project, "second")
+    failure = RuntimeError("cannot read usage")
+    read = Mock(side_effect=failure)
+    monkeypatch.setattr(admission, "usage", read)
+
+    result = admission.decide(ledger, config, ProjectScope())
+
+    assert result.next_task is None
+    assert result.errors == [
+        admission.TaskError(first.task_id, str(tmp_project), failure),
+        admission.TaskError(second.task_id, str(second_project), failure),
+    ]
+    read.assert_called_once()
+
+
+@pytest.mark.parametrize("paired,forks", [(True, True), (False, True), (True, False)])
+def test_decide_experiment(ledger, tmp_project, config, monkeypatch, fixed_clock, paired, forks):
+    task = queue_spec(ledger, tmp_project, "first")
+    ledger.hold_provider("held", NOW + 3600, "quota")
+    fork = Fork(
+        1,
+        {"A": RunArm("A"), "B": RunArm("B", models={"implement": ModelSpec("held/m", "high")})},
+        paired=paired,
+    )
+    choose = Mock(return_value=fork)
+    monkeypatch.setattr(admission, "fork_decision", choose)
+
+    result = admission.decide(ledger, config, ProjectScope(), forks=forks)
+
+    assert not result.errors
+    if forks:
+        choose.assert_called_once()
+        chosen_task, chosen_ledger, chosen_config, now = choose.call_args.args
+        assert (chosen_task.task_id, chosen_ledger, chosen_config, now) == (
+            task.task_id,
+            ledger,
+            config,
+            NOW,
+        )
+    else:
+        choose.assert_not_called()
+    if paired and forks:
+        assert result.next_task is None and result.fork is None
+        assert [(s.kind, s.task_id) for s in result.skips] == [("provider", task.task_id)]
+        assert result.skips[0].to_json() == {
+            "skipped": task.task_id,
+            "reason": "quota:held",
+            "until": NOW + 3600,
+        }
+    else:
+        assert result.next_task == ledger.get_task(task.task_id)
+        assert result.skips == []
+        assert result.fork is (fork if forks else None)

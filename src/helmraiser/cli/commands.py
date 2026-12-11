@@ -1790,8 +1790,10 @@ def _hand_back(
     }
 
 
-def _print_handed_back(payload: dict[str, Any]) -> None:
-    typer.echo(f"  the worker resumes run {payload['run_id']} at {payload['stage']}")
+def _print_handed_back(payload: dict[str, Any], *, first_line: str | None = None) -> None:
+    if first_line is None:
+        first_line = f"the worker resumes run {payload['run_id']} at {payload['stage']}"
+    typer.echo(f"  {first_line}")
     if payload["worker_serves_project"]:
         typer.echo("  the running worker picks it up")
     elif payload["worker"] == "running":
@@ -2260,8 +2262,8 @@ def rework(
     rebase: bool = typer.Option(
         False,
         "--rebase",
-        help="Also rebase the run branch onto its current base branch "
-        "(the implementer resolves conflicts)",
+        help="Integrate the current local base (merge for a published PR). "
+        "Without --note, the worker tries integration and verify before calling the implementer.",
     ),
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
@@ -2269,6 +2271,9 @@ def rework(
     """Hand a merge approval or an open PR back for feedback, a base update, or both.
 
     The same run branch is kept and the task file is re-read, as ``retry`` does.
+    With --rebase alone, the worker rebases (merges for a published PR) and runs
+    verify, handing off to the implementer on failure. With --note, the implementer
+    handles the base update as part of the rework.
     """
     note = _resolve_note(note, as_json=as_json)
     if note is None and not rebase:
@@ -2422,6 +2427,7 @@ def _rework_run(
         (e["payload"] for e in reversed(ledger.events(run_id, types=("review_verdict",)))),
         None,
     )
+    mechanical = rebase and note is None
     if note is None:
         note = REBASE_NOTE
         findings: list[dict[str, Any]] = []
@@ -2448,6 +2454,7 @@ def _rework_run(
         as_json=as_json,
         rework={
             **({"rebase": True} if rebase else {}),
+            **({"mechanical": True} if mechanical else {}),
             **({"worktree_recreated": restored["worktree_recreated"]} if restored else {}),
             "approval_id": pending["id"] if pending else None,
             "note": note,
@@ -2464,8 +2471,15 @@ def _rework_run(
         )
     else:
         suffix = f" (rebase onto {base})" if rebase else ""
+        first_line = None
+        if mechanical:
+            if row["pr_url"]:
+                suffix = f" (merge {base})"
+                first_line = f"the worker merges {base} and re-verifies run {run_id}"
+            else:
+                first_line = f"the worker rebases onto {base} and re-verifies run {run_id}"
         typer.echo(f"rework requested for {task.task_id} run {run_id}{suffix}")
-        _print_handed_back(payload)
+        _print_handed_back(payload, first_line=first_line)
 
 
 def _reread_task(

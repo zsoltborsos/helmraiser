@@ -172,6 +172,22 @@ def test_rework_rebase_alone_hands_back_with_the_default_note(
     assert len(fake_pi.calls()) == before
 
 
+@pytest.mark.parametrize("delivery", ["merge", "pr"])
+def test_rework_rebase_alone_marks_the_request_mechanical(tmp_project, data_dir, fake_pi, delivery):
+    out = queue_and_run(tmp_project, data_dir, fake_pi, delivery=delivery)
+    run_id = out["run_id"]
+    ledger = Ledger(data_dir / "helmraiser.db")
+    base = ledger.get_run(run_id)["base_branch"]
+    move_base(tmp_project)
+    before = len(fake_pi.calls())
+    result = invoke("rework", run_id, "--rebase", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    assert ledger.reworks(run_id)[0]["mechanical"] is True
+    assert len(fake_pi.calls()) == before
+    assert f"the worker rebases onto {base} and re-verifies run {run_id}" in result.output
+    assert "at implement" not in result.output
+
+
 def test_rework_rebase_with_a_note_keeps_the_note_and_findings(tmp_project, data_dir, fake_pi):
     out = queue_and_run(tmp_project, data_dir, fake_pi)
     run_id = out["run_id"]
@@ -189,6 +205,7 @@ def test_rework_rebase_with_a_note_keeps_the_note_and_findings(tmp_project, data
     request = ledger.reworks(run_id)[0]
     assert request["note"] == note and request["findings"] == findings
     assert request["rebase"] is True
+    assert "mechanical" not in request
 
 
 @pytest.mark.parametrize("args", [[], ["--note", "fix this too"]])

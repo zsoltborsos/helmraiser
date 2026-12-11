@@ -462,6 +462,30 @@ async def test_owner_stop_drains_active_items(ledger, tmp_path, status, ids):
     assert destination.read_bytes() == b"keep this"
 
 
+async def test_interruption_during_recovery_starts_no_calls(ledger, tmp_path, monkeypatch):
+    job_id, results = seed_job(ledger, tmp_path, [{"id": item, "prompt": item} for item in "ab"])
+    set_batch_items = ledger.set_batch_items
+
+    def interrupt_recovery(job_id, done, failed):
+        set_batch_items(job_id, done, failed)
+        if done == 0:
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+
+    monkeypatch.setattr(ledger, "set_batch_items", interrupt_recovery)
+    adapter = ScriptedPiAdapter({"batch": PiScript(usage=Usage(4, 7, 0.25))})
+    task = asyncio.create_task(run_job(ledger, {}, tmp_path, job_id, adapter=adapter))
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+
+    assert adapter.calls == []
+    assert ledger.batch_progress(job_id)["calls"] == 0
+    assert results.read_bytes() == b""
+    job = ledger.get_batch_job(job_id)
+    assert job["status"] == "paused" and job["pause_reason"] == "interrupted"
+
+
 @pytest.mark.parametrize("owner_cancels", [False, True])
 async def test_interruption_drains_active_call_and_does_not_admit_more(
     ledger, tmp_path, owner_cancels

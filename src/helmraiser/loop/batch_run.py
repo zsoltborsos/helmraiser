@@ -234,6 +234,18 @@ def _copy_out(results_path: Path, destination: Path) -> None:
         temp_path.unlink(missing_ok=True)
 
 
+def pause_interrupted_job(
+    ledger: Ledger, job_id: str, interrupt: KeyboardInterrupt | asyncio.CancelledError
+) -> None:
+    """Best-effort settlement of a claim, without replacing the interruption or an owner stop."""
+    try:
+        ledger.move_batch_job(
+            job_id, "paused", from_=["running"], pause_kind="system", pause_reason="interrupted"
+        )
+    except sqlite3.Error as exc:
+        interrupt.add_note(f"could not pause {job_id} after interruption: {exc}")
+
+
 async def run_job(
     ledger: Ledger,
     config: dict[str, Any],
@@ -244,6 +256,7 @@ async def run_job(
     clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     """Run a job already claimed by the caller."""
+    executor = asyncio.current_task()
     directory = batch_dir(data_dir, job_id)
     items_path = directory / "items.jsonl"
     system_path = directory / "system.txt"
@@ -277,6 +290,9 @@ async def run_job(
                         stop_reason = stop_reason or _stop_reason(job_id, ledger)
                         if stop_reason is not None:
                             return None
+                        # Recovery can be interrupted before the caller reaches the shield.
+                        if executor is not None and executor.cancelling():
+                            raise asyncio.CancelledError
                         row, contract_error = await _run_item(
                             ledger, job, item, ordinal, system, adapter, clock
                         )
@@ -340,12 +356,7 @@ async def run_job(
             if ledger.move_batch_job(job_id, "done", from_=["running"]):
                 destination = job["options"].get("out")
     except (KeyboardInterrupt, asyncio.CancelledError) as exc:
-        try:
-            ledger.move_batch_job(
-                job_id, "paused", from_=["running"], pause_kind="system", pause_reason="interrupted"
-            )
-        except sqlite3.Error as transition_error:
-            exc.add_note(f"could not pause {job_id} after interruption: {transition_error}")
+        pause_interrupted_job(ledger, job_id, exc)
         raise
     except (OSError, ValueError, RecursionError) as exc:
         ledger.move_batch_job(job_id, "failed", from_=["running"], error=f"{path}: {exc}")

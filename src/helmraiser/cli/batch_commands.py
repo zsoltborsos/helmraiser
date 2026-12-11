@@ -11,7 +11,7 @@ import shutil
 import sqlite3
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -390,7 +390,7 @@ def batch_run(
     data_dir: Path | None = typer.Option(None, "--data-dir"),
 ) -> None:
     """Claim and execute a queued batch job."""
-    from helmraiser.loop.batch_run import run_job
+    from helmraiser.loop.batch_run import pause_interrupted_job, run_job
 
     base = _base_dir(data_dir, as_json=as_json)
     with _batch_ledger(base, as_json=as_json) as ledger:
@@ -414,10 +414,17 @@ def batch_run(
                 _fail(f"invalid configuration: {exc}", as_json=as_json)
             except Exception as exc:
                 _fail(str(exc), as_json=as_json)
-            if not ledger.claim_batch_job(job_id, os.getpid()):
-                _fail(f"could not claim {job_id}: not queued", as_json=as_json, code=5)
             try:
-                outcome = asyncio.run(run_job(ledger, config, base, job_id, adapter=adapter))
+                if not ledger.claim_batch_job(job_id, os.getpid()):
+                    _fail(f"could not claim {job_id}: not queued", as_json=as_json, code=5)
+                # If startup is interrupted before the coroutine runs, close it here.
+                with closing(run_job(ledger, config, base, job_id, adapter=adapter)) as execution:
+                    outcome = asyncio.run(execution)
+            except (KeyboardInterrupt, asyncio.CancelledError) as exc:
+                pause_interrupted_job(ledger, job_id, exc)
+                raise
+            except typer.Exit:
+                raise
             except Exception as exc:
                 _fail(str(exc), as_json=as_json)
             if as_json:

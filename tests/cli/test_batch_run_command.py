@@ -163,6 +163,31 @@ def test_batch_run_checks_claim_result(data_dir, monkeypatch, fake_pi):
     assert fake_pi.calls() == []
 
 
+@pytest.mark.parametrize("owner_cancels", [False, True])
+def test_batch_run_interrupt_during_executor_startup(data_dir, monkeypatch, fake_pi, owner_cancels):
+    job = submit(data_dir)
+
+    def interrupt_startup(coro):
+        with Ledger(default_db_path(data_dir)) as ledger:
+            assert ledger.get_batch_job(job)["status"] == "running"
+            if owner_cancels:
+                assert ledger.move_batch_job(job, "cancelled", from_=["running"])
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(batch_commands.asyncio, "run", interrupt_startup)
+    with pytest.raises(KeyboardInterrupt):
+        batch_commands.batch_run(job, as_json=False, data_dir=data_dir)
+
+    assert fake_pi.calls() == []
+    assert not (batch_dir(data_dir, job) / "results.jsonl").exists()
+    with Ledger(default_db_path(data_dir)) as ledger:
+        stored = ledger.get_batch_job(job)
+        if owner_cancels:
+            assert stored["status"] == "cancelled" and stored["pause_reason"] is None
+        else:
+            assert stored["status"] == "paused" and stored["pause_reason"] == "interrupted"
+
+
 def test_batch_run_config_error_does_not_claim(data_dir, monkeypatch, fake_pi):
     job = submit(data_dir)
 

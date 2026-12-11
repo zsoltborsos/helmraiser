@@ -1,6 +1,7 @@
 import fcntl
 import json
 import re
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -96,6 +97,23 @@ def test_batch_run_json_from_module(data_dir, fake_pi):
     assert fake_pi.calls() == calls
 
 
+def test_batch_run_passes_leading_at_prompt_literally(data_dir, fake_pi):
+    host_file = data_dir.parent / "not-a-prompt.txt"
+    host_file.write_text("not the submitted prompt", encoding="utf-8")
+    prompt = f"@{host_file}"
+    items = data_dir.parent / "at-input.jsonl"
+    items.write_text(json.dumps({"id": "a", "prompt": prompt}) + "\n", encoding="utf-8")
+    submitted = runner.invoke(
+        app, batch_args(data_dir, "submit", str(items), "--model", "example/judge:low")
+    )
+    job = one_object(submitted, 0)["job_id"]
+
+    result = runner.invoke(app, batch_args(data_dir, "run", job))
+    assert one_object(result, 0)["outcome"] == "done"
+    (call,) = fake_pi.calls()
+    assert call["prompt"] == prompt
+
+
 def test_batch_run_unknown(data_dir, fake_pi):
     result = runner.invoke(app, batch_args(data_dir, "run", "batch-00000000"))
     assert one_object(result, 4) == {"error": "unknown batch job: batch-00000000"}
@@ -152,6 +170,26 @@ def test_batch_run_config_error_does_not_claim(data_dir, monkeypatch, fake_pi):
     assert fake_pi.calls() == []
 
 
+def test_batch_run_keeps_original_ledger_diagnostic(data_dir, monkeypatch, fake_pi):
+    job = submit(data_dir)
+    transitions = []
+
+    def fail_record(self, *args, **kwargs):
+        raise sqlite3.OperationalError("cannot record call")
+
+    def fail_move(self, job_id, status, *, from_, error):
+        transitions.append((job_id, status, from_, error))
+        raise sqlite3.OperationalError("cannot persist status")
+
+    monkeypatch.setattr(Ledger, "record_batch_call", fail_record)
+    monkeypatch.setattr(Ledger, "move_batch_job", fail_move)
+    result = runner.invoke(app, batch_args(data_dir, "run", job))
+    assert one_object(result, 1) == {"error": "cannot record call"}
+    [(job_id, status, sources, detail)] = transitions
+    assert (job_id, status, list(sources)) == (job, "failed", ["running"])
+    assert "cannot record call" in detail
+
+
 def test_batch_run_missing_snapshot(data_dir, fake_pi):
     job = submit(data_dir)
     (batch_dir(data_dir, job) / "items.jsonl").unlink()
@@ -184,4 +222,19 @@ def test_batch_run_human_output_when_results_unreadable(data_dir, fake_pi):
     assert result.exit_code == 1, result.output
     assert f"{job} failed: 0 items done, 0 failed, $0.000000" in result.stdout
     assert "Error:" in result.stdout and "results.jsonl" in result.stdout
+    assert fake_pi.calls() == []
+
+
+def test_batch_run_human_output_skips_unrenderable_rows_on_failure(data_dir, fake_pi):
+    job = submit(data_dir)
+    path = batch_dir(data_dir, job) / "results.jsonl"
+    path.write_text('{"id":"a","cost":0.25,"latency_ms":12}\n{"cost":1}\n', encoding="utf-8")
+
+    result = runner.invoke(app, batch_args(data_dir, "run", job, as_json=False))
+
+    assert result.exit_code == 1, result.output
+    row, summary, diagnostic = result.stdout.splitlines()
+    assert row == "done a $0.250000 12 ms"
+    assert summary.startswith(f"{job} failed:")
+    assert diagnostic == f"Error: {path}: line 2: expected a result with a snapshot item ID"
     assert fake_pi.calls() == []

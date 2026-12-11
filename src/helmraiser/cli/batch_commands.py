@@ -37,9 +37,9 @@ batch_app = typer.Typer(help="Submit, execute and manage batch jobs.")
 
 
 def get_batch_adapter(config: dict[str, Any]) -> PiAdapter:
-    from helmraiser.pi.adapter import PiJsonAdapter
+    from helmraiser.loop.batch_run import BatchPiJsonAdapter
 
-    return PiJsonAdapter(pi_bin=str(config.get("pi_bin") or "pi"))
+    return BatchPiJsonAdapter(pi_bin=str(config.get("pi_bin") or "pi"))
 
 
 def _emit(payload: dict[str, Any], as_json: bool) -> None:
@@ -351,22 +351,32 @@ def _result_rows(raw: bytes) -> list[dict[str, Any]]:
 
 def _show_run(ledger: Ledger, outcome: dict[str, Any]) -> None:
     path = Path(outcome["results_path"])
+    failed = outcome["outcome"] == "failed"
     try:
         rows = _result_rows(path.read_bytes())
     except FileNotFoundError:
         rows = []
     except (OSError, ValueError):
-        if outcome["outcome"] != "failed":
+        if not failed:
             raise
         rows = []  # The executor may have failed because it could not read the results.
     for row in rows:
-        typer.echo(f"done {row['id']} ${row.get('cost', 0):.6f} {row.get('latency_ms', 0)} ms")
+        try:
+            item_id = row.get("id")
+            if not isinstance(item_id, str):
+                raise ValueError("result is missing a string item ID")
+            line = f"done {item_id} ${row.get('cost', 0):.6f} {row.get('latency_ms', 0)} ms"
+        except (TypeError, ValueError, OverflowError):
+            if not failed:
+                raise
+            continue  # Preserve the executor's diagnosis of the results file.
+        typer.echo(line)
     job_id = outcome["job_id"]
     typer.echo(
         f"{job_id} {outcome['outcome']}: {outcome['items_done']} items done, "
         f"{outcome['items_failed']} failed, ${outcome['cost_usd']:.6f}"
     )
-    if outcome["outcome"] == "failed":
+    if failed:
         error = _get_job(ledger, job_id)["error"]
         if error:
             typer.echo(f"Error: {error}")

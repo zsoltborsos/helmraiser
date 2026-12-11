@@ -185,6 +185,27 @@ async def test_unreadable_snapshot_fails_job(ledger, tmp_path, contents):
     assert not results.exists()
 
 
+async def test_truncated_snapshot_fails_before_calls_or_export(ledger, tmp_path):
+    destination = tmp_path / "out.jsonl"
+    job_id, results = seed_job(
+        ledger,
+        tmp_path,
+        [{"id": item, "prompt": item} for item in "ab"],
+        options={"out": str(destination)},
+    )
+    items = results.with_name("items.jsonl")
+    first_row = items.read_bytes().splitlines(keepends=True)[0]
+    items.write_bytes(first_row)
+    adapter = ScriptedPiAdapter()
+
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+
+    assert outcome["outcome"] == "failed"
+    assert "items.jsonl: expected 2 items, found 1" in ledger.get_batch_job(job_id)["error"]
+    assert adapter.calls == []
+    assert not results.exists() and not destination.exists()
+
+
 @pytest.mark.parametrize("fragment", [b'{"id":"a"', b'{"id":"a","raw_text":"\xc3'])
 async def test_resume_repairs_tail_and_recounts(ledger, tmp_path, fragment):
     job_id, results = seed_job(
@@ -446,6 +467,56 @@ async def test_executor_error_drains_active_items(ledger, tmp_path):
     assert [row["id"] for row in read_rows(results)] == ["b"]
     assert adapter.started == ["a", "b"]
     assert "unavailable" in ledger.get_batch_job(job_id)["error"]
+
+
+@pytest.mark.parametrize("operation", ["record_batch_call", "set_batch_items"])
+async def test_ledger_write_error_fails_job_after_draining(
+    ledger, tmp_path, monkeypatch, operation
+):
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": item, "prompt": item} for item in "abc"], concurrency=2
+    )
+    original = getattr(ledger, operation)
+    move = ledger.move_batch_job
+    failure = sqlite3.OperationalError(f"cannot {operation}")
+    write_failed = asyncio.Event()
+    expected_rows = ["b"] if operation == "record_batch_call" else ["a", "b"]
+
+    def fail_first_item(job_id, item_or_done, *args, **kwargs):
+        if item_or_done in ("a", 1):
+            write_failed.set()
+            raise failure
+        return original(job_id, item_or_done, *args, **kwargs)
+
+    def check_drain(*args, **kwargs):
+        assert [row["id"] for row in read_rows(results)] == expected_rows
+        return move(*args, **kwargs)
+
+    class DrainAdapter(HoldingAdapter):
+        async def run(self, req, on_event, run_id):
+            result = await super().run(req, on_event, run_id)
+            if req.prompt == "b":
+                await asyncio.wait_for(write_failed.wait(), 5)
+            return result
+
+    monkeypatch.setattr(ledger, operation, fail_first_item)
+    monkeypatch.setattr(ledger, "move_batch_job", check_drain)
+    adapter = DrainAdapter()
+    task = asyncio.create_task(run_job(ledger, {}, tmp_path, job_id, adapter=adapter))
+    try:
+        await asyncio.wait_for(adapter.two_active.wait(), 5)
+    finally:
+        adapter.release.set()
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            await asyncio.wait_for(task, 5)
+    assert caught.value is failure
+    assert adapter.started == ["a", "b"]
+    job = ledger.get_batch_job(job_id)
+    assert job["status"] == "failed"
+    assert str(failure) in job["error"]
+    assert [row["id"] for row in read_rows(results)] == expected_rows
+    assert job["items_done"] == len(expected_rows)
+    assert ledger.batch_progress(job_id)["calls"] == len(expected_rows)
 
 
 @pytest.mark.parametrize("existing", [True, False])

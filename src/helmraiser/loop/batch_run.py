@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+import sqlite3
 import time
 import uuid
 from collections.abc import Callable
@@ -16,6 +17,7 @@ from typing import Any, BinaryIO
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop.batch import UnknownBatchJob, batch_dir, read_items
+from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.pi.events import is_assistant_message_end
 from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest, PiSessionResult
 from helmraiser.task.model import ModelSpec
@@ -24,6 +26,13 @@ BATCH_OUTCOME_KEYS = frozenset(
     {"job_id", "outcome", "items_done", "items_failed", "cost_usd", "results_path"}
 )
 PARSE_RETRY_NOTE = "Your previous reply was not valid JSON. Reply again with only the JSON value."
+
+
+class BatchPiJsonAdapter(PiJsonAdapter):
+    def _prompt_needs_file(self, req: PiRequest) -> bool:
+        # pi interprets a positional @path as a host file. Pass our own prompt
+        # file instead so user text is read as content, not another path.
+        return req.prompt.startswith("@") or super()._prompt_needs_file(req)
 
 
 def unwrap_fence(text: str) -> tuple[str, bool]:
@@ -237,15 +246,18 @@ async def run_job(
     clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     """Run a job already claimed by the caller."""
-    job = _get_job(ledger, job_id)
     directory = batch_dir(data_dir, job_id)
     items_path = directory / "items.jsonl"
     system_path = directory / "system.txt"
     results_path = directory / "results.jsonl"
     stop_reason = None
+    destination = None
     path = items_path
     try:
+        job = _get_job(ledger, job_id)
         items = read_items(path)
+        if len(items) != job["items_total"]:
+            raise ValueError(f"expected {job['items_total']} items, found {len(items)}")
         path = system_path
         try:
             system = path.read_bytes().decode("utf-8")
@@ -310,14 +322,17 @@ async def run_job(
             for error in errors:
                 if isinstance(error, BaseException):
                     raise error
+        if stop_reason is None and done == len(items):
+            if ledger.move_batch_job(job_id, "done", from_=["running"]):
+                destination = job["options"].get("out")
+    except sqlite3.Error as exc:
+        try:
+            ledger.move_batch_job(job_id, "failed", from_=["running"], error=f"ledger: {exc}")
+        except sqlite3.Error as transition_error:
+            exc.add_note(f"could not mark {job_id} failed: {transition_error}")
+        raise
     except (OSError, ValueError, RecursionError) as exc:
         ledger.move_batch_job(job_id, "failed", from_=["running"], error=f"{path}: {exc}")
-    else:
-        if (
-            stop_reason is None
-            and done == len(items)
-            and ledger.move_batch_job(job_id, "done", from_=["running"])
-            and (destination := job["options"].get("out")) is not None
-        ):
-            _copy_out(results_path, Path(destination))
+    if destination is not None:
+        _copy_out(results_path, Path(destination))
     return _outcome(ledger, job_id, results_path)

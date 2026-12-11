@@ -238,6 +238,18 @@ caps spend totals (`loop/spend.py` reads runs and iterations only).
   `test_only_line_delimited_fences_complete_a_block` requires that strictness today.
   Accepting a final unclosed block when its JSON parses would avoid such false
   uncertains.
+- **An abandoned review-fix round throws its fix away** (Mandy run 745531e1, 2026-12-11).
+  The review found 1 severe and 2 minor issues; the fix commit was good, but the following
+  verify failed on one load-flaky timing test in an untouched file. The round ended
+  `verify_exhausted`, and `_abandon_review_round` (`loop/runner.py`) ran `git reset --hard`
+  to the reviewed commit, so the fix survived only in the reflog. The run then awaited
+  approval with "concerns", and nothing said the findings had been fixed and rolled back.
+  The implementer also asked for scope to edit the flaky test. Proposed, in order:
+  (c) the approval summary and `show --json` name the abandoned round, its fix commit and
+  the failing step; (b) keep the fix under a ref (`refs/helmraiser/<run>/round-<n>`) instead
+  of only the reflog, so `rework` can name it; (a) maybe an opt-in per-step `retries: 1` in
+  the acceptance block, so a failing suite step runs once more before it counts. A blanket
+  rerun would hide real flakiness, so it would not be the default. Not decided with the owner yet.
 - **A flaky shell retry timing test.** `tests/loop/test_shell.py::test_retry_uses_remaining_timeout`
   asserts a timed-out retry finishes within 1.5 s; it failed once in a 40-minute full suite
   on a loaded machine (2026-11-30, replays and scouts running) and passes alone.

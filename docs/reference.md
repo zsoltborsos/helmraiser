@@ -666,7 +666,7 @@ helmraiser approve <run> --paths a,b  # a scope request: add (some of) its paths
 helmraiser approve <run> --decline --note "…"  # say no to the paths and resume with advice
 helmraiser reject <run> --note "wrong approach"  # worktree + metadata removed; branch kept
 helmraiser rework <run> --note "fix the minor findings"  # same worktree, worker implements again
-helmraiser rework <run> --rebase  # the base moved: the implementer rebases, resolves conflicts; verify and review again
+helmraiser rework <run> --rebase  # the worker integrates the moved base and re-verifies
 helmraiser retry <run>       # fix the task file (or raise its budget), re-verify; without committed work, restart
 helmraiser retry <run> --implement  # …or implement from its last verify failure, or continue after a budget stop; same restart without work
 helmraiser retry <run> --adopt-base # record a host rebase onto the run's base branch, then retry
@@ -2771,9 +2771,10 @@ or an open PR-delivered run, and `retry` on a failed run do not run pi themselve
 They mark the run `resuming`, with the stage to resume at in the run's `stage`
 (`implement` after a plan or scope approval, decline, rework, or `retry --implement`, `verify`
 after an ordinary retry, or `start` for a retry without committed work),
-and return: the text
-output says the worker resumes the run and whether a background worker that serves the
-run's project is running (a worker whose `--project` values do not include it gets
+and return. The text output describes what the worker does next (a base update and
+verify for `rework --rebase` without a note, still recorded at `implement`) and whether
+a background worker that serves the run's project is running (a worker whose
+`--project` values do not include it gets
 `helmraiser work --project <project>`, as does one whose config excludes the project; no
 worker gets `no worker is running: helmraiser worker start (or helmraiser work)`). A running
 worker picks the run up within `worker_poll_seconds`. `--json` prints `{"approved": "plan", "run_id",
@@ -3024,10 +3025,10 @@ It hands the same run back at `resuming` / `implement`, without spawning pi.
 For an open PR, reopening retains the run ID, branch and PR URL without changing historical
 approvals. It fetches the published branch from `origin` and restores a removed worktree
 at that head; local-ahead or divergent branches and dirty trees are refused, never reset.
-A recreated worktree runs setup again before implementation. The ledger records
-`rework_reopened` and clears the delivered head. Dependents stay held during rework and
-until the newly delivered head is in their local base. The same notes, governed gates and
-bounded allowances below apply. Subsequent `approve` updates the **original PR branch**
+A recreated worktree runs setup again before base integration or implementation. The
+ledger records `rework_reopened` and clears the delivered head. Dependents stay held
+during rework and until the newly delivered head is in their local base. The same notes,
+governed gates and bounded allowances below apply. Subsequent `approve` updates the **original PR branch**
 with a non-force fast-forward push, without opening another PR; `land` waits for CI as usual.
 
 `--rebase` (alone or with `--note`) is for a run whose base branch moved, including
@@ -3035,33 +3036,50 @@ one parked by `finalize_refused`. It is refused (exit 2) when the local base bra
 is already contained in the run branch; use plain `rework --note` then. The target
 is the local base branch for both `merge` and `pr` delivery; base integration does not
 fetch that base (reopening does fetch the PR branch).
-For an unpublished branch, the first prompt starts with a rebase request: `git rebase <base branch>`, resolve
-every conflict keeping both sides' intent, `git add` and `git rebase --continue`.
-Never leave a rebase in progress: if resolution is impossible, abort it and answer
-`BLOCKED: <reason>`. Until the branch contains the base branch tip and no rebase
-is in progress, a failing `rebase` verify result goes back to the implementer.
-Then the tip becomes the run's base commit, and verify, evidence and review run
-again, ending at merge approval as for any rework. With `--rebase` alone the
-recorded note is `Rebase the run branch onto the current base branch.` and no old
-findings are carried. For unpublished branches, `approve` still rebases automatically when it can.
 
-For an already-published PR, `--rebase` instead asks the implementer to
-`git merge --no-edit <base branch>`, resolve conflicts preserving both sides' intent,
-and complete the merge. Published commits must not be rewritten or force-pushed.
-Unfinished merges or rebases fail the integration gate; abort and report `BLOCKED:` if
-resolution is impossible. Approval never rebases an existing PR: if its base moved again,
-it refuses with a hint to use `rework --rebase` and repeat the governed gates.
+With `--rebase` alone, `rework_requested` carries `mechanical: true`. The recorded
+note is `Rebase the run branch onto the current base branch.` and no old findings
+are carried. The worker rebases an unpublished branch, or merges the base into a
+published PR branch without rewriting its commits. Verify checks that the branch
+contains the current local base tip, adopts that tip as the run's base commit, and
+records `rebased` with `mechanical: true` for worker integration. Path scope is
+checked against the adopted base. If verify passes, the worker runs evidence and
+review and returns the run to merge approval without an implement session or a
+new iteration. Failed evidence makes the verdict `uncertain` without starting implement.
+
+If Git integration fails, the worker aborts the attempt before handing off to
+implement with the conflict paths or Git diagnostic. If it cannot restore the branch
+and clear the Git operation, the run fails rather than starting implement. If integration
+succeeds but verify fails, the worker hands the implementer the failed verify results
+without undoing the integration. The ledger records `rebase_mechanical_fallback` with the
+base branch, a detail, and reason `conflict` (Git integration failed) or
+`verify_failed`. If the verify gate has not adopted the base (for example, it moved
+again), the prompt still includes the base update instructions.
+
+With `--rebase --note`, the implementer integrates the base from the start. For
+an unpublished branch the prompt starts with `git rebase <base branch>` instructions;
+for a published branch it asks for `git merge --no-edit <base branch>` instead.
+These same instructions apply when the worker hands off an integration failure.
+Resolve conflicts preserving both sides' intent and complete the rebase or merge;
+if resolution is impossible, abort it and answer `BLOCKED: <reason>`. The `rebase`
+verify gate checks the integration before other verify steps. Published commits
+must not be rewritten or force-pushed. For unpublished branches, `approve` still
+rebases automatically when it can. Approval never rebases an existing PR: if its
+base moved again, it refuses with a hint to use `rework --rebase`.
 
 Like `retry`, rework first re-reads the task file and makes it the run's snapshot, so
 edits made since reach the run; an invalid file refuses the rework (exit 2). The worker
-keeps the branch, earlier commits, worktree and delivery mode (`merge` or `pr`). The
-first prompt contains the approver's note (after any rebase request), then reviewer findings (minor findings are
-required feedback), then task context and acceptance commands—not a stale verify
-failure. Notes do not change declared paths or acceptance commands; the task file does.
-The reviewer gets every rework note of the run, oldest first, under `## Owner's rework
-requests`, as amending the task brief and acceptance block. Approved plans remain available. The implement model starts a
-fresh escalation ladder, followed by fallback only within the remaining allowance.
-Normal verify → evidence → review and review-findings feedback run again. Success
+keeps the branch, worktree and delivery mode (`merge` or `pr`). When an implement
+session is needed, its first prompt contains the approver's note (after any rebase
+request), then reviewer findings (minor findings are required feedback), then task
+context and acceptance commands. Only a verify failure from worker-led integration
+adds verify feedback to that first prompt. Notes do not change declared paths or
+acceptance commands; the task file does. The reviewer gets every recorded rework
+note of the run, oldest first, under `## Owner's rework requests`, as amending
+the task brief and acceptance block. Approved plans remain available. If the run
+enters implement, it starts a fresh escalation ladder, followed by the fallback model
+only within the remaining allowance. Normal verify → evidence → review and
+review-findings feedback run again on that path. Success
 returns to merge approval, **even under the original `auto` policy**; only a subsequent
 `approve` performs delivery. Failure follows the usual failure path.
 
@@ -3413,10 +3431,11 @@ direct entry-file edits or deliberate `LEEBOARD_HARNESS` overrides. Explicit tas
   on another branch, or has moved since the run started. The run stays
   `awaiting_approval`. Clean up or reset, then `helmraiser approve <run>`. If only the
   base branch moved, `approve` automatically rebases the run branch onto it and merges;
-  a conflicting rebase is aborted and refused. `helmraiser rework <run> --rebase`
-  hands the run to the implementer to rebase and resolve; verify, evidence and review
-  run again before the next `approve`. Nothing is re-verified after the rebase in
-  the automatic `approve` path.
+  a conflicting rebase is aborted and refused. With `helmraiser rework <run> --rebase`,
+  the worker integrates the local base and runs verify, evidence and review before the
+  next `approve`. It calls the implementer only if integration or verify fails; adding
+  `--note` uses the implementer from the start. Nothing is re-verified after the rebase
+  in the automatic `approve` path.
 - **Headless Chrome aborts in verify or evidence with `process_singleton_posix.cc …
   socket() failed: Operation not permitted`.** Google Chrome and Chromium, including
   `--headless=new`, create the profile's singleton Unix socket at start and abort when

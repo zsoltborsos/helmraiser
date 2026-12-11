@@ -9,12 +9,14 @@ import re
 import shutil
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from itertools import islice
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
+from helmraiser.ledger.db import Ledger
 from helmraiser.loop import spend
-from helmraiser.task.model import ModelSpec
+from helmraiser.task.model import PRIORITIES, ModelSpec
 
 JOB_ID_PATTERN = re.compile(r"^batch-[0-9a-f]{8}$")
 DEFAULT_CONCURRENCY = 2
@@ -271,3 +273,46 @@ def notes_for(
         if window in spend.SUBSCRIPTION_WINDOWS and data is not None
     }
     return notes, spend.subscription_warnings(config, {provider: windows})
+
+
+class UnknownBatchJob(LookupError):
+    def __init__(self, job_id: str) -> None:
+        super().__init__(f"unknown batch job: {job_id}")
+
+
+def _iso_utc(timestamp: float | None) -> str | None:
+    return datetime.fromtimestamp(timestamp, UTC).isoformat() if timestamp is not None else None
+
+
+def batch_payload(ledger: Ledger, data_dir: Path, job_id: str) -> dict[str, Any]:
+    job = ledger.get_batch_job(job_id)
+    if job is None:
+        raise UnknownBatchJob(job_id)
+    directory = batch_dir(data_dir, job_id)
+    progress = ledger.batch_progress(job_id)
+    return {
+        "job_id": job_id,
+        "status": job["status"],
+        "model": job["model"],
+        "expect": job["expect"],
+        "concurrency": job["concurrency"],
+        "priority": PRIORITIES[job["priority"]],
+        "items_total": job["items_total"],
+        "items_done": job["items_done"],
+        "items_failed": job["items_failed"],
+        "calls": progress["calls"],
+        "tokens_in": progress["tokens_in"],
+        "tokens_out": progress["tokens_out"],
+        "cost_usd": progress["cost_usd"],
+        "estimate": job["estimate"],
+        "max_calls": job["max_calls"],
+        "max_cost_usd": job["max_cost_usd"],
+        "pause_reason": job["pause_reason"],
+        "pause_kind": job["pause_kind"],
+        "error": job["error"],
+        "queued_at": _iso_utc(job["queued_at"]),
+        "started_at": _iso_utc(job["started_at"]),
+        "ended_at": _iso_utc(job["ended_at"]),
+        "items_path": str(directory / "items.jsonl"),
+        "results_path": str(directory / "results.jsonl"),
+    }

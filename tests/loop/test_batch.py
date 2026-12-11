@@ -2,13 +2,18 @@ import json
 from collections.abc import Iterator
 from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from helmraiser.ledger import db
+from helmraiser.ledger.db import Ledger, default_db_path
 from helmraiser.loop.batch import (
     JOB_ID_PATTERN,
     BatchInputError,
+    UnknownBatchJob,
     batch_dir,
+    batch_payload,
     estimate,
     model_prices,
     new_job_id,
@@ -292,3 +297,71 @@ def test_notes_for() -> None:
     )
     assert notes_for(config, usage, "priced") == ([], [])
     assert notes_for(config, usage, "outsider", unpriced_model="outsider/id") == ([], [])
+
+
+def test_batch_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(db, "time", SimpleNamespace(time=lambda: 0.0))
+    job = "batch-0000000a"
+    model = "provider/id:high"
+    frozen_estimate = {
+        "items": 3,
+        "input_tokens": 10,
+        "output_tokens": 15,
+        "cost_usd": 0.25,
+        "price_basis": "pi models store: provider/id",
+    }
+    directory = batch_dir(tmp_path, job)
+    directory.mkdir(parents=True)
+    (directory / "results.jsonl").write_bytes(b"not a JSON object\n")
+    with Ledger(default_db_path(tmp_path)) as ledger:
+        ledger.create_batch_job(
+            {
+                "job_id": job,
+                "priority": 1,
+                "model": model,
+                "provider": "provider",
+                "items_total": 3,
+                "concurrency": 2,
+                "expect": "json",
+                "max_calls": 7,
+                "max_cost_usd": 0.5,
+                "estimate": frozen_estimate,
+                "options": {"max_output": 5},
+            }
+        )
+        assert ledger.claim_batch_job(job, pid=2345)
+        ledger.set_batch_items(job, 2, 1)
+        ledger.record_batch_call(
+            job, "a", model, tokens_in=3, tokens_out=5, cost_usd=0.125, ok=True
+        )
+        ledger.record_batch_call(
+            job, "b", model, tokens_in=4, tokens_out=1, cost_usd=0.25, ok=False
+        )
+        assert batch_payload(ledger, tmp_path, job) == {
+            "job_id": job,
+            "status": "running",
+            "model": model,
+            "expect": "json",
+            "concurrency": 2,
+            "priority": "high",
+            "items_total": 3,
+            "items_done": 2,
+            "items_failed": 1,
+            "calls": 2,
+            "tokens_in": 7,
+            "tokens_out": 6,
+            "cost_usd": 0.375,
+            "estimate": frozen_estimate,
+            "max_calls": 7,
+            "max_cost_usd": 0.5,
+            "pause_reason": None,
+            "pause_kind": None,
+            "error": None,
+            "queued_at": "1970-01-01T00:00:00+00:00",
+            "started_at": "1970-01-01T00:00:00+00:00",
+            "ended_at": None,
+            "items_path": str(directory / "items.jsonl"),
+            "results_path": str(directory / "results.jsonl"),
+        }
+        with pytest.raises(UnknownBatchJob, match="batch-0000000b"):
+            batch_payload(ledger, tmp_path, "batch-0000000b")

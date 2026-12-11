@@ -12,7 +12,9 @@ from tests.loop.test_evidence_review_merge import verdict_text
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 
-def hand_back_rework(ledger, run_id, task, note="Please fix this", findings=None, *, rebase=False):
+def hand_back_rework(
+    ledger, run_id, task, note="Please fix this", findings=None, *, rebase=False, mechanical=False
+):
     allowance = min(2, task.budget.max_iterations)
     pending = ledger.pending_approval(run_id)
     assert ledger.hand_back(
@@ -20,6 +22,7 @@ def hand_back_rework(ledger, run_id, task, note="Please fix this", findings=None
         "implement",
         rework={
             **({"rebase": True} if rebase else {}),
+            **({"mechanical": True} if mechanical else {}),
             "approval_id": pending["id"],
             "note": note,
             "findings": findings or [],

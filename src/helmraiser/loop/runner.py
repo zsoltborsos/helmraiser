@@ -67,6 +67,8 @@ from helmraiser.loop.prompts import (
     escalation_prompt,
     feedback_prompt,
     initial_prompt,
+    mechanical_rebase_conflict_note,
+    mechanical_rebase_verify_note,
     plan_prompt,
     retry_implement_prompt,
     retry_prompt,
@@ -874,22 +876,14 @@ class GovernedRun:
                     )
             elif stage == "verify":
                 status, reason = await self._finish_from_verify(plan)
+            elif (
+                self.rework_request is not None
+                and self.rework_request.get("mechanical") is True
+                and self.rebase_onto is not None
+            ):
+                status, reason = await self._finish_from_mechanical_rebase(plan)
             elif self.rework_request is not None:
-                prompt = rework_prompt(
-                    task,
-                    self.rework_request["note"],
-                    self.rework_request["findings"],
-                    rebase_onto=self.rebase_onto,
-                    published_pr=bool(self.pr_url),
-                )
-                if plan is not None:
-                    heading = "Approved plan" if self._plan_approved() else "Plan"
-                    prompt += f"\n\n## {heading}\n\n{plan}"
-                status, reason = await self._finish_from_implement(
-                    plan,
-                    plan_approved=self._plan_approved(),
-                    prompt=prompt,
-                )
+                status, reason = await self._finish_from_rework(plan)
             elif self.scope_grant is not None:
                 prompt = (
                     scope_declined_prompt(self.scope_grant["declined"], self.scope_grant["note"])
@@ -929,6 +923,29 @@ class GovernedRun:
             self._stop_services()
             raise
         return self._close(status, reason)
+
+    async def _finish_from_rework(
+        self,
+        plan: str | None,
+        *,
+        note: str | None = None,
+        verify_results: list[VerifyResult] | None = None,
+    ) -> tuple[str, str | None]:
+        assert self.rework_request is not None
+        approved = self._plan_approved()
+        prompt = rework_prompt(
+            self.task,
+            self.rework_request["note"] if note is None else note,
+            self.rework_request["findings"],
+            rebase_onto=self.rebase_onto,
+            published_pr=bool(self.pr_url),
+        )
+        if plan is not None:
+            heading = "Approved plan" if approved else "Plan"
+            prompt += f"\n\n## {heading}\n\n{plan}"
+        if verify_results is not None:
+            prompt += "\n\n" + feedback_prompt(verify_results)
+        return await self._finish_from_implement(plan, plan_approved=approved, prompt=prompt)
 
     async def _finish_from_implement(
         self, plan: str | None = None, *, plan_approved: bool = True, prompt: str | None = None
@@ -1017,10 +1034,74 @@ class GovernedRun:
             raise _RunFailed("failed", f"verify_failed: {failed}")
         return await self._finish_after_verify(plan)
 
-    def _verify_existing_head(self) -> bool:
+    async def _finish_from_mechanical_rebase(self, plan: str | None) -> tuple[str, str | None]:
+        base = self.rebase_onto
+        assert base is not None
+        head = self._git("rev-parse", "--verify", "HEAD")
+        if head.returncode != 0:
+            raise _RunFailed(
+                "failed", f"rebase_mechanical: cannot read HEAD: {head.stderr.strip()}"
+            )
+        ref = f"refs/heads/{base}"
+        operation = "merge" if self.pr_url else "rebase"
+        if operation == "merge":
+            result = self._git(
+                "merge", "--ff", "--commit", "--no-edit", "--no-squash", "--no-autostash", ref
+            )
+        else:
+            result = self._git("-c", "rebase.updateRefs=false", "rebase", "--no-autostash", ref)
+        if result.returncode != 0:
+            unmerged = self._git("diff", "--name-only", "--diff-filter=U", "-z").stdout
+            paths = unmerged.split("\0")[:-1]
+            detail = (
+                ", ".join(paths)
+                or result.stderr.strip()
+                or result.stdout.strip()
+                or f"git {operation} exited {result.returncode}"
+            )
+            aborted = self._git(operation, "--abort")
+            # Git may have refused to start, leaving nothing to abort.
+            if (
+                self._git("rev-parse", "--verify", "HEAD").stdout != head.stdout
+                or self._rebase_in_progress()
+                or self._merge_in_progress()
+            ):
+                raise _RunFailed(
+                    "failed",
+                    f"rebase_mechanical_cleanup: could not restore HEAD and clear Git state "
+                    f"after {operation}: {aborted.stderr.strip() or detail}",
+                )
+            self._event(
+                "rebase_mechanical_fallback",
+                {"reason": "conflict", "base_branch": base, "detail": detail},
+                stage="implement",
+            )
+            return await self._finish_from_rework(
+                plan, note=mechanical_rebase_conflict_note(detail, conflicted=bool(paths))
+            )
+
+        self._stage("verify")
+        self._start_services()
+        if self._verify_existing_head(mechanical=True):
+            return await self._finish_after_verify(plan)
+        failed = ", ".join(r.name for r in self.last_results if not r.passed)
+        self._event(
+            "rebase_mechanical_fallback",
+            {"reason": "verify_failed", "base_branch": base, "detail": failed},
+            stage="verify",
+        )
+        return await self._finish_from_rework(
+            plan,
+            note=mechanical_rebase_verify_note(base_adopted=self.rebase_onto is None),
+            verify_results=self.last_results,
+        )
+
+    def _verify_existing_head(self, *, mechanical: bool = False) -> bool:
         self.head_commit = self._git("rev-parse", "HEAD").stdout.strip()
         self.ledger.update_run(self.run_id, status="verifying")
-        results = self._run_verify(self.implement_session_id, self.iteration, stage="verify")
+        results = self._run_verify(
+            self.implement_session_id, self.iteration, stage="verify", mechanical=mechanical
+        )
         self.ledger.update_run(self.run_id, status="running")
         passed = all_passed(results)
         self.last_results = results
@@ -1398,7 +1479,7 @@ class GovernedRun:
     def _merge_in_progress(self) -> bool:
         return self._git("rev-parse", "--verify", "MERGE_HEAD").returncode == 0
 
-    def _rebase_result(self) -> VerifyResult | None:
+    def _rebase_result(self, *, mechanical: bool = False) -> VerifyResult | None:
         published = self.published_head
         if (
             published is not None
@@ -1444,7 +1525,12 @@ class GovernedRun:
                 self.worktrees.adopt_base(self.run_id, tip)
                 self._event(
                     "rebased",
-                    {"base_branch": base, "base_commit": tip, "previous": previous},
+                    {
+                        "base_branch": base,
+                        "base_commit": tip,
+                        "previous": previous,
+                        **({"mechanical": True} if mechanical else {}),
+                    },
                     stage="implement",
                 )
                 self.rebase_onto = None
@@ -1488,10 +1574,10 @@ class GovernedRun:
         )
 
     def _run_verify(
-        self, session_id: str, n: int, *, stage: str = "implement"
+        self, session_id: str, n: int, *, stage: str = "implement", mechanical: bool = False
     ) -> list[VerifyResult]:
         assert self.worktree is not None
-        rebase_failure = self._rebase_result()
+        rebase_failure = self._rebase_result(mechanical=mechanical)
         if rebase_failure is not None:
             self._event(
                 "rebase_pending",

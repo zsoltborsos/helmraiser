@@ -1,0 +1,128 @@
+"""Worker-led rebase reworks exercise real Git and scripted model sessions."""
+
+from helmraiser.loop.prompts import REBASE_NOTE
+from helmraiser.task.project import worktree_manager
+from tests.loop.test_evidence_review_merge import _git
+from tests.loop.test_rework import hand_back_rework, resume_rework
+from tests.loop.test_rework_rebase import move_base, park_run, rebase_and_resolve, rework_adapter
+from tests.mocks.scripted_pi_adapter import PiScript
+
+
+def move_base_cleanly(project):
+    (project / "upstream.txt").write_text("landed meanwhile\n")
+    _git(project, "add", "upstream.txt")
+    _git(project, "commit", "-m", "move base")
+    return _git(project, "rev-parse", "HEAD")
+
+
+async def test_mechanical_rebase_skips_the_implement_session(
+    make_task, make_run, ledger, data_dir, config
+):
+    task, run_id, parked = await park_run(make_task, make_run)
+    moved = move_base_cleanly(task.project)
+    base = ledger.get_run(run_id)["base_branch"]
+    hand_back_rework(ledger, run_id, task, note=REBASE_NOTE, rebase=True, mechanical=True)
+    adapter = rework_adapter(PiScript())
+    outcome = await resume_rework(run_id, adapter, config, ledger, data_dir).run()
+
+    assert adapter.calls_for("implement") == []
+    (review,) = adapter.calls_for("review")
+    assert REBASE_NOTE in review.prompt.split("## Owner's rework requests", 1)[1]
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert outcome.pending_approval == "merge"
+    assert ledger.pending_approval(run_id)["kind"] == "merge"
+    assert outcome.verify_results and all(r["passed"] for r in outcome.verify_results)
+    assert outcome.evidence_results and all(r["ok"] for r in outcome.evidence_results)
+    assert outcome.iterations == parked.iterations
+    assert outcome.base_commit == ledger.get_run(run_id)["base_commit"] == moved
+    manager = worktree_manager(task.project)
+    assert manager.metadata(run_id)["base_commit"] == moved
+    _git(task.project, "merge-base", "--is-ancestor", moved, outcome.branch_name)
+    (rebased,) = ledger.events(run_id, types=("rebased",))
+    assert rebased["payload"] == {
+        "base_branch": base,
+        "base_commit": moved,
+        "previous": parked.base_commit,
+        "mechanical": True,
+    }
+    assert ledger.events(run_id, types=("rebase_mechanical_fallback",)) == []
+    manager.finalize_local(task.id, run_id)
+    assert (task.project / "done.txt").read_text() == "task version\n"
+
+
+async def test_mechanical_rebase_conflict_falls_back_to_implement(
+    make_task, make_run, ledger, data_dir, config
+):
+    task, run_id, parked = await park_run(make_task, make_run)
+    move_base(task.project)
+    base = ledger.get_run(run_id)["base_branch"]
+    hand_back_rework(ledger, run_id, task, note=REBASE_NOTE, rebase=True, mechanical=True)
+
+    def resolve(worktree):
+        assert _git(worktree, "rev-parse", "HEAD") == parked.head_commit
+        assert _git(worktree, "status", "--porcelain") == ""
+        for name in ("rebase-merge", "rebase-apply"):
+            assert not (worktree / _git(worktree, "rev-parse", "--git-path", name)).exists()
+        rebase_and_resolve(base)(worktree)
+
+    adapter = rework_adapter(PiScript(action=resolve))
+    outcome = await resume_rework(run_id, adapter, config, ledger, data_dir).run()
+
+    (implement,) = adapter.calls_for("implement")
+    assert implement.prompt.startswith("## Rebase request")
+    assert "conflicts in done.txt" in implement.prompt
+    assert "attempt was aborted" in implement.prompt
+    (fallback,) = ledger.events(run_id, types=("rebase_mechanical_fallback",))
+    assert fallback["payload"] == {"reason": "conflict", "base_branch": base, "detail": "done.txt"}
+    (rebased,) = ledger.events(run_id, types=("rebased",))
+    assert "mechanical" not in rebased["payload"]
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert ledger.pending_approval(run_id)["kind"] == "merge"
+    assert ledger.reworks(run_id)[0]["note"] == ledger.approvals(run_id)[0]["note"] == REBASE_NOTE
+
+
+async def test_mechanical_rebase_verify_failure_falls_back_to_implement(
+    make_task, make_run, ledger, data_dir, config
+):
+    def task_with_verify(**kwargs):
+        return make_task(
+            verify=[
+                (
+                    "upstream-compat",
+                    "test ! -f upstream.txt || grep -q fixed done.txt || "
+                    "{ printf '%s\\n' 'upstream needs' 'the fix'; exit 1; }",
+                )
+            ],
+            **kwargs,
+        )
+
+    task, run_id, parked = await park_run(task_with_verify, make_run)
+    moved = move_base_cleanly(task.project)
+    base = ledger.get_run(run_id)["base_branch"]
+    hand_back_rework(ledger, run_id, task, note=REBASE_NOTE, rebase=True, mechanical=True)
+
+    def fix(worktree):
+        _git(worktree, "merge-base", "--is-ancestor", moved, "HEAD")
+        assert ledger.get_run(run_id)["base_commit"] == moved
+        (worktree / "done.txt").write_text("task version fixed\n")
+
+    adapter = rework_adapter(PiScript(action=fix))
+    outcome = await resume_rework(run_id, adapter, config, ledger, data_dir).run()
+
+    rebased, fallback = ledger.events(run_id, types=("rebased", "rebase_mechanical_fallback"))
+    assert rebased["type"] == "rebased" and rebased["payload"]["mechanical"] is True
+    assert fallback["type"] == "rebase_mechanical_fallback"
+    assert fallback["payload"] == {
+        "reason": "verify_failed",
+        "base_branch": base,
+        "detail": "upstream-compat",
+    }
+    (implement,) = adapter.calls_for("implement")
+    assert "## Rebase request" not in implement.prompt
+    assert "integrated the base without conflicts" in implement.prompt
+    assert "### upstream-compat (exit 1)" in implement.prompt
+    assert "upstream needs\nthe fix" in implement.prompt
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert ledger.pending_approval(run_id)["kind"] == "merge"
+    assert outcome.iterations == parked.iterations + 1
+    assert ledger.reworks(run_id)[0]["note"] == ledger.approvals(run_id)[0]["note"] == REBASE_NOTE

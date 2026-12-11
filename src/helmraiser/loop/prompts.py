@@ -197,6 +197,23 @@ def rebase_instructions(base_branch: str) -> str:
     )
 
 
+def mechanical_rebase_conflict_note(detail: str, *, conflicted: bool) -> str:
+    failure = f"stopped on conflicts in {detail}" if conflicted else f"Git failed: {detail}"
+    return (
+        f"{REBASE_NOTE}\n\nHelmraiser tried to integrate the base itself but {failure}. "
+        "The attempt was aborted, so the branch is unchanged."
+    )
+
+
+def mechanical_rebase_verify_note(*, base_adopted: bool) -> str:
+    detail = (
+        "verify then failed. Fix the failed steps on the integrated branch."
+        if base_adopted
+        else "the base check did not pass. Follow the base update instructions above."
+    )
+    return f"{REBASE_NOTE}\n\nHelmraiser integrated the base without conflicts, but {detail}"
+
+
 def rework_prompt(
     task: TaskSpec,
     note: str,

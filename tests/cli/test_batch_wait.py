@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
-from helmraiser.cli import app
+from helmraiser.cli import app, monitor
 from helmraiser.ledger.db import Ledger
+from tests.cli.test_wait import seed_run, seed_task
+from tests.ledger.test_db import make_v12_ledger
 
 runner = CliRunner()
 JOB_ID = "batch-1234abcd"
@@ -121,3 +126,131 @@ def test_batch_wait_human_result(ledger, data_dir, status, pause_kind, code, det
     assert result.exit_code == code, result.output
     lines = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout).splitlines()
     assert lines == [f"{status} {JOB_ID} — 1/2 items, $0.2500", *details]
+
+
+def test_batch_wait_finishes_after_first_poll(ledger, data_dir, monkeypatch):
+    seed_job(ledger, "running")
+    first_poll = Event()
+
+    def finish_job():
+        assert first_poll.wait(5), "wait never reached its first sleep"
+        with Ledger(ledger.db_path) as writer:
+            writer.set_batch_items(JOB_ID, done=2, failed=0)
+            assert writer.move_batch_job(JOB_ID, "done")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        finished = pool.submit(finish_job)
+
+        def sleep(seconds):
+            assert not first_poll.is_set(), "expected to sleep only once"
+            assert seconds == 1
+            first_poll.set()
+            finished.result(timeout=5)
+
+        monkeypatch.setattr(monitor, "time", SimpleNamespace(monotonic=lambda: 0, sleep=sleep))
+        result = invoke(JOB_ID, data_dir, "--until", "end", "--interval", "1", "--timeout", "10")
+        finished.result(timeout=5)
+
+    assert first_poll.is_set()
+    assert result.exit_code == 0, result.output
+    row = json.loads(result.stdout)
+    assert row["status"] == "done"
+    assert row["items_done"] == 2
+    assert row["timed_out"] is False
+
+
+@pytest.mark.parametrize("pause_kind,until", [("quota", "attention"), ("owner", "end")])
+def test_batch_wait_deadline(ledger, data_dir, monkeypatch, pause_kind, until):
+    seed_job(ledger, "paused", pause_kind)
+    sleeps = []
+
+    def sleep(seconds):
+        assert len(sleeps) < 3, "wait went past its deadline"
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(
+        monitor, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleep)
+    )
+    result = invoke(JOB_ID, data_dir, "--until", until, "--interval", "1", "--timeout", "2.5")
+
+    assert result.exit_code == 124, result.output
+    assert json.loads(result.stdout)["timed_out"] is True
+    assert sleeps == [1, 1, 0.5]
+
+
+def test_batch_wait_interrupt(ledger, data_dir, monkeypatch):
+    seed_job(ledger, "queued")
+
+    def interrupt(_seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(monitor, "time", SimpleNamespace(sleep=interrupt))
+    result = invoke(JOB_ID, data_dir)
+
+    assert result.exit_code == 130
+    assert result.stdout == result.stderr == ""
+
+
+def test_batch_wait_resolution(ledger, data_dir, tmp_path):
+    result = invoke(JOB_ID, data_dir, "--timeout", "0")
+    assert result.exit_code == 2
+    assert json.loads(result.stdout) == {
+        "error": f"unknown ref: {JOB_ID}; expected run id, task id (short id or <project-key>:<id>), "
+        "or unique run prefix"
+    }
+
+    task_id = seed_task(ledger, tmp_path, status="landed")
+    run_id = seed_run(ledger, task_id, run_id=f"{JOB_ID}-synthetic-run", status="landed")
+    for ref in ("widget", JOB_ID):
+        result = invoke(ref, data_dir, "--timeout", "0")
+        assert result.exit_code == 0, result.output
+        row = json.loads(result.stdout)
+        assert row["task_id"] == task_id
+        assert row["run_id"] == run_id
+
+    seed_job(ledger, "done")
+    result = invoke(JOB_ID, data_dir, "--timeout", "0")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["job_id"] == JOB_ID
+
+
+@pytest.mark.parametrize(
+    "option,value,error",
+    [
+        ("--until", "complete", "--until must be attention or end"),
+        ("--interval", "0", "--interval must be finite and at least 1 seconds"),
+        ("--timeout", "nan", "--timeout must be finite and at least 0 seconds"),
+    ],
+)
+def test_batch_wait_validation(ledger, data_dir, option, value, error):
+    seed_job(ledger, "done")
+    result = invoke(JOB_ID, data_dir, option, value)
+    assert result.exit_code == 2
+    assert json.loads(result.stdout) == {"error": f"{JOB_ID}: {error}"}
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_batch_wait_unreadable_ledger(data_dir, corrupt):
+    path = data_dir / "helmraiser.db"
+    if corrupt:
+        data_dir.mkdir()
+        path.write_text("not a database")
+    result = invoke(JOB_ID, data_dir)
+    assert result.exit_code == 2
+    assert json.loads(result.stdout)["error"].startswith(f"{JOB_ID}: cannot read ledger:")
+    assert path.exists() is corrupt
+
+
+def test_batch_wait_version_pending(data_dir):
+    data_dir.mkdir()
+    path = data_dir / "helmraiser.db"
+    make_v12_ledger(path, run_status="running")
+
+    result = invoke(JOB_ID, data_dir)
+
+    assert result.exit_code == 2
+    assert json.loads(result.stdout) == {
+        "error": f"{JOB_ID}: upgrade_pending: ledger upgrade to version 13 pending: opened read-only"
+    }
+    with Ledger(path, read_only=True) as ledger:
+        assert ledger.schema_version == 12

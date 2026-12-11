@@ -10,9 +10,10 @@ from pathlib import Path
 import pytest
 
 from helmraiser.ledger.db import Ledger
+from helmraiser.loop import intake as intake_logic
 from helmraiser.loop.intake import IntakeOutcome, run_acceptance_check
 from helmraiser.loop.scout import ScoutOutcome, drop_draft, execute_scout
-from helmraiser.task.loader import parse_task, write_task
+from helmraiser.task.loader import load_task
 from helmraiser.task.model import TaskSpec, VerifyStep
 from helmraiser.utils.markdown import parse_frontmatter
 from tests.cli.test_scout_drafts import candidate
@@ -30,11 +31,24 @@ def drop(ledger: Ledger, task_id: str) -> None:
 
 
 def queue(ledger: Ledger, task_id: str) -> None:
-    """What ``helmraiser intake`` does to a draft: rewrite the file and the ledger task."""
+    config = config_for()
     path = Path((ledger.get_task(task_id) or {})["source_path"])
-    spec = replace(parse_task(path.read_text(encoding="utf-8"), path, {}), status="queued")
-    write_task(spec, path)
-    ledger.upsert_task(spec, path.read_text(encoding="utf-8"))
+    spec = load_task(path, config)
+    adapter = ScriptedPiAdapter(
+        {"intake": PiScript(final_text='```yaml\nverify: [{name: owner-check, run: "true"}]\n```')}
+    )
+    prepared = intake_logic.prepare(
+        spec,
+        adapter=adapter,
+        model=spec.models["intake"],
+        config=config,
+        data_dir=ledger.db_path.parent / "data",
+        approve=True,
+    )
+    assert isinstance(prepared, intake_logic.Prepared), prepared
+    queued = intake_logic.queue(prepared, ledger, config=config)
+    assert isinstance(queued, intake_logic.Queued), queued
+    assert queued.task_id == task_id
 
 
 @dataclass
@@ -183,7 +197,7 @@ def test_a_queued_draft_stays_queued(tmp_project, tmp_path, monkeypatch, moment)
     result = prepare(tmp_project, tmp_path, monkeypatch, owner=queue, when=when)
 
     assert result.frontmatter["status"] == "queued"
-    assert result.verify_names == verify_names
+    assert result.verify_names == (verify_names or ["owner-check"])
     task = result.ledger.get_task(result.task_id)
     assert task["status"] == "queued"
     assert task["snapshot"] == result.path.read_text()

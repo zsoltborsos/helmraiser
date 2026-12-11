@@ -83,7 +83,7 @@ from helmraiser.ledger.db import (
 )
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.leeboard import HoldGate
-from helmraiser.loop import landing
+from helmraiser.loop import admission, landing
 from helmraiser.loop.budget import completed_active_minutes
 from helmraiser.loop.cleanup import discard_landed_worktree
 from helmraiser.loop.delivery import open_pull_request, pr_body
@@ -100,7 +100,6 @@ from helmraiser.loop.prompts import REBASE_NOTE, initial_prompt
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile, remove_orphaned_services
 from helmraiser.loop.report import pending_scope_request
 from helmraiser.loop.review import parse_verdict
-from helmraiser.loop.routing import overflow_setting, route_dispatch
 from helmraiser.loop.runner import GovernedRun, RunOutcome, TaskLocked
 from helmraiser.loop.spend import (
     caps_enforcement,
@@ -799,22 +798,6 @@ def _task_from_row(row: dict[str, Any], config: dict[str, Any]) -> TaskSpec:
     return parse_task(str(row["snapshot"]), Path(str(row["source_path"])), config)
 
 
-def _dispatch_task(
-    task: TaskSpec, ledger: Ledger, config: dict[str, Any]
-) -> tuple[TaskSpec, list[dict[str, Any]]]:
-    """Resolve fresh dispatch before holds/caps inspect the selected models."""
-    routing = config.get("routing") or {}
-    if (
-        not any((routing.get(lever) or {}).get("enabled") for lever in ("plan", "implement"))
-        and overflow_setting(config) is None
-    ):
-        return task, []
-    now = datetime.now(UTC).timestamp()
-    held_providers = ledger.provider_holds(now)
-    readings = usage(ledger, config, now, live=live_for(ledger, config, now))
-    return route_dispatch(task, config, readings, now, held_providers=held_providers)
-
-
 def make_adapter_factory(config: dict[str, Any]) -> Callable[[StateManager, Isolation], PiAdapter]:
     controller = PosixProcessController()
 
@@ -1416,7 +1399,7 @@ def work(
             break
         selected_task = _task_from_row(row, config)
         require_models(config, WORK_MODEL_ROLES, task=selected_task, as_json=as_json)
-        task, routing_decisions = _dispatch_task(selected_task, ledger, config)
+        task, routing_decisions = admission.dispatch_task(selected_task, ledger, config)
         # The fork is decided here, when the task is about to be claimed. A dry run
         # shows the task as it is queued, with no arm.
         fork = (
@@ -1565,7 +1548,7 @@ def _supervise(
     )
 
     def skip(row: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
-        task, _decisions = _dispatch_task(_task_from_row(row, config), ledger, config)
+        task, _decisions = admission.dispatch_task(_task_from_row(row, config), ledger, config)
         fork = fork_decision(task, ledger, config, datetime.now(UTC).timestamp())
         return _task_skip(task, ledger, config, no_caps, holds=holds, fork=fork)
 

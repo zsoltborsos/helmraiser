@@ -16,6 +16,7 @@ from helmraiser.cli import commands
 from helmraiser.cli.app import app
 from helmraiser.cli.supervisor import SupervisorResult
 from helmraiser.config import DEFAULT_CONFIG, SUBSCRIPTION_TEMPLATES
+from helmraiser.loop import admission
 from helmraiser.loop.routing import format_dispatch_decision, route_dispatch
 from helmraiser.loop.runner import GovernedRun
 from helmraiser.task.loader import parse_task
@@ -818,10 +819,11 @@ def routing_cli(config, monkeypatch, fake_pi):
     config["routing"]["plan"]["enabled"] = True
     config["routing"]["implement"]["enabled"] = True
     monkeypatch.setattr(commands, "load_config", lambda: config)
-    monkeypatch.setattr(commands, "live_for", lambda *args: {})
-    monkeypatch.setattr(
-        commands, "usage", lambda ledger, config, now, **kwargs: _readings(go=0.9, now=now)
-    )
+    for module in (commands, admission):
+        monkeypatch.setattr(module, "live_for", lambda *args: {})
+        monkeypatch.setattr(
+            module, "usage", lambda ledger, config, now, **kwargs: _readings(go=0.9, now=now)
+        )
     fake_pi.write_script(
         {
             "sessions": {
@@ -837,15 +839,17 @@ def routing_cli(config, monkeypatch, fake_pi):
 def test_overflow_dispatch_passes_active_holds(dispatch_task, config, ledger, monkeypatch):
     _configure_overflow(config)
     task = dispatch_task(models={"review": "other/reviewer:high"})
-    monkeypatch.setattr(commands, "live_for", lambda *args: {})
-    monkeypatch.setattr(commands, "usage", lambda ledger, config, now, **kwargs: _readings(now=now))
+    monkeypatch.setattr(admission, "live_for", lambda *args: {})
+    monkeypatch.setattr(
+        admission, "usage", lambda ledger, config, now, **kwargs: _readings(now=now)
+    )
     ledger.hold_provider("openai-codex", time.time() + 3600, "quota")
-    effective, decisions = commands._dispatch_task(task, ledger, config)
+    effective, decisions = admission.dispatch_task(task, ledger, config)
     assert effective.models["implement"].render() == OVERFLOW
     assert decisions[0]["reason"] == "implement_overflow"
     assert decisions[0]["overflow"]["trigger"] == "provider_held"
     ledger.clear_provider_hold("openai-codex")
-    effective, decisions = commands._dispatch_task(task, ledger, config)
+    effective, decisions = admission.dispatch_task(task, ledger, config)
     assert effective is task
     assert decisions[0]["reason"] == "overflow_not_needed"
 
@@ -863,13 +867,13 @@ def test_overflow_without_a_setting_does_not_acquire_usage(
         calls.append("usage")
         return _readings(codex=0.95, now=now)
 
-    monkeypatch.setattr(commands, "live_for", live)
-    monkeypatch.setattr(commands, "usage", readings)
+    monkeypatch.setattr(admission, "live_for", live)
+    monkeypatch.setattr(admission, "usage", readings)
     task = dispatch_task()
-    assert commands._dispatch_task(task, ledger, config) == (task, [])
+    assert admission.dispatch_task(task, ledger, config) == (task, [])
     assert calls == []
     _configure_overflow(config)
-    effective, decisions = commands._dispatch_task(dispatch_task(), ledger, config)
+    effective, decisions = admission.dispatch_task(dispatch_task(), ledger, config)
     assert calls == ["live", "usage"]
     assert effective.models["implement"].render() == OVERFLOW
     assert decisions[0]["reason"] == "implement_overflow"
@@ -883,9 +887,10 @@ def test_cli_overflow_waits_when_codex_is_held(
     config["routing"]["implement"]["enabled"] = False
     _configure_overflow(config)
     task = dispatch_task()
-    monkeypatch.setattr(
-        commands, "usage", lambda ledger, config, now, **kwargs: _readings(codex=0.95, now=now)
-    )
+    for module in (commands, admission):
+        monkeypatch.setattr(
+            module, "usage", lambda ledger, config, now, **kwargs: _readings(codex=0.95, now=now)
+        )
     if held:
         ledger.hold_provider("openai-codex", time.time() + 3600, "quota")
     result = routing_cli.invoke(
@@ -932,11 +937,12 @@ def test_cli_overflow_is_skipped_by_the_reviewer_stop_at(
     _configure_overflow(config)
     config["routing"]["implement"]["overflow_at"] = 0.8
     config["subscriptions"]["openai-codex"]["stop_at"] = 0.8
-    monkeypatch.setattr(
-        commands, "usage", lambda ledger, config, now, **kwargs: _readings(codex=0.85, now=now)
-    )
+    for module in (commands, admission):
+        monkeypatch.setattr(
+            module, "usage", lambda ledger, config, now, **kwargs: _readings(codex=0.85, now=now)
+        )
     task = dispatch_task()
-    effective, decisions = commands._dispatch_task(task, ledger, config)
+    effective, decisions = admission.dispatch_task(task, ledger, config)
     assert effective.models["implement"].render() == OVERFLOW
     assert decisions[0]["reason"] == "implement_overflow"
     block = commands._task_skip(effective, ledger, config, no_caps=False)
@@ -1044,10 +1050,10 @@ def test_disabled_dispatch_does_not_acquire_usage(dispatch_task, config, ledger,
     def refuse(*args, **kwargs):
         pytest.fail("disabled dispatch must not acquire usage")
 
-    monkeypatch.setattr(commands, "live_for", refuse)
-    monkeypatch.setattr(commands, "usage", refuse)
+    monkeypatch.setattr(admission, "live_for", refuse)
+    monkeypatch.setattr(admission, "usage", refuse)
     task = dispatch_task()
-    effective, decisions = commands._dispatch_task(task, ledger, config)
+    effective, decisions = admission.dispatch_task(task, ledger, config)
     assert effective is task and decisions == []
 
 

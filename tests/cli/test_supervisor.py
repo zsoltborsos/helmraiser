@@ -35,8 +35,10 @@ from helmraiser.cli.supervisor import (
 from helmraiser.cli.worker_commands import update_record
 from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.loop import admission
+from helmraiser.loop.batch import snapshot_items
 from helmraiser.storage.state import StateManager
 from helmraiser.task.loader import render_task
+from helmraiser.task.model import PRIORITY_RANK
 from helmraiser.task.project import effective_run_limit
 from helmraiser.utils.process import process_start_token
 from tests.cli.test_held_base_sync import seed_pr_dependency_chain, stub_sync
@@ -361,6 +363,26 @@ def events(output: str) -> list[dict[str, Any]]:
 
 def queue(ledger: Ledger, project: Path, task: str, priority: str = "normal") -> str:
     return ledger.upsert_task(make_spec(project, task, priority=priority), "")
+
+
+def queue_batch(
+    ledger: Ledger, number: int = 1, *, priority: str = "normal", provider: str = "a"
+) -> str:
+    job_id = f"batch-{number:08x}"
+    snapshot_items(ledger.db_path.parent, job_id, [{"id": "one", "prompt": "Judge this"}], None)
+    ledger.create_batch_job(
+        {
+            "job_id": job_id,
+            "priority": PRIORITY_RANK[priority],
+            "model": f"{provider}/model",
+            "provider": provider,
+            "items_total": 1,
+            "concurrency": 1,
+            "estimate": {},
+            "options": {},
+        }
+    )
+    return job_id
 
 
 class TestLedgerBusy:
@@ -928,6 +950,107 @@ class TestScoutSupervisor:
         assert any(message == "bad: model failed" for message in alerts)
         # The worker checks every tick from cached usage; only the scout refreshes.
         assert refresh_flags and not any(refresh_flags)
+
+
+class TestBatchSupervisor:
+    def child(self, data_dir, harness, job_id, *, exit_code=0, lines=()):
+        output = data_dir / "worker-children" / f"{job_id}.jsonl"
+        output.parent.mkdir(exist_ok=True)
+
+        def finish():
+            if lines:
+                output.write_text("\n".join(lines) + "\n")
+            return exit_code
+
+        return supervisor.Child(
+            f"batch:{job_id}",
+            FakeChild(harness, 1000, finish),
+            output,
+            42.0,
+            kind="batch",
+            job_id=job_id,
+        )
+
+    @pytest.mark.parametrize("as_json", [False, True])
+    @pytest.mark.parametrize("status", ["done", "failed", "paused", "cancelled"])
+    def test_batch_job_outcome(self, ledger, data_dir, harness, capsys, as_json, status):
+        job_id = queue_batch(ledger)
+        outcome = {
+            "job_id": job_id,
+            "outcome": status,
+            "items_done": 1,
+            "items_failed": 0,
+            "cost_usd": 0.25,
+            "results_path": "/results.jsonl",
+        }
+        exit_code = int(status == "failed")
+        child = self.child(
+            data_dir,
+            harness,
+            job_id,
+            exit_code=exit_code,
+            lines=("not JSON", '{"progress":1}', json.dumps(outcome)),
+        )
+        alerts = []
+
+        result, notices = supervise(
+            ledger, data_dir, harness, children=[child], as_json=as_json, alert=alerts.append
+        )
+
+        text = f"batch finished {job_id}: {status}, 1 item(s), $0.250000"
+        output = capsys.readouterr().out
+        if as_json:
+            assert events(output) == [
+                {"batch_finished": {**child.as_dict(), "exit_code": exit_code, **outcome}}
+            ]
+        else:
+            assert output.splitlines() == [text]
+        assert alerts == ([] if status == "cancelled" else [text])
+        assert result.outcomes == notices == ledger.list_runs() == []
+        assert not child.output.exists()
+
+    @pytest.mark.parametrize("output_kind", ["missing", "wrong-id", "multiple"])
+    def test_batch_job_crash_pauses_running_job(self, ledger, data_dir, harness, output_kind):
+        job_id = queue_batch(ledger)
+        line = json.dumps(
+            {
+                "job_id": "batch-ffffffff" if output_kind == "wrong-id" else job_id,
+                "outcome": "done",
+                "items_done": 1,
+                "items_failed": 0,
+                "cost_usd": 0,
+                "results_path": "/results.jsonl",
+            }
+        )
+        lines = {"missing": (), "wrong-id": (line,), "multiple": (line, line)}[output_kind]
+        child = self.child(data_dir, harness, job_id, exit_code=7, lines=lines)
+        assert ledger.claim_batch_job(job_id, child.process.pid)
+
+        result, notices = supervise(ledger, data_dir, harness, children=[child])
+
+        job = ledger.get_batch_job(job_id)
+        assert (job["status"], job["pause_kind"], job["pause_reason"]) == (
+            "paused",
+            "system",
+            "child exited (7) without an outcome",
+        )
+        assert result.outcomes == notices == ledger.list_runs() == []
+        assert not child.output.exists()
+
+    @pytest.mark.parametrize("status", ["running", "paused"])
+    def test_batch_job_crash_does_not_overwrite_other_claim_or_owner(
+        self, ledger, data_dir, harness, status
+    ):
+        job_id = queue_batch(ledger)
+        child = self.child(data_dir, harness, job_id, exit_code=7)
+        assert ledger.claim_batch_job(job_id, child.process.pid + 1)
+        if status == "paused":
+            assert ledger.move_batch_job(job_id, "paused", pause_kind="owner")
+        before = ledger.get_batch_job(job_id)
+
+        supervise(ledger, data_dir, harness, children=[child])
+
+        assert ledger.get_batch_job(job_id) == before
 
 
 class TestStop:

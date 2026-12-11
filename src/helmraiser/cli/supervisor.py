@@ -37,6 +37,7 @@ When it ends it adds ``exit`` (``{at, reason}``: ``stopped``, ``max_runs`` or
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -68,6 +69,7 @@ from helmraiser.ledger.db import (
     is_busy,
 )
 from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop.batch_run import BATCH_OUTCOME_KEYS
 from helmraiser.loop.cleanup import clean_worktrees
 from helmraiser.loop.preflight_slot import active_check
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile
@@ -89,6 +91,7 @@ WORKTREE_SWEEP_INTERVAL_S = 3600.0
 # ``work``'s exit code for a paused queue: a child without a run for that reason
 # did not fail.
 EXIT_PAUSED = 3
+BATCH_RETRY_BACKOFF_S = 60.0
 
 OUTCOME_KEYS = frozenset({"run_id", "status", "iterations", "cost_usd"})
 SCOUT_OUTCOME_KEYS = frozenset({"scout_id", "outcome", "written_task_ids", "report_path"})
@@ -424,6 +427,7 @@ class Supervisor:
         self.started = sum(child.kind == "run" for child in self.children)
         self.stopping = False
         self.backoff: dict[str, float] = {}
+        self.batch_backoff: dict[str, float] = {}
         self.reported_skips: dict[str, str] = {}
         self.leeboard_holds: list[dict[str, Any]] = []
         self._leeboard_holds_pending = False
@@ -1035,6 +1039,9 @@ class Supervisor:
         if child.kind == "scout":
             self._finish_scout(child, exit_code)
             return
+        if child.kind == "batch":
+            self._finish_batch(child, exit_code)
+            return
         try:
             lines = child.output.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
@@ -1087,6 +1094,66 @@ class Supervisor:
                 "run",
                 errors[-1] if errors else f"exited ({exit_code}) without a run; see the log",
             )
+
+    def _pause_lost_batch(self, job_id: str, pid: Any, reason: str) -> None:
+        # Hold the batch run invocation lock across the PID check and transition.
+        # A new invocation cannot claim the job between the two ledger calls.
+        with (self.data_dir / f".{job_id}.run.lock").open("ab") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            job = self.ledger.get_batch_job(job_id)
+            if job is not None and job["status"] == "running" and job["pid"] == pid:
+                self.ledger.move_batch_job(
+                    job_id, "paused", from_=["running"], pause_kind="system", pause_reason=reason
+                )
+
+    def _finish_batch(self, child: Child, exit_code: int) -> None:
+        try:
+            lines = child.output.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        child.output.unlink(missing_ok=True)
+        job_id = child.job_id
+        if job_id is None:
+            return
+        if exit_code == 5:
+            self.batch_backoff[job_id] = self.clock() + BATCH_RETRY_BACKOFF_S
+            return
+
+        outcomes = []
+        for line in lines:
+            try:
+                data: Any = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(data, dict) and BATCH_OUTCOME_KEYS <= data.keys():
+                outcomes.append(data)
+        if len(outcomes) == 1 and outcomes[0]["job_id"] == job_id:
+            outcome = outcomes[0]
+            try:
+                text = (
+                    f"batch finished {job_id}: {outcome['outcome']}, "
+                    f"{outcome['items_done']} item(s), ${outcome['cost_usd']:.6f}"
+                )
+            except (TypeError, ValueError, OverflowError):
+                pass  # Malformed outcome; use the exit code and ledger claim below.
+            else:
+                self._say(
+                    {"batch_finished": {**outcome, **child.as_dict(), "exit_code": exit_code}}, text
+                )
+                if outcome["outcome"] in ("done", "failed", "paused"):
+                    self.alert(text)
+                return
+        if exit_code != 0:
+            job = self.ledger.get_batch_job(job_id)
+            if job is not None and job["status"] == "queued":
+                self.batch_backoff[job_id] = self.clock() + BATCH_RETRY_BACKOFF_S
+            elif job is not None and job["status"] == "running" and job["pid"] == child.process.pid:
+                self._pause_lost_batch(
+                    job_id, child.process.pid, f"child exited ({exit_code}) without an outcome"
+                )
 
     def _finish_scout(self, child: Child, exit_code: int) -> None:
         try:

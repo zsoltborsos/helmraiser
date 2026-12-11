@@ -15,9 +15,9 @@ from helmraiser.ledger.db import (
     Ledger,
     default_db_path,
 )
-from helmraiser.ledger.rundir import RunDir, restamp_summary
-from helmraiser.loop.pairs import auto_pick, task_pair
+from helmraiser.loop.pairs import task_pair
 from helmraiser.loop.status import write_status
+from helmraiser.loop.transitions import settle_run
 from helmraiser.pipeline.run_identity import resolve_run_id
 from helmraiser.runner.process_control import (
     PosixProcessController,
@@ -116,14 +116,17 @@ def abort_run(
                 and ledger_run["status"] not in TERMINAL_RUN_STATUSES
                 and not is_process_alive(worker_pid, worker_token)
             ):
-                ledger.close_run(canonical_run_id, "aborted", "aborted: no worker alive")
-                try:
-                    restamp_summary(RunDir(canonical_run_id, ledger_path.parent), "aborted")
-                except OSError:
-                    pass
-                if settle_pair:
-                    auto_pick(ledger, canonical_run_id)
-                write_status(ledger, ledger_path.parent)
+                settle_run(
+                    ledger,
+                    canonical_run_id,
+                    "aborted",
+                    "aborted: no worker alive",
+                    state=state,
+                    data_dir=ledger_path.parent,
+                    lock_topic=str(run["topic_id"]),
+                    active_minutes=0.0,
+                    pick=settle_pair,
+                )
         except (OSError, sqlite3.Error):
             pass
     return True
@@ -136,7 +139,16 @@ def _abort_unstarted(ledger: Ledger, run_id: str) -> bool:
     row = ledger.get_run(run_id)
     if row is None or row["status"] != RESUMING_RUN_STATUS or not ledger.claim_resumable(run_id):
         return False
-    ledger.close_run(run_id, "aborted", "aborted: before it started")
+    settle_run(
+        ledger,
+        run_id,
+        "aborted",
+        "aborted: before it started",
+        state=None,
+        data_dir=ledger.db_path.parent,
+        active_minutes=0.0,
+        pick=False,
+    )
     return True
 
 

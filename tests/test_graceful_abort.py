@@ -11,6 +11,7 @@ from helmraiser.loop.abort import abort_run
 from helmraiser.runner.process_control import ProcessIdentity
 from helmraiser.storage.state import ProcessLease, StateManager
 from tests.ledger.test_db import make_spec, run_row
+from tests.loop.test_reconcile import _dead_pid
 from tests.runner.test_abort import FakeProcessController
 
 
@@ -65,11 +66,18 @@ def _ledger_abort_case(tmp_path, monkeypatch):
 
 def test_abort_restamps_summary(_ledger_abort_case):
     project, ledger, task, run_id, state, summary, _ = _ledger_abort_case
+    state.update_run_status(run_id, "succeeded")
     assert abort_run(project, run_id, FakeProcessController()) is True
     assert ledger.get_run(run_id)["status"] == "aborted"
     assert ledger.get_task(task.task_id)["status"] == "aborted"
     assert state.get_run(run_id)["status"] == "aborted"
     assert summary.read_text() == "## Task — aborted\n\n- worktree: keep\n"
+    (event,) = ledger.events(run_id, types=("run_end",))
+    assert event["payload"] == {
+        "status": "aborted",
+        "failure_reason": "aborted: no worker alive",
+        "active_minutes": 0.0,
+    }
 
 
 def test_abort_ignores_summary_oserror(_ledger_abort_case, monkeypatch):
@@ -79,7 +87,7 @@ def test_abort_ignores_summary_oserror(_ledger_abort_case, monkeypatch):
     def fail(*args, **kwargs):
         raise OSError("summary unavailable")
 
-    monkeypatch.setattr("helmraiser.loop.abort.restamp_summary", fail)
+    monkeypatch.setattr("helmraiser.loop.transitions.restamp_summary", fail)
     assert abort_run(project, run_id, FakeProcessController()) is True
     assert ledger.get_run(run_id)["status"] == "aborted"
     assert ledger.get_task(task.task_id)["status"] == "aborted"
@@ -87,6 +95,15 @@ def test_abort_ignores_summary_oserror(_ledger_abort_case, monkeypatch):
     assert summary.read_bytes() == before
     status = json.loads((runtime / "helmraiser" / "status.json").read_text())
     assert status["awaiting_count"] == 0
+
+
+def test_abort_releases_dead_worker_lock(_ledger_abort_case):
+    project, _, task, run_id, state, _, _ = _ledger_abort_case
+    assert state.acquire_lock(run_id, task.id, _dead_pid())
+
+    assert abort_run(project, run_id, FakeProcessController()) is True
+
+    assert state.get_lock(task.id) is None
 
 
 @pytest.mark.parametrize("landed", [False, True])

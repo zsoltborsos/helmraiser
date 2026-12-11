@@ -1027,13 +1027,14 @@ When caps are on and the provider has a subscription with dollar limits and
 if current usage plus the estimated job cost as a fraction of the window's dollar
 allowance reaches `stop_at`. An unpriced job skips this check and gets a note if
 the subscription otherwise has a refusal rule. A live-only subscription or one
-without `stop_at` gets a note that subscription usage does not cap the job. A
-provider without a subscription gets neither notes nor warnings.
+without `stop_at` has no projected refusal. A provider without a subscription
+gets neither notes nor warnings.
 
 `helmraiser caps off` disables refusal for the selected data dir. `--force` skips
-the check for one submission and is recorded on the job. Both still report usage
-warnings for the job's provider at or above `warn_at` (default 0.8; `null` disables
-warnings). A refused job creates neither a job row nor a snapshot.
+the projected check for one submission and is recorded on the job; it does not
+bypass runtime limits. Both still report usage warnings for the job's provider
+at or above `warn_at` (default 0.8; `null` disables warnings). A refused job
+creates neither a job row nor a snapshot.
 
 ### Manage and read jobs
 
@@ -1045,7 +1046,7 @@ results file.
 | Command | Behavior |
 | --- | --- |
 | `batch submit ITEMS.jsonl --model MODEL` | Validates, estimates, snapshots and queues a job. |
-| `batch run JOB` | Claims a queued job and executes its unfinished items. |
+| `batch run JOB [--no-caps]` | Claims a queued job and executes its unfinished items. |
 | `batch status [JOB]` | Shows one job or `{"jobs":[...]}` with all jobs newest first. |
 | `batch pause JOB` | Moves a queued or running job to paused, with reason and kind `owner`. |
 | `batch resume JOB [--max-calls N] [--max-cost USD]` | Moves a paused job to queued. Supplied limits replace the old ones; omitted limits stay unchanged. |
@@ -1082,17 +1083,38 @@ directory, with no tools, context files, skills or saved session. The item's
 snapshotted `system.txt` applies if present. If neither is present, pi uses its
 own system prompt.
 
-At most the job's `--concurrency` items are in flight. Pause or cancel stops new
-items from starting; calls for items in flight finish and their results are
-written. Ctrl-C also lets those items finish and pauses the job with reason
-`interrupted` unless the owner has already changed its status. To continue a
-paused job, use `batch resume JOB` and then `batch run JOB`.
+At most the job's `--concurrency` items occupy slots. Pause or cancel prevents
+new calls from starting, including retries. Calls already in flight finish.
+Ctrl-C also lets in-flight calls finish and pauses the job with reason
+`interrupted` and kind `system` unless the owner has already changed its status.
+
+Before admitting a call, the executor checks these limits in order:
+
+| Limit | Pause reason | Pause kind |
+| --- | --- | --- |
+| Recorded calls reach `--max-calls` | `max_calls` | `limit` |
+| Recorded cost reaches `--max-cost` | `max_cost` | `limit` |
+| Any current usage window reaches the provider's `subscriptions.<provider>.stop_at` | `usage:<provider>:<window>` | `usage` |
+
+Call and cost limits count earlier invocations of the job; zero stops it before
+any calls. Subscription usage is checked before the first call and refreshed at
+most every 30 seconds, using the current live reading where available, otherwise
+the ledger estimate, without adding the job's projected cost. Codex is warn-only
+by default because its `stop_at` is unset. `batch run --no-caps` and `caps off`
+skip the runtime subscription check, not the per-job limits or provider error
+handling. Calls already in flight can overshoot a limit by up to `--concurrency`
+calls; the cost limit is not a strict dollar ceiling. If a stop prevents a
+follow-up call, the item stays unfinished and the calls already made still count.
+
+Today, continue any paused job with `batch resume JOB` and then `batch run JOB`.
+Worker scheduling will automatically resume `quota` and `usage` pauses once the
+provider hold expires or usage falls below `stop_at`, respectively. `owner`,
+`limit` and `system` pauses will still require `batch resume`.
 The executor recounts and skips item IDs already in `results.jsonl`, including
 failed items. It trims a torn final fragment and reruns that item; damaged complete
 lines fail the job. On completion, `--out` (set at submit) gets an atomic copy of
 `results.jsonl`. An export error leaves the job done and its canonical results
-intact. Runtime pacing, provider retries and runtime limit enforcement are not yet
-implemented.
+intact.
 
 With `--json`, `run` prints one line with `job_id`, `outcome`, `items_done`,
 `items_failed`, `cost_usd` and `results_path`, or a command error. `done`, `paused`
@@ -1103,7 +1125,7 @@ IDs containing control characters are escaped for display only; the JSONL retain
 
 ### Result rows and spend
 
-The executor appends and flushes one JSON object per item:
+The executor appends and flushes one JSON object per finished item:
 
 | Field | Meaning |
 | --- | --- |
@@ -1119,21 +1141,33 @@ The executor appends and flushes one JSON object per item:
 | `latency_ms` | Duration of the last call in milliseconds. |
 | `started_at` | Item start as ISO-8601 UTC. |
 | `error` | `null` or `"<error_kind>: <message>"` for a failed pi call. |
-| `retries` | Extra calls after call errors; currently `0`. |
+| `retries` | Transient retry waits for this item: `0` to `5`. |
 | `parse_retries` | Extra calls for invalid JSON: `0` or `1`. |
 | `fenced` | Only with `--expect json`; true when the parsed reply came from inside a fence. |
 | `metadata` | Original item metadata, only if the item provided it. |
 
 With `--expect json`, the executor can remove a single surrounding plain or `json`
 Markdown code fence before parsing. If parsing fails, it calls pi once more with
-a note asking for only the JSON value. A failed pi call produces an `error` row,
-not a parse retry. Ordinary failures do not stop the job. If pi breaks the usage
-contract, the job fails and Helmraiser pauses the queue; after fixing the issue,
-use `helmraiser queue resume`.
+a note asking for only the JSON value. A failed pi call does not trigger a JSON
+parse retry. The executor handles call errors as follows:
+
+- A transient rate limit or overload that pi reports as a quota error keeps the
+  slot occupied and retries the same prompt after the message's retry hint, or
+  60 seconds if there is no usable hint. After five waits, another transient
+  failure produces an `error` row.
+- A usage-limit error sets a 30-minute provider hold and pauses the job with
+  reason `quota:<provider>` and kind `quota`. The item gets no row and can be
+  retried on resume. Other calls already in flight finish.
+- Other call failures produce an `error` row. Ten consecutive call-error rows
+  in one invocation fail the job with the last error in its diagnostic. A
+  successful row resets the count; transient waits and parse-only failures do
+  not change it.
+- If pi breaks the usage contract, Helmraiser pauses the queue before failing
+  the running job. After fixing the issue, use `helmraiser queue resume`.
 
 Every returned call records tokens and cost under the requested model, including
-failed calls and parse retries. Job `cost_usd` comes from those ledger records, so
-it can include a call whose result row was lost. Batch spend counts toward
+failed calls and all retries. Job `cost_usd` comes from those ledger records, so
+it can include calls for items with no result row. Batch spend counts toward
 provider spend and subscription usage. It also contributes to `report`'s
 `cost.by_model` and `cost.total_usd` for the report window.
 

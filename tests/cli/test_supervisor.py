@@ -38,6 +38,7 @@ from helmraiser.loop import admission
 from helmraiser.storage.state import StateManager
 from helmraiser.task.loader import render_task
 from helmraiser.task.project import effective_run_limit
+from helmraiser.utils.process import process_start_token
 from tests.cli.test_held_base_sync import seed_pr_dependency_chain, stub_sync
 from tests.conftest import FakePi, configured_test_config
 from tests.ledger.test_db import busy_error, make_spec, run_row
@@ -422,6 +423,39 @@ class TestLedgerBusy:
 
 
 class TestSlots:
+    def test_check_slot_counts_against_max_parallel(self, ledger, data_dir, harness, tmp_path):
+        queue(ledger, tmp_path / "a", "a1")
+        queue(ledger, tmp_path / "b", "b1")
+        active = data_dir / "preflight.active.json"
+
+        def spawn(project, output):
+            child = harness.spawn(project, output)
+            if len(harness.spawned) == 1:
+                active.write_text(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "process_start_token": process_start_token(os.getpid()),
+                            "repo": str(tmp_path / "checking"),
+                            "started_at": time.time(),
+                        }
+                    )
+                )
+            return child
+
+        def release_check():
+            assert len(harness.spawned) == 1
+            assert harness.children[0].poll() is None
+            active.unlink()
+
+        harness.hooks[2] = release_check
+        result, _ = supervise(ledger, data_dir, harness, max_parallel=2, poll_s=2, spawn=spawn)
+
+        first, second = harness.spawned
+        assert first["at"] == 0
+        assert 2 <= second["at"] < harness.children[0].finish_at
+        assert [outcome["status"] for outcome in result.outcomes] == ["landed", "landed"]
+
     def test_disjoint_siblings_fill_two_slots(self, ledger, data_dir, harness, tmp_path):
         for id in ("a", "b", "c"):
             spec = make_spec(tmp_path, id, paths=(f"{id}/**",))

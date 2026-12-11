@@ -70,6 +70,7 @@ from helmraiser.ledger.db import (
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.admission import Decision
 from helmraiser.loop.cleanup import clean_worktrees
+from helmraiser.loop.preflight import active_check
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile
 from helmraiser.loop.scout import ScoutError, configured_focus_projects, scout_gate
 from helmraiser.loop.status import write_status
@@ -502,11 +503,12 @@ class Supervisor:
         return self.max_runs is not None and self.started >= self.max_runs
 
     def _may_start(self) -> bool:
+        # A scout doing preflight deliberately counts as both a child and a check.
         return (
             not self.stopping
             and self.restart_to is None
             and not self._limit_reached()
-            and len(self.children) < self.max_parallel
+            and len(self.children) + (1 if active_check(self.data_dir) else 0) < self.max_parallel
         )
 
     # ── restarting on new code ────────────────────────────────────────

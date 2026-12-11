@@ -418,6 +418,7 @@ class Supervisor:
         self.backoff: dict[str, float] = {}
         self.reported_skips: dict[str, str] = {}
         self.leeboard_holds: list[dict[str, Any]] = []
+        self._leeboard_holds_pending = False
         # project → its current error: {project, stage, error, since, retry_at}
         self.errors: dict[str, dict[str, Any]] = {}
         self.error_times: dict[str, float] = {}
@@ -469,8 +470,11 @@ class Supervisor:
                         spawned = self._fill()
                         checked = True
                         next_check = self.clock() + self.poll_s
+                    draining = self.stopping or self._limit_reached()
+                    if draining:
+                        self._report_leeboard_holds([])
                     if not self.children:
-                        if self.stopping or self._limit_reached():
+                        if draining:
                             break
                         if not self.watch and checked and not spawned:
                             break
@@ -842,9 +846,10 @@ class Supervisor:
             self._publish()
 
     def _report_leeboard_holds(self, rows: list[dict[str, Any]]) -> None:
-        if rows == self.leeboard_holds:
+        if rows == self.leeboard_holds and not self._leeboard_holds_pending:
             return
         self.leeboard_holds = rows
+        self._leeboard_holds_pending = True
         try:
             self._publish()
         except Exception as exc:
@@ -1204,6 +1209,8 @@ class Supervisor:
             if not is_busy(exc):
                 raise
             self._ledger_busy("status", exc)
+        else:
+            self._leeboard_holds_pending = False
 
     def _ledger_busy(self, stage: str, exc: sqlite3.OperationalError) -> None:
         self._say(

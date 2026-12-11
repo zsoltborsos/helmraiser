@@ -1230,7 +1230,7 @@ def queue_real(ledger: Ledger, project: Path, task: str) -> str:
     return ledger.upsert_task(make_spec(project, task), TASK.format(task_id=task, project=project))
 
 
-def capture_survey_worker(ledger, data_dir, harness, monkeypatch, *, at_capacity):
+def capture_survey_worker(ledger, data_dir, harness, monkeypatch, *, at_capacity, max_runs=None):
     """Wire the real worker callbacks, but leave polling to the test."""
     harness.now = 100.0
     children = []
@@ -1264,7 +1264,7 @@ def capture_survey_worker(ledger, data_dir, harness, monkeypatch, *, at_capacity
             ProjectScope.of(),
             watch=False,
             max_parallel_runs=1,
-            max_runs=None,
+            max_runs=max_runs,
             no_caps=True,
             notify=False,
             as_json=True,
@@ -1339,6 +1339,80 @@ class TestLeeboardSurvey:
 
         assert json.loads(active_path.read_text())["leeboard_holds"] == []
         assert fake_lb.calls() == before
+
+    def test_leeboard_survey_retries_failed_clear_on_pause(
+        self, ledger, data_dir, harness, tmp_path, monkeypatch, fake_lb, capsys
+    ):
+        project = tmp_path / "blocked"
+        queue_real(ledger, project, "later")
+        block_survey_project(fake_lb, project)
+        worker = capture_survey_worker(ledger, data_dir, harness, monkeypatch, at_capacity=True)
+        active_path = data_dir / "worker.active.json"
+        assert worker._fill() == 0
+        previous = json.loads(active_path.read_text())["leeboard_holds"]
+        assert previous
+        before = fake_lb.calls()
+        write_active = supervisor.write_active
+        attempts = []
+
+        def fail_once(payload, path):
+            attempts.append(payload["leeboard_holds"])
+            if len(attempts) == 1:
+                raise OSError("active file write failed")
+            write_active(payload, path)
+
+        monkeypatch.setattr(supervisor, "write_active", fail_once)
+        ledger.pause_queue("maintenance")
+        assert worker._fill() == 0
+        assert json.loads(active_path.read_text())["leeboard_holds"] == previous
+        assert worker._fill() == 0
+        assert json.loads(active_path.read_text())["leeboard_holds"] == []
+        assert worker._fill() == 0
+
+        assert attempts == [[], []]  # Retry once, then stop writing unchanged rows.
+        assert fake_lb.calls() == before
+        assert {"leeboard_survey_publish_error": "active file write failed"} in events(
+            capsys.readouterr().out
+        )
+
+    @pytest.mark.parametrize("stop", [True, False], ids=["stop-request", "max-runs"])
+    def test_leeboard_survey_clears_while_draining(
+        self, ledger, data_dir, harness, tmp_path, tmp_project, monkeypatch, fake_lb, stop
+    ):
+        first = make_spec(tmp_project, "first", priority="high")
+        ledger.upsert_task(first, render_task(first))
+        blocked = tmp_path / "blocked"
+        held_id = queue_real(ledger, blocked, "later")
+        block_survey_project(fake_lb, blocked)
+        worker = capture_survey_worker(
+            ledger, data_dir, harness, monkeypatch, at_capacity=False, max_runs=None if stop else 1
+        )
+        active_path = data_dir / "worker.active.json"
+        during_drain = []
+
+        def request_stop():
+            (hold,) = json.loads(active_path.read_text())["leeboard_holds"]
+            assert hold["task_id"] == held_id
+            worker.stop_file.touch()
+
+        def observe_drain():
+            active = json.loads(active_path.read_text())
+            assert len(active["children"]) == 1
+            during_drain.append(active["leeboard_holds"])
+
+        if stop:
+            harness.hooks[1] = request_stop
+        harness.hooks[2 if stop else 1] = observe_drain
+
+        result = worker.run()
+
+        assert during_drain == [[]]
+        assert result.stopped is stop
+        assert [row["task_id"] for row in result.outcomes] == [first.task_id]
+        assert [call["argv"] for call in fake_lb.calls()] == [
+            ["check", "--blocks", "helmraiser-run", "--cwd", str(project), "--json"]
+            for project in (tmp_project, blocked)
+        ]
 
     @pytest.mark.parametrize("publish_fails", [False, True])
     def test_leeboard_survey_decision_failure_clears_rows(

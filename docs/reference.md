@@ -2448,8 +2448,9 @@ survey or if the survey is missing or not a list.
 Status never invokes `lb` and does not report missing model configuration in `held`. The
 Leeboard rows in `held` come from `worker.leeboard_holds`, not `worker.skips`. They are
 normally at most one `worker_poll_seconds` interval old (default 30 seconds) while the
-worker is polling. A paused pass clears the survey. Rebuilding status without a running
-worker ignores the last survey on disk. See the [reader limits below](#why-a-task-is-not-starting).
+worker is polling. A paused pass clears the survey, as does stopping polling after a
+stop request or on reaching `--max`. Rebuilding status without a running worker ignores
+the last survey on disk. See the [reader limits below](#why-a-task-is-not-starting).
 The separate `never_startable` list checks the queued models before routing,
 while a `never_startable` row in `held` reflects the admission check after routing. The
 warnings can overlap, but need not: an overflow implementer can reach its projection cap

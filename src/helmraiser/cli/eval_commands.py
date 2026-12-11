@@ -19,18 +19,6 @@ from helmraiser.loop.eval_implement import (
     pin_branch,
     queue_replay,
 )
-from helmraiser.loop.eval_review import (
-    EvalContext,
-    EvalError,
-    ReplayIsolation,
-    build_report,
-    check_skills,
-    load_cases,
-    read_results,
-    render_report,
-    run_eval,
-    select,
-)
 from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.pi.protocol import PiAdapter
 from helmraiser.task.loader import profile_models
@@ -54,6 +42,8 @@ def get_review_adapter(
     config: dict[str, Any], project: Path, extra_read: tuple[Path, ...], data_dir: Path
 ) -> PiJsonAdapter:
     """A reviewer adapter under the scout's read-only sandbox, plus skill read carve-outs."""
+    from helmraiser.loop.eval_review import EvalError, ReplayIsolation
+
     isolation = ReplayIsolation(config, extra_read, data_dir=data_dir)
     isolation.set_project_deny_read(load_project_defaults(project).deny_read, project)
     reason = isolation.check_available()
@@ -107,6 +97,15 @@ def eval_review(
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
     """Replay the review of each case under each variant; append to <out>/results.jsonl."""
+    from helmraiser.loop.eval_review import (
+        EvalContext,
+        EvalError,
+        check_skills,
+        load_cases,
+        run_eval,
+        select,
+    )
+
     cases_file = cases_file.expanduser()
     out_dir = (out.expanduser() if out is not None else cases_file.parent / "out").resolve()
     base = data_dir.expanduser() if data_dir is not None else default_data_dir()
@@ -187,6 +186,8 @@ def eval_report(
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
 ) -> None:
     """Score <out>/results.jsonl per variant and write <out>/report.md."""
+    from helmraiser.loop.eval_review import build_report, read_results, render_report
+
     out = out.expanduser()
     try:
         rows = read_results(out / "results.jsonl")

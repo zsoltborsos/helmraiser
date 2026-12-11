@@ -81,7 +81,7 @@ from helmraiser.ledger.db import (
     default_db_path,
     pair_loser,
 )
-from helmraiser.ledger.rundir import RunDir, restamp_summary
+from helmraiser.ledger.rundir import RunDir
 from helmraiser.leeboard import HoldGate
 from helmraiser.loop import landing
 from helmraiser.loop.budget import completed_active_minutes
@@ -101,7 +101,7 @@ from helmraiser.loop.reconcile import find_phantom_runs, reconcile, remove_orpha
 from helmraiser.loop.report import pending_scope_request
 from helmraiser.loop.review import parse_verdict
 from helmraiser.loop.routing import overflow_setting, route_dispatch
-from helmraiser.loop.runner import STATE_STATUS, GovernedRun, RunOutcome, TaskLocked
+from helmraiser.loop.runner import GovernedRun, RunOutcome, TaskLocked
 from helmraiser.loop.spend import (
     caps_enforcement,
     live_for,
@@ -113,6 +113,7 @@ from helmraiser.loop.spend import (
     usage,
 )
 from helmraiser.loop.status import held_task_text, write_status
+from helmraiser.loop.transitions import settle_run
 from helmraiser.loop.verify import last_verify_results
 from helmraiser.pi.adapter import PiJsonAdapter, PiVersionError, pi_version
 from helmraiser.pi.directives import render_implement_directives
@@ -1864,19 +1865,18 @@ def _settle_run(
     ended_at: float | None = None,
     summary_note: str | None = None,
 ) -> None:
-    ledger.close_run(run_id, status, failure_reason, ended_at=ended_at)
     state = StateManager(task.project / ".helmraiser" / "state.db")
-    if state.get_run(run_id) is not None:
-        state.update_run_status(run_id, STATE_STATUS.get(status, "failed"))
-    current = ledger.get_run(run_id)
-    pr_url = (
-        str(current["pr_url"]) if status == "landed" and current and current.get("pr_url") else None
+    settle_run(
+        ledger,
+        run_id,
+        status,
+        failure_reason,
+        state=state,
+        data_dir=data_dir,
+        ended_at=ended_at,
+        summary_note=summary_note,
+        pick=False,
     )
-    try:
-        restamp_summary(RunDir(run_id, data_dir), status, pr_url=pr_url, note=summary_note)
-    except OSError:
-        pass
-    write_status(ledger, data_dir)
 
 
 def _eligible_hint(

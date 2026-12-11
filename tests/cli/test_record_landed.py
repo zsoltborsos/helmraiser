@@ -326,7 +326,12 @@ def test_the_landed_outside_event_keeps_what_happened(
     assert result.exit_code == 0, result.output
     events = ledger.events(run_id)
     assert events[: len(events_before)] == events_before  # the failure's history is untouched
-    recorded, cleaned = events[len(events_before) :]
+    ended, recorded, cleaned = events[len(events_before) :]
+    assert (ended["source"], ended["type"], ended["payload"]) == (
+        "helmraiser",
+        "run_end",
+        {"status": "landed", "failure_reason": None},
+    )
     assert (recorded["source"], recorded["type"]) == ("helmraiser", "landed_outside")
     assert cleaned["type"] == "worktree_cleaned"  # the clean worktree went after the landing
     assert recorded["payload"] == {

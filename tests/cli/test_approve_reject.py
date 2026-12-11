@@ -243,6 +243,11 @@ class TestApprove:
         row = ledger.get_run(run_id)
         assert row["status"] == "landed" and row["failure_reason"] is None and row["ended_at"]
         assert ledger.get_task(out["task_id"])["status"] == "landed"
+        parked, ended = ledger.events(run_id, types=("run_end",))
+        assert (parked["payload"]["status"], ended["payload"]) == (
+            "awaiting_approval",
+            {"status": "landed", "failure_reason": None},
+        )
         (approval,) = ledger.approvals(run_id)
         assert (approval["kind"], approval["decision"], approval["note"]) == (
             "merge",
@@ -796,7 +801,7 @@ def test_settle_ignores_summary_oserror(
     def fail(*args, **kwargs):
         raise OSError("summary unavailable")
 
-    monkeypatch.setattr(commands, "restamp_summary", fail)
+    monkeypatch.setattr("helmraiser.loop.transitions.restamp_summary", fail)
     result = invoke(command, outcome["run_id"], "--json", data_dir=data_dir)
     assert result.exit_code == 0, result.output
     ledger = Ledger(data_dir / "helmraiser.db")
@@ -837,6 +842,11 @@ class TestReject:
         row = ledger.get_run(run_id)
         assert row["status"] == "failed" and row["failure_reason"] == "rejected"
         assert ledger.get_task(out["task_id"])["status"] == "failed"
+        parked, ended = ledger.events(run_id, types=("run_end",))
+        assert (parked["payload"]["status"], ended["payload"]) == (
+            "awaiting_approval",
+            {"status": "failed", "failure_reason": "rejected"},
+        )
         (approval,) = ledger.approvals(run_id)
         assert (approval["kind"], approval["decision"], approval["note"]) == (
             "merge",

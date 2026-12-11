@@ -935,8 +935,8 @@ queued.
 ## Batch jobs
 
 A batch job queues one-shot prompts for one exact model. It is not a task and has no
-worktree, verify, review or delivery. These commands submit and manage jobs only:
-neither an executor nor the worker runs batch items yet.
+worktree, verify, review or delivery. Run it manually with `helmraiser batch run`;
+the worker does not pick up batch jobs yet.
 
 ### Submit and estimate
 
@@ -1034,7 +1034,7 @@ warnings). A refused job creates neither a job row nor a snapshot.
 
 ### Manage and read jobs
 
-All six commands take `--json` and `--data-dir`. `JOB` is the exact `batch-` ID
+All batch commands take `--json` and `--data-dir`. `JOB` is the exact `batch-` ID
 returned by submit. Job objects use the fields in the example above; only submit
 adds `notes` and `warnings`. Progress counters come from the ledger, not the
 results file.
@@ -1042,29 +1042,94 @@ results file.
 | Command | Behavior |
 | --- | --- |
 | `batch submit ITEMS.jsonl --model MODEL` | Validates, estimates, snapshots and queues a job. |
+| `batch run JOB` | Claims a queued job and executes its unfinished items. |
 | `batch status [JOB]` | Shows one job or `{"jobs":[...]}` with all jobs newest first. |
 | `batch pause JOB` | Moves a queued or running job to paused, with reason and kind `owner`. |
 | `batch resume JOB [--max-calls N] [--max-cost USD]` | Moves a paused job to queued. Supplied limits replace the old ones; omitted limits stay unchanged. |
 | `batch cancel JOB` | Cancels a queued, running or paused job. |
 | `batch results JOB` | Prints the result file verbatim, or nothing if it is absent. With `--json`, returns `job_id`, `status`, `results_path`, `count` and `rows` in one object. `count` is the number of parsed JSON objects, not a ledger counter. |
 
-Commands other than `results` print indented JSON without `--json`. With `--json`,
-errors are `{"error":"..."}` and refusals add `block`; otherwise errors start with
-`Error: `. Exit codes:
+Commands other than `run` and `results` print indented JSON without `--json`.
+With `--json`, command errors are `{"error":"..."}` and refusals add `block`;
+otherwise errors start with `Error: `. Exit codes:
 
 | Code | Meaning |
 | --- | --- |
 | 0 | Success. |
-| 1 | Operational error, including a malformed result line in JSON mode. |
+| 1 | Operational error (including a malformed result line in JSON mode) or a failed job outcome. |
 | 2 | Invalid input or option, or `upgrade_pending` when the ledger lacks batch tables and cannot yet upgrade. |
 | 3 | Refused by `stop_at`; use `--force` to override for this job. |
 | 4 | Unknown or malformed job ID. |
-| 5 | The current job status does not allow the requested transition. |
+| 5 | The current job status does not allow the requested transition, or another invocation holds the job's execution lock. |
 
 Under `<data dir>/batches/<job>/`, submit writes `items.jsonl` with the validated
 lines unchanged and `system.txt` only when `--system-file` was supplied. Later
 edits to the original inputs do not change the snapshot. `results.jsonl` is the
 expected result path; submit does not create it.
+
+### Execute a job
+
+```bash
+helmraiser batch run batch-9bac0123 --json
+```
+
+Each item starts its own unsandboxed pi call in an empty temporary working
+directory, with no tools, context files, skills or saved session. The item's
+`system` replaces pi's system prompt if present (even if empty); otherwise the
+snapshotted `system.txt` applies if present. If neither is present, pi uses its
+own system prompt.
+
+At most the job's `--concurrency` items are in flight. Pause or cancel stops new
+items from starting; calls for items in flight finish and their results are
+written. To continue a paused job, use `batch resume JOB` and then `batch run JOB`.
+The executor recounts and skips item IDs already in `results.jsonl`, including
+failed items. It trims a torn final fragment and reruns that item; damaged complete
+lines fail the job. On completion, `--out` (set at submit) gets an atomic copy of
+`results.jsonl`. An export error leaves the job done and its canonical results
+intact. Runtime pacing, provider retries and runtime limit enforcement are not yet
+implemented.
+
+With `--json`, `run` prints one line with `job_id`, `outcome`, `items_done`,
+`items_failed`, `cost_usd` and `results_path`, or a command error. `done`, `paused`
+and `cancelled` exit 0; `failed` exits 1. Without `--json`, it prints
+`done ID $COST LATENCY ms` for each persisted row and a status, count and cost summary.
+`items_done` counts all rows; `items_failed` counts rows with `error` or `parse_error`.
+
+### Result rows and spend
+
+The executor appends and flushes one JSON object per item:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Item ID from the snapshot. |
+| `model` | Exact requested `provider/id[:thinking]`. |
+| `response_model` | Last call's assistant `responseModel`, or `null`. |
+| `thinking` | Last call's assistant `thinkingLevel`, or the requested level (possibly `null`). |
+| `raw_text` | Last call's reply, unchanged, including any fences. |
+| `parsed_json` | Any successfully parsed JSON value, including `null`; only with `--expect json`. |
+| `parse_error` | If both replies were unparseable, an object with `message` and `raw_texts` (both original replies). |
+| `usage.tokens_in`, `usage.tokens_out` | Input and output token totals over the item's calls. |
+| `cost` | USD total over the item's calls. |
+| `latency_ms` | Duration of the last call in milliseconds. |
+| `started_at` | Item start as ISO-8601 UTC. |
+| `error` | `null` or `"<error_kind>: <message>"` for a failed pi call. |
+| `retries` | Extra calls after call errors; currently `0`. |
+| `parse_retries` | Extra calls for invalid JSON: `0` or `1`. |
+| `fenced` | Only with `--expect json`; true when the parsed reply came from inside a fence. |
+| `metadata` | Original item metadata, only if the item provided it. |
+
+With `--expect json`, the executor can remove a single surrounding plain or `json`
+Markdown code fence before parsing. If parsing fails, it calls pi once more with
+a note asking for only the JSON value. A failed pi call produces an `error` row,
+not a parse retry. Ordinary failures do not stop the job. If pi breaks the usage
+contract, the job fails and Helmraiser pauses the queue; after fixing the issue,
+use `helmraiser queue resume`.
+
+Every returned call records tokens and cost under the requested model, including
+failed calls and parse retries. Job `cost_usd` comes from those ledger records, so
+it can include a call whose result row was lost. Batch spend counts toward
+provider spend and subscription usage. It also contributes to `report`'s
+`cost.by_model` and `cost.total_usd` for the report window.
 
 ## Task files
 

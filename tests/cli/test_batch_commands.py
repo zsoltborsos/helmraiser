@@ -20,6 +20,7 @@ from helmraiser.loop import spend
 from helmraiser.pi.adapter import PiJsonAdapter
 from tests.conftest import configured_test_config
 from tests.ledger.test_db import make_v12_ledger
+from tests.mocks.scripted_pi_adapter import ScriptedPiAdapter
 
 runner = CliRunner()
 
@@ -355,6 +356,27 @@ def test_batch_submit_refusal_force_and_caps_off(
         assert len(jobs) == 2
         assert jobs[forced_job["job_id"]]["options"] == {"max_output": 500, "forced": True}
         assert jobs[normal_job["job_id"]]["options"] == {"max_output": 500}
+
+
+def test_batch_submit_note_for_live_only_stop_at(
+    data_dir: Path, source: Path, config: dict, live_usage: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config["subscriptions"] = {"provider": {"stop_at": 0.75}}
+    live_usage["provider"] = {"5h": {"fraction": 1.0, "resets_at": 1234}}
+    result = invoke(data_dir, "submit", str(source), "--model", "provider/id")
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["notes"] == [
+        "provider is live-only: no submit-time cost projection; stop_at applies at runtime when caps are on"
+    ]
+    assert payload["warnings"] == ["provider 5h usage 100% (warn at 80%), resets Thu 00:20 UTC"]
+
+    adapter = ScriptedPiAdapter()
+    monkeypatch.setattr(batch_commands, "get_batch_adapter", lambda _config: adapter)
+    run = invoke(data_dir, "run", payload["job_id"])
+    assert run.exit_code == 0, run.output
+    assert json.loads(run.stdout)["outcome"] == "paused"
+    assert adapter.calls == []
 
 
 def test_batch_submit_refuses_at_summed_decimal_cost(

@@ -208,6 +208,12 @@ def batch_submit(
             notes, warnings = batch.notes_for(
                 config, usage, provider, unpriced_model=model if cost is None else None
             )
+            sub = subs.get(provider)
+            if sub is not None and sub.get("stop_at") is not None and spend.is_live_only(sub):
+                notes = [
+                    f"{provider} is live-only: no submit-time cost projection; "
+                    "stop_at applies at runtime when caps are on"
+                ]
         except (AttributeError, TypeError) as exc:
             _fail(f"invalid subscription configuration: {exc}", as_json=as_json)
         except ZeroDivisionError:

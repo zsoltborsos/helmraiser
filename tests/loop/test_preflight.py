@@ -1027,6 +1027,44 @@ class TestRunPreflight:
         assert preflight.active_check(data_dir) is None
         assert_cleaned_up(tmp_project, data_dir, seen[0])
 
+    def test_check_slot_cleans_up_if_interrupted_during_publication(
+        self, tmp_project, tmp_path, config, srt_log, monkeypatch
+    ):
+        data_dir = tmp_path / "data"
+        active = data_dir / "preflight.active.json"
+        replace_path = Path.replace
+
+        def interrupt_after_replace(path, target):
+            result = replace_path(path, target)
+            if target == active:
+                assert preflight.active_check(data_dir) is not None
+                raise KeyboardInterrupt
+            return result
+
+        run_shell = Mock()
+        monkeypatch.setattr(verify, "run_shell", run_shell)
+        monkeypatch.setattr(Path, "replace", interrupt_after_replace)
+
+        with pytest.raises(KeyboardInterrupt):
+            run_preflight(tmp_project, ["mocked"], config=config, data_dir=data_dir)
+
+        run_shell.assert_not_called()
+        assert not active.exists()
+        assert preflight.active_check(data_dir) is None
+
+    def test_check_slot_publication_error_is_not_masked(
+        self, tmp_project, tmp_path, config, srt_log
+    ):
+        data_dir = tmp_path / "data"
+        active = data_dir / "preflight.active.json"
+        active.mkdir(parents=True)
+
+        with pytest.raises(PreflightError, match="cannot publish preflight check"):
+            run_preflight(tmp_project, ["mocked"], config=config, data_dir=data_dir)
+
+        assert active.is_dir()
+        assert not (data_dir / ".preflight.active.json.tmp").exists()
+
     def test_check_slot_rejects_stale_record(self, tmp_project, tmp_path):
         # Reap a real, short-lived process; never signal it.
         with subprocess.Popen(["true"]) as child:

@@ -540,7 +540,10 @@ class TestStatus:
             "paused",
             "held_providers",
             "worker",
+            "preflight_check",
         }
+        assert written["preflight_check"] is None
+        assert out["preflight_check"] is None
         assert written["queued_count"] == 1 and written["awaiting_count"] == 1
         assert written["drafts"] == {"/other": 1, str(tmp_project): 2}
         assert out["queue"] == {"queued": 1}

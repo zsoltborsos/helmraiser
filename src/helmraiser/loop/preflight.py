@@ -109,6 +109,7 @@ def _check_slot(data_dir: Path, repo: Path, progress: Callable[[str], None]) -> 
 
         active = data_dir / _ACTIVE_CHECK
         pending = data_dir / f".{_ACTIVE_CHECK}.tmp"
+        completed = False
         try:
             try:
                 pid = os.getpid()
@@ -122,14 +123,18 @@ def _check_slot(data_dir: Path, repo: Path, progress: Callable[[str], None]) -> 
                 pending.replace(active)
             except (OSError, IndexError) as exc:
                 raise PreflightError(f"cannot publish preflight check {active}: {exc}") from exc
-            try:
-                yield
-            finally:
-                active.unlink(missing_ok=True)
+            yield
+            completed = True
         finally:
-            # A failed publication can leave a temporary file; don't mask the error.
-            with suppress(OSError):
-                pending.unlink(missing_ok=True)
+            # The replace may have succeeded even if publication was interrupted.
+            try:
+                active.unlink(missing_ok=True)
+            except OSError:
+                if completed:
+                    raise  # Don't hide cleanup failure unless another error is already in flight.
+            finally:
+                with suppress(OSError):
+                    pending.unlink(missing_ok=True)
 
 
 def _is_missing_target_diagnostic(line: str, path: str) -> bool:

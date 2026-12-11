@@ -1381,6 +1381,105 @@ class TestBatchJobs:
         ledger.set_batch_items(job_id, done=5, failed=1)
         assert ledger.get_batch_job(job_id) == {**before, "items_done": 5, "items_failed": 1}
 
+    def test_batch_progress(self, ledger):
+        job = self.job()
+        job_id, model = job["job_id"], job["model"]
+        ledger.create_batch_job(job)
+        empty = {"calls": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0}
+        assert ledger.batch_progress(job_id) == empty
+        assert ledger.batch_progress("batch-ffffffff") == empty
+        ledger.record_batch_call(
+            job_id, "item-1", model, tokens_in=4, tokens_out=2, cost_usd=0.125, ok=False
+        )
+        ledger.record_batch_call(
+            job_id, "item-1", model, tokens_in=5, tokens_out=3, cost_usd=0.25, ok=True
+        )
+        other = self.job("batch-00000002")
+        ledger.create_batch_job(other)
+        ledger.record_batch_call(
+            other["job_id"], "item-1", model, tokens_in=10, tokens_out=9, cost_usd=0.5, ok=True
+        )
+        assert ledger.batch_progress(job_id) == {
+            "calls": 2,
+            "tokens_in": 9,
+            "tokens_out": 5,
+            "cost_usd": 0.375,
+        }
+        assert ledger.batch_progress(other["job_id"]) == {
+            "calls": 1,
+            "tokens_in": 10,
+            "tokens_out": 9,
+            "cost_usd": 0.5,
+        }
+        recorded = ledger._get_conn().execute(
+            "SELECT ok FROM batch_calls WHERE job_id = ? ORDER BY id", (job_id,)
+        )
+        assert [row["ok"] for row in recorded] == [0, 1]
+        row = ledger.get_batch_job(job_id)
+        assert (row["items_done"], row["items_failed"]) == (0, 0)
+
+    def test_batch_spend_rows(self, ledger, clock):
+        job = self.job()
+        job_id = job["job_id"]
+        ledger.create_batch_job(job)
+        ledger.record_batch_call(
+            job_id, "latest", "a/after", tokens_in=1, tokens_out=1, cost_usd=0.5, ok=True
+        )
+        ledger.record_batch_call(
+            job_id, "first", "a/before", tokens_in=2, tokens_out=0, cost_usd=0.125, ok=False, ts=0
+        )
+        ledger.record_batch_call(
+            job_id, "boundary", "a/on", tokens_in=3, tokens_out=1, cost_usd=0.25, ok=False, ts=10
+        )
+        ledger.record_batch_call(
+            job_id, "tie", "a/tie", tokens_in=3, tokens_out=1, cost_usd=0.375, ok=True, ts=10
+        )
+        rows = [
+            {"ts": 10, "model": "a/on", "cost_usd": 0.25},
+            {"ts": 10, "model": "a/tie", "cost_usd": 0.375},
+            {"ts": clock.now, "model": "a/after", "cost_usd": 0.5},
+        ]
+        assert ledger.batch_spend_rows(since=10) == rows
+        assert ledger.batch_spend_rows(since=0) == [
+            {"ts": 0, "model": "a/before", "cost_usd": 0.125},
+            *rows,
+        ]
+        assert ledger.batch_spend_rows(since=clock.now + 1) == []
+
+    def test_pending_v12_batch_methods(self, tmp_path: Path):
+        path = tmp_path / "helmraiser.db"
+        make_v12_ledger(path, run_status="running")
+        job = self.job()
+        job_id = job["job_id"]
+        message = "ledger upgrade to version 13 pending: 1 run still running"
+        with Ledger(path) as ledger:
+            assert ledger.upgrade_pending == message
+            assert ledger.get_batch_job(job_id) is None
+            assert ledger.list_batch_jobs() == []
+            assert ledger.batch_progress(job_id) == {
+                "calls": 0,
+                "tokens_in": 0,
+                "tokens_out": 0,
+                "cost_usd": 0.0,
+            }
+            assert ledger.batch_spend_rows(since=0) == []
+
+            match = f"^{message}$"
+            with pytest.raises(ValueError, match=match):
+                ledger.create_batch_job(job)
+            with pytest.raises(ValueError, match=match):
+                ledger.claim_batch_job(job_id, pid=42)
+            with pytest.raises(ValueError, match=match):
+                ledger.move_batch_job(job_id, "paused", pause_kind="owner")
+            with pytest.raises(ValueError, match=match):
+                ledger.set_batch_limits(job_id, max_calls=5)
+            with pytest.raises(ValueError, match=match):
+                ledger.set_batch_items(job_id, done=1, failed=0)
+            with pytest.raises(ValueError, match=match):
+                ledger.record_batch_call(
+                    job_id, "item-1", job["model"], tokens_in=1, tokens_out=1, cost_usd=0.5, ok=True
+                )
+
 
 class TestAtomicAdmission:
     @pytest.mark.parametrize("update", ["upsert", "snapshot"])

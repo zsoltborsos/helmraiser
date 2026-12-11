@@ -1964,6 +1964,60 @@ class Ledger:
                 (done, failed, job_id),
             )
 
+    def record_batch_call(
+        self,
+        job_id: str,
+        item_id: str,
+        model: str,
+        *,
+        tokens_in: int,
+        tokens_out: int,
+        cost_usd: float,
+        ok: bool,
+        ts: float | None = None,
+    ) -> None:
+        """Record a finished call, including failures and retries of the same item."""
+        self._require_batches()
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO batch_calls (job_id, item_id, model, ts, ok, tokens_in, "
+                "tokens_out, cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    job_id,
+                    item_id,
+                    model,
+                    time.time() if ts is None else ts,
+                    int(ok),
+                    tokens_in,
+                    tokens_out,
+                    cost_usd,
+                ),
+            )
+
+    def batch_progress(self, job_id: str) -> dict[str, int | float]:
+        if not self.batches_available:
+            return {"calls": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0}
+        row = (
+            self._get_conn()
+            .execute(
+                "SELECT COUNT(*) AS calls, COALESCE(SUM(tokens_in), 0) AS tokens_in, "
+                "COALESCE(SUM(tokens_out), 0) AS tokens_out, COALESCE(SUM(cost_usd), 0.0) AS cost_usd "
+                "FROM batch_calls WHERE job_id = ?",
+                (job_id,),
+            )
+            .fetchone()
+        )
+        return dict(row)
+
+    def batch_spend_rows(self, since: float) -> list[dict[str, Any]]:
+        if not self.batches_available:
+            return []
+        rows = self._get_conn().execute(
+            "SELECT ts, model, cost_usd FROM batch_calls WHERE ts >= ? ORDER BY ts, id",
+            (since,),
+        )
+        return [dict(row) for row in rows]
+
     # ── Events ────────────────────────────────────────────────────────
 
     def append_event(

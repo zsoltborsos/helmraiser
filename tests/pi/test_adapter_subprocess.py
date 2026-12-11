@@ -21,6 +21,7 @@ from helmraiser.runner.engine import ExecutionEngine
 from helmraiser.runner.process_control import ProcessIdentity
 from helmraiser.storage.state import StateManager
 from helmraiser.task.model import ModelSpec
+from tests.mocks.fake_pi import _select
 from tests.mocks.fake_srt import FakeSrt, unwrap_guard
 from tests.pi.conftest import FakePi, SingleProcessController
 
@@ -249,6 +250,23 @@ async def test_script_by_prompt_selects_per_prompt_and_counts_calls(
 
     assert texts == ["beta", "alpha first", "beta", "alpha second", "alpha second"]
     assert [call["prompt"] for call in fake_pi.calls()] == prompts
+
+
+def test_script_by_prompt_counts_only_earlier_log_entries(tmp_path: Path):
+    prompt = "Judge this item."
+    script = {"prompts": {prompt: [{"text": "first"}, {"text": "second"}]}}
+    log = tmp_path / "pi.jsonl"
+    # Replay the log as seen by the first call if a second call has already appended.
+    log.write_text(
+        "".join(
+            json.dumps({"argv": ["--no-session", "--", prompt], "pid": pid, "prompt": prompt})
+            + "\n"
+            for pid in (os.getpid(), os.getpid() + 1)
+        ),
+        encoding="utf-8",
+    )
+
+    assert _select(script, None, 0, str(log), prompt=prompt) == {"text": "first"}
 
 
 @pytest.mark.parametrize("with_metadata", [False, True])

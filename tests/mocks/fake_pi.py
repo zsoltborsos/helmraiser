@@ -24,9 +24,10 @@ Script shape::
 
 The first matching prompt pattern wins before exact session id, session
 pattern, and default. A prompt list scripts successive calls with identical
-prompt text, not all calls matching its pattern. Session lists count calls
-by id or matching session pattern. The last entry repeats once exhausted;
-counts come from the log file, so the script file itself is never mutated.
+prompt text in log order, not all calls matching its pattern. Session lists
+count calls by id or matching session pattern. The last entry repeats once
+exhausted; counts come from the log file, so the script file itself is never
+mutated.
 
 Spec keys (all optional):
 
@@ -119,6 +120,7 @@ def _previous_invocations(
     pattern: str | None = None,
     *,
     prompt: str | None = None,
+    before_pid: int | None = None,
 ) -> int:
     if not log_path or not os.path.exists(log_path):
         return 0
@@ -129,6 +131,8 @@ def _previous_invocations(
                 record = json.loads(line)
                 if "argv" not in record:
                     continue
+                if before_pid is not None and record.get("pid") == before_pid:
+                    break
                 if prompt is not None:
                     if record.get("prompt") == prompt:
                         count += 1
@@ -151,15 +155,15 @@ def _select(
     *,
     prompt: str | None = None,
 ) -> dict[str, Any]:
-    # The current call is logged before selection; exclude it from list counts.
     entry = None
     if prompt is not None:
         for pattern, candidate in script.get("prompts", {}).items():
             if fnmatch.fnmatchcase(prompt, pattern):
                 entry = candidate
                 if isinstance(entry, list):
-                    invocation = max(
-                        0, _previous_invocations(log_path, session_id, prompt=prompt) - 1
+                    # Ignore this call and any parallel calls logged after it.
+                    invocation = _previous_invocations(
+                        log_path, session_id, prompt=prompt, before_pid=os.getpid()
                     )
                 break
     if entry is None:
@@ -170,6 +174,7 @@ def _select(
                 if fnmatch.fnmatchcase(session_id, pattern):
                     entry = candidate
                     if isinstance(entry, list):
+                        # The current call is logged before selection; exclude it.
                         invocation = max(
                             0, _previous_invocations(log_path, session_id, pattern) - 1
                         )

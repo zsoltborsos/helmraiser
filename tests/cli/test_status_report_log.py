@@ -829,6 +829,30 @@ class TestStatus:
         assert f"Held: {unloadable.task_id}: invalid: task could not be loaded:" in human
         assert fake_lb.calls() == []
 
+    def test_status_never_startable_hold_can_differ_from_projection_list(
+        self, ledger, data_dir, tmp_project, configured_config, monkeypatch
+    ):
+        configured_config["profiles"]["implement"]["model"] = "primary/impl"
+        configured_config["routing"]["implement"]["overflow"] = "overflow/impl:high"
+        configured_config["subscriptions"] = {
+            "overflow": {"default_monthly_limit_usd": 5.0, "stop_at": 0.8}
+        }
+        monkeypatch.setattr(monitor, "load_config", lambda: configured_config)
+        task = make_spec(tmp_project, models={})
+        ledger.upsert_task(task, render_task(task))
+        ledger.hold_provider("primary", time.time() + 3600, "quota")
+
+        result = invoke("status", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 0, result.output
+        out = json.loads(result.stdout)
+        (held,) = out["held"]
+        assert held["task_id"] == task.task_id
+        assert held["kind"] == "never_startable"
+        assert held["reason"] == "never_startable:overflow:5h"
+        assert held["model"] == "overflow/impl"
+        assert out["never_startable"] == []
+
     def test_status_json_includes_subscription_usage(
         self, ledger, data_dir, tmp_project, cli_env, subscription_config
     ):

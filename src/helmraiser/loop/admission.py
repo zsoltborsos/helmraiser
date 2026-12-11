@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -218,7 +217,7 @@ def decide(
 ) -> Decision:
     """Find the first startable queued task and explain the tasks passed over.
 
-    Survey also reports ledger holds and evaluates past a pause or selection.
+    Survey walks one ordered queue and hold snapshot, even past a pause or selection.
     Experiment evaluation can end an expired experiment; use ``forks=False`` to omit it.
     Foreground work requires the queued task's models before routing or applying arms.
     Supplied usage readings are reused for routing and caps instead of being fetched.
@@ -237,27 +236,25 @@ def decide(
     excluded = set(exclude)
     active_scope = scope
     inputs = _AdmissionInputs(ledger, config, readings)
-    positions, pending_holds = (
-        _survey_holds(ledger, config, scope, exclude) if survey else ({}, deque())
-    )
-    excluded.update(skip.task_id for _, skip in pending_holds)
+    surveyed = _survey_queue(ledger, config, scope, excluded) if survey else None
 
     def limit_reached() -> bool:
         return max_skips is not None and len(skips) + len(errors) >= max_skips
 
     while not limit_reached():
-        row = ledger.next_queued(scope=active_scope, exclude=excluded, config=config)
-        if pending_holds:
-            # Merge held rows into the walk, including any after the last eligible row.
-            position = (
-                len(positions) if row is None else positions.get(row["task_id"], len(positions))
-            )
-            while pending_holds and pending_holds[0][0] < position and not limit_reached():
-                skips.append(pending_holds.popleft()[1])
-        if row is None or limit_reached():
+        row = (
+            next(surveyed, None)
+            if surveyed is not None
+            else ledger.next_queued(scope=active_scope, exclude=excluded, config=config)
+        )
+        if row is None:
             break
+        if isinstance(row, Skip):
+            skips.append(row)
+            continue
         task_id, project = row["task_id"], row["project"]
-        excluded.add(task_id)
+        if not survey:
+            excluded.add(task_id)
         try:
             parsed = parse_task(row["snapshot"], Path(row["source_path"]), config)
             skip = _models_skip(parsed, config) if require_base_models else None
@@ -297,20 +294,20 @@ def decide(
     )
 
 
-def _survey_holds(
+def _survey_queue(
     ledger: Ledger, config: dict[str, Any], scope: ProjectScope, exclude: Collection[str]
-) -> tuple[dict[str, int], deque[tuple[int, Skip]]]:
+) -> Iterator[dict[str, Any] | Skip]:
     # Status readers can use admission without a module-level import cycle.
     from helmraiser.loop.status import held_task_text
 
     held = ledger.held_tasks(scope=scope, config=config)
-    positions: dict[str, int] = {}
-    skips: deque[tuple[int, Skip]] = deque()
-    for position, row in enumerate(ledger.list_tasks(status="queued")):
+    for row in ledger.list_tasks(status="queued"):
         task_id = row["task_id"]
-        positions[task_id] = position
-        if task_id in held and task_id not in exclude and scope.matches(row["project"]):
+        if task_id in exclude or not scope.matches(row["project"]):
+            continue
+        if task_id in held:
             hold = held[task_id]
             kind: SkipKind = "project" if "run_id" in hold else "dependency"
-            skips.append((position, Skip(kind, task_id, held_task_text(task_id, hold), hold)))
-    return positions, skips
+            yield Skip(kind, task_id, held_task_text(task_id, hold), hold)
+        else:
+            yield row

@@ -2422,7 +2422,7 @@ The `status.json` object has these fields:
 | `drafts` | object | Sorted mapping of project paths to counts of tasks with status `draft`; dropped tasks are excluded |
 | `queue_next` | list | The first five queued tasks in dispatch order, not just startable tasks: `task_id`, `id`, `title`, `priority`, `project`, `origin`, and `held_by`. `held_by` is `null` or a project/dependency hold payload. Project-run holds contain `{run_id, status, pending}` (`pending` is `plan`, `merge` or `scope` for a run awaiting approval, else `null`). Dependency holds contain `{reason: "depends_on", unmet: [{id, reason, text}]}`; combined holds retain both sets of fields. Other admission skips do not affect this list or its `held_by` values |
 | `held` | list | Admission skips in queue order, reported even while paused. Every row has `task_id`, `id`, `title`, `project`, and `origin`. Project and dependency holds have the unchanged `queue_next[].held_by` payload and no `kind` or top-level `text`. Other reported skips carry their skip payload plus `kind` (`invalid`, `provider`, `caps`, or `never_startable`) and `text` |
-| `never_startable` | list | With caps enforced, every queued task whose projected usage alone reaches `stop_at`, so `work` never starts it: `task_id`, `id`, `title`, `project`, `reason` (`never_startable:<provider>:<window>`), `model` (whose monthly limit is used), `projected` (fraction of the window), `projection_usd`, `stop_at`, and `text` (what to change). Empty with caps off |
+| `never_startable` | list | With caps enforced, every queued task whose pre-routing projection alone reaches `stop_at`: `task_id`, `id`, `title`, `project`, `reason` (`never_startable:<provider>:<window>`), `model` (whose monthly limit is used), `projected` (fraction of the window), `projection_usd`, `stop_at`, and `text` (what to change). Empty with caps off |
 | `running` | list | One object per run that is neither terminal, awaiting approval nor resuming: `run_id`, `task`, `project`, `id`, `title`, `stage`, `iteration` (count so far), `cost_usd`, `minutes` since start. `id` and `title` are the task's short id and title from the ledger, or `null` when the task row is missing |
 | `resuming` | list | One object per run handed back to the worker (see [Resuming runs](#resuming-runs)): `run_id`, `task`, `project`, `id`, `title`, and `stage`, where the worker resumes it (`start`, `implement` or `verify`; `new` for a pair's second run that has not started, see [Forking a task into a pair](#forking-a-task-into-a-pair)). `held_by` is `null` when no project-admission hold prevents resuming, otherwise the hold preventing this run from resuming now, using the same shape as `queue_next[].held_by` |
 | `reworks` | list | Reworked active/awaiting runs and terminal runs from the last 24h: `run_id`, `task`, `status`, `rework_rounds`, and ordered `reworks` requests with full notes. Reworked `running`/`resuming` rows also include `rework_rounds` and `reworks`; unrelated rows keep their shape |
@@ -2441,8 +2441,10 @@ The `status.json` object has these fields:
 
 Status does not check Leeboard or report missing model configuration in `held`. It uses the
 [reader limits below](#why-a-task-is-not-starting). `worker.skips` still reports the worker's
-own reasons, and `never_startable` still lists projection warnings separately. A `never_startable`
-row in `held` repeats that warning when it is the admission reason; it does not replace the list.
+own reasons. The separate `never_startable` list checks the queued models before routing,
+while a `never_startable` row in `held` reflects the admission check after routing. The
+warnings can overlap, but need not: an overflow implementer can reach its projection cap
+when the queued implementer does not.
 
 The `scouts` object also includes `lenses` as described above; its activity fields have this shape:
 

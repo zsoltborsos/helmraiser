@@ -588,6 +588,23 @@ def test_decide_survey(
     assert [s.text for s in holds] == [_held_text(row) for row in held_rows]
 
 
+def test_decide_survey_calculates_ledger_holds_once(ledger, tmp_project, config, monkeypatch):
+    held = queue_spec(ledger, tmp_project, "held", depends_on=("missing",), priority="high")
+    ready = queue_spec(ledger, tmp_project, "ready")
+    invalid = queue_spec(ledger, tmp_project, "invalid", verify=(), priority="low")
+    holds = Mock(wraps=ledger.held_tasks)
+    monkeypatch.setattr(ledger, "held_tasks", holds)
+
+    result = admission.decide(ledger, config, ProjectScope(), survey=True, forks=False)
+
+    assert result.next_task == ledger.get_task(ready.task_id)
+    assert [(skip.kind, skip.task_id) for skip in result.skips] == [
+        ("dependency", held.task_id),
+        ("invalid", invalid.task_id),
+    ]
+    holds.assert_called_once()
+
+
 @pytest.mark.parametrize("survey", [False, True])
 def test_decide_does_not_evaluate_held_tasks(
     ledger, tmp_project, second_project, project_holder, config, monkeypatch, survey

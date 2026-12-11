@@ -5,7 +5,9 @@ from datetime import datetime
 from unittest.mock import Mock
 
 import pytest
+from typer.testing import CliRunner
 
+from helmraiser.cli import app, commands
 from helmraiser.cli.commands import _held_rows, _held_text
 from helmraiser.config import SUBSCRIPTION_TEMPLATES, models_not_configured_message
 from helmraiser.ledger.db import ProjectScope
@@ -93,6 +95,37 @@ def test_decide_queue(ledger, tmp_project, config, queue, kwargs, next_name, exp
         assert not skip.is_hold
         assert skip.to_json() == {"skipped": skip.task_id, **payloads[skip.kind]}
         assert skip.text == texts[skip.kind]
+
+
+def test_work_dry_run_agrees_with_limited_decide(
+    ledger, tmp_project, config, data_dir, fake_pi, monkeypatch
+):
+    first = queue_spec(ledger, tmp_project, "first", priority="critical", verify=())
+    second = queue_spec(ledger, tmp_project, "second", priority="normal")
+    queue_spec(ledger, tmp_project, "third", priority="low")
+    scope = ProjectScope()
+
+    skipped = admission.decide(ledger, config, scope, forks=False, max_skips=1)
+    assert skipped.next_task is None and skipped.errors == []
+    (skip,) = skipped.skips
+    assert (skip.kind, skip.task_id) == ("invalid", first.task_id)
+    selected = admission.decide(
+        ledger, config, scope, forks=False, max_skips=1, exclude={first.task_id}
+    )
+    assert selected.skips == [] and selected.errors == []
+    assert selected.next_task == ledger.get_task(second.task_id)
+
+    monkeypatch.setattr(commands, "load_config", lambda: config)
+    result = CliRunner().invoke(
+        app, ["work", "--once", "--dry-run", "--json", "--data-dir", str(data_dir)]
+    )
+
+    assert result.exit_code == 0, result.output
+    skip_line, preview, *_ = map(json.loads, result.output.splitlines())
+    assert skip_line == skip.to_json()
+    assert preview["dry_run"] is True and preview["task_id"] == selected.next_task["task_id"]
+    assert ledger.list_runs() == []
+    assert fake_pi.calls() == []
 
 
 @pytest.fixture

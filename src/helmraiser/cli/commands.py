@@ -1203,26 +1203,37 @@ def work(
                 holds.clear()
             record(outcome, governed.task)
             continue
-        row = ledger.next_queued(scope=scope, exclude=excluded_task_ids, config=config)
+        decision = admission.decide(
+            ledger,
+            config,
+            scope,
+            gate=holds,
+            exclude=excluded_task_ids,
+            no_caps=no_caps,
+            forks=not dry_run,
+            max_skips=1,
+        )
+        if decision.paused:
+            continue
+        if decision.skips:
+            (skip,) = decision.skips
+            if skip.kind == "models":
+                require_models(config, skip.payload["missing"], as_json=as_json)
+            excluded_task_ids.add(skip.task_id)
+            if as_json:
+                typer.echo(json.dumps(skip.to_json()))
+            else:
+                typer.echo(f"skipped {skip.task_id}: {skip.text}")
+            continue
+        if decision.errors:
+            raise decision.errors[0].error
+        row = decision.next_task
         if row is None:
             break
-        selected_task = _task_from_row(row, config)
-        require_models(config, WORK_MODEL_ROLES, task=selected_task, as_json=as_json)
-        task, routing_decisions = admission.dispatch_task(selected_task, ledger, config)
-        # The fork is decided here, when the task is about to be claimed. A dry run
-        # shows the task as it is queued, with no arm.
-        fork = (
-            None if dry_run else fork_decision(task, ledger, config, datetime.now(UTC).timestamp())
-        )
-        skip = _task_skip(task, ledger, config, no_caps, holds=holds, fork=fork)
-        if skip is not None:
-            excluded_task_ids.add(task.task_id)
-            payload, text = skip
-            if as_json:
-                typer.echo(json.dumps({"skipped": task.task_id, **payload}))
-            else:
-                typer.echo(f"skipped {task.task_id}: {text}")
-            continue
+        task = decision.task
+        assert task is not None
+        routing_decisions = decision.routing
+        fork = decision.fork
         isolation = for_level(task.isolation, config)
         if isinstance(isolation, ProcessIsolation):
             defaults = load_project_defaults(task.project)

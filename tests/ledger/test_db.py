@@ -8,7 +8,8 @@ import sqlite3
 import threading
 import time
 import warnings
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import count
@@ -112,8 +113,19 @@ def make_v11_ledger(path: Path, run_status: str = "awaiting_approval") -> list[s
         conn.close()
 
 
-def backups(path: Path) -> list[Path]:
-    return sorted(path.parent.glob(f"{path.name}.v11-*.bak"))
+def make_v12_ledger(path: Path, run_status: str = "awaiting_approval") -> list[str]:
+    """A version 12 ledger with the same rows as the version 11 fixture."""
+    make_v11_ledger(path, run_status)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript(ledger_db._EXPERIMENT_SCHEMA)
+        conn.execute("PRAGMA user_version = 12")
+        conn.commit()
+        assert frozen_shape(conn) == expected_shape(12)
+        return list(conn.iterdump())
+
+
+def backups(path: Path, version: int = 11) -> list[Path]:
+    return sorted(path.parent.glob(f"{path.name}.v{version}-*.bak"))
 
 
 EXPECTED_TABLES = {
@@ -536,6 +548,117 @@ class TestUpgradeFromVersion11:
         assert [b.name for b in backups(path) if b.is_file()] == [
             "helmraiser.db.v11-20261125T120001Z.bak"
         ]
+
+
+class TestUpgradeFromVersion12:
+    @staticmethod
+    def seed_experiment(path: Path) -> list[str]:
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute(
+                "INSERT INTO experiments (name, arms, quota_brake, started_at) VALUES (?, ?, ?, ?)",
+                ("skills", json.dumps({"A": {}, "B": {}}), 0.85, 6),
+            )
+            conn.commit()
+            return list(conn.iterdump())
+
+    def test_upgrade_keeps_rows_adds_tables_and_backs_up(self, tmp_path: Path, distinct_stamps):
+        path = tmp_path / "helmraiser.db"
+        make_v12_ledger(path)
+        before = self.seed_experiment(path)
+
+        with Ledger(path) as ledger:
+            assert ledger.schema_version == SCHEMA_VERSION
+            assert ledger.experiments_available and ledger.batches_available
+            assert ledger.upgrade_pending is None
+            assert ledger.active_experiment()["arms"] == {"A": {}, "B": {}}
+            assert ledger.get_run("run-1")["status"] == "awaiting_approval"
+            assert frozen_shape(ledger._get_conn()) == expected_shape(13)
+            assert set(before) <= set(ledger._get_conn().iterdump())
+
+        (backup,) = backups(path, version=12)
+        assert backup.name == "helmraiser.db.v12-20261125T120000Z.bak"
+        with closing(sqlite3.connect(backup)) as conn:
+            assert list(conn.iterdump()) == before
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
+
+        Ledger(path).close()
+        assert backups(path, version=12) == [backup]
+        assert backups(path, version=11) == []
+
+    def test_live_run_defers_the_upgrade_to_a_later_open(self, tmp_path: Path):
+        path = tmp_path / "helmraiser.db"
+        make_v12_ledger(path, run_status="running")
+        with Ledger(path) as ledger:
+            assert ledger.schema_version == 12
+            assert ledger.experiments_available and not ledger.batches_available
+            assert (
+                ledger.upgrade_pending
+                == "ledger upgrade to version 13 pending: 1 run still running"
+            )
+            experiment_id = ledger.start_experiment("skills", {"A": {}, "B": {}}, quota_brake=0.85)
+            assert ledger.active_experiment()["id"] == experiment_id
+            ledger.finish_run("run-1", "landed")
+            assert ledger.get_run("run-1")["status"] == "landed"
+        assert backups(path, version=12) == []
+
+        with Ledger(path) as ledger:
+            assert ledger.schema_version == SCHEMA_VERSION
+            assert ledger.experiments_available and ledger.batches_available
+            assert ledger.get_experiment("skills")["id"] == experiment_id
+        assert len(backups(path, version=12)) == 1
+
+    def test_read_only_open_does_not_upgrade(self, tmp_path: Path):
+        path = tmp_path / "helmraiser.db"
+        make_v12_ledger(path)
+        before = self.seed_experiment(path)
+        with Ledger(path, read_only=True) as ledger:
+            assert ledger.schema_version == 12
+            assert ledger.experiments_available and not ledger.batches_available
+            assert (
+                ledger.upgrade_pending == "ledger upgrade to version 13 pending: opened read-only"
+            )
+            assert ledger.active_experiment()["name"] == "skills"
+            assert ledger.get_run("run-1")["status"] == "awaiting_approval"
+        with closing(sqlite3.connect(path)) as conn:
+            assert list(conn.iterdump()) == before
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert backups(path, version=12) == []
+
+    def test_concurrent_openers_upgrade_once(self, tmp_path: Path, monkeypatch):
+        path = tmp_path / "helmraiser.db"
+        before = make_v12_ledger(path)
+        barrier = threading.Barrier(2, timeout=10)
+        real_write = Ledger._write
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 11, 25, 12, tzinfo=UTC)
+
+        @contextmanager
+        def write_after_both_backups(self):
+            barrier.wait()
+            with real_write(self) as conn:
+                yield conn
+
+        monkeypatch.setattr(ledger_db, "datetime", Clock)
+        monkeypatch.setattr(Ledger, "_write", write_after_both_backups)
+
+        def open_ledger() -> int:
+            with Ledger(path) as ledger:
+                assert ledger.upgrade_pending is None
+                return ledger.schema_version
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            openers = [pool.submit(open_ledger) for _ in range(2)]
+            assert [opener.result() for opener in openers] == [SCHEMA_VERSION] * 2
+
+        (backup,) = backups(path, version=12)
+        with closing(sqlite3.connect(backup)) as conn:
+            assert list(conn.iterdump()) == before
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
+        with closing(sqlite3.connect(path)) as conn:
+            assert frozen_shape(conn) == expected_shape(13)
 
 
 class TestExperiments:

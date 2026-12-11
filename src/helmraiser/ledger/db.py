@@ -1932,6 +1932,38 @@ class Ledger:
             )
             return cursor.rowcount == 1
 
+    def set_batch_limits(
+        self, job_id: str, *, max_calls: int | None = None, max_cost_usd: float | None = None
+    ) -> bool:
+        """Replace the supplied limits; ``None`` leaves that limit unchanged."""
+        self._require_batches()
+        assignments = []
+        values: list[int | float] = []
+        if max_calls is not None:
+            assignments.append("max_calls = ?")
+            values.append(max_calls)
+        if max_cost_usd is not None:
+            assignments.append("max_cost_usd = ?")
+            values.append(max_cost_usd)
+        if not assignments:
+            return False
+        placeholders = ", ".join("?" for _ in BATCH_TERMINAL)
+        with self._write() as conn:
+            cursor = conn.execute(
+                f"UPDATE batch_jobs SET {', '.join(assignments)} "
+                f"WHERE job_id = ? AND status NOT IN ({placeholders})",
+                (*values, job_id, *BATCH_TERMINAL),
+            )
+            return cursor.rowcount == 1
+
+    def set_batch_items(self, job_id: str, done: int, failed: int) -> None:
+        self._require_batches()
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE batch_jobs SET items_done = ?, items_failed = ? WHERE job_id = ?",
+                (done, failed, job_id),
+            )
+
     # ── Events ────────────────────────────────────────────────────────
 
     def append_event(

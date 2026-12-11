@@ -1342,6 +1342,45 @@ class TestBatchJobs:
         assert [paused, cancelled].count(True) == 1
         assert ledger.get_batch_job(job_id)["status"] == ("paused" if paused else "cancelled")
 
+    def test_set_batch_limits(self, ledger):
+        job = self.job(max_calls=12, max_cost_usd=0.5)
+        job_id = job["job_id"]
+        ledger.create_batch_job(job)
+        assert not ledger.set_batch_limits("batch-ffffffff", max_calls=13)
+        assert not ledger.set_batch_limits(job_id)
+        assert ledger.set_batch_limits(job_id, max_calls=13)
+        row = ledger.get_batch_job(job_id)
+        assert (row["max_calls"], row["max_cost_usd"]) == (13, 0.5)
+        assert ledger.set_batch_limits(job_id, max_cost_usd=1.0)
+        row = ledger.get_batch_job(job_id)
+        assert (row["max_calls"], row["max_cost_usd"]) == (13, 1.0)
+        assert ledger.move_batch_job(job_id, "paused", pause_kind="limit")
+        assert ledger.set_batch_limits(job_id, max_calls=0, max_cost_usd=0.0)
+        row = ledger.get_batch_job(job_id)
+        assert (row["max_calls"], row["max_cost_usd"]) == (0, 0.0)
+        assert row["status"] == "paused"
+
+    @pytest.mark.parametrize("status", sorted(BATCH_TERMINAL))
+    def test_set_batch_limits_refuses_terminal_jobs(self, ledger, status):
+        job = self.job(max_calls=12, max_cost_usd=0.5)
+        job_id = job["job_id"]
+        ledger.create_batch_job(job)
+        assert ledger.claim_batch_job(job_id, pid=42)
+        assert ledger.move_batch_job(job_id, status)
+        before = ledger.get_batch_job(job_id)
+        assert not ledger.set_batch_limits(job_id, max_calls=13, max_cost_usd=1.0)
+        assert ledger.get_batch_job(job_id) == before
+
+    def test_set_batch_items(self, ledger):
+        job = self.job()
+        job_id = job["job_id"]
+        ledger.create_batch_job(job)
+        before = ledger.get_batch_job(job_id)
+        ledger.set_batch_items(job_id, done=3, failed=2)
+        assert ledger.get_batch_job(job_id) == {**before, "items_done": 3, "items_failed": 2}
+        ledger.set_batch_items(job_id, done=5, failed=1)
+        assert ledger.get_batch_job(job_id) == {**before, "items_done": 5, "items_failed": 1}
+
 
 class TestAtomicAdmission:
     @pytest.mark.parametrize("update", ["upsert", "snapshot"])

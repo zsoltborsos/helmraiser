@@ -19,6 +19,7 @@ Update them in the commit that lands a slice.
 | `cli/clean_commands.py` | Manual `clean` command: dry-run, project filtering and JSON results |
 | `cli/land_commands.py`, `loop/landing.py` | `land`: Leeboard holds, shared PR approval, CI, non-force base push, best-effort local fast-forward and merge confirmation |
 | `cli/compare_commands.py` | Blind comparison CLI and one-shot judge session |
+| `cli/batch_commands.py` | Batch jobs: `batch submit\|status\|pause\|resume\|cancel\|results` |
 | `cli/eval_commands.py`, `loop/eval_review.py` | `eval review\|report`: review replay of past runs under reviewer variants, blind judging and the report |
 | `cli/scout_commands.py`, `loop/scout.py` | `scout` (one read-only scout session that writes drafts) and `drafts list\|request` |
 | `cli/caps_commands.py`, `loop/spend.py`, `loop/live_usage.py`, `loop/routing.py` | `caps on\|off\|reset`; ledger-derived subscription usage, live Omarchy / OpenCode Go readings, headroom and model routing |
@@ -37,6 +38,7 @@ Update them in the commit that lands a slice.
 | `loop/transitions.py` | `settle_run`, the shared path for ending or parking a run |
 | `loop/intake.py` | Intake preparation, acceptance checking, scope notes, related-test augmentation, and file and ledger queueing |
 | `loop/compare.py` | Run selection, blind prompt, verdict parsing and comparison rendering |
+| `loop/batch.py` | Batch job input snapshots, estimates and ledger-backed job payloads |
 | `loop/{verify,evidence,review,merge,delivery,budget,prompts,status,report,shell,excerpt,redact}.py` | Loop pieces |
 | `loop/reconcile.py`, `loop/model_report.py` | Closing ledger runs whose worker died; `report --models` efficiency view |
 | `loop/cleanup.py` | Failed/aborted worktree eligibility, safe removal and cleanup events; shared by `clean` and the worker sweep. Also removes a clean worktree when `record-landed` lands a run |

@@ -9,7 +9,7 @@ See also the [execution model](architecture/execution-model.md).
 ## Contents
 
 - [Requirements](#requirements), [model setup](#models-setup), [workflow commands](#quick-start)
-- [Scout drafts](#scout-drafts), [task files](#task-files), [project notes](#project-notes)
+- [Scout drafts](#scout-drafts), [batch jobs](#batch-jobs), [task files](#task-files), [project notes](#project-notes)
 - [Project configuration](#projecttoml), [models and budgets](#model-profiles-and-budgets), [stage skills](#stage-skill-folders)
 - [Policies and delivery](#policies), [isolation](#isolation), [services](#services-for-verify)
 - [Sandbox preflight](#trying-commands-in-the-sandbox), [monitoring](#monitoring), [status contract](#status-contract)
@@ -931,6 +931,140 @@ only when supplied. JSON output includes `"class"` or null; human output shows
 (null for missing or unrecognized stored values). To accept a draft,
 review it and run `helmraiser intake --yes <file>` as usual; nothing is automatically
 queued.
+
+## Batch jobs
+
+A batch job queues one-shot prompts for one exact model. It is not a task and has no
+worktree, verify, review or delivery. These commands submit and manage jobs only:
+neither an executor nor the worker runs batch items yet.
+
+### Submit and estimate
+
+Supply a UTF-8 JSONL file with one object per line, such as this `items.jsonl`:
+
+```jsonl
+{"id":"a","prompt":"Judge A.","system":"Return JSON.","metadata":{"rubric":"v1"}}
+```
+
+Blank lines are ignored. `id` must be a unique nonblank string and `prompt` a nonblank
+string. `system` is an optional string and `metadata` may be any JSON value. Unknown
+keys are errors. Submit reports up to 20 problems with physical line numbers.
+
+```bash
+helmraiser batch submit items.jsonl --model example/judge:low --expect json \
+  --max-output 25 --data-dir ~/.helmraiser --json
+```
+
+For example, if pi's store prices `example/judge` at $2 per million input tokens and
+$6 per million output tokens, and the provider has no subscription entry:
+
+```json
+{
+  "job_id": "batch-9bac0123",
+  "status": "queued",
+  "model": "example/judge:low",
+  "expect": "json",
+  "concurrency": 2,
+  "priority": "normal",
+  "items_total": 1,
+  "items_done": 0,
+  "items_failed": 0,
+  "calls": 0,
+  "tokens_in": 0,
+  "tokens_out": 0,
+  "cost_usd": 0.0,
+  "estimate": {
+    "items": 1,
+    "input_tokens": 5,
+    "output_tokens": 25,
+    "cost_usd": 0.00016,
+    "price_basis": "pi models store: example/judge"
+  },
+  "max_calls": null,
+  "max_cost_usd": null,
+  "pause_reason": null,
+  "pause_kind": null,
+  "error": null,
+  "queued_at": "2026-12-11T12:00:00+00:00",
+  "started_at": null,
+  "ended_at": null,
+  "items_path": "/home/me/.helmraiser/batches/batch-9bac0123/items.jsonl",
+  "results_path": "/home/me/.helmraiser/batches/batch-9bac0123/results.jsonl",
+  "notes": [],
+  "warnings": []
+}
+```
+
+`--model provider/id[:thinking]` is required. It is recorded as supplied, without
+profile resolution or fallback. `--expect` may be omitted or set to `json`.
+`--system-file F` supplies a job-level system prompt. An item's `system` takes
+precedence, even when it is `""`.
+
+- `--max-output N`: positive expected output tokens per item, default `500`.
+- `--concurrency N`: positive, default `2`, at most `batch_max_concurrency` in the
+  config (default `4`).
+- `--max-calls N` and `--max-cost USD`: optional job limits; both accept zero, and
+  cost must be finite. Neither changes the estimate.
+- `--priority`: `critical`, `high`, `normal` (default), or `low`.
+- `--out PATH`: records the expanded absolute destination only. Submit does not
+  write to it.
+
+Submit freezes the estimate along with the job. Per item, it rounds up the total
+system and prompt character count divided by four and adds the expected output
+count as a separate token total. It prices the item at USD per million input and
+output tokens, ignoring cache rates. Prices are read from `models-store.json`
+under `$PI_CODING_AGENT_DIR` (default `~/.pi/agent`), matching the exact provider
+and model ID without the thinking suffix. If tiers are present, each item uses the
+highest `inputTokensAbove` threshold it strictly exceeds, or the base rates if
+none match. The estimate sums these item costs. If there is no usable price,
+`estimate.cost_usd` and `estimate.price_basis` are `null`.
+
+When caps are on and the provider has a subscription with dollar limits and
+`stop_at`, submit checks the 5h, week and month windows in that order. It refuses
+if current usage plus the estimated job cost as a fraction of the window's dollar
+allowance reaches `stop_at`. An unpriced job skips this check and gets a note if
+the subscription otherwise has a refusal rule. A live-only subscription or one
+without `stop_at` gets a note that subscription usage does not cap the job. A
+provider without a subscription gets neither notes nor warnings.
+
+`helmraiser caps off` disables refusal for the selected data dir. `--force` skips
+the check for one submission and is recorded on the job. Both still report usage
+warnings for the job's provider at or above `warn_at` (default 0.8; `null` disables
+warnings). A refused job creates neither a job row nor a snapshot.
+
+### Manage and read jobs
+
+All six commands take `--json` and `--data-dir`. `JOB` is the exact `batch-` ID
+returned by submit. Job objects use the fields in the example above; only submit
+adds `notes` and `warnings`. Progress counters come from the ledger, not the
+results file.
+
+| Command | Behavior |
+| --- | --- |
+| `batch submit ITEMS.jsonl --model MODEL` | Validates, estimates, snapshots and queues a job. |
+| `batch status [JOB]` | Shows one job or `{"jobs":[...]}` with all jobs newest first. |
+| `batch pause JOB` | Moves a queued or running job to paused, with reason and kind `owner`. |
+| `batch resume JOB [--max-calls N] [--max-cost USD]` | Moves a paused job to queued. Supplied limits replace the old ones; omitted limits stay unchanged. |
+| `batch cancel JOB` | Cancels a queued, running or paused job. |
+| `batch results JOB` | Prints the result file verbatim, or nothing if it is absent. With `--json`, returns `job_id`, `status`, `results_path`, `count` and `rows` in one object. `count` is the number of parsed JSON objects, not a ledger counter. |
+
+Commands other than `results` print indented JSON without `--json`. With `--json`,
+errors are `{"error":"..."}` and refusals add `block`; otherwise errors start with
+`Error: `. Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success. |
+| 1 | Operational error, including a malformed result line in JSON mode. |
+| 2 | Invalid input or option, or `upgrade_pending` when the ledger lacks batch tables and cannot yet upgrade. |
+| 3 | Refused by `stop_at`; use `--force` to override for this job. |
+| 4 | Unknown or malformed job ID. |
+| 5 | The current job status does not allow the requested transition. |
+
+Under `<data dir>/batches/<job>/`, submit writes `items.jsonl` with the validated
+lines unchanged and `system.txt` only when `--system-file` was supplied. Later
+edits to the original inputs do not change the snapshot. `results.jsonl` is the
+expected result path; submit does not create it.
 
 ## Task files
 

@@ -378,8 +378,14 @@ async def test_concurrency_reaches_but_never_exceeds_limit(ledger, tmp_path):
     [("paused", "abc"), ("cancelled", "ab"), ("cancelled", "abc"), ("queued", "abc")],
 )
 async def test_owner_stop_drains_active_items(ledger, tmp_path, status, ids):
+    destination = tmp_path / "owner-out.jsonl"
+    destination.write_bytes(b"keep this")
     job_id, results = seed_job(
-        ledger, tmp_path, [{"id": item, "prompt": item} for item in ids], concurrency=2
+        ledger,
+        tmp_path,
+        [{"id": item, "prompt": item} for item in ids],
+        concurrency=2,
+        options={"out": str(destination)},
     )
     adapter = HoldingAdapter(scripts={"batch": PiScript(usage=Usage(1, 2, 0.25))})
     task = asyncio.create_task(run_job(ledger, {}, tmp_path, job_id, adapter=adapter))
@@ -400,6 +406,7 @@ async def test_owner_stop_drains_active_items(ledger, tmp_path, status, ids):
     assert outcome["outcome"] == ("paused" if status == "queued" else status)
     assert outcome["items_done"] == 2 and outcome["cost_usd"] == 0.5
     assert ledger.get_batch_job(job_id)["status"] == status
+    assert destination.read_bytes() == b"keep this"
 
 
 async def test_contract_failure_stops_admission_and_pauses_queue(ledger, tmp_path):
@@ -439,3 +446,31 @@ async def test_executor_error_drains_active_items(ledger, tmp_path):
     assert [row["id"] for row in read_rows(results)] == ["b"]
     assert adapter.started == ["a", "b"]
     assert "unavailable" in ledger.get_batch_job(job_id)["error"]
+
+
+@pytest.mark.parametrize("existing", [True, False])
+async def test_out_replaces_destination_after_completion(ledger, tmp_path, existing):
+    destination = tmp_path / "export" / "out.jsonl"
+    if existing:
+        destination.parent.mkdir()
+        destination.write_bytes(b"old output")
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": "a", "prompt": "check"}], options={"out": str(destination)}
+    )
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=ScriptedPiAdapter())
+    assert outcome["outcome"] == "done" and outcome["results_path"] == str(results)
+    assert destination.read_bytes() == results.read_bytes()
+    assert list(destination.parent.iterdir()) == [destination]
+
+
+async def test_export_failure_keeps_completed_job_and_cleans_temp(ledger, tmp_path):
+    destination = tmp_path / "export" / "not-a-file"
+    destination.mkdir(parents=True)
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": "a", "prompt": "check"}], options={"out": str(destination)}
+    )
+    with pytest.raises(OSError):
+        await run_job(ledger, {}, tmp_path, job_id, adapter=ScriptedPiAdapter())
+    assert ledger.get_batch_job(job_id)["status"] == "done"
+    assert [row["id"] for row in read_rows(results)] == ["a"]
+    assert list(destination.parent.iterdir()) == [destination]

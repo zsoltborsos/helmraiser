@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any, BinaryIO
 
 from helmraiser.ledger.db import Ledger
@@ -213,6 +215,18 @@ def _recover_results(output: BinaryIO, item_ids: set[str]) -> tuple[set[str], in
     return seen, failed, needs_separator
 
 
+def _copy_out(results_path: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    output = NamedTemporaryFile(dir=destination.parent, delete=False)
+    temp_path = Path(output.name)
+    try:
+        with output, results_path.open("rb") as source:
+            shutil.copyfileobj(source, output)
+        os.replace(temp_path, destination)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
 async def run_job(
     ledger: Ledger,
     config: dict[str, Any],
@@ -299,6 +313,11 @@ async def run_job(
     except (OSError, ValueError, RecursionError) as exc:
         ledger.move_batch_job(job_id, "failed", from_=["running"], error=f"{path}: {exc}")
     else:
-        if stop_reason is None and done == len(items):
-            ledger.move_batch_job(job_id, "done", from_=["running"])
+        if (
+            stop_reason is None
+            and done == len(items)
+            and ledger.move_batch_job(job_id, "done", from_=["running"])
+            and (destination := job["options"].get("out")) is not None
+        ):
+            _copy_out(results_path, Path(destination))
     return _outcome(ledger, job_id, results_path)

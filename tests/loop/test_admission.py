@@ -10,7 +10,7 @@ from helmraiser.cli.commands import _held_rows, _held_text
 from helmraiser.config import SUBSCRIPTION_TEMPLATES, models_not_configured_message
 from helmraiser.ledger.db import ProjectScope
 from helmraiser.leeboard import HoldGate
-from helmraiser.loop import admission
+from helmraiser.loop import admission, experiments
 from helmraiser.loop.experiments import Fork, RunArm
 from helmraiser.task.loader import TaskLoadError, render_task
 from helmraiser.task.model import Budget, ModelSpec
@@ -295,6 +295,36 @@ def test_decide_shares_readings(
         dispatch.assert_not_called()
         stop.assert_not_called()
         assert result.routing == []
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="experiment quota brake bypasses admission's cache"
+)
+def test_decide_shares_readings_with_experiment_brake(
+    ledger, tmp_project, config, monkeypatch, fixed_clock
+):
+    experiment_id = ledger.start_experiment(
+        "admission", {"A": {}, "B": {"models": {"implement": "other/m:high"}}}, quota_brake=0.85
+    )
+    config["routing"]["plan"]["enabled"] = True
+    config["subscriptions"]["openai-codex"] = {"stop_at": 0.9}
+    tasks = [queue_spec(ledger, tmp_project, f"task-{i}", models={}) for i in range(3)]
+    live = Mock(return_value={"openai-codex": {"week": {"fraction": 0.4, "resets_at": NOW + 3600}}})
+    usage = Mock(wraps=admission.usage)
+    for module in (admission, experiments):
+        monkeypatch.setattr(module, "live_for", live)
+        monkeypatch.setattr(module, "usage", usage)
+    stop = Mock(wraps=admission.stop_block)
+    monkeypatch.setattr(admission, "stop_block", stop)
+
+    result = admission.decide(ledger, config, ProjectScope(), survey=True)
+
+    assert not result.errors and not result.skips
+    assert result.fork is not None and result.fork.paired
+    assert result.fork.experiment_id == experiment_id
+    assert result.next_task == ledger.get_task(tasks[0].task_id)
+    assert [call.args[2].task_id for call in stop.call_args_list] == [t.task_id for t in tasks]
+    assert (live.call_count, usage.call_count) == (1, 1)
 
 
 def test_decide_does_not_retry_a_failed_usage_read(

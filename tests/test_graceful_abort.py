@@ -112,6 +112,21 @@ def test_abort_releases_dead_worker_lock(_ledger_abort_case):
     assert state.get_lock(task.id) is None
 
 
+def test_abort_ignores_another_runs_lock(_ledger_abort_case):
+    project, ledger, task, run_id, state, _, _ = _ledger_abort_case
+    ledger.update_run(run_id, status="running")
+    other_run_id = str(uuid4())
+    ledger.create_run(run_row(other_run_id, task.task_id, str(project), "running"))
+    state.create_run(other_run_id, task.id)
+    assert state.acquire_lock(other_run_id, task.id, os.getpid())
+    assert state.get_run_lock(run_id) is None
+
+    assert abort_run(project, run_id, FakeProcessController()) is True
+
+    assert ledger.get_run(run_id)["status"] == "aborted"
+    assert state.get_lock(task.id)["run_id"] == other_run_id
+
+
 @pytest.fixture
 def live_pair(tmp_project, tmp_path, configured_config, monkeypatch):
     data_dir = tmp_path / "data"
@@ -189,12 +204,14 @@ def test_pair_abort_signals_live_arm_before_reporting_invalid_status_config(
 
 @pytest.mark.parametrize("landed", [False, True])
 def test_abort_does_not_restamp_without_ledger_transition(_ledger_abort_case, monkeypatch, landed):
-    project, ledger, task, run_id, _, summary, _ = _ledger_abort_case
+    project, ledger, task, run_id, state, summary, _ = _ledger_abort_case
     if landed:
         ledger.finish_run(run_id, "landed")
         ledger.set_task_status(task.task_id, "landed")
         summary.write_text("## Task — landed\n\n- worktree: keep\n")
-    monkeypatch.setattr("helmraiser.loop.abort.is_process_alive", lambda pid, token: not landed)
+    else:
+        assert state.acquire_lock(run_id, task.id, os.getpid())
+    monkeypatch.setattr("helmraiser.storage.state.is_process_alive", lambda pid, token: not landed)
     before_run = ledger.get_run(run_id)
     before = summary.read_bytes()
     assert abort_run(project, run_id, FakeProcessController()) is True

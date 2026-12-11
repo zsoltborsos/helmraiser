@@ -24,8 +24,7 @@ from helmraiser.runner.process_control import (
     ProcessController,
     ProcessIdentity,
 )
-from helmraiser.storage.state import StateManager
-from helmraiser.utils.process import is_process_alive
+from helmraiser.storage.state import StateManager, lock_holder
 
 
 @dataclass(frozen=True)
@@ -109,13 +108,11 @@ def abort_run(
         try:
             ledger = Ledger(ledger_path)
             ledger_run = ledger.get_run(canonical_run_id)
-            lock = state.get_lock(str(run["topic_id"]))
-            worker_pid = int(lock["pid"]) if lock is not None else None
-            worker_token = lock["process_start_token"] if lock is not None else None
+            lock = state.get_run_lock(canonical_run_id)
             if (
                 ledger_run is not None
                 and ledger_run["status"] not in TERMINAL_RUN_STATUSES
-                and not is_process_alive(worker_pid, worker_token)
+                and lock_holder(lock) != "alive"
             ):
                 settle_run(
                     ledger,

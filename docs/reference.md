@@ -2266,7 +2266,8 @@ helmraiser wait <ref> --json
 helmraiser wait <ref> --until end --timeout 600 --interval 5 --json
 ```
 
-`<ref>` resolves in this order: exact run ID, task ID, unique run-ID prefix.
+An exact existing batch job ID takes precedence (see [Waiting for a batch job](#waiting-for-a-batch-job)).
+Otherwise `<ref>` resolves in this order: exact run ID, task ID, unique run-ID prefix.
 A task ID is either the full `<project-slug>:<id>` (including a leading `-`,
 without needing `--`) or a bare ID unique across all projects. Ambiguity errors
 list the matching full task IDs or run IDs. Run refs stay pinned to that run;
@@ -2321,6 +2322,32 @@ pair names no model (see [Blind until the pick](#blind-until-the-pick)).
 | 1 | Run ended `failed` or `aborted`; rejection is `failed` with reason `rejected`. For an unpicked pair: both runs ended so |
 | 2 | Unknown/ambiguous ref, nonqueued task without a run, unreadable/incompatible ledger, or invalid option |
 | 124 | Timeout elapsed first |
+| 130 | Interrupted (Ctrl-C), silently |
+
+#### Waiting for a batch job
+
+```bash
+helmraiser wait batch-9bac0123 --json
+helmraiser wait batch-9bac0123 --until end --timeout 600 --interval 5 --json
+```
+
+Use the exact ID returned by `batch submit`. If the ledger has batch tables but there
+is no matching job, `wait` falls back to run and task resolution. Each poll uses one
+ledger snapshot, with the same `--interval` and `--timeout` rules as for runs.
+
+`--until attention` (default) stops when the job ends or pauses, except for `quota`
+and `usage` pauses, which the worker resumes automatically. `--until end` stops only
+at `done`, `failed`, or `cancelled`. `--json` prints one [batch job object](#manage-and-read-jobs)
+with `timed_out`, or an `error` object. Human output shows status, item progress,
+and cost, with a reason when available and a `helmraiser batch resume` hint for pauses
+that do not resume automatically.
+
+| Code | Meaning |
+|------|---------|
+| 0 | `done`, or a pause that needs attention with `--until attention` |
+| 1 | `failed` or `cancelled` |
+| 2 | Unknown or ambiguous ref after fallback, unreadable ledger, ledger upgrade pending for a batch-shaped ref, or invalid option |
+| 124 | Timeout before the condition was met |
 | 130 | Interrupted (Ctrl-C), silently |
 
 ### Showing one run
@@ -2693,6 +2720,7 @@ The `status.json` object has these fields:
 | `usage` | object | Per subscription and window: `fraction`, `spend_usd`, `resets_at`, `warn_at`, `stop_at` |
 | `routing` | object | `headroom` maps every configured or reported subscription to `has_headroom` and its available `5h`, `week` and `month` windows. Each window has `used`, `elapsed`, `target` and `headroom`; unavailable numeric values are `null`. `has_headroom` is true only when at least one window is present and every window's headroom is strictly above the configured margin |
 | `scouts` | object | Scout routing and activity: `focus_projects`, `paused_projects`, `pending`, `running`, and `recent` as described below |
+| `batches` | object | `queued_count`, `running_count`, `paused_count`, `active`, and `recent`. `active` lists queued, running and paused [batch job objects](#manage-and-read-jobs) in queue order, each with `wait_reason`. For queued jobs the reason is the admission skip if any, otherwise `queue paused`, then `slots busy` if a running worker's slots are full, otherwise `null`. It is `null` on running and paused jobs. `recent` lists jobs that ended in the last 24 hours, newest first, without `wait_reason`. Without batch tables the counts are zero and the lists are empty |
 | `caps_enforced` | boolean | Whether `stop_at` enforcement is active: the `helmraiser caps on` / `off` switch, otherwise on |
 | `paused` | `null` or `{reason, until}` | Queue pause state; `until` is a Unix timestamp or `null` |
 | `held_providers` | object | Provider → `{until, detail}` for active provider holds; expired holds are omitted |
@@ -2736,6 +2764,9 @@ its ledger row. `recent` contains requested and automatic scouts that ended duri
 last 24 hours, newest first. Human status prints one `Scout pending:` or `Scout running:`
 line per active scout and does not print recent scouts. `recent[].drafts` counts drafts
 written by that scout, not currently pending drafts.
+
+Human status also prints one `Batch queued:`, `Batch running:`, or `Batch paused:`
+line per active batch job and does not print recent jobs. `Queue:` still counts only tasks.
 
 ```bash
 helmraiser status --json | jq '{queued_count, awaiting_count, running: (.running | length), paused}'

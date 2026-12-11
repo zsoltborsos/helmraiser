@@ -577,19 +577,38 @@ def queue_next(
         else:
             console.print(f"[yellow]Queue paused:[/yellow] {paused['reason']}")
         raise typer.Exit(code=EXIT_PAUSED)
-    row = ledger.next_queued(scope=scope, config=config)
-    held = _held_rows(ledger, scope, config=config)
+    decision = admission.decide(
+        ledger,
+        config,
+        scope,
+        gate=HoldGate(lambda text: typer.echo(f"[warn] {text}", err=True)),
+        survey=True,
+        forks=False,
+    )
+    row = decision.next_task
+    held = [skip.to_json() for skip in decision.skips if skip.is_hold]
+    skips = [skip for skip in decision.skips if not skip.is_hold]
     if as_json:
-        payload = {"task": _task_row(row) if row else None, "paused": None}
-        typer.echo(json.dumps({**payload, **({"held": held} if held else {})}))
-    elif row is None and held:
+        payload = {"task": _task_row(row) if row is not None else None, "paused": None}
+        if held:
+            payload["held"] = held
+        if skips:
+            payload["skips"] = [
+                {**skip.payload, "task_id": skip.task_id, "kind": skip.kind, "text": skip.text}
+                for skip in skips
+            ]
+        typer.echo(json.dumps(payload))
+        return
+    if row is not None:
+        typer.echo(row["task_id"])
+    elif held or skips:
         typer.echo("no eligible task")
         for item in held:
             typer.echo(f"  held: {_held_text(item)}")
-    elif row is None:
-        typer.echo("no queued task")
     else:
-        typer.echo(row["task_id"])
+        typer.echo("no queued task")
+    for skip in skips:
+        typer.echo(f"  skipped {skip.task_id}: {skip.text}")
 
 
 @queue_app.command("pause")

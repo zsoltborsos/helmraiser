@@ -26,8 +26,10 @@ from helmraiser.loop.intake import _intake_model_overrides, build_intake_prompt
 from helmraiser.loop.preflight import PreflightError
 from helmraiser.pi import skills
 from helmraiser.task.loader import parse_task, render_task, resolve_models
-from helmraiser.task.model import Budget, TaskSpec
+from helmraiser.task.model import Budget, ModelSpec, TaskSpec
 from helmraiser.utils.markdown import parse_frontmatter, serialize_frontmatter
+from tests.conftest import configured_test_config
+from tests.ledger.test_db import make_spec
 from tests.loop.test_preflight import assert_cleaned_up, project_toml, srt_calls
 from tests.loop.test_preflight import srt_log as _srt_log_fixture  # noqa: F401
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
@@ -3536,10 +3538,11 @@ def test_reintake_cannot_redeclare_active_run_scope(
 
 @pytest.mark.parametrize("overlap", [False, True])
 def test_sibling_queue_next(tmp_project, data_dir, ledger, monkeypatch, overlap):
-    from helmraiser.task.loader import render_task
-    from tests.ledger.test_db import make_spec, run_row
+    from tests.ledger.test_db import run_row
 
-    monkeypatch.setattr(commands, "load_config", lambda: {"max_runs_per_project": 2})
+    config = configured_test_config()
+    config["max_runs_per_project"] = 2
+    monkeypatch.setattr(commands, "load_config", lambda: config)
     a = make_spec(tmp_project, "a", paths=("a/**",))
     b = make_spec(tmp_project, "b", paths=(("a/**" if overlap else "b/**"),), status="running")
     for spec in (a, b):
@@ -3585,6 +3588,98 @@ def test_depends_on_queue_next(tmp_project, data_dir, ledger):
     assert text.exit_code == 0, text.output
     assert "no eligible task" in text.output
     assert "missing-one: unknown" in text.output and "missing-two: unknown" in text.output
+
+
+@pytest.mark.parametrize("kind", ["provider", "leeboard"])
+def test_queue_next_names_the_task_work_would_start(
+    tmp_path, tmp_project, data_dir, ledger, git_init, fake_lb, kind
+):
+    second_project = tmp_project
+    if kind == "provider":
+        models = {
+            "implement": ModelSpec("held/impl", "high"),
+            "fallback": ModelSpec("held/fallback", "high"),
+            "review": ModelSpec("other/review", "high"),
+        }
+        first = make_spec(tmp_project, "first", priority="high", models=models)
+        until = datetime.now(UTC).timestamp() + 3600
+        ledger.hold_provider("held", until, "quota")
+        skip_payload = {"reason": "quota:held", "until": until}
+        skip_text = f"held out of quota until {datetime.fromtimestamp(until):%H:%M}"
+    else:
+        first = make_spec(tmp_project, "first", priority="high")
+        second_project = tmp_path / "second"
+        second_project.mkdir()
+        git_init(second_project)
+        holds = [{"id": "hold-one", "title": "Wait", "release": "review the queue"}]
+        fake_lb.write_script({f"check@{tmp_project}": {"exit": 3, "stdout": json.dumps(holds)}})
+        skip_payload = {"leeboard_hold": holds}
+        skip_text = "leeboard hold: [hold-one] Wait (release: review the queue)"
+    second = make_spec(second_project, "second")
+    for spec in (first, second):
+        ledger.upsert_task(spec, render_task(spec))
+
+    result = invoke("queue", "next", "--json", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["task"]["task_id"] == second.task_id
+    assert payload["paused"] is None
+    assert "held" not in payload
+    assert payload["skips"] == [
+        {**skip_payload, "task_id": first.task_id, "kind": kind, "text": skip_text}
+    ]
+    skipped_line = f"  skipped {first.task_id}: {skip_text}"
+    result = invoke("queue", "next", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [second.task_id, skipped_line]
+
+    ledger.dequeue_task(second.task_id)
+    result = invoke("queue", "next", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == ["no eligible task", skipped_line]
+
+
+def test_queue_next_matches_work_dry_run(tmp_project, data_dir, ledger, fake_pi):
+    held = make_spec(tmp_project, "held", priority="critical", depends_on=("missing",))
+    invalid = make_spec(tmp_project, "invalid", priority="high", verify=())
+    free = make_spec(tmp_project, "free")
+    for spec in (held, invalid, free):
+        ledger.upsert_task(spec, render_task(spec))
+
+    preview = invoke("queue", "next", "--json", data_dir=data_dir)
+    work = invoke("work", "--once", "--dry-run", "--json", data_dir=data_dir)
+    assert preview.exit_code == 0, preview.output
+    assert work.exit_code == 0, work.output
+    payload = json.loads(preview.stdout)
+    (dry_run,) = [line for line in map(json.loads, work.stdout.splitlines()) if line.get("dry_run")]
+    assert payload["task"]["task_id"] == dry_run["task_id"] == free.task_id
+    assert [(row["task_id"], row["reason"]) for row in payload["held"]] == [
+        (held.task_id, "depends_on")
+    ]
+    assert [(row["task_id"], row["kind"]) for row in payload["skips"]] == [
+        (invalid.task_id, "invalid")
+    ]
+
+    later = make_spec(tmp_project, "later", priority="low", verify=())
+    ledger.upsert_task(later, render_task(later))
+    preview = invoke("queue", "next", "--json", data_dir=data_dir)
+    assert preview.exit_code == 0, preview.output
+    payload = json.loads(preview.stdout)
+    assert payload["task"]["task_id"] == free.task_id
+    assert [(row["task_id"], row["kind"]) for row in payload["skips"]] == [
+        (invalid.task_id, "invalid"),
+        (later.task_id, "invalid"),
+    ]
+
+
+def test_queue_next_leeboard_warning_stays_on_stderr(tmp_project, data_dir, ledger, fake_lb):
+    task = make_spec(tmp_project)
+    ledger.upsert_task(task, render_task(task))
+    fake_lb.write_script({"check": {"exit": 2}})
+    result = invoke("queue", "next", "--json", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["task"]["task_id"] == task.task_id
+    assert "leeboard: hold check skipped" in result.stderr
 
 
 def test_failed_check_feedback_prompt_and_forwarding(tmp_project, data_dir):

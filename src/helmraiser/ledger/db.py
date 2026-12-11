@@ -1882,6 +1882,56 @@ class Ledger:
         rows = self._get_conn().execute(sql + " ORDER BY priority, queued_at, job_id", params)
         return [self._decode_batch_job(row) for row in rows]
 
+    def claim_batch_job(self, job_id: str, pid: int) -> bool:
+        """Claim a queued job, preserving the timestamp of its first claim."""
+        self._require_batches()
+        with self._write() as conn:
+            cursor = conn.execute(
+                "UPDATE batch_jobs SET status = 'running', pid = ?, "
+                "started_at = COALESCE(started_at, ?) WHERE job_id = ? AND status = 'queued'",
+                (pid, time.time(), job_id),
+            )
+            return cursor.rowcount == 1
+
+    def move_batch_job(
+        self,
+        job_id: str,
+        to: str,
+        *,
+        from_: Collection[str] | None = None,
+        pause_reason: str | None = None,
+        pause_kind: str | None = None,
+        error: str | None = None,
+    ) -> bool:
+        """Move a job only if its current status allows it and matches ``from_``."""
+        self._require_batches()
+        if to == "paused" and pause_kind not in BATCH_PAUSE_KINDS:
+            raise ValueError(f"invalid batch pause_kind: {pause_kind!r}")
+        sources = [
+            status
+            for status, targets in BATCH_TRANSITIONS.items()
+            if to in targets and (from_ is None or status in from_)
+        ]
+        if not sources:
+            return False
+        placeholders = ", ".join("?" for _ in sources)
+        with self._write() as conn:
+            cursor = conn.execute(
+                "UPDATE batch_jobs SET status = ?, pause_reason = ?, pause_kind = ?, "
+                "error = ?, ended_at = COALESCE(?, ended_at) "
+                f"WHERE job_id = ? AND status IN ({placeholders})",
+                (
+                    to,
+                    pause_reason if to == "paused" else None,
+                    pause_kind if to == "paused" else None,
+                    error,
+                    time.time() if to in BATCH_TERMINAL else None,
+                    job_id,
+                    *sources,
+                ),
+            )
+            return cursor.rowcount == 1
+
     # ── Events ────────────────────────────────────────────────────────
 
     def append_event(

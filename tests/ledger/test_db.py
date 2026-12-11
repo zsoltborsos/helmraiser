@@ -21,6 +21,10 @@ import pytest
 
 import helmraiser.ledger.db as ledger_db
 from helmraiser.ledger.db import (
+    BATCH_PAUSE_KINDS,
+    BATCH_STATUSES,
+    BATCH_TERMINAL,
+    BATCH_TRANSITIONS,
     LIVE_RUN_STATUSES,
     SCHEMA_VERSION,
     UPGRADABLE_SCHEMA_VERSIONS,
@@ -1159,6 +1163,15 @@ class TestScouts:
 
 
 class TestBatchJobs:
+    TRANSITIONS = {
+        "queued": {"running", "paused", "cancelled"},
+        "running": {"paused", "done", "failed", "cancelled"},
+        "paused": {"queued", "cancelled"},
+        "done": set(),
+        "failed": set(),
+        "cancelled": set(),
+    }
+
     @staticmethod
     def job(job_id: str = "batch-00000001", **overrides) -> dict[str, Any]:
         return {
@@ -1218,10 +1231,116 @@ class TestBatchJobs:
         assert [row["job_id"] for row in rows] == [critical, early, later, tied]
         assert rows[0]["estimate"] == self.job()["estimate"]
         assert rows[0]["options"] == self.job()["options"]
-        assert ledger.list_batch_jobs("queued") == rows
-        assert ledger.list_batch_jobs({"queued", "running"}) == rows
+        assert ledger.claim_batch_job(critical, pid=42)
+        assert ledger.move_batch_job(later, "paused", pause_kind="owner")
+        assert [row["job_id"] for row in ledger.list_batch_jobs("queued")] == [early, tied]
+        assert [row["job_id"] for row in ledger.list_batch_jobs({"queued", "running"})] == [
+            critical,
+            early,
+            tied,
+        ]
         assert ledger.list_batch_jobs(()) == []
         assert ledger.list_batch_jobs("failed") == []
+
+    def test_lifecycle_constants(self):
+        assert BATCH_STATUSES == self.TRANSITIONS.keys()
+        assert BATCH_TERMINAL == {"done", "failed", "cancelled"}
+        assert BATCH_PAUSE_KINDS == {"owner", "quota", "usage", "limit", "system"}
+        assert BATCH_TRANSITIONS == self.TRANSITIONS
+
+    @pytest.mark.parametrize("source", TRANSITIONS)
+    @pytest.mark.parametrize("destination", TRANSITIONS)
+    def test_transition_matrix(self, ledger, clock, source, destination):
+        job = self.job()
+        job_id = job["job_id"]
+        ledger.create_batch_job(job)
+        if source in {"running", "done", "failed"}:
+            assert ledger.claim_batch_job(job_id, pid=42)
+        if source == "paused":
+            assert ledger.move_batch_job(job_id, "paused", pause_kind="owner", pause_reason="wait")
+        if source in BATCH_TERMINAL:
+            assert ledger.move_batch_job(job_id, source)
+        before = ledger.get_batch_job(job_id)
+        assert before["status"] == source
+        clock.now += 10
+
+        allowed = destination in BATCH_TRANSITIONS[source]
+        changed = ledger.move_batch_job(
+            job_id, destination, pause_reason="quota hold", pause_kind="quota", error="detail"
+        )
+        assert changed is allowed
+        row = ledger.get_batch_job(job_id)
+        if not allowed:
+            assert row == before
+        else:
+            assert row == {
+                **before,
+                "status": destination,
+                "pause_reason": "quota hold" if destination == "paused" else None,
+                "pause_kind": "quota" if destination == "paused" else None,
+                "ended_at": clock.now if destination in BATCH_TERMINAL else None,
+                "error": "detail",
+            }
+
+    def test_move_source_filter(self, ledger):
+        job = self.job()
+        job_id = job["job_id"]
+        ledger.create_batch_job(job)
+        assert not ledger.move_batch_job(job_id, "cancelled", from_={"running"})
+        assert not ledger.move_batch_job(job_id, "cancelled", from_=set())
+        assert not ledger.move_batch_job(job_id, "unknown")
+        assert not ledger.move_batch_job("batch-ffffffff", "cancelled")
+        assert ledger.move_batch_job(job_id, "cancelled", from_={"queued", "running"})
+        assert not ledger.move_batch_job(job_id, "queued", from_={"cancelled"})
+
+    @pytest.mark.parametrize("kind", [None, "unknown"])
+    def test_move_rejects_invalid_pause_kind(self, ledger, kind):
+        job = self.job()
+        job_id = job["job_id"]
+        ledger.create_batch_job(job)
+        before = ledger.get_batch_job(job_id)
+        with pytest.raises(ValueError, match="pause_kind"):
+            ledger.move_batch_job(job_id, "paused", pause_kind=kind)
+        assert ledger.get_batch_job(job_id) == before
+
+    def test_claim_twice_and_after_resume(self, ledger, clock):
+        job = self.job()
+        job_id = job["job_id"]
+        ledger.create_batch_job(job)
+        clock.now = started_at = 110.0
+        assert ledger.claim_batch_job(job_id, pid=42)
+        first = ledger.get_batch_job(job_id)
+        assert first["status"] == "running"
+        assert first["pid"] == 42
+        assert first["started_at"] == started_at
+        clock.now += 10
+        assert not ledger.claim_batch_job(job_id, pid=43)
+        assert ledger.get_batch_job(job_id) == first
+
+        assert ledger.move_batch_job(job_id, "paused", pause_kind="system", error="child exited")
+        assert ledger.move_batch_job(job_id, "queued")
+        assert ledger.get_batch_job(job_id)["error"] is None
+        assert ledger.claim_batch_job(job_id, pid=44)
+        assert ledger.get_batch_job(job_id) == {**first, "pid": 44}
+        assert not ledger.claim_batch_job("batch-ffffffff", pid=45)
+
+    def test_competing_moves(self, ledger):
+        job = self.job()
+        job_id = job["job_id"]
+        ledger.create_batch_job(job)
+        barrier = threading.Barrier(2, timeout=10)
+
+        def move(to: str) -> bool:
+            with Ledger(ledger.db_path) as contender:
+                barrier.wait()
+                return contender.move_batch_job(job_id, to, from_={"queued"}, pause_kind="owner")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pause = pool.submit(move, "paused")
+            cancel = pool.submit(move, "cancelled")
+            paused, cancelled = pause.result(), cancel.result()
+        assert [paused, cancelled].count(True) == 1
+        assert ledger.get_batch_job(job_id)["status"] == ("paused" if paused else "cancelled")
 
 
 class TestAtomicAdmission:

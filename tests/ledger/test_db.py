@@ -14,6 +14,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -32,7 +33,7 @@ from helmraiser.ledger.db import (
 )
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.task.loader import render_task
-from helmraiser.task.model import Budget, ModelSpec, TaskSpec, VerifyStep
+from helmraiser.task.model import PRIORITY_RANK, Budget, ModelSpec, TaskSpec, VerifyStep
 
 
 def schema_shape(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -1155,6 +1156,72 @@ class TestScouts:
         assert failed is not None and failed["intake_error"] == "invalid acceptance"
         with pytest.raises(ValueError, match="invalid scout draft intake status"):
             ledger.set_scout_draft_intake(task_id, status="unknown", proposal=None, error=None)
+
+
+class TestBatchJobs:
+    @staticmethod
+    def job(job_id: str = "batch-00000001", **overrides) -> dict[str, Any]:
+        return {
+            "job_id": job_id,
+            "priority": PRIORITY_RANK["normal"],
+            "model": "a/judge:medium",
+            "provider": "a",
+            "items_total": 10,
+            "concurrency": 2,
+            "estimate": {"cost_usd": 0.25, "model": {"id": "judge"}},
+            "options": {"tags": ["eval", {"suite": "smoke"}]},
+            **overrides,
+        }
+
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        clock = SimpleNamespace(now=100.0)
+        monkeypatch.setattr(ledger_db, "time", SimpleNamespace(time=lambda: clock.now))
+        return clock
+
+    def test_create_and_get(self, ledger, clock):
+        assert ledger.batches_available
+        job = self.job(expect="json", max_calls=12, max_cost_usd=0.5)
+        ledger.create_batch_job({**job, "status": "done", "queued_at": 1, "items_done": 10})
+        assert ledger.get_batch_job(job["job_id"]) == {
+            **job,
+            "status": "queued",
+            "queued_at": clock.now,
+            "items_done": 0,
+            "items_failed": 0,
+            "pause_reason": None,
+            "pause_kind": None,
+            "error": None,
+            "pid": None,
+            "started_at": None,
+            "ended_at": None,
+        }
+        other = self.job("batch-00000002")
+        ledger.create_batch_job(other)
+        row = ledger.get_batch_job(other["job_id"])
+        assert row["expect"] is row["max_calls"] is row["max_cost_usd"] is None
+        assert ledger.get_batch_job("batch-ffffffff") is None
+
+    def test_list_order_and_status_filter(self, ledger, clock):
+        early = "batch-00000004"
+        later = "batch-00000001"
+        tied = "batch-00000003"
+        critical = "batch-00000002"
+        ledger.create_batch_job(self.job(early))
+        clock.now += 1
+        ledger.create_batch_job(self.job(tied))
+        ledger.create_batch_job(self.job(later))
+        clock.now += 1
+        ledger.create_batch_job(self.job(critical, priority=PRIORITY_RANK["critical"]))
+
+        rows = ledger.list_batch_jobs()
+        assert [row["job_id"] for row in rows] == [critical, early, later, tied]
+        assert rows[0]["estimate"] == self.job()["estimate"]
+        assert rows[0]["options"] == self.job()["options"]
+        assert ledger.list_batch_jobs("queued") == rows
+        assert ledger.list_batch_jobs({"queued", "running"}) == rows
+        assert ledger.list_batch_jobs(()) == []
+        assert ledger.list_batch_jobs("failed") == []
 
 
 class TestAtomicAdmission:

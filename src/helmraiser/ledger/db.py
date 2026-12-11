@@ -1827,6 +1827,61 @@ class Ledger:
             )
             return cursor.rowcount == 1
 
+    # ── Batch jobs ────────────────────────────────────────────────────
+
+    def create_batch_job(self, job: Mapping[str, Any]) -> None:
+        self._require_batches()
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO batch_jobs (job_id, status, priority, model, provider, "
+                "items_total, concurrency, expect, max_calls, max_cost_usd, estimate, "
+                "options, queued_at) VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    job["job_id"],
+                    job["priority"],
+                    job["model"],
+                    job["provider"],
+                    job["items_total"],
+                    job["concurrency"],
+                    job.get("expect"),
+                    job.get("max_calls"),
+                    job.get("max_cost_usd"),
+                    json.dumps(job["estimate"]),
+                    json.dumps(job["options"]),
+                    time.time(),
+                ),
+            )
+
+    @staticmethod
+    def _decode_batch_job(row: sqlite3.Row) -> dict[str, Any]:
+        decoded = dict(row)
+        decoded["estimate"] = json.loads(decoded["estimate"])
+        decoded["options"] = json.loads(decoded["options"])
+        return decoded
+
+    def get_batch_job(self, job_id: str) -> dict[str, Any] | None:
+        if not self.batches_available:
+            return None
+        row = (
+            self._get_conn()
+            .execute("SELECT * FROM batch_jobs WHERE job_id = ?", (job_id,))
+            .fetchone()
+        )
+        return self._decode_batch_job(row) if row else None
+
+    def list_batch_jobs(self, status: str | Collection[str] | None = None) -> list[dict[str, Any]]:
+        if not self.batches_available:
+            return []
+        sql = "SELECT * FROM batch_jobs"
+        params: tuple[str, ...] = ()
+        if status is not None:
+            params = (status,) if isinstance(status, str) else tuple(status)
+            if not params:
+                return []
+            sql += f" WHERE status IN ({', '.join('?' for _ in params)})"
+        rows = self._get_conn().execute(sql + " ORDER BY priority, queued_at, job_id", params)
+        return [self._decode_batch_job(row) for row in rows]
+
     # ── Events ────────────────────────────────────────────────────────
 
     def append_event(

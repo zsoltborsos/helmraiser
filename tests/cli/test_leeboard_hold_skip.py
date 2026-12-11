@@ -255,12 +255,9 @@ def harness(ledger, monkeypatch):
 
 
 def admission(ledger, gate):
-    return lambda row: commands._task_skip(
-        commands._task_from_row(row, configured_test_config()),
-        ledger,
-        configured_test_config(),
-        True,
-        holds=gate,
+    config = configured_test_config()
+    return lambda scope, exclude: admission_module.decide(
+        ledger, config, scope, gate=gate, exclude=exclude, no_caps=True
     )
 
 
@@ -288,7 +285,7 @@ def test_leeboard_supervisor_pass_cache_change_and_release(
         harness,
         watch=True,
         poll_s=1,
-        skip=admission(ledger, gate),
+        decide=admission(ledger, gate),
         begin_pass=gate.clear,
     )
     skips = [e for e in events(capsys.readouterr().out) if "skipped" in e]
@@ -303,7 +300,7 @@ def test_leeboard_supervisor_project_scope(ledger, data_dir, harness, tmp_path, 
     queue_real(ledger, b, "b")
     fake_lb.write_script({f"check@{a}": {"exit": 3, "stdout": json.dumps(HOLDS)}})
     gate = HoldGate(lambda text: pytest.fail(text))
-    supervise(ledger, data_dir, harness, skip=admission(ledger, gate), begin_pass=gate.clear)
+    supervise(ledger, data_dir, harness, decide=admission(ledger, gate), begin_pass=gate.clear)
     assert [s["project"] for s in harness.spawned] == [str(b)]
     assert ledger.get_task(held)["status"] == "queued"
     assert all(r["task_id"] != held for r in ledger.list_runs())
@@ -317,12 +314,16 @@ def test_leeboard_supervise_wires_shared_gate(ledger, data_dir, tmp_path, fake_l
 
     class Capture:
         def __init__(self, **options):
-            row = ledger.get_task(row_id)
-            assert options["skip"](row)
-            assert options["skip"](row)
+            def skipped():
+                decision = options["decide"](ProjectScope.of(), set())
+                return [(skip.kind, skip.task_id) for skip in decision.skips]
+
+            expected = [("leeboard", row_id)]
+            assert skipped() == expected
+            assert skipped() == expected
             assert len(fake_lb.calls()) == 1
             options["begin_pass"]()
-            assert options["skip"](row)
+            assert skipped() == expected
             assert len(fake_lb.calls()) == 2
 
         def run(self):
@@ -357,7 +358,7 @@ def make_supervisor(ledger, data_dir, harness, gate):
         poll_s=1,
         stop_file=data_dir / "worker.stop",
         spawn=harness.spawn,
-        skip=admission(ledger, gate),
+        decide=admission(ledger, gate),
         begin_pass=gate.clear,
         notify=lambda row: None,
         as_json=True,

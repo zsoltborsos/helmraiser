@@ -15,7 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +33,7 @@ from helmraiser.cli.supervisor import (
 )
 from helmraiser.cli.worker_commands import update_record
 from helmraiser.ledger.db import Ledger, ProjectScope
+from helmraiser.loop import admission
 from helmraiser.storage.state import StateManager
 from helmraiser.task.loader import render_task
 from helmraiser.task.project import effective_run_limit
@@ -283,6 +284,44 @@ def harness(ledger: Ledger, monkeypatch: pytest.MonkeyPatch) -> Harness:
     return Harness(ledger)
 
 
+def walk(
+    ledger: Ledger,
+    skip: Callable[[dict[str, Any]], tuple[dict[str, Any], str] | None] = lambda row: None,
+    *,
+    config: dict[str, Any] | None = None,
+) -> Callable[[ProjectScope, Collection[str]], admission.Decision]:
+    """Walk synthetic snapshots without parsing them as tasks."""
+    run_config = supervisor.load_config() if config is None else config
+
+    def decide(scope: ProjectScope, exclude: Collection[str]) -> admission.Decision:
+        excluded = set(exclude)
+        skips: list[admission.Skip] = []
+        errors: list[admission.TaskError] = []
+        checked_projects: set[str] = set()
+        while True:
+            row = ledger.next_queued(scope=scope, exclude=excluded, config=run_config)
+            if row is None:
+                break
+            task_id, project = str(row["task_id"]), str(row["project"])
+            try:
+                result = skip(row)
+            except Exception as exc:
+                errors.append(admission.TaskError(task_id, project, exc))
+                scope = scope.without({project})
+                continue
+            checked_projects.add(project)
+            if result is None:
+                break
+            payload, text = result
+            skips.append(admission.Skip("provider", task_id, text, payload))
+            excluded.add(task_id)
+        return admission.Decision(
+            next_task=row, skips=skips, errors=errors, checked_projects=frozenset(checked_projects)
+        )
+
+    return decide
+
+
 def supervise(
     ledger: Ledger, data_dir: Path, harness: Harness, **overrides: Any
 ) -> tuple[SupervisorResult, list[dict[str, Any]]]:
@@ -294,12 +333,14 @@ def supervise(
         "max_runs": None,
         "poll_s": 30.0,
         "stop_file": data_dir / "worker.stop",
-        "skip": lambda row: None,
         "as_json": True,
         "spawn": harness.spawn,
         **overrides,
     }
     harness.run_config = options.get("run_config", {})
+    skip = options.pop("skip", lambda row: None)
+    if "decide" not in options:
+        options["decide"] = walk(ledger, skip, config=options.get("run_config"))
     result = Supervisor(
         ledger=ledger,
         data_dir=data_dir,
@@ -1020,7 +1061,7 @@ class TestHandoff:
             poll_s=1,
             stop_file=data_dir / "worker.stop",
             spawn=harness.spawn,
-            skip=lambda row: None,
+            decide=walk(ledger),
             notify=lambda row: None,
             as_json=True,
             children=[child],
@@ -1109,7 +1150,7 @@ class TestHandoff:
             poll_s=1,
             stop_file=data_dir / "worker.stop",
             spawn=harness.spawn,
-            skip=lambda row: None,
+            decide=walk(ledger),
             notify=lambda row: None,
             as_json=True,
         )
@@ -1183,8 +1224,7 @@ class TestPublish:
 
 
 def queue_real(ledger: Ledger, project: Path, task: str) -> str:
-    """A queued task whose snapshot parses, so the real ``_task_skip`` can load it (and
-    the project's ``project.toml``)."""
+    """A queued task whose snapshot and project defaults admission parses."""
     project.mkdir(parents=True, exist_ok=True)
     return ledger.upsert_task(make_spec(project, task), TASK.format(task_id=task, project=project))
 
@@ -1214,7 +1254,7 @@ class TestProjectErrors:
             poll_s=1,
             stop_file=data_dir / "worker.stop",
             spawn=harness.spawn,
-            skip=lambda row: None,
+            decide=walk(ledger, config=harness.run_config),
             notify=lambda row: None,
             as_json=True,
             controller=FakeController(),
@@ -1273,12 +1313,16 @@ class TestProjectErrors:
         harness.hooks[200] = broken.unlink  # fixed; tried again after the backoff
         harness.hooks[500] = lambda: (data_dir / "worker.stop").write_text("stop\n")
 
-        def skip(row: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
-            task = commands._task_from_row(row, config)
-            return commands._task_skip(task, ledger, config, True)
-
         result, _ = supervise(
-            ledger, data_dir, harness, watch=True, poll_s=60.0, skip=skip, alert=alerts.append
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            poll_s=60.0,
+            decide=lambda scope, exclude: admission.decide(
+                ledger, config, scope, exclude=exclude, no_caps=True
+            ),
+            alert=alerts.append,
         )
 
         spawned = [(entry["project"], entry["at"]) for entry in harness.spawned]
@@ -2434,7 +2478,7 @@ def test_held_pr_parent_excludes_inflight_backoff_and_stop(
         poll_s=1,
         stop_file=data_dir / "worker.stop",
         spawn=harness.spawn,
-        skip=lambda row: None,
+        decide=walk(ledger),
         notify=lambda outcome: None,
         as_json=True,
         clock=harness.clock,

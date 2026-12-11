@@ -7,10 +7,9 @@ A supervisor runs each eligible project's next run in its own child process,
 ``claim_resumable``); the supervisor only picks which projects to start. In watch mode,
 after runnable work is exhausted, eligible focus projects may use spare slots for
 ``python -m helmraiser scout`` children. Project siblings require opt-in disjoint paths;
-scouts never overlap a project child. It starts resumable and queued runs before
-scouts, and starts nothing while the queue is
-paused or for a task that ``work`` would skip (invalid, provider out of quota, over the
-spend caps).
+scouts never overlap a project child. It starts resumable runs first, then selects
+queued tasks through admission, then considers scouts. It starts nothing while the
+queue is paused.
 
 With ``watch`` it never exits on its own: when nothing is eligible it re-checks every
 ``poll_s`` seconds, and at once when a child finishes. A stop request
@@ -47,7 +46,7 @@ import sys
 import time
 import traceback
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -69,6 +68,7 @@ from helmraiser.ledger.db import (
     is_busy,
 )
 from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop.admission import Decision
 from helmraiser.loop.cleanup import clean_worktrees
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile
 from helmraiser.loop.scout import ScoutError, configured_focus_projects, scout_gate
@@ -148,8 +148,6 @@ class AdoptedProcess:
 Spawn = Callable[[str, Path], ChildProcess]
 # (project, stdout file, assigned scout id, optional request id) → child
 ScoutSpawn = Callable[[str, Path, str, int | None, str], ChildProcess]
-# a queued task row → (JSON fields, human text) when ``work`` would skip it
-Skip = Callable[[dict[str, Any]], tuple[dict[str, Any], str] | None]
 # (the new code, announce called just before the exec) → why the process could not be
 # replaced; it returns only then
 Reexec = Callable[["CodeVersion", Callable[[], None]], str]
@@ -368,7 +366,7 @@ class Supervisor:
         base_sync_interval_s: float = 300.0,
         stop_file: Path,
         spawn: Spawn,
-        skip: Skip,
+        decide: Callable[[ProjectScope, Collection[str]], Decision],
         notify: Callable[[dict[str, Any]], None],
         as_json: bool,
         alert: Callable[[str], None] = lambda text: None,
@@ -395,7 +393,7 @@ class Supervisor:
         self.tick = min(1.0, poll_s)
         self.stop_file = stop_file
         self.spawn = spawn
-        self.skip = skip
+        self.decide = decide
         self.begin_pass = begin_pass
         self.notify = notify
         self.alert = alert
@@ -798,21 +796,14 @@ class Supervisor:
     def _next_task(
         self, scope: ProjectScope, skips: dict[str, tuple[dict[str, Any], str]]
     ) -> dict[str, Any] | None:
-        while True:
-            row = self.ledger.next_queued(scope=scope, exclude=set(skips), config=self.run_config)
-            if row is None:
-                return None
-            project = str(row["project"])
-            try:
-                skip = self.skip(row)
-            except Exception as exc:  # the task, or its project.toml, does not load
-                self._project_error(project, "task", exc)
-                scope = scope.without({project})
-                continue
+        decision = self.decide(scope, set(skips))
+        for project in decision.checked_projects:
             self._clear_error(project, "task")
-            if skip is None:
-                return row
-            skips[str(row["task_id"])] = skip
+        for error in decision.errors:
+            self._project_error(error.project, "task", error.error)
+        for skip in decision.skips:
+            skips[skip.task_id] = (dict(skip.payload), skip.text)
+        return decision.next_task
 
     def _report_skips(self, skips: dict[str, tuple[dict[str, Any], str]]) -> None:
         """Say each skip once, and again only when its reason changes."""

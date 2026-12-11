@@ -1098,10 +1098,10 @@ def test_supervisor_previews_routing_without_events(
 
     class PreviewSupervisor:
         def __init__(self, **kwargs):
-            self.skip = kwargs["skip"]
+            self.decide = kwargs["decide"]
 
         def run(self):
-            previews.append(self.skip(ledger.get_task(task.task_id)))
+            previews.append(self.decide(ProjectScope.of(), set()))
             return SupervisorResult()
 
     monkeypatch.setattr(commands, "Supervisor", PreviewSupervisor)
@@ -1110,10 +1110,13 @@ def test_supervisor_previews_routing_without_events(
     )
     assert result.exit_code == 0, result.output
     assert len(previews) == 1
+    (preview,) = previews
     if blocked:
-        assert previews[0][0]["reason"] == "quota:" + held
+        assert preview.next_task is None
+        (skip,) = preview.skips
+        assert (skip.task_id, skip.payload["reason"]) == (task.task_id, "quota:" + held)
     else:
-        assert previews == [None]
+        assert preview.skips == [] and preview.next_task == ledger.get_task(task.task_id)
     assert ledger.list_runs() == []
     assert ledger.get_task(task.task_id)["snapshot"] == snapshot
     assert not (data_dir / "runs").exists()

@@ -18,7 +18,7 @@ from helmraiser.loop import scout as scout_module
 from helmraiser.loop.scout import ScoutError, scout_gate
 from helmraiser.loop.status import build_scout_status
 from helmraiser.pi.adapter import PiJsonAdapter
-from tests.cli.test_supervisor import Harness, supervise
+from tests.cli.test_supervisor import Harness, supervise, walk
 from tests.conftest import FakePi, configured_test_config
 from tests.ledger.test_db import make_spec, run_row
 
@@ -528,7 +528,7 @@ def test_child_safety_gate_race_keeps_request_pending_without_failed_scout(
         spawn=harness.spawn,
         spawn_scout=harness.spawn_scout,
         scout_config=config,
-        skip=lambda row: None,
+        decide=walk(ledger),
         notify=lambda row: None,
         as_json=True,
         sleep=harness.sleep,
@@ -578,7 +578,7 @@ def test_spawn_failure_or_worker_death_preserves_request(tmp_path: Path, worker_
         spawn=harness.spawn,
         spawn_scout=interrupted_spawn,
         scout_config=config_for(Path(project)),
-        skip=lambda row: None,
+        decide=walk(ledger),
         notify=lambda row: None,
         as_json=True,
         sleep=harness.sleep,
@@ -632,7 +632,7 @@ def test_child_output_directory_failure_keeps_request_pending(
         spawn=harness.spawn,
         spawn_scout=spawn,
         scout_config=config_for(Path(project)),
-        skip=lambda row: None,
+        decide=walk(ledger),
         notify=lambda row: None,
         as_json=True,
         sleep=harness.sleep,
@@ -731,7 +731,7 @@ def test_child_failure_before_scout_record_consumes_request_with_recent_failure(
         stop_file=data_dir / "stop",
         spawn=harness.spawn,
         scout_config=config,
-        skip=lambda row: None,
+        decide=walk(ledger),
         notify=lambda row: None,
         as_json=True,
         wall_clock=lambda: 50.0,

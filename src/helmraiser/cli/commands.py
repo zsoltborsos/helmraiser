@@ -82,7 +82,7 @@ from helmraiser.loop import intake as intake_logic
 from helmraiser.loop.budget import completed_active_minutes
 from helmraiser.loop.cleanup import discard_landed_worktree
 from helmraiser.loop.delivery import open_pull_request, pr_body
-from helmraiser.loop.experiments import Fork, fork_decision
+from helmraiser.loop.experiments import Fork
 from helmraiser.loop.intake import _intake_model_overrides, get_intake_adapter
 from helmraiser.loop.pairs import FAILED_RUN_STATUSES, arms, auto_pick, task_pair
 from helmraiser.loop.prompts import REBASE_NOTE, initial_prompt
@@ -1367,11 +1367,6 @@ def _supervise(
         lambda text: typer.echo(json.dumps({"warning": text}) if as_json else f"[warn] {text}")
     )
 
-    def skip(row: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
-        task, _decisions = admission.dispatch_task(_task_from_row(row, config), ledger, config)
-        fork = fork_decision(task, ledger, config, datetime.now(UTC).timestamp())
-        return _task_skip(task, ledger, config, no_caps, holds=holds, fork=fork)
-
     def spawn(project: str, output: Path) -> subprocess.Popen[bytes]:
         argv = _child_argv(project, data_dir=base, no_caps=no_caps)
         return _spawn_child(argv, output)
@@ -1410,7 +1405,9 @@ def _supervise(
         spawn_scout=spawn_scout,
         run_config=config,
         scout_config=config,
-        skip=skip,
+        decide=lambda scope, exclude: admission.decide(
+            ledger, config, scope, gate=holds, exclude=exclude, no_caps=no_caps
+        ),
         begin_pass=holds.clear,
         notify=lambda outcome: _notify_run(outcome, notify),
         as_json=as_json,

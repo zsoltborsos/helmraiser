@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 from helmraiser.cli import app, commands, supervisor
 from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.pipeline.worktree import WorktreeManager
+from tests.cli.test_supervisor import walk
 from tests.loop.test_cleanup import git, seed_run
 
 runner = CliRunner()
@@ -111,7 +112,7 @@ def worker(ledger, tmp_path, monkeypatch, maintenance):
         poll_s=30,
         stop_file=tmp_path / "stop",
         spawn=Mock(),
-        skip=lambda row: None,
+        decide=walk(ledger, config={}),
         notify=lambda payload: None,
         as_json=True,
         clock=lambda: ticks[0],

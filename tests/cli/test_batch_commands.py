@@ -234,6 +234,18 @@ def test_batch_submit_rejects_unrepresentable_metadata(data_dir: Path, source: P
     assert_no_jobs(data_dir)
 
 
+@pytest.mark.parametrize("field", ["id", "prompt", "system"])
+def test_batch_submit_rejects_non_utf8_item_text(data_dir: Path, source: Path, field: str) -> None:
+    item = {"id": "a", "prompt": "go", field: "\ud800"}
+    source.write_text("\n" + json.dumps(item) + "\n", encoding="utf-8")
+
+    result = invoke(data_dir, "submit", str(source), "--model", "provider/id")
+
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.stdout) == {"error": f"line 2: {field} must be valid UTF-8"}
+    assert_no_jobs(data_dir)
+
+
 def test_batch_submit_reports_input_errors(data_dir: Path, source: Path, config: dict) -> None:
     source.write_bytes(b'{broken\n\n{"id":"","prompt":false,"prompts":"wrong key"}\n')
     result = invoke(data_dir, "submit", str(source), "--model", "provider/id")

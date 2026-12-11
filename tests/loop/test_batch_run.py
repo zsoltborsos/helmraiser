@@ -185,6 +185,28 @@ async def test_unreadable_snapshot_fails_job(ledger, tmp_path, contents):
     assert not results.exists()
 
 
+@pytest.mark.parametrize("field", ["id", "prompt", "system"])
+async def test_resume_rejects_non_utf8_item_text_before_dispatch(ledger, tmp_path, field):
+    items = [{"id": item, "prompt": item} for item in "abc"]
+    job_id, results = seed_job(ledger, tmp_path, items)
+    prior = b'{"id":"a","raw_text":"first answer"}\n'
+    results.write_bytes(prior)
+    items[-1][field] = "\ud800"
+    results.with_name("items.jsonl").write_text(
+        "".join(json.dumps(item) + "\n" for item in items), encoding="utf-8"
+    )
+    adapter = ScriptedPiAdapter()
+
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+
+    assert outcome["outcome"] == "failed"
+    assert (
+        f"items.jsonl: line 3: {field} must be valid UTF-8" in ledger.get_batch_job(job_id)["error"]
+    )
+    assert adapter.calls == [] and ledger.batch_progress(job_id)["calls"] == 0
+    assert results.read_bytes() == prior
+
+
 async def test_truncated_snapshot_fails_before_calls_or_export(ledger, tmp_path):
     destination = tmp_path / "out.jsonl"
     job_id, results = seed_job(

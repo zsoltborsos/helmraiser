@@ -78,6 +78,13 @@ def _item_errors(item: dict[str, Any], seen: set[str]) -> Iterator[str]:
         yield "prompt must be a non-blank string"
     if "system" in item and not isinstance(item["system"], str):
         yield "system must be a string"
+    for field in ("id", "prompt", "system"):
+        text = item.get(field)
+        if isinstance(text, str):
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError:
+                yield f"{field} must be valid UTF-8"
     for key in item:
         if key not in _ITEM_KEYS:
             yield f"unknown key {key!r}"

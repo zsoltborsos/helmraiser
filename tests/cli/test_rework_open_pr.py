@@ -408,6 +408,7 @@ def test_open_pr_rebase_admission(env, moved):
     assert result.exit_code == (0 if moved else 2), result.output
     if moved:
         assert env.ledger.reworks(out["run_id"])[0]["rebase"]
+        assert env.ledger.reworks(out["run_id"])[0]["mechanical"] is True
     else:
         assert "nothing to rebase" in result.output
         assert not env.ledger.reworks(out["run_id"])

@@ -182,7 +182,7 @@ def test_reconcile_closes_run_releases_lock_keeps_worktree_and_rewrites_status(
         def fail(*args, **kwargs):
             raise OSError("summary unavailable")
 
-        monkeypatch.setattr("helmraiser.loop.reconcile.restamp_summary", fail)
+        monkeypatch.setattr("helmraiser.loop.transitions.restamp_summary", fail)
 
     result = reconcile(ledger, find_phantom_runs(ledger), FakeController())
 
@@ -195,7 +195,12 @@ def test_reconcile_closes_run_releases_lock_keeps_worktree_and_rewrites_status(
     assert state.get_run(run_id)["status"] == "failed"
     assert state.get_lock(task.id) is None
     assert (worktree / "marker").read_text(encoding="utf-8") == "keep"
-    assert ledger.events(run_id)[-1]["type"] == "reconciled"
+    ended, reconciled = ledger.events(run_id)[-2:]
+    assert reconciled["type"] == "reconciled"
+    assert (ended["type"], ended["payload"]) == (
+        "run_end",
+        {"status": "failed", "failure_reason": result[0]["reason"], "active_minutes": 0.0},
+    )
     status = json.loads((runtime_dir / "helmraiser" / "status.json").read_text())
     assert status["running"] == []
 

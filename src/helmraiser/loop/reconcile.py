@@ -9,11 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from helmraiser.ledger.db import IDLE_RUN_STATUSES, TERMINAL_RUN_STATUSES, Ledger, ProjectScope
-from helmraiser.ledger.rundir import RunDir, restamp_summary
 from helmraiser.loop.abort import AbortCoordinator
-from helmraiser.loop.pairs import auto_pick
 from helmraiser.loop.services import labelled_containers, remove_containers
-from helmraiser.loop.status import write_status
+from helmraiser.loop.transitions import settle_run
 from helmraiser.runner.process_control import ProcessController, ProcessIdentity
 from helmraiser.storage.state import ProcessLease, StateManager
 from helmraiser.utils.process import is_process_alive
@@ -152,27 +150,26 @@ def reconcile(
 
         worker = str(phantom.worker_pid) if phantom.worker_pid is not None else "unknown"
         reason = f"orphaned: worker {worker} is gone"
-        ledger.close_run(phantom.run_id, "failed", reason)
-        if state.get_run(phantom.run_id) is not None:
-            state.update_run_status(phantom.run_id, "failed")
-        try:
-            restamp_summary(RunDir(phantom.run_id, ledger.db_path.parent), "failed")
-        except OSError:
-            pass
-        state.release_lock(phantom.run_id, phantom.lock_topic or phantom.topic_id)
+        settle_run(
+            ledger,
+            phantom.run_id,
+            "failed",
+            reason,
+            state=state,
+            data_dir=ledger.db_path.parent,
+            lock_topic=phantom.lock_topic or phantom.topic_id,
+            active_minutes=0.0,
+        )
         ledger.append_event(
             phantom.run_id,
             "helmraiser",
             "reconciled",
             {"status": "failed", "reason": reason},
         )
-        auto_pick(ledger, phantom.run_id)
         item = phantom.as_dict()
         item.update({"status": "failed", "reason": reason})
         reconciled.append(item)
 
-    if reconciled:
-        write_status(ledger, ledger.db_path.parent)
     return reconciled
 
 

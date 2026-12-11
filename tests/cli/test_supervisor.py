@@ -145,6 +145,8 @@ class Harness:
         self.children: list[FakeChild] = []
         self.spawned: list[dict[str, Any]] = []
         self.scout_spawned: list[dict[str, Any]] = []
+        self.batch_spawned: list[dict[str, Any]] = []
+        self.batch_exit: dict[str, int] = {}
         self.scout_drafts: dict[str, int] = {}
         self.scout_fail: set[str] = set()
         self.max_alive = 0
@@ -281,6 +283,36 @@ class Harness:
         self.max_alive = max(self.max_alive, len(self.alive()))
         return child
 
+    def spawn_batch(self, job_id: str, output: Path) -> FakeChild:
+        pid = 1000 + len(self.children)
+        self.batch_spawned.append({"job_id": job_id, "at": self.now, "output": output})
+
+        def finish() -> int:
+            if exit_code := self.batch_exit.get(job_id, 0):
+                return exit_code
+            # Defer claiming until the child's fake time elapses.
+            assert self.ledger.claim_batch_job(job_id, pid)
+            assert self.ledger.move_batch_job(job_id, "done", from_=["running"])
+            output.write_text(
+                json.dumps(
+                    {
+                        "job_id": job_id,
+                        "outcome": "done",
+                        "items_done": 1,
+                        "items_failed": 0,
+                        "cost_usd": 0,
+                        "results_path": str(output.parent / "results.jsonl"),
+                    }
+                )
+                + "\n"
+            )
+            return 0
+
+        child = FakeChild(self, pid, finish, f"batch:{job_id}")
+        self.children.append(child)
+        self.max_alive = max(self.max_alive, len(self.alive()))
+        return child
+
 
 @pytest.fixture
 def harness(ledger: Ledger, monkeypatch: pytest.MonkeyPatch) -> Harness:
@@ -329,6 +361,13 @@ def walk(
 def supervise(
     ledger: Ledger, data_dir: Path, harness: Harness, **overrides: Any
 ) -> tuple[SupervisorResult, list[dict[str, Any]]]:
+    instance, notices = make_supervisor(ledger, data_dir, harness, **overrides)
+    return instance.run(), notices
+
+
+def make_supervisor(
+    ledger: Ledger, data_dir: Path, harness: Harness, *, batches: bool = False, **overrides: Any
+) -> tuple[Supervisor, list[dict[str, Any]]]:
     notices: list[dict[str, Any]] = []
     options: dict[str, Any] = {
         "scope": ProjectScope.of(),
@@ -341,11 +380,29 @@ def supervise(
         "spawn": harness.spawn,
         **overrides,
     }
+    if batches:
+        config = options.setdefault("run_config", configured_test_config())
+        options.setdefault("spawn_batch", harness.spawn_batch)
+        wall_clock = options.setdefault("wall_clock", harness.clock)
+        options.setdefault(
+            "decide",
+            lambda scope, exclude: admission.decide(
+                ledger,
+                config,
+                scope,
+                exclude=exclude,
+                batches=True,
+                forks=False,
+                now=wall_clock(),
+                readings={},
+                no_caps=options.get("no_caps", False),
+            ),
+        )
     harness.run_config = options.get("run_config", {})
     skip = options.pop("skip", lambda row: None)
     if "decide" not in options:
         options["decide"] = walk(ledger, skip, config=options.get("run_config"))
-    result = Supervisor(
+    instance = Supervisor(
         ledger=ledger,
         data_dir=data_dir,
         notify=notices.append,
@@ -353,8 +410,8 @@ def supervise(
         sleep=harness.sleep,
         clock=harness.clock,
         **options,
-    ).run()
-    return result, notices
+    )
+    return instance, notices
 
 
 def events(output: str) -> list[dict[str, Any]]:
@@ -1051,6 +1108,102 @@ class TestBatchSupervisor:
         supervise(ledger, data_dir, harness, children=[child])
 
         assert ledger.get_batch_job(job_id) == before
+
+    @pytest.mark.parametrize("slots", [1, 2])
+    def test_batch_job_takes_one_slot_and_excludes_unclaimed_jobs(
+        self, ledger, data_dir, harness, slots, capsys, monkeypatch
+    ):
+        first, second = queue_batch(ledger), queue_batch(ledger, 2)
+        instance, _ = make_supervisor(ledger, data_dir, harness, batches=True, max_parallel=slots)
+        monkeypatch.setenv("HELMRAISER_CODE_SNAPSHOT", OLD.commit)
+
+        assert instance._fill() == slots
+        assert ledger.get_batch_job(first)["status"] == "queued"
+        assert instance._fill() == 0
+        assert [entry["job_id"] for entry in harness.batch_spawned] == [first, second][:slots]
+        assert all(child.code_commit == OLD.commit for child in instance.children)
+        assert instance.started == 0
+        harness.now = harness.duration
+        assert instance._reap()
+        assert instance._fill() == 2 - slots
+        assert [entry["job_id"] for entry in harness.batch_spawned] == [first, second]
+        assert harness.max_alive == slots
+        started = [
+            event["batch_started"]
+            for event in events(capsys.readouterr().out)
+            if "batch_started" in event
+        ]
+        assert [(child["kind"], child["job_id"], child["pid"]) for child in started] == [
+            ("batch", first, 1000),
+            ("batch", second, 1001),
+        ]
+
+    @pytest.mark.parametrize("priority", ["critical", "low"])
+    def test_batch_job_mixed_queue_order(
+        self, ledger, data_dir, harness, tmp_project, capsys, priority
+    ):
+        task = make_spec(tmp_project, "task")
+        ledger.upsert_task(task, render_task(task))
+        job_id = queue_batch(ledger, priority=priority)
+
+        result, notices = supervise(ledger, data_dir, harness, batches=True, max_parallel=1)
+
+        order = [
+            key
+            for event in events(capsys.readouterr().out)
+            for key in event
+            if key in {"started", "batch_started"}
+        ]
+        assert order == (
+            ["batch_started", "started"] if priority == "critical" else ["started", "batch_started"]
+        )
+        assert [entry["job_id"] for entry in harness.batch_spawned] == [job_id]
+        assert [run["task_id"] for run in result.outcomes] == [task.task_id]
+        assert notices == result.outcomes
+
+    @pytest.mark.parametrize("exit_code", [5, 7])
+    def test_batch_job_retries_after_backoff(self, ledger, data_dir, harness, exit_code):
+        job_id = queue_batch(ledger)
+        harness.batch_exit[job_id] = exit_code
+        instance, _ = make_supervisor(
+            ledger, data_dir, harness, batches=True, alert=lambda msg: pytest.fail(msg)
+        )
+        queued = ledger.get_batch_job(job_id)
+        assert instance._fill() == 1
+        harness.now = harness.duration
+        assert instance._reap()
+        assert ledger.get_batch_job(job_id) == queued
+        assert instance._fill() == 0
+        harness.now += 59.9
+        assert instance._fill() == 0
+        harness.now = harness.duration + 60.0
+        assert instance._fill() == 1
+        assert [entry["job_id"] for entry in harness.batch_spawned] == [job_id, job_id]
+        assert not instance.batch_backoff
+
+    def test_batch_job_spawn_error_does_not_block_later_job(
+        self, ledger, data_dir, harness, capsys
+    ):
+        first, second = queue_batch(ledger), queue_batch(ledger, 2)
+        attempted = []
+
+        def spawn(job_id, output):
+            if job_id == first:
+                attempted.append(output)
+                output.write_text("partial output")
+                raise OSError("spawn failed")
+            return harness.spawn_batch(job_id, output)
+
+        instance, _ = make_supervisor(ledger, data_dir, harness, batches=True, spawn_batch=spawn)
+        assert instance._fill() == 1
+        (output,) = attempted
+        assert not output.exists()
+        assert output.parent == data_dir / "worker-children"
+        assert [entry["job_id"] for entry in harness.batch_spawned] == [second]
+        assert ledger.get_batch_job(first)["status"] == "queued"
+        assert {"batch_start_error": {"job_id": first, "error": "spawn failed"}} in events(
+            capsys.readouterr().out
+        )
 
 
 class TestStop:

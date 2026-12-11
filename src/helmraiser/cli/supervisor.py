@@ -8,8 +8,8 @@ A supervisor runs each eligible project's next run in its own child process,
 after runnable work is exhausted, eligible focus projects may use spare slots for
 ``python -m helmraiser scout`` children. Project siblings require opt-in disjoint paths;
 scouts never overlap a project child. It starts resumable runs first, then selects
-queued tasks through admission, then considers scouts. It starts nothing while the
-queue is paused.
+queued tasks and batch jobs through admission, then considers scouts. Batch jobs
+use one child slot each and no project slot. It starts nothing while the queue is paused.
 
 With ``watch`` it never exits on its own: when nothing is eligible it re-checks every
 ``poll_s`` seconds, and at once when a child finishes. A stop request
@@ -51,7 +51,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import typer
 
@@ -391,6 +391,7 @@ class Supervisor:
         run_config: dict[str, Any] | None = None,
         scout_config: dict[str, Any] | None = None,
         spawn_scout: ScoutSpawn | None = None,
+        spawn_batch: Callable[[str, Path], ChildProcess] | None = None,
         children: list[Child] | None = None,
         begin_pass: Callable[[], None] | None = None,
         survey_holds: Callable[[ProjectScope, float], Decision] | None = None,
@@ -423,6 +424,7 @@ class Supervisor:
         self.registered: set[int] = set()
         self.scout_config = scout_config
         self.spawn_scout = spawn_scout
+        self.spawn_batch = spawn_batch
         self.children = list(children or [])
         self.started = sum(child.kind == "run" for child in self.children)
         self.stopping = False
@@ -598,8 +600,9 @@ class Supervisor:
     def _run_scope(self) -> ProjectScope:
         self._identify_children()
         blocked = self._backing_off(set(self.backoff))
-        for project in {child.project for child in self.children}:
-            children = [child for child in self.children if child.project == project]
+        project_children = [child for child in self.children if child.kind != "batch"]
+        for project in {child.project for child in project_children}:
+            children = [child for child in project_children if child.project == project]
             if any(c.kind == "scout" or c.process.pid not in self.registered for c in children):
                 blocked.add(project)
                 continue
@@ -729,9 +732,14 @@ class Supervisor:
             if resumable is not None:
                 project, run_id = str(resumable["project"]), str(resumable["run_id"])
             else:
-                row = self._next_task(scope, skips)
-                if row is None:
+                item = self._next_task(scope, skips)
+                if item is None:
                     break
+                kind, row = item
+                if kind == "batch":
+                    if self._start_batch(row):
+                        spawned += 1
+                    continue
                 project, run_id = str(row["project"]), None
             if self._start(project, run_id):
                 spawned += 1
@@ -836,15 +844,33 @@ class Supervisor:
 
     def _next_task(
         self, scope: ProjectScope, skips: dict[str, tuple[dict[str, Any], str]]
-    ) -> dict[str, Any] | None:
-        decision = self.decide(scope, set(skips))
+    ) -> tuple[Literal["task", "batch"], dict[str, Any]] | None:
+        excluded = set(skips)
+        if self.spawn_batch is not None and self.scope.include is None:
+            now = self.clock()
+            self.batch_backoff = {
+                job_id: until for job_id, until in self.batch_backoff.items() if until > now
+            }
+            excluded.update(self.batch_backoff)
+            excluded.update(
+                c.job_id for c in self.children if c.kind == "batch" and c.job_id is not None
+            )
+        decision = self.decide(scope, excluded)
         for project in decision.checked_projects:
             self._clear_error(project, "task")
         for error in decision.errors:
             self._project_error(error.project, "task", error.error)
         for skip in decision.skips:
             skips[skip.task_id] = (dict(skip.payload), skip.text)
-        return decision.next_task
+        if (
+            self.spawn_batch is not None
+            and self.scope.include is None
+            and decision.next_batch is not None
+        ):
+            return "batch", decision.next_batch
+        if decision.next_task is not None:
+            return "task", decision.next_task
+        return None
 
     def _report_skips(self, skips: dict[str, tuple[dict[str, Any], str]]) -> None:
         """Say each skip once, and again only when its reason changes."""
@@ -897,6 +923,37 @@ class Supervisor:
         if run_id is not None:
             text += f", resuming run {run_id}"
         self._say({"started": child.as_dict()}, text)
+        self._publish()
+        return True
+
+    def _start_batch(self, job: dict[str, Any]) -> bool:
+        assert self.spawn_batch is not None
+        job_id = str(job["job_id"])
+        output = self.data_dir / "worker-children" / f"{uuid.uuid4().hex}.jsonl"
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            process = self.spawn_batch(job_id, output)
+        except Exception as exc:
+            output.unlink(missing_ok=True)
+            self.batch_backoff[job_id] = self.clock() + BATCH_RETRY_BACKOFF_S
+            self._say(
+                {"batch_start_error": {"job_id": job_id, "error": str(exc)}},
+                f"batch start failed {job_id}: {exc}",
+            )
+            return False
+        stat = _read_child_stat(process.pid)
+        child = Child(
+            f"batch:{job_id}",
+            process,
+            output,
+            self.wall_clock(),
+            kind="batch",
+            job_id=job_id,
+            start_token=stat[1] if stat else None,
+            code_commit=os.environ.get("HELMRAISER_CODE_SNAPSHOT"),
+        )
+        self.children.append(child)
+        self._say({"batch_started": child.as_dict()}, f"batch started {job_id}")
         self._publish()
         return True
 

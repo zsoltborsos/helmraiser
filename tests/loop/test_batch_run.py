@@ -181,3 +181,61 @@ async def test_unreadable_snapshot_fails_job(ledger, tmp_path, contents):
     assert str(items) in ledger.get_batch_job(job_id)["error"]
     assert adapter.calls == []
     assert not results.exists()
+
+
+@pytest.mark.parametrize("fragment", [b'{"id":"a"', b'{"id":"a","raw_text":"\xc3'])
+async def test_resume_repairs_tail_and_recounts(ledger, tmp_path, fragment):
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": item, "prompt": item} for item in ("a", "b", "c")]
+    )
+    prior = b'{"id":"b","error":"provider: unavailable"}\n'
+    results.write_bytes(prior + fragment)
+    ledger.set_batch_items(job_id, 10, 8)
+    ledger.record_batch_call(job_id, "a", MODEL, tokens_in=2, tokens_out=3, cost_usd=0.25, ok=True)
+
+    def inspect_recovery(_cwd):
+        job = ledger.get_batch_job(job_id)
+        assert (job["items_done"], job["items_failed"]) == (1, 1)
+        assert results.read_bytes() == prior
+
+    adapter = ScriptedPiAdapter(
+        {"batch": [PiScript(action=inspect_recovery, usage=Usage(5, 3, 0.5)), PiScript()]}
+    )
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+    assert [req.prompt for req in adapter.calls] == ["a", "c"]
+    assert [req.session_id for req in adapter.calls] == [f"{job_id}-1", f"{job_id}-3"]
+    assert results.read_bytes().startswith(prior)
+    assert [row["id"] for row in read_rows(results)] == ["b", "a", "c"]
+    assert outcome["outcome"] == "done"
+    assert (outcome["items_done"], outcome["items_failed"]) == (3, 1)
+    assert outcome["cost_usd"] == 0.75
+    assert ledger.batch_progress(job_id)["calls"] == 3
+
+
+async def test_resume_keeps_complete_unterminated_row(ledger, tmp_path):
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": item, "prompt": item} for item in ("a", "b")]
+    )
+    prior = b'{"id":"a","parse_error":{"message":"invalid"}}'
+    results.write_bytes(prior)
+    adapter = ScriptedPiAdapter()
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+    assert [req.prompt for req in adapter.calls] == ["b"]
+    assert results.read_bytes().startswith(prior + b"\n")
+    assert [row["id"] for row in read_rows(results)] == ["a", "b"]
+    assert (outcome["items_done"], outcome["items_failed"]) == (2, 1)
+
+
+@pytest.mark.parametrize("corruption", [b'{"id":"b"\n', b'{"id":"a"}', b'{"id":"foreign"}\n'])
+async def test_resume_rejects_corrupt_complete_line(ledger, tmp_path, corruption):
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": item, "prompt": item} for item in ("a", "b")]
+    )
+    content = b'{"id":"a"}\n' + corruption
+    results.write_bytes(content)
+    adapter = ScriptedPiAdapter()
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+    assert outcome["outcome"] == "failed"
+    assert f"{results}: line 2:" in ledger.get_batch_job(job_id)["error"]
+    assert adapter.calls == []
+    assert results.read_bytes() == content

@@ -9,7 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, BinaryIO
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop.batch import UnknownBatchJob, batch_dir, read_items
@@ -136,6 +136,34 @@ def _outcome(ledger: Ledger, job_id: str, results_path: Path) -> dict[str, Any]:
     }
 
 
+def _recover_results(output: BinaryIO, item_ids: set[str]) -> tuple[set[str], int, bool]:
+    """Read complete rows and trim a torn tail, keeping valid rows byte-for-byte."""
+    seen: set[str] = set()
+    failed = offset = 0
+    needs_separator = False
+    output.seek(0)
+    for number, raw in enumerate(output, 1):
+        needs_separator = not raw.endswith(b"\n")
+        if raw.strip():
+            try:
+                row = json.loads(raw.decode("utf-8"))
+            except (ValueError, RecursionError) as exc:
+                if not needs_separator:
+                    raise ValueError(f"line {number}: invalid JSON: {exc}") from exc
+                output.truncate(offset)
+                needs_separator = False
+                break
+            item_id = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(item_id, str) or item_id not in item_ids:
+                raise ValueError(f"line {number}: expected a result with a snapshot item ID")
+            if item_id in seen:
+                raise ValueError(f"line {number}: duplicate result ID {item_id!r}")
+            seen.add(item_id)
+            failed += bool(row.get("error") or row.get("parse_error"))
+        offset += len(raw)
+    return seen, failed, needs_separator
+
+
 async def run_job(
     ledger: Ledger,
     config: dict[str, Any],
@@ -160,13 +188,18 @@ async def run_job(
         except FileNotFoundError:
             system = None
         path = results_path
-        done = failed = 0
-        ledger.set_batch_items(job_id, done, failed)
-        with path.open("a", encoding="utf-8") as output:
+        with path.open("a+b") as output:
+            seen, failed, needs_separator = _recover_results(output, {item["id"] for item in items})
+            done = len(seen)
+            ledger.set_batch_items(job_id, done, failed)
             for ordinal, item in enumerate(items, 1):
+                if item["id"] in seen:
+                    continue
                 row = await _run_item(ledger, job, item, ordinal, system, adapter, clock)
-                output.write(json.dumps(row, allow_nan=False) + "\n")
+                line = json.dumps(row, allow_nan=False).encode("utf-8") + b"\n"
+                output.write(b"\n" + line if needs_separator else line)
                 output.flush()
+                needs_separator = False
                 done += 1
                 failed += bool(row["error"])
                 ledger.set_batch_items(job_id, done, failed)

@@ -107,7 +107,7 @@ from helmraiser.runner.process_control import (
     ProcessController,
     ProcessIdentity,
 )
-from helmraiser.storage.state import StateManager
+from helmraiser.storage.state import StateManager, lock_holder
 from helmraiser.task.loader import parse_task, render_task, resolve_models
 from helmraiser.task.model import ModelSpec, TaskSpec
 from helmraiser.task.paths import matches_paths, parse_paths
@@ -119,7 +119,6 @@ from helmraiser.task.project import (
     load_project_defaults,
     worktree_manager,
 )
-from helmraiser.utils.process import is_process_alive
 
 RETRY_DELAY_SECONDS = 30.0
 # A pair's second run waits this long for its first run to record a base commit.
@@ -749,7 +748,8 @@ class GovernedRun:
         or idle in the ledger (its ``_close`` could not release it): reconcile closes
         only active runs, so nothing else frees that lock."""
         lock = self.state.get_lock(self.lock_topic)
-        if lock is not None and not is_process_alive(int(lock["pid"]), lock["process_start_token"]):
+        if lock_holder(lock) == "dead":
+            assert lock is not None
             holder = self.ledger.get_run(str(lock["run_id"]))
             if holder is not None and (
                 holder["status"] in TERMINAL_RUN_STATUSES or holder["status"] in IDLE_RUN_STATUSES

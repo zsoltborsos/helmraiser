@@ -253,7 +253,9 @@ async def test_resume_takes_over_only_a_dead_workers_leftover_lock(
     await first.run()
     state = StateManager(tmp_project / ".helmraiser" / "state.db")
     assert state.acquire_lock(first.run_id, first.lock_topic, 424242)
-    monkeypatch.setattr("helmraiser.loop.runner.is_process_alive", lambda pid, token: holder_alive)
+    monkeypatch.setattr(
+        "helmraiser.storage.state.is_process_alive", lambda pid, token: holder_alive
+    )
     ledger.hand_back(first.run_id, "verify")
 
     resumed = resume_rework(first.run_id, ScriptedPiAdapter(), config, ledger, data_dir)
@@ -272,7 +274,7 @@ async def test_fresh_run_takes_over_a_dead_workers_lock_of_a_finished_run(
     await first.run()
     state = StateManager(tmp_project / ".helmraiser" / "state.db")
     assert state.acquire_lock(first.run_id, first.lock_topic, 424242)
-    monkeypatch.setattr("helmraiser.loop.runner.is_process_alive", lambda pid, token: False)
+    monkeypatch.setattr("helmraiser.storage.state.is_process_alive", lambda pid, token: False)
     ledger.set_task_status(task.task_id, "queued")
 
     second, _ = make_run(task, ScriptedPiAdapter(script))

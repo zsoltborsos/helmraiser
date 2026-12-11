@@ -19,16 +19,10 @@ from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.leeboard import find_lb, lb_environment, leeboard_identity
 from helmraiser.loop import spend
-from helmraiser.loop.preflight import (
-    PreflightError,
-    create_throwaway_worktree,
-    remove_throwaway_worktree,
-    run_preflight_steps,
-)
 from helmraiser.loop.preflight import classify_preflight_step as classify_preflight_step
+from helmraiser.loop.preflight import create_throwaway_worktree, remove_throwaway_worktree
 from helmraiser.loop.preflight import failed_scout_preflight as failed_scout_preflight
 from helmraiser.loop.preflight import normalize_scout_preflight as normalize_scout_preflight
-from helmraiser.loop.redact import redact_output, step_environment_values
 from helmraiser.loop.routing import calculate_headroom
 from helmraiser.pi.adapter import session_id_for
 from helmraiser.pi.directives import render_scout_directives
@@ -41,9 +35,9 @@ from helmraiser.project_notes import (
     read_project_notes,
 )
 from helmraiser.task.loader import TaskLoadError, origin_from_text, parse_task, write_task
-from helmraiser.task.model import ID_PATTERN, ModelSpec, TaskSpec, VerifyStep
+from helmraiser.task.model import ID_PATTERN, ModelSpec, TaskSpec
 from helmraiser.task.paths import matches_paths, parse_paths
-from helmraiser.task.project import effective_env, load_project_defaults, worktree_manager
+from helmraiser.task.project import load_project_defaults, worktree_manager
 from helmraiser.task.schema import validate_task
 from helmraiser.utils.markdown import parse_frontmatter, serialize_frontmatter
 
@@ -99,6 +93,18 @@ class IntakeResult(Protocol):
 
 class IntakeCallback(Protocol):
     def __call__(self, spec: TaskSpec, *, feedback: str | None = None) -> IntakeResult: ...
+
+
+class AcceptanceResult(Protocol):
+    @property
+    def result(self) -> dict[str, Any]: ...
+    @property
+    def failed(self) -> list[str]: ...
+    def feedback(self) -> str: ...
+
+
+class AcceptanceCallback(Protocol):
+    def __call__(self, spec: TaskSpec) -> AcceptanceResult: ...
 
 
 class ScoutError(Exception):
@@ -897,6 +903,7 @@ def execute_scout(
     data_dir: Path,
     adapter: PiAdapter,
     intake: IntakeCallback,
+    acceptance: AcceptanceCallback,
     *,
     requested: int | None = None,
     force: bool = False,
@@ -1097,60 +1104,17 @@ def execute_scout(
                     error=None,
                     notes=intake_notes,
                 )
-                steps = [
-                    *intake_outcome.spec.verify,
-                    *(
-                        VerifyStep(
-                            step.name,
-                            step.run,
-                            step.timeout,
-                            step.sandbox,
-                            step.red_on_base,
-                            step.red_output,
-                        )
-                        for step in intake_outcome.spec.evidence
-                    ),
-                ]
-                try:
-                    preflight_payload = run_preflight_steps(
-                        repo,
-                        steps,
-                        config=config,
-                        data_dir=data_dir,
-                        ref=(
-                            f"refs/heads/{intake_outcome.spec.base}"
-                            if intake_outcome.spec.base is not None
-                            else "HEAD"
-                        ),
-                    )
-                    preflight = normalize_scout_preflight(repo, preflight_payload, candidate.files)
-                except PreflightError as exc:
-                    preflight = failed_scout_preflight(str(exc))
-                ledger.set_scout_draft_preflight(spec.task_id, preflight)
-                failed = [
-                    (step, check)
-                    for step, check in zip(preflight["steps"], steps, strict=False)
-                    if step["class"] in {"fail", "sandbox"}
-                ]
-                if attempt or not failed:
+                checked = acceptance(intake_outcome.spec)
+                ledger.set_scout_draft_preflight(spec.task_id, checked.result)
+                if attempt or not checked.failed:
                     break
                 if not _draft_unchanged(ledger, spec.task_id, path, written):
                     _record_preparation_stopped(ledger, spec.task_id)
                     break
                 intake_notes.append(
-                    "re-proposed after a failed acceptance check: "
-                    + ", ".join(step["name"] for step, _ in failed)
+                    "re-proposed after a failed acceptance check: " + ", ".join(checked.failed)
                 )
-                secrets = step_environment_values(
-                    effective_env(intake_outcome.spec, defaults),
-                    defaults.services,
-                    preflight_payload.get("services") or [],
-                )
-                feedback = "\n\n".join(
-                    f"Step: {step['name']}\nCommand: {check.run}\n"
-                    f"Output:\n{redact_output(step['tail'], secrets)[-2000:]}"
-                    for step, check in failed
-                )
+                feedback = checked.feedback()
             preparation = ledger.get_scout_draft(spec.task_id)
             if preparation is not None:
                 preparations.append(preparation)

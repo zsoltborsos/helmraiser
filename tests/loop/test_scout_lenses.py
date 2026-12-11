@@ -293,6 +293,9 @@ def test_execution(tmp_project, tmp_path, monkeypatch, lens, failed):
     def intake(spec):
         raise ValueError("intake intentionally unavailable")
 
+    def acceptance(spec):
+        pytest.fail("acceptance must not be called")
+
     outcome = execute_scout(
         tmp_project,
         ledger,
@@ -300,6 +303,7 @@ def test_execution(tmp_project, tmp_path, monkeypatch, lens, failed):
         tmp_path / "data",
         adapter,
         intake,
+        acceptance,
         force=True,
         lens=lens,
     )

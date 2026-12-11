@@ -14,9 +14,16 @@ from helmraiser.cli.model_setup import models_not_configured_message, require_mo
 from helmraiser.config import load_config, missing_models
 from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.ledger.db import Ledger, ScoutRequestUnavailable, default_data_dir
-from helmraiser.loop.intake import IntakeOutcome, get_intake_adapter, run_intake
+from helmraiser.loop.intake import (
+    AcceptanceCheck,
+    IntakeOutcome,
+    get_intake_adapter,
+    run_acceptance_check,
+    run_intake,
+)
 from helmraiser.loop.scout import (
     DROP_CLASSES,
+    AcceptanceCallback,
     IntakeCallback,
     ScoutError,
     configured_focus_projects,
@@ -175,6 +182,13 @@ def _intake_callback(config: dict, data_dir: Path) -> IntakeCallback:
         )
 
     return propose
+
+
+def _acceptance_callback(config: dict, data_dir: Path) -> AcceptanceCallback:
+    def check(spec: TaskSpec) -> AcceptanceCheck:
+        return run_acceptance_check(spec, config=config, data_dir=data_dir)
+
+    return check
 
 
 def _format_age(seconds: int) -> str:
@@ -392,6 +406,7 @@ def scout(
             base,
             adapter,
             _intake_callback(config, base),
+            _acceptance_callback(config, base),
             requested=requested,
             force=force,
             gate_checked=True,

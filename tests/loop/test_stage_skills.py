@@ -91,6 +91,9 @@ def test_scout_session_gets_scout_skills(tmp_project, tmp_path, monkeypatch, fol
     def intake(spec, *, feedback=None):  # type: ignore[no-untyped-def]
         raise AssertionError("no candidates, no intake")
 
+    def acceptance(spec):
+        pytest.fail("acceptance must not be called")
+
     outcome = execute_scout(
         tmp_project,
         Ledger(tmp_path / "ledger.db"),
@@ -98,6 +101,7 @@ def test_scout_session_gets_scout_skills(tmp_project, tmp_path, monkeypatch, fol
         tmp_path / "data",
         adapter,
         intake,
+        acceptance,
         force=True,
     )
 

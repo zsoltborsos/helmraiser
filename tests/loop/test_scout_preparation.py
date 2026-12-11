@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop.intake import IntakeOutcome
+from helmraiser.loop.intake import IntakeOutcome, run_acceptance_check
 from helmraiser.loop.scout import ScoutOutcome, drop_draft, execute_scout
 from helmraiser.task.loader import parse_task, write_task
 from helmraiser.task.model import TaskSpec, VerifyStep
@@ -112,14 +112,17 @@ def prepare(
         }
         return {"commands": [command], "error": None}
 
-    monkeypatch.setattr("helmraiser.loop.scout.run_preflight_steps", preflight)
+    monkeypatch.setattr("helmraiser.loop.intake.run_preflight_steps", preflight)
+    config = config_for(tmp_project)
+    data_dir = tmp_path / "data"
     outcome = execute_scout(
         tmp_project,
         ledger,
-        config_for(tmp_project),
-        tmp_path / "data",
+        config,
+        data_dir,
         adapter,
         intake,
+        lambda spec: run_acceptance_check(spec, config=config, data_dir=data_dir),
         force=True,
     )
     assert outcome.outcome == "succeeded", outcome.error

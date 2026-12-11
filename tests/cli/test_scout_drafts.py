@@ -748,7 +748,7 @@ class TestScoutCommand:
             }
         )
         monkeypatch.setattr(
-            "helmraiser.loop.scout.run_preflight_steps",
+            "helmraiser.loop.intake.run_preflight_steps",
             lambda *args, **kwargs: {"commands": [], "error": None},
         )
         data_dir = tmp_path / "data"
@@ -816,7 +816,7 @@ class TestScoutCommand:
             seen.append(note)
             return {"commands": [], "error": None}
 
-        monkeypatch.setattr("helmraiser.loop.scout.run_preflight_steps", preflight)
+        monkeypatch.setattr("helmraiser.loop.intake.run_preflight_steps", preflight)
 
         result = run_scout(tmp_project, data_dir, "--force")
 
@@ -853,7 +853,7 @@ class TestScoutCommand:
             }
         )
         monkeypatch.setattr(
-            "helmraiser.loop.scout.run_preflight_steps",
+            "helmraiser.loop.intake.run_preflight_steps",
             lambda *args, **kwargs: {"commands": [], "error": None},
         )
 
@@ -911,7 +911,7 @@ class TestScoutCommand:
         )
         data_dir = tmp_path / "data"
         monkeypatch.setattr(
-            "helmraiser.loop.scout.run_preflight_steps",
+            "helmraiser.loop.intake.run_preflight_steps",
             lambda repo, steps, **kwargs: {
                 "commands": [
                     {
@@ -1023,7 +1023,7 @@ class TestScoutCommand:
             calls.append(steps[0].name)
             return {"commands": [], "error": None}
 
-        monkeypatch.setattr("helmraiser.loop.scout.run_preflight_steps", preflight)
+        monkeypatch.setattr("helmraiser.loop.intake.run_preflight_steps", preflight)
         data_dir = tmp_path / "data"
 
         result = run_scout(tmp_project, data_dir, "--force")
@@ -1240,7 +1240,7 @@ class TestScoutCommand:
                 "error": None,
             }
 
-        monkeypatch.setattr("helmraiser.loop.scout.run_preflight_steps", preflight)
+        monkeypatch.setattr("helmraiser.loop.intake.run_preflight_steps", preflight)
         data_dir = tmp_path / "data"
         result = run_scout(tmp_project, data_dir, "--force", "--max", "2")
         assert result.exit_code == 0, result.output
@@ -1327,7 +1327,7 @@ class TestScoutCommand:
                 "error": None,
             }
 
-        monkeypatch.setattr("helmraiser.loop.scout.run_preflight_steps", preflight)
+        monkeypatch.setattr("helmraiser.loop.intake.run_preflight_steps", preflight)
 
         result = run_scout(tmp_project, tmp_path / "data", "--force", "--max", "1")
 
@@ -1434,7 +1434,7 @@ class TestScoutCommand:
                 )
             return {"commands": commands, "error": None}
 
-        monkeypatch.setattr("helmraiser.loop.scout.run_preflight_steps", preflight)
+        monkeypatch.setattr("helmraiser.loop.intake.run_preflight_steps", preflight)
         data_dir = tmp_path / "data"
         result = run_scout(tmp_project, data_dir, "--force", "--max", "1")
         assert result.exit_code == 0, result.output
@@ -1543,7 +1543,7 @@ class TestScoutCommand:
                 "error": None,
             }
 
-        monkeypatch.setattr("helmraiser.loop.scout.run_preflight_steps", preflight)
+        monkeypatch.setattr("helmraiser.loop.intake.run_preflight_steps", preflight)
         data_dir = tmp_path / "data"
         result = run_scout(tmp_project, data_dir, "--force", "--max", "1")
         assert result.exit_code == 0, result.output
@@ -1629,7 +1629,7 @@ class TestScoutCommand:
             active = False
             return payload
 
-        monkeypatch.setattr("helmraiser.loop.scout.run_preflight_steps", preflight)
+        monkeypatch.setattr("helmraiser.loop.intake.run_preflight_steps", preflight)
         data_dir = tmp_path / "data"
 
         result = run_scout(tmp_project, data_dir, "--force", "--max", "4")
@@ -1839,7 +1839,7 @@ class TestScoutCommand:
         )
         calls = []
         monkeypatch.setattr(
-            "helmraiser.loop.scout.run_preflight_steps",
+            "helmraiser.loop.intake.run_preflight_steps",
             lambda *a, **kw: calls.append(True) or {"commands": [], "error": None},
         )
         result = run_scout(tmp_project, data_dir, "--force", "--max", "3")

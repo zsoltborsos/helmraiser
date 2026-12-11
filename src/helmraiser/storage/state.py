@@ -12,9 +12,9 @@ import weakref
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Any, Literal, cast
 
-from helmraiser.utils.process import process_start_token
+from helmraiser.utils.process import is_process_alive, process_start_token
 
 _SCHEMA = """
     CREATE TABLE IF NOT EXISTS runs (
@@ -50,6 +50,15 @@ _SCHEMA = """
 BUSY_TIMEOUT_S = 30.0
 
 TERMINAL_RUN_STATUSES = frozenset({"succeeded", "failed", "aborted"})
+
+LockHolder = Literal["absent", "alive", "dead"]
+
+
+def lock_holder(lock: dict[str, Any] | None) -> LockHolder:
+    """Classify a task lock's holder by PID and recorded start token."""
+    if lock is None:
+        return "absent"
+    return "alive" if is_process_alive(int(lock["pid"]), lock["process_start_token"]) else "dead"
 
 
 def _is_corruption(exc: sqlite3.DatabaseError) -> bool:

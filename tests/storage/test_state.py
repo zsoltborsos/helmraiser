@@ -3,6 +3,7 @@
 import gc
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,7 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
 
-from helmraiser.storage.state import ProcessLease, StateManager
+from helmraiser.storage.state import ProcessLease, StateManager, lock_holder
 from helmraiser.utils.process import process_start_token
 
 
@@ -300,6 +301,39 @@ class TestStateManagerLocks:
         mgr, _ = self._make_manager()
         mgr.acquire_lock("run", "topic", pid=os.getpid())
         assert mgr.get_lock("topic")["process_start_token"] == process_start_token(os.getpid())
+
+    @pytest.mark.parametrize(
+        ("case", "expected"),
+        [
+            ("missing", "absent"),
+            ("live", "alive"),
+            ("exited", "dead"),
+            ("reused-pid", "dead"),
+            ("no-token", "alive"),
+        ],
+    )
+    def test_lock_holder(self, tmp_path, case, expected):
+        db = tmp_path / "state.db"
+        with StateManager(db) as mgr:
+            if case != "missing":
+                pid = os.getpid()
+                if case == "exited":
+                    process = subprocess.Popen(["true"])
+                    process.wait()
+                    pid = process.pid
+                assert mgr.acquire_lock("run", "topic", pid)
+            if case in {"reused-pid", "no-token"}:
+                token = "earlier" if case == "reused-pid" else None
+                conn = sqlite3.connect(db)
+                try:
+                    conn.execute(
+                        "UPDATE locks SET process_start_token = ? WHERE topic_id = ?",
+                        (token, "topic"),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            assert lock_holder(mgr.get_lock("topic")) == expected
 
     def test_db_without_the_token_column_keeps_its_locks(self, tmp_path):
         db = tmp_path / "state.db"

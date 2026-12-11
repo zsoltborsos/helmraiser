@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator
 from contextlib import nullcontext
 from pathlib import Path
@@ -8,7 +9,10 @@ from helmraiser.loop.batch import (
     JOB_ID_PATTERN,
     BatchInputError,
     batch_dir,
+    estimate,
+    model_prices,
     new_job_id,
+    pi_agent_dir,
     read_items,
     snapshot_items,
 )
@@ -107,3 +111,113 @@ def test_snapshot_items(tmp_path: Path) -> None:
     with pytest.raises(TypeError):
         snapshot_items(tmp_path, failed_job, [{"metadata": object()}], None)
     assert not batch_dir(tmp_path, failed_job).exists()
+
+
+@pytest.fixture(autouse=True)
+def agent_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    directory = tmp_path / "pi-agent"
+    directory.mkdir()
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(directory))
+    return directory
+
+
+def test_pi_agent_dir(agent_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert pi_agent_dir() == agent_dir
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", "~/override")
+    assert pi_agent_dir() == tmp_path / "override"
+    monkeypatch.delenv("PI_CODING_AGENT_DIR")
+    assert pi_agent_dir() == tmp_path / ".pi" / "agent"
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", "")
+    assert pi_agent_dir() == tmp_path / ".pi" / "agent"
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        None,
+        "{bad",
+        "null",
+        "{}",
+        '{"provider":{"models":[{"id":"other"}]}}',
+        '{"provider":{"models":[{"id":"id"}]}}',
+    ],
+)
+def test_model_prices_unpriced(agent_dir: Path, contents: str | None) -> None:
+    if contents is not None:
+        (agent_dir / "models-store.json").write_text(contents, encoding="utf-8")
+    assert model_prices("provider/id:high") is None
+
+
+@pytest.mark.parametrize(
+    "cost",
+    [
+        None,
+        {"input": 1},
+        {"input": "1", "output": 2},
+        {"input": True, "output": 2},
+        {"input": 1, "output": -2},
+        {"input": 1, "output": float("inf")},
+        {"input": 1, "output": 2, "tiers": None},
+        {"input": 1, "output": 2, "tiers": [{"inputTokensAbove": True, "input": 1, "output": 2}]},
+        {"input": 1, "output": 2, "tiers": [{"inputTokensAbove": 10, "input": 1}]},
+        {"input": 1, "output": 2, "tiers": [{"inputTokensAbove": -1, "input": 1, "output": 2}]},
+    ],
+)
+def test_model_prices_invalid_cost(agent_dir: Path, cost) -> None:
+    store = {"provider": {"models": [{"id": "id", "cost": cost}]}}
+    (agent_dir / "models-store.json").write_text(json.dumps(store), encoding="utf-8")
+    assert model_prices("provider/id", agent_dir) is None
+
+
+def test_estimate(agent_dir: Path) -> None:
+    items = [
+        {"prompt": "abc", "system": ""},  # 1 token, no job-system fallback
+        {"prompt": "abcd"},  # 2 tokens, exactly on the lower threshold
+        {"prompt": "abcdef", "system": "123456"},  # 3 tokens, lower tier
+        {"prompt": "abcdefghijklmno"},  # 5 tokens, higher tier
+    ]
+    base = {"input": 2, "output": 8, "cacheRead": 500}
+    tiers = [
+        {"inputTokensAbove": 4, "input": 13, "output": 17},
+        {"inputTokensAbove": 2, "input": 5, "output": 11},
+    ]
+    store = {
+        "provider": {
+            "models": [
+                {"id": "base", "cost": base},
+                {"id": "nested/id", "cost": {**base, "tiers": tiers}},
+                {"id": "free", "cost": {"input": 0, "output": 0}},
+            ]
+        },
+        "other": {"models": [{"id": "nested/id", "cost": {"input": 100, "output": 200}}]},
+    }
+    (agent_dir / "models-store.json").write_text(json.dumps(store), encoding="utf-8")
+    prices = model_prices("provider/nested/id:high")
+    assert prices == {"input": 2, "output": 8, "tiers": tiers}
+    unpriced = {
+        "items": 4,
+        "input_tokens": 11,
+        "output_tokens": 28,
+        "cost_usd": None,
+        "price_basis": None,
+    }
+    assert estimate(items, "sys!", max_output=7, prices=None) == unpriced
+    assert estimate(items, "sys!", max_output=7, prices=prices) == {
+        **unpriced,
+        "cost_usd": pytest.approx((58 + 60 + 92 + 184) / 1e6),
+        "price_basis": "pi models store: provider/nested/id",
+    }
+    base_prices = model_prices("provider/base")
+    assert base_prices == {"input": 2, "output": 8, "tiers": []}
+    assert estimate(items, "sys!", max_output=7, prices=base_prices) == {
+        **unpriced,
+        "cost_usd": pytest.approx((11 * 2 + 28 * 8) / 1e6),
+        "price_basis": "pi models store: provider/base",
+    }
+    assert estimate(items, "sys!", max_output=7, prices=model_prices("provider/free")) == {
+        **unpriced,
+        "cost_usd": 0.0,
+        "price_basis": "pi models store: provider/free",
+    }
+    assert model_prices("other/nested/id") == {"input": 100, "output": 200, "tiers": []}

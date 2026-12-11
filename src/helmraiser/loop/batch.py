@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import shutil
 import uuid
 from collections.abc import Iterator
 from itertools import islice
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
+
+from helmraiser.task.model import ModelSpec
 
 JOB_ID_PATTERN = re.compile(r"^batch-[0-9a-f]{8}$")
 DEFAULT_CONCURRENCY = 2
@@ -114,3 +118,102 @@ def snapshot_items(
         shutil.rmtree(directory, ignore_errors=True)
         raise
     return items_path
+
+
+def pi_agent_dir() -> Path:
+    override = os.environ.get("PI_CODING_AGENT_DIR")
+    return Path(override).expanduser() if override else Path.home() / ".pi" / "agent"
+
+
+class _ModelPrices(dict[str, Any]):
+    def __init__(self, model: str, rates: dict[str, int | float], tiers: list[dict[str, Any]]):
+        super().__init__(rates, tiers=tiers)
+        self._model = model
+
+
+def _rates(value: object, *keys: str) -> dict[str, int | float] | None:
+    if not isinstance(value, dict):
+        return None
+    rates: dict[str, int | float] = {}
+    for key in keys:
+        rate = value.get(key)
+        if not isinstance(rate, (int, float)) or isinstance(rate, bool) or rate < 0:
+            return None
+        try:
+            if not math.isfinite(rate):
+                return None
+        except OverflowError:
+            return None
+        rates[key] = rate
+    return rates
+
+
+def model_prices(model: str, agent_dir: Path | None = None) -> dict[str, Any] | None:
+    exact_model = ModelSpec.parse(model).model
+    provider, _, model_id = exact_model.partition("/")
+    if not provider or not model_id:
+        return None
+    try:
+        store = json.loads(
+            ((agent_dir or pi_agent_dir()) / "models-store.json").read_text("utf-8"),
+            parse_constant=_invalid_constant,
+        )
+    except (OSError, ValueError, RuntimeError):
+        return None
+    entry = store.get(provider) if isinstance(store, dict) else None
+    models = entry.get("models") if isinstance(entry, dict) else None
+    if not isinstance(models, list):
+        return None
+    for candidate in models:
+        if not isinstance(candidate, dict) or candidate.get("id") != model_id:
+            continue
+        cost = candidate.get("cost")
+        if not isinstance(cost, dict):
+            return None
+        rates = _rates(cost, "input", "output")
+        if rates is None:
+            return None
+        raw_tiers = cost.get("tiers", [])
+        if not isinstance(raw_tiers, list):
+            return None
+        tiers = []
+        for tier in raw_tiers:
+            tier_rates = _rates(tier, "inputTokensAbove", "input", "output")
+            if tier_rates is None:
+                return None
+            tiers.append(tier_rates)
+        return _ModelPrices(exact_model, rates, tiers)
+    return None
+
+
+def estimate(
+    items: list[dict[str, Any]],
+    system_text: str | None,
+    *,
+    max_output: int,
+    prices: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Estimate each item's tokens and cost using the result of model_prices."""
+    input_tokens = 0
+    cost = 0.0
+    tiers = (
+        sorted(prices["tiers"], key=lambda tier: tier["inputTokensAbove"], reverse=True)
+        if prices
+        else []
+    )
+    for item in items:
+        system = item.get("system", system_text or "")
+        tokens = (len(system) + len(item["prompt"]) + 3) // 4
+        input_tokens += tokens
+        if prices is not None:
+            rates = next((tier for tier in tiers if tokens > tier["inputTokensAbove"]), prices)
+            cost += (tokens * rates["input"] + max_output * rates["output"]) / 1e6
+    return {
+        "items": len(items),
+        "input_tokens": input_tokens,
+        "output_tokens": max_output * len(items),
+        "cost_usd": cost if prices is not None else None,
+        "price_basis": (
+            f"pi models store: {cast(_ModelPrices, prices)._model}" if prices is not None else None
+        ),
+    }

@@ -16,7 +16,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any, BinaryIO
 
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop.batch import UnknownBatchJob, batch_dir, read_items
+from helmraiser.loop.batch import UnknownBatchJob, batch_dir, load_batch_json, read_items
 from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.pi.events import is_assistant_message_end
 from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest, PiSessionResult
@@ -132,10 +132,7 @@ async def _run_item(
         raw_texts.append(result.final_text)
         candidate, fenced = unwrap_fence(result.final_text)
         try:
-            parsed = json.loads(candidate)
-            # Python accepts NaN and can decode an exponent as infinity. Neither
-            # can be written to the JSONL result as a JSON value.
-            json.dumps(parsed, allow_nan=False)
+            parsed = load_batch_json(candidate)
         except (ValueError, RecursionError) as exc:
             if parse_retries:
                 parse_fields["parse_error"] = {"message": str(exc), "raw_texts": raw_texts}
@@ -206,9 +203,11 @@ def _recover_results(output: BinaryIO, item_ids: set[str]) -> tuple[set[str], in
         needs_separator = not raw.endswith(b"\n")
         if raw.strip():
             try:
-                row = json.loads(raw.decode("utf-8"))
+                row = load_batch_json(raw.decode("utf-8"))
             except (ValueError, RecursionError) as exc:
-                if not needs_separator:
+                if not needs_separator or not isinstance(
+                    exc, (json.JSONDecodeError, UnicodeDecodeError)
+                ):
                     raise ValueError(f"line {number}: invalid JSON: {exc}") from exc
                 output.truncate(offset)
                 needs_separator = False
@@ -325,14 +324,21 @@ async def run_job(
         if stop_reason is None and done == len(items):
             if ledger.move_batch_job(job_id, "done", from_=["running"]):
                 destination = job["options"].get("out")
-    except sqlite3.Error as exc:
-        try:
-            ledger.move_batch_job(job_id, "failed", from_=["running"], error=f"ledger: {exc}")
-        except sqlite3.Error as transition_error:
-            exc.add_note(f"could not mark {job_id} failed: {transition_error}")
-        raise
     except (OSError, ValueError, RecursionError) as exc:
         ledger.move_batch_job(job_id, "failed", from_=["running"], error=f"{path}: {exc}")
+    except Exception as exc:
+        # Unexpected executor errors surface as command errors, but must not strand
+        # the claim (or replace an owner's decision made while calls drained).
+        source = "ledger" if isinstance(exc, sqlite3.Error) else "executor"
+        try:
+            settled = ledger.move_batch_job(
+                job_id, "failed", from_=["running"], error=f"{source}: {exc}"
+            )
+        except sqlite3.Error as transition_error:
+            exc.add_note(f"could not mark {job_id} failed: {transition_error}")
+            raise exc from transition_error
+        if settled:
+            raise
     if destination is not None:
         _copy_out(results_path, Path(destination))
     return _outcome(ledger, job_id, results_path)

@@ -340,7 +340,7 @@ def _result_rows(raw: bytes) -> list[dict[str, Any]]:
         if not line.strip():
             continue
         try:
-            row = json.loads(line.decode("utf-8"))
+            row = batch.load_batch_json(line.decode("utf-8"))
         except (ValueError, RecursionError) as exc:
             raise ValueError(f"results.jsonl line {number}: invalid JSON: {exc}") from exc
         if not isinstance(row, dict):
@@ -365,7 +365,8 @@ def _show_run(ledger: Ledger, outcome: dict[str, Any]) -> None:
             item_id = row.get("id")
             if not isinstance(item_id, str):
                 raise ValueError("result is missing a string item ID")
-            line = f"done {item_id} ${row.get('cost', 0):.6f} {row.get('latency_ms', 0)} ms"
+            display_id = item_id if item_id.isprintable() else repr(item_id)
+            line = f"done {display_id} ${row.get('cost', 0):.6f} {row.get('latency_ms', 0)} ms"
         except (TypeError, ValueError, OverflowError):
             if not failed:
                 raise
@@ -408,13 +409,17 @@ def batch_run(
                 _fail(f"cannot run {job_id} from {status}", as_json=as_json, code=5)
             try:
                 config = load_config()
+                adapter = get_batch_adapter(config)
             except TypeError as exc:
                 _fail(f"invalid configuration: {exc}", as_json=as_json)
+            except Exception as exc:
+                _fail(str(exc), as_json=as_json)
             if not ledger.claim_batch_job(job_id, os.getpid()):
                 _fail(f"could not claim {job_id}: not queued", as_json=as_json, code=5)
-            outcome = asyncio.run(
-                run_job(ledger, config, base, job_id, adapter=get_batch_adapter(config))
-            )
+            try:
+                outcome = asyncio.run(run_job(ledger, config, base, job_id, adapter=adapter))
+            except Exception as exc:
+                _fail(str(exc), as_json=as_json)
             if as_json:
                 _emit(outcome, as_json)
             else:

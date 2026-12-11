@@ -947,8 +947,10 @@ Supply a UTF-8 JSONL file with one object per line, such as this `items.jsonl`:
 ```
 
 Blank lines are ignored. `id` must be a unique nonblank string and `prompt` a nonblank
-string. `system` is an optional string and `metadata` may be any JSON value. Unknown
-keys are errors. Submit reports up to 20 problems with physical line numbers.
+string. `system` is an optional string and `metadata` may be any JSON value whose
+numbers decode to finite values. For example, submit rejects `1e400` rather than
+queueing an item whose metadata cannot be written to its result. Unknown keys are
+errors. Submit reports up to 20 problems with physical line numbers.
 
 ```bash
 helmraiser batch submit items.jsonl --model example/judge:low --expect json \
@@ -1093,6 +1095,7 @@ With `--json`, `run` prints one line with `job_id`, `outcome`, `items_done`,
 `items_failed`, `cost_usd` and `results_path`, or a command error. `done`, `paused`
 and `cancelled` exit 0; `failed` exits 1. Without `--json`, it prints
 `done ID $COST LATENCY ms` for each persisted row and a status, count and cost summary.
+IDs containing control characters are escaped for display only; the JSONL retains the ID.
 `items_done` counts all rows; `items_failed` counts rows with `error` or `parse_error`.
 
 ### Result rows and spend

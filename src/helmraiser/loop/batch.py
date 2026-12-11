@@ -53,6 +53,18 @@ def _invalid_constant(value: str) -> NoReturn:
     raise ValueError(f"non-JSON constant {value}")
 
 
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"number outside finite float range: {value}")
+    return number
+
+
+def load_batch_json(text: str) -> Any:
+    """Decode a batch value without accepting or producing NaN or infinities."""
+    return json.loads(text, parse_constant=_invalid_constant, parse_float=_finite_float)
+
+
 def _item_errors(item: dict[str, Any], seen: set[str]) -> Iterator[str]:
     item_id = item.get("id")
     if not isinstance(item_id, str) or not item_id.strip():
@@ -81,7 +93,7 @@ def read_items(path: Path) -> list[dict[str, Any]]:
             if not raw.strip():
                 continue
             try:
-                item = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant)
+                item = load_batch_json(raw.decode("utf-8"))
             except (ValueError, RecursionError) as exc:
                 problems = [f"invalid JSON: {exc}"]
             else:

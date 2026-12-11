@@ -249,7 +249,17 @@ async def test_resume_keeps_complete_unterminated_row(ledger, tmp_path):
     assert (outcome["items_done"], outcome["items_failed"]) == (2, 1)
 
 
-@pytest.mark.parametrize("corruption", [b'{"id":"b"\n', b'{"id":"a"}', b'{"id":"foreign"}\n'])
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        b'{"id":"b"\n',
+        b'{"id":"a"}',
+        b'{"id":"foreign"}\n',
+        b'{"id":"b","cost":NaN}\n',
+        b'{"id":"b","metadata":[-Infinity]}',
+        b'{"id":"b","cost":1e400}',
+    ],
+)
 async def test_resume_rejects_corrupt_complete_line(ledger, tmp_path, corruption):
     job_id, results = seed_job(
         ledger, tmp_path, [{"id": item, "prompt": item} for item in ("a", "b")]
@@ -467,6 +477,20 @@ async def test_executor_error_drains_active_items(ledger, tmp_path):
     assert [row["id"] for row in read_rows(results)] == ["b"]
     assert adapter.started == ["a", "b"]
     assert "unavailable" in ledger.get_batch_job(job_id)["error"]
+
+
+async def test_raising_adapter_preserves_owner_pause(ledger, tmp_path):
+    job_id, results = seed_job(ledger, tmp_path, [{"id": i, "prompt": i} for i in "ab"])
+
+    def pause_then_raise(_cwd):
+        assert ledger.move_batch_job(job_id, "paused", from_=["running"], pause_kind="owner")
+        raise RuntimeError("failed after pause")
+
+    adapter = ScriptedPiAdapter({"batch": PiScript(action=pause_then_raise)})
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+    assert outcome["outcome"] == ledger.get_batch_job(job_id)["status"] == "paused"
+    assert outcome["items_done"] == 0 and results.read_bytes() == b""
+    assert [req.prompt for req in adapter.calls] == ["a"]
 
 
 @pytest.mark.parametrize("operation", ["record_batch_call", "set_batch_items"])

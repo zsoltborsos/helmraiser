@@ -14,6 +14,7 @@ from helmraiser.ledger.db import Ledger, default_db_path
 from helmraiser.loop.batch import batch_dir
 from helmraiser.loop.batch_run import BATCH_OUTCOME_KEYS
 from tests.ledger.test_db import make_v12_ledger
+from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 runner = CliRunner()
 
@@ -190,6 +191,22 @@ def test_batch_run_keeps_original_ledger_diagnostic(data_dir, monkeypatch, fake_
     assert "cannot record call" in detail
 
 
+def test_raising_adapter_settles_claim_and_reports_error(data_dir, monkeypatch):
+    job = submit(data_dir, "--concurrency", "1")
+    adapter = ScriptedPiAdapter({"batch": PiScript(side_effect=RuntimeError("adapter stopped"))})
+    monkeypatch.setattr(batch_commands, "get_batch_adapter", lambda config: adapter)
+
+    result = runner.invoke(app, batch_args(data_dir, "run", job))
+
+    with Ledger(default_db_path(data_dir)) as ledger:
+        stored = ledger.get_batch_job(job)
+        assert stored["status"] == "failed"
+        assert "adapter stopped" in stored["error"]
+        assert ledger.batch_progress(job)["calls"] == 0
+    assert "adapter stopped" in one_object(result, 1)["error"]
+    assert [req.prompt for req in adapter.calls] == ["first item"]
+
+
 def test_batch_run_missing_snapshot(data_dir, fake_pi):
     job = submit(data_dir)
     (batch_dir(data_dir, job) / "items.jsonl").unlink()
@@ -213,6 +230,22 @@ def test_batch_run_human_output_includes_prior_rows(data_dir, fake_pi):
     assert re.fullmatch(r"done b \$0\.500000 \d+ ms", second)
     assert summary == f"{job} done: 2 items done, 0 failed, $0.500000"
     assert [call["prompt"] for call in fake_pi.calls()] == ["second item"]
+
+
+def test_batch_run_escapes_control_characters_in_display_only(data_dir, fake_pi):
+    item_id = "first\nsecond\r\x1b[2J\x85\u2028"
+    items = data_dir.parent / "input.jsonl"
+    items.write_text(json.dumps({"id": item_id, "prompt": "judge"}) + "\n", encoding="utf-8")
+    submitted = runner.invoke(app, batch_args(data_dir, "submit", str(items), "--model", "p/m"))
+    job = one_object(submitted, 0)["job_id"]
+
+    result = runner.invoke(app, batch_args(data_dir, "run", job, as_json=False))
+
+    assert result.exit_code == 0, result.output
+    line, summary = result.stdout.splitlines()
+    assert line.startswith(f"done {item_id!r} $")
+    assert summary.startswith(f"{job} done: 1 items done, 0 failed,")
+    assert json.loads((batch_dir(data_dir, job) / "results.jsonl").read_bytes())["id"] == item_id
 
 
 def test_batch_run_human_output_when_results_unreadable(data_dir, fake_pi):

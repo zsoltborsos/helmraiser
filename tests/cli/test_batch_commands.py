@@ -225,6 +225,15 @@ def assert_no_jobs(data_dir: Path) -> None:
     assert not batches.exists() or not list(batches.iterdir())
 
 
+def test_batch_submit_rejects_unrepresentable_metadata(data_dir: Path, source: Path) -> None:
+    source.write_bytes(b'\n{"id":"a","prompt":"go","metadata":{"scores":[1e400]}}\n')
+    result = invoke(data_dir, "submit", str(source), "--model", "provider/id")
+    assert result.exit_code == 2, result.output
+    error = json.loads(result.stdout)["error"]
+    assert "line 2:" in error and "1e400" in error
+    assert_no_jobs(data_dir)
+
+
 def test_batch_submit_reports_input_errors(data_dir: Path, source: Path, config: dict) -> None:
     source.write_bytes(b'{broken\n\n{"id":"","prompt":false,"prompts":"wrong key"}\n')
     result = invoke(data_dir, "submit", str(source), "--model", "provider/id")

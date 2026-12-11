@@ -25,14 +25,6 @@ from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.hints import SETUP_READONLY_HINT, sandbox_hints, setup_readonly_line
 from helmraiser.loop.preflight_slot import PreflightError as PreflightError
 from helmraiser.loop.preflight_slot import _check_slot
-from helmraiser.loop.runner import (
-    DEFAULT_SETUP_TIMEOUT,
-    command_env,
-    command_wrap,
-    helmraiser_env,
-    start_services,
-    step_env,
-)
 from helmraiser.loop.services import RunningService, ServiceError, stop_services
 from helmraiser.loop.shell import SANDBOX_SRT, run_shell, tail_lines
 from helmraiser.loop.verify import run_step
@@ -270,6 +262,15 @@ def _run_preflight_in_slot(
     defaults: ProjectDefaults,
     isolation: ProcessIsolation,
 ) -> dict[str, Any]:
+    from helmraiser.loop.runner import (
+        DEFAULT_SETUP_TIMEOUT,
+        command_env,
+        command_wrap,
+        helmraiser_env,
+        start_services,
+        step_env,
+    )
+
     run_id = resolve_run_id(None)
     configured_tmpdir = config.get("isolation", {}).get("tmpdir")
     temp_root = (

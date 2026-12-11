@@ -12,6 +12,10 @@ from helmraiser.config import SUBSCRIPTION_TEMPLATES, save_config
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import status as status_module
 from tests.cli.test_add_intake_queue import COMPLETE, use_adapter, write_task
+from tests.cli.test_approve_reject import queue_and_run
+from tests.cli.test_record_landed import failed_run, merge_by_hand
+from tests.cli.test_retry import blocked_run
+from tests.cli.test_scope_request import park_on_scope
 from tests.cli.test_scout_drafts import candidate, intake_proposal
 from tests.loop.test_preflight import srt_log  # noqa: F401 -- mock sandbox fixture
 
@@ -243,3 +247,89 @@ def test_status_poll_does_not_rewrite(cli_env, data_dir, monkeypatch, configured
     assert later["week"]["elapsed"] > earlier["week"]["elapsed"]
     assert later["week"]["headroom"] > earlier["week"]["headroom"]
     assert file_state(cli_env) == snapshot
+
+
+@pytest.mark.parametrize("approval", ["plan", "scope", "decline"])
+def test_approval_publishes_resuming_run(cli_env, data_dir, tmp_project, fake_pi, approval):
+    if approval == "plan":
+        outcome = queue_and_run(tmp_project, data_dir, fake_pi, policy="approve-plan-first")
+    else:
+        outcome, _ = park_on_scope(tmp_project, data_dir, fake_pi)
+    args = ("--decline", "--note", "keep the original scope") if approval == "decline" else ()
+    run_id = outcome["run_id"]
+    assert read_status(cli_env)["awaiting_count"] == 1
+
+    invoke_json("approve", run_id, *args, data_dir=data_dir)
+
+    snapshot = read_status(cli_env)
+    assert snapshot["awaiting_count"] == 0
+    (run,) = snapshot["resuming"]
+    assert (run["run_id"], run["stage"]) == (run_id, "implement")
+
+
+def test_rework_publishes_resuming_run(cli_env, data_dir, tmp_project, fake_pi):
+    run_id = queue_and_run(tmp_project, data_dir, fake_pi)["run_id"]
+    assert read_status(cli_env)["awaiting_count"] == 1
+    invoke_json("rework", run_id, "--note", "revise the implementation", data_dir=data_dir)
+    snapshot = read_status(cli_env)
+    assert snapshot["awaiting_count"] == 0
+    (run,) = snapshot["resuming"]
+    assert (run["run_id"], run["stage"]) == (run_id, "implement")
+    (rework,) = snapshot["reworks"]
+    assert (rework["run_id"], rework["rework_rounds"]) == (run_id, 1)
+
+
+def test_retry_publishes_resuming_run(cli_env, data_dir, tmp_project, fake_pi):
+    run_id = blocked_run(tmp_project, data_dir, fake_pi, clean=True)["run_id"]
+    assert read_status(cli_env)["failed_24h_count"] == 1
+    invoke_json("retry", run_id, data_dir=data_dir)
+    snapshot = read_status(cli_env)
+    assert snapshot["failed_24h_count"] == 0
+    (run,) = snapshot["resuming"]
+    assert (run["run_id"], run["stage"]) == (run_id, "start")
+
+
+@pytest.mark.parametrize("command", ["approve", "abort"])
+def test_parked_run_settlement_publishes(cli_env, data_dir, tmp_project, fake_pi, command):
+    run_id = queue_and_run(tmp_project, data_dir, fake_pi)["run_id"]
+    assert read_status(cli_env)["awaiting_count"] == 1
+    if command == "abort":
+        result = runner.invoke(app, ["abort", run_id, "--project-dir", str(tmp_project)])
+        assert result.exit_code == 0, result.output or repr(result.exception)
+    else:
+        invoke_json("approve", run_id, data_dir=data_dir)
+    assert read_status(cli_env)["awaiting_count"] == 0
+
+
+def test_record_landed_publishes_cleared_failure(cli_env, data_dir, tmp_project, fake_pi):
+    outcome = failed_run(tmp_project, data_dir, fake_pi)
+    assert read_status(cli_env)["failed_24h_count"] == 1
+    commit = merge_by_hand(tmp_project, outcome)
+    invoke_json(
+        "record-landed",
+        outcome["run_id"],
+        "--commit",
+        commit,
+        "--note",
+        "merged by hand",
+        data_dir=data_dir,
+    )
+    assert read_status(cli_env)["failed_24h_count"] == 0
+
+
+def test_inspection_commands_leave_stale_snapshot_untouched(
+    cli_env, data_dir, tmp_project, fake_pi
+):
+    run_id = queue_and_run(tmp_project, data_dir, fake_pi)["run_id"]
+    previous = stale_snapshot(cli_env)
+    for args in (
+        ("show", run_id),
+        ("log", run_id),
+        ("queue", "list"),
+        ("queue", "next"),
+        ("drafts", "list"),
+        ("wait", run_id, "--timeout", "0"),
+    ):
+        result = invoke(*args, "--json", data_dir=data_dir)
+        assert result.exit_code == 0, (args, result.output, result.exception)
+        assert file_state(cli_env) == previous, args

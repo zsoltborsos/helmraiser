@@ -143,8 +143,8 @@ Owner decisions from the grilling session:
 - Per-item tokens and estimated cost in the ledger, counted in the caps spend totals.
 - CLI: `batch submit|status|pause|resume|cancel|results`, all `--json`; `wait`, `status` and
   the widget cover batch jobs.
-- Tasks, in order: `batch-job-ledger` and `batch-job-pi-options` (both landed 2026-12-11),
-  then `batch-job-submit` (snapshot, estimate, commands; nothing runs), `batch-job-executor`
+- Tasks, in order: `batch-job-ledger` and `batch-job-pi-options` and `batch-job-submit`
+  (all landed 2026-12-11), then `batch-job-executor`
   (`batch run <job>`, runnable by hand), `batch-job-pacing`, `batch-job-scheduling` (worker,
   admission, wait, spend totals; after `admission-leeboard-survey`) and `batch-job-status`.
 

@@ -24,6 +24,7 @@ from helmraiser.loop.preflight import (
     normalize_scout_preflight,
     run_preflight_steps,
 )
+from helmraiser.loop.redact import redact_output, step_environment_values
 from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest
 from helmraiser.pi.skills import stage_skill_args
@@ -421,7 +422,43 @@ def _preflight_candidate_files(spec: TaskSpec) -> tuple[str, ...]:
     return tuple(files)
 
 
-def check_acceptance(spec: TaskSpec, *, config: dict[str, Any], data_dir: Path) -> dict[str, Any]:
+@dataclass(frozen=True)
+class AcceptanceCheck:
+    result: dict[str, Any]
+    steps: tuple[VerifyStep, ...]
+    spec: TaskSpec
+    payload: dict[str, Any] | None
+
+    @property
+    def failed(self) -> list[str]:
+        return [
+            step["name"] for step in self.result["steps"] if step["class"] in {"fail", "sandbox"}
+        ]
+
+    def feedback(self) -> str:
+        failed = [
+            (step, check)
+            for step, check in zip(self.result["steps"], self.steps, strict=False)
+            if step["class"] in {"fail", "sandbox"}
+        ]
+        if not failed or self.payload is None:
+            return ""
+        defaults = load_project_defaults(self.spec.project)
+        secrets = step_environment_values(
+            effective_env(self.spec, defaults),
+            defaults.services,
+            self.payload.get("services") or [],
+        )
+        return "\n\n".join(
+            f"Step: {step['name']}\nCommand: {check.run}\n"
+            f"Output:\n{redact_output(step['tail'], secrets)[-2000:]}"
+            for step, check in failed
+        )
+
+
+def run_acceptance_check(
+    spec: TaskSpec, *, config: dict[str, Any], data_dir: Path
+) -> AcceptanceCheck:
     """Preflight verify then evidence on the task's base branch (HEAD without one),
     as a run would start from it, without pi or ledger access."""
     steps = [
@@ -442,8 +479,14 @@ def check_acceptance(spec: TaskSpec, *, config: dict[str, Any], data_dir: Path) 
             ref=f"refs/heads/{spec.base}" if spec.base is not None else "HEAD",
         )
     except PreflightError as exc:
-        return failed_scout_preflight(str(exc))
-    return normalize_scout_preflight(spec.project, payload, _preflight_candidate_files(spec))
+        return AcceptanceCheck(failed_scout_preflight(str(exc)), tuple(steps), spec, None)
+    result = normalize_scout_preflight(spec.project, payload, _preflight_candidate_files(spec))
+    return AcceptanceCheck(result, tuple(steps), spec, payload)
+
+
+def check_acceptance(spec: TaskSpec, *, config: dict[str, Any], data_dir: Path) -> dict[str, Any]:
+    """Return the normalized acceptance check without preparing retry feedback."""
+    return run_acceptance_check(spec, config=config, data_dir=data_dir).result
 
 
 def run_intake(

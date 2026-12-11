@@ -507,6 +507,92 @@ class TestIntakeAcceptanceCheck:
             "steps": [],
         }
 
+    def test_run_acceptance_check_result_and_failed(self, tmp_project, tmp_path, monkeypatch):
+        spec = replace(
+            self.spec(tmp_project, body="Create `tests/new.py`."),
+            verify=(VerifyStep("green", "true"), VerifyStep("missing", "pytest tests/new.py")),
+            evidence=(
+                EvidenceStep("failing", "echo broken", (), "works"),
+                EvidenceStep("sandboxed", "echo blocked", (), "works"),
+            ),
+        )
+        tail = "x" * 2000
+        payload = {
+            "commands": [
+                {"name": "green", "exit_code": 0},
+                {
+                    "name": "missing",
+                    "exit_code": 4,
+                    "output": "ERROR: file or directory not found: tests/new.py",
+                },
+                {"name": "failing", "exit_code": 1, "tail": "PREFIX" + tail},
+                {"name": "sandboxed", "exit_code": 1, "tail": "denied", "hints": [DENIED_HINT]},
+            ]
+        }
+        monkeypatch.setattr(intake, "run_preflight_steps", lambda *args, **kwargs: payload)
+
+        checked = intake.run_acceptance_check(spec, config={}, data_dir=tmp_path)
+
+        assert checked.result == intake.check_acceptance(spec, config={}, data_dir=tmp_path)
+        assert checked.payload is payload
+        assert [step["class"] for step in checked.result["steps"]] == [
+            "green",
+            "expected red",
+            "fail",
+            "sandbox",
+        ]
+        assert checked.failed == ["failing", "sandboxed"]
+        assert checked.feedback() == (
+            f"Step: failing\nCommand: echo broken\nOutput:\n{tail}\n\n"
+            "Step: sandboxed\nCommand: echo blocked\nOutput:\ndenied"
+        )
+
+    def test_run_acceptance_check_feedback_redacts_secrets(
+        self, tmp_project, tmp_path, monkeypatch
+    ):
+        project_toml(
+            tmp_project,
+            '[defaults.env]\nSERVICE_TOKEN = "token-secret"\n\n'
+            '[[services]]\nname = "postgres"\nimage = "postgres:16"\nport = 5432\n'
+            'provides = { DATABASE_URL = "postgresql://app:service-secret@{host}:{port}/app" }\n',
+        )
+        tail = (
+            "SERVICE_TOKEN=token-secret\n"
+            "DATABASE_URL=postgresql://app:service-secret@127.0.0.1:54321/app\n"
+            "postgresql://admin:url-password@db.internal:5432/app"
+        )
+        monkeypatch.setattr(
+            intake,
+            "run_preflight_steps",
+            lambda *args, **kwargs: {
+                "commands": [{"name": "verify", "exit_code": 1, "tail": tail}],
+                "services": [{"name": "postgres", "host_port": 54321}],
+            },
+        )
+        checked = intake.run_acceptance_check(self.spec(tmp_project), config={}, data_dir=tmp_path)
+
+        feedback = checked.feedback()
+
+        assert "SERVICE_TOKEN=<redacted:SERVICE_TOKEN>" in feedback
+        assert "DATABASE_URL=<redacted:DATABASE_URL>" in feedback
+        assert "postgresql://admin:<redacted>@db.internal:5432/app" in feedback
+        for secret in ("token-secret", "service-secret", "url-password"):
+            assert secret not in feedback
+        assert checked.result["steps"][0]["tail"] == tail
+
+    def test_run_acceptance_check_preflight_error(self, tmp_project, tmp_path, monkeypatch):
+        def unavailable(*args, **kwargs):
+            raise PreflightError("no sandbox")
+
+        monkeypatch.setattr(intake, "run_preflight_steps", unavailable)
+
+        checked = intake.run_acceptance_check(self.spec(tmp_project), config={}, data_dir=tmp_path)
+
+        assert checked.result == {"summary": "fail(1)", "error": "no sandbox", "steps": []}
+        assert checked.payload is None
+        assert checked.failed == []
+        assert checked.feedback() == ""
+
     def test_executes_in_throwaway_worktree(self, tmp_project, tmp_path, config, srt_log):
         spec = replace(
             self.spec(tmp_project),

@@ -35,7 +35,7 @@ def provider(model: str) -> str:
 def cost_entries(
     ledger: Ledger, since: float, hidden: Collection[str] = ()
 ) -> list[tuple[float, str, float]]:
-    """Timestamp/model/cost entries, including each run's non-iteration remainder.
+    """Timestamp/model/cost entries for runs (including non-iteration spend) and batch calls.
     The entries of the runs in ``hidden`` (run IDs) name ``hidden`` as their model."""
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in ledger.spend_rows(since):
@@ -79,6 +79,9 @@ def cost_entries(
         remainder = float(first["run_cost_usd"] or 0.0) - iteration_total - plan_cost
         if remainder_timestamp >= since and remainder > 1e-9:
             entries.append((remainder_timestamp, remainder_model, remainder))
+    entries.extend(
+        (row["ts"], row["model"], row["cost_usd"]) for row in ledger.batch_spend_rows(since)
+    )
     return sorted(entries)
 
 

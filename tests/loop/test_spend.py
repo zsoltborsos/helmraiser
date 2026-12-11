@@ -185,6 +185,59 @@ def test_usage_ignores_other_providers(ledger, make_task):
     assert "openai-codex" not in usage(ledger, _sub_config(), now)
 
 
+def test_batch_job_spend_counts_by_provider_and_window(ledger):
+    now = datetime(2026, 11, 18, 12, tzinfo=UTC).timestamp()
+    cutoff = now - WINDOWS["5h"]
+    models = ("opencode-go/glm-5.3-flash:low", "opencode-go/kimi-k3", "other/judge")
+    for n, model in enumerate(models, 1):
+        ledger.create_batch_job(
+            {
+                "job_id": f"batch-{n:08x}",
+                "priority": 2,
+                "model": model,
+                "provider": provider(model),
+                "items_total": 1,
+                "concurrency": 1,
+                "estimate": {},
+                "options": {},
+            }
+        )
+    for n, ts, cost, ok in [
+        (1, cutoff, 6.0, True),
+        (2, cutoff - 1, 3.0, False),
+        (1, now - WINDOWS["30d"] - 1, 100.0, True),
+        (3, now - 1, 0.25, True),
+    ]:
+        ledger.record_batch_call(
+            f"batch-{n:08x}",
+            "a",
+            models[n - 1],
+            tokens_in=1,
+            tokens_out=1,
+            cost_usd=cost,
+            ok=ok,
+            ts=ts,
+        )
+
+    assert spend_entries(ledger, cutoff) == [(cutoff, "opencode-go", 6.0), (now - 1, "other", 0.25)]
+    assert spend_by_provider(ledger, now) == {
+        "opencode-go": {"5h": 6.0, "7d": 9.0, "30d": 9.0},
+        "other": {"5h": 0.25, "7d": 0.25, "30d": 0.25},
+    }
+    config = _sub_config(week_reset={"weekday": 0}, month_reset={"day": 1})
+    meter = usage(ledger, config, now)
+    assert list(meter) == ["opencode-go"]
+    windows = meter["opencode-go"]
+    assert {name: data["spend_usd"] for name, data in windows.items()} == {
+        "5h": 6.0,
+        "week": 9.0,
+        "month": 9.0,
+    }
+    assert {name: data["fraction"] for name, data in windows.items()} == pytest.approx(
+        {"5h": 0.5, "week": 0.6, "month": 0.3}
+    )
+
+
 def test_window_start_week():
     sub = _sub_config()["subscriptions"]["opencode-go"]
     # Sunday 2026-01-25 13:00 UTC -> last Monday 00:00.

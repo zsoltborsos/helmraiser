@@ -171,12 +171,12 @@ _Avoid_: Kill, cancel
 ### Running the queue
 
 **Queue**:
-The ordered set of queued tasks across all projects that the worker takes runs from.
+The ordered set of queued tasks and queued batch jobs across all projects that the worker takes work from.
 _Avoid_: Backlog, inbox
 
 **Worker**:
-The long-running process that takes tasks from the queue and runs them, several at once up
-to its limits.
+The long-running process that takes tasks and batch jobs from the queue and runs them,
+several at once up to its limits; a batch job takes one slot.
 _Avoid_: Daemon, runner, agent
 
 **Batch job**:

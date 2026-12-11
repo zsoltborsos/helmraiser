@@ -935,8 +935,10 @@ queued.
 ## Batch jobs
 
 A batch job queues one-shot prompts for one exact model. It is not a task and has no
-worktree, verify, review or delivery. Run it manually with `helmraiser batch run`;
-the worker does not pick up batch jobs yet.
+worktree, verify, review or delivery. The [worker](#running-the-queue) starts queued
+jobs, one child slot each, or you can start a job manually with `helmraiser batch run`.
+A worker started with `--project` neither starts nor resumes batch jobs. Project
+Leeboard holds do not apply to batch jobs; provider holds and subscription caps do.
 
 ### Submit and estimate
 
@@ -1106,10 +1108,14 @@ handling. Calls already in flight can overshoot a limit by up to `--concurrency`
 calls; the cost limit is not a strict dollar ceiling. If a stop prevents a
 follow-up call, the item stays unfinished and the calls already made still count.
 
-Today, continue any paused job with `batch resume JOB` and then `batch run JOB`.
-Worker scheduling will automatically resume `quota` and `usage` pauses once the
-provider hold expires or usage falls below `stop_at`, respectively. `owner`,
-`limit` and `system` pauses will still require `batch resume`.
+The unfiltered worker automatically requeues `quota` and `usage` pauses once the
+provider hold expires or usage falls below `stop_at`, respectively. Disabling caps
+also lets the worker requeue a `usage`-paused job. Requeued jobs keep their original queue
+time. If a batch child crashes without an outcome after claiming a job, or the worker
+finds a running job with no live process for it, the job is paused with kind `system`.
+Use `batch resume JOB` for `owner`, `max_calls`, `max_cost` and `system` pauses.
+Once it is queued, the worker can pick it up or you can run it manually.
+
 The executor recounts and skips item IDs already in `results.jsonl`, including
 failed items. It trims a torn final fragment and reruns that item; damaged complete
 lines fail the job. On completion, `--out` (set at submit) gets an atomic copy of
@@ -2246,7 +2252,7 @@ per command.
 | `helmraiser caps [on\|off\|reset]` | Show subscription usage, elapsed window share, routing headroom and dollar spend, or control enforcement |
 | `helmraiser worker start [--project P]… [--max N] [--max-parallel N] [--no-caps] [--no-notify]` | Starts `work --watch --json` with those options in the background, detached from the terminal; stdout and stderr go to `<data-dir>/worker.log`. The pid, start time, argv, log path, project scope (`projects`: the `--project` values or `null` for all; `exclude_projects`: from config when no `--project` is given) and `max_parallel_runs` are recorded in `<data-dir>/worker.json`. Refuses a second start while a worker is running |
 | `helmraiser worker status` | `running`, `exited` or `none` for the background worker, with pid, start time, argv, log path, its runs against its limit (`runs: 1 of 2` and one line per run's project) and the last 5 log lines |
-| `helmraiser worker stop` | Writes the stop request the worker honours; it starts no new run, lets its running runs finish, then prints the batch summary and exits. A no-op (exit 0) without a running worker |
+| `helmraiser worker stop` | Writes the stop request the worker honours; it starts no new children, lets running children finish, then prints the batch summary and exits. A no-op (exit 0) without a running worker |
 | `helmraiser abort <run-id> --project-dir <repo>` | Stops one exact run through its process lease (SIGTERM, then SIGKILL after a grace period); if no worker is alive, it also closes the ledger run as aborted. On one run of an unpicked pair, or with the pair's task id, it aborts both runs (see [Aborting a pair](#aborting-a-pair)) |
 
 `<run>` accepts a full run ID or a unique prefix. `abort` needs the full UUID4.
@@ -2760,9 +2766,10 @@ Human status shows it only in the Awaiting your approval table, shortened to
 
 ## Running unattended
 
-`work` drains the queue in the foreground until the queue is empty or paused (with
-`--watch` it waits for more instead; see [Running the queue](#running-the-queue)). Before
-each queued task it resumes a run handed back to it, if any (see below). It runs
+Plain foreground `work` drains eligible tasks until none are left or the queue is
+paused. `work --watch` waits for more and, like `work --max-parallel`, also starts
+batch jobs when no `--project` filter is set (see [Running the queue](#running-the-queue)).
+Before starting queued work it resumes a run handed back to it, if any (see below). It runs
 one run per project at a time by default: a queued task whose project has a run that is
 not terminal, including one awaiting plan or merge approval or one waiting to be resumed,
 is **held**, and `work` takes the next task of another project instead. Raising
@@ -3245,7 +3252,13 @@ disjoint, dependency-independent tasks. The two runs of an experiment's pair tak
 those project slots together and a child each. A fresh child temporarily blocks further
 starts of its project until its run is registered through its task lock and PID. Each time a slot is
 free it starts projects with a run handed back to the worker first (a plan approval,
-`rework`, or `retry`), then queued tasks. Only after runnable work is exhausted, it fills spare slots
+`rework`, or `retry`), then takes eligible tasks and batch jobs by priority, oldest
+first within each priority. An exact tie goes to the task. Each batch job runs as
+`python -m helmraiser batch run JOB --json` with the same data directory and `--no-caps`
+flag if set. It takes one global child slot, no project slot, and does not increment
+`--max N`'s task run count. Provider holds and `stop_at` caps can defer a batch job;
+project Leeboard holds do not apply. Workers with `--project` neither start nor resume
+batch jobs. Only after runnable work is exhausted does the worker fill spare slots
 with eligible focus-project/lens scouts using effective per-lens automation. A scout is a supervised `python -m helmraiser scout
 <repo> --json` child, occupies one parallel slot without incrementing `--max N`, never
 overlaps another child for its project, and inherits the worker's committed-code snapshot
@@ -3288,7 +3301,7 @@ never reach its runs. Started from the checkout (the editable install), it expor
 temporary directory renamed into place; an existing snapshot is reused), checks that
 the snapshot imports, and re-execs itself with the same argv and pid, with
 `PYTHONPATH=<snapshot>/src` in front and `HELMRAISER_CODE_SNAPSHOT=<commit>` and
-`HELMRAISER_SOURCE_REPO=<checkout>` set. Its run and scout children inherit that
+`HELMRAISER_SOURCE_REPO=<checkout>` set. Its run, scout and batch children inherit that
 environment, so they import the same snapshot. On its snapshot it records the commit as `code` in
 `worker.json` (`worker status` shows `code: 30f784a (snapshot)`, `status` shows it on
 the `Worker:` line), prints `{"code_snapshot": {commit, path}}`, and deletes older
@@ -3305,12 +3318,14 @@ reads, with `git rev-parse`, the tree of `src/helmraiser` at HEAD of the checkou
 committed state only). When a commit changes that tree (a merge into the checkout; not
 a docs-only commit, and not an uncommitted edit), it exports a snapshot of the new
 commit, checks that it imports, and immediately re-execs onto it without waiting for
-running runs or scouts. Children keep running on their original snapshots. Before
-re-exec it saves a private `restart_children` handoff in `worker.json`; the new image
-adopts those children before scheduling or orphan reconciliation. They still occupy
-parallel slots and exclude their projects from new starts; their output and completion
-notices are handled normally when they finish. Missing or reused child pids release
-their slots, and unfinished runs are reconciled.
+runs, scouts or batch jobs to finish. Children keep running on their original snapshots.
+Before re-exec it saves a private `restart_children` handoff in `worker.json`; the new
+image adopts those children before scheduling or orphan reconciliation. They keep their
+parallel slots and any project scheduling constraints. The handoff preserves batch job
+IDs, so the new worker will not start another child for a job before its adopted child
+claims it. Output and completion notices are
+handled normally when children finish. Missing or reused child pids release their slots;
+unfinished runs are reconciled and orphaned batch jobs are paused.
 
 The argv and pid, and so `worker.json`, stay the same; the record gains `restarted`.
 It notifies `worker restarted on new code (<old> → <new>)`. `worker stop` still starts
@@ -3320,8 +3335,9 @@ stays on its old snapshot with its children, keeps serving, notifies why, and tr
 again only after the next change. It does not restart under `--max`, outside a
 git checkout, or with `"worker_restart_on_code_change": false`.
 
-`helmraiser queue pause` stops new runs and scouts; `queue resume` permits starts again.
-Use the global queue pause to stop all starts, including scouts; see also [Leeboard holds](#leeboard-optional).
+`helmraiser queue pause` stops the worker from starting new runs, scouts and batch jobs,
+and from automatically requeuing paused jobs. Existing children continue. `queue resume`
+permits starts again; see also [Leeboard holds](#leeboard-optional).
 
 The background worker never ends silently: when it exits for any reason but `worker
 stop` (an error, SIGTERM, `--max N` done), it records `exit` in `worker.json`, which
@@ -3339,6 +3355,9 @@ With `--json` the worker prints one line per event: `{"started": {pid, project,
 run_id, kind, started_at}}`, `{"finished": {…, "exit_code", "runs": [outcome…], "output":
 [the child's other lines]}}`, `{"scout_started": {…}}`, `{"scout_finished": {…,
 "exit_code", "scout_id", "outcome", "drafts", "report", "output"}}`,
+`{"batch_started": {…, "job_id"}}`, `{"batch_finished": {…, "exit_code", "job_id",
+"outcome", "items_done", "items_failed", "cost_usd", "results_path"}}`,
+`{"batch_resumed": {job_id, reason}}`, `{"batch_start_error": {job_id, error}}`,
 `{"skipped": task, …}` (once per task and reason; see [Leeboard events](#leeboard-optional)),
 `{"base_sync": {project, status, reason, base_branch, remote, upstream,
 from_commit, to_commit, upstream_commit, …}}` for no-run base attempts (with `detail`
@@ -3352,8 +3371,9 @@ usual final `{"runs", "paused", "held_providers", "summary"}` object. It sends o
 desktop notification per finished run (`<task>: landed — $0.42, 12.5 min`) instead of
 a batch notification, plus `N drafts for <project> — helmraiser drafts` when a scout
 writes drafts and the error/restart notifications above; zero-draft scouts send no draft
-notice. Current skips are also available under `worker.skips` for the recorded
-background worker. `--no-notify` or `"notify": false` turn notifications off.
+notice. Batch outcomes `done`, `failed` and `paused` get their own notification and do
+not appear in the final run summary. Current task skips are also available under
+`worker.skips` for the recorded background worker. `--no-notify` or `"notify": false` turn notifications off.
 
 To keep the worker running after the terminal closes, start it in the background:
 
@@ -3361,7 +3381,7 @@ To keep the worker running after the terminal closes, start it in the background
 helmraiser worker start              # work --watch in the background
 helmraiser worker start --project ~/Work/a --project ~/Work/b --max-parallel 3
 helmraiser worker status             # running/exited/none, its runs and errors, log tail
-helmraiser worker stop               # lets running runs finish, then stops
+helmraiser worker stop               # lets running children finish, then stops
 ```
 
 `worker start` spawns `python -m helmraiser work --watch --json` detached (it survives the
@@ -3372,8 +3392,8 @@ children, project errors, scheduling skips and `leeboard_holds` survey in
 `<data-dir>/worker.active.json`. `worker status --json` and `status --json` read this file
 when it belongs to the running worker. `worker status` prints the last five log lines as one short
 line per event (a finished run as `finished <project> (pid, exit 0): landed <task>`),
-cut to 120 characters; `worker status --json` keeps them raw in `tail`. `worker stop` only asks: the worker starts nothing new, lets its running runs
-finish and prints the usual batch summary (`stopped: on request`), so no run is killed
+cut to 120 characters; `worker status --json` keeps them raw in `tail`. `worker stop` only asks: the worker starts nothing new, lets its running children
+finish and prints the usual batch summary (`stopped: on request`), so no child is killed
 mid-flight. Use `helmraiser abort <run-id>` for an immediate stop of one run. The worker
 lowers its own soft `RLIMIT_CORE` to 0 at startup, so it and every child process it
 spawns write no core dumps.

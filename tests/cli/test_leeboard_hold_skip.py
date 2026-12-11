@@ -417,7 +417,7 @@ def test_leeboard_live_skips_published_and_status(
 def test_leeboard_worker_skips_not_stale(data_dir, monkeypatch, active):
     from helmraiser.cli import worker_commands
 
-    assert worker_commands.worker_payload(data_dir) == {"state": "none"}
+    assert worker_commands.worker_payload(data_dir) == {"state": "none", "leeboard_holds": []}
     worker_commands.write_record({"pid": os.getpid()}, data_dir)
     monkeypatch.setattr(worker_commands, "pid_alive", lambda pid: True)
     if active is not None:

@@ -180,15 +180,15 @@ def write_active(payload: dict[str, Any], data_dir: Path | None) -> None:
 
 
 def worker_payload(data_dir: Path | None) -> dict[str, Any]:
-    """The worker record with a ``state`` key; ``{"state": "none"}`` without one. A
-    running worker also gets ``children``: the runs it has in flight, and ``errors``:
-    its current per-project errors, and ``skips``: current scheduling skip reasons,
-    from ``worker.active.json``. The matching running worker's active payload also
-    supplies its live parallel limit when present."""
+    """The worker record with ``state`` (``none`` without a record) and the last
+    ``leeboard_holds`` survey (empty without a matching live survey). A running
+    worker also gets its ``children``, per-project ``errors``, and scheduling
+    ``skips`` from ``worker.active.json``. The matching running worker's active
+    payload also supplies its live parallel limit when present."""
     record = read_record(data_dir)
     if record is None:
-        return {"state": "none"}
-    payload = dict(record)
+        return {"state": "none", "leeboard_holds": []}
+    payload = {**record, "leeboard_holds": []}
     running = pid_alive(int(record["pid"]))
     payload["state"] = "running" if running else "exited"
     if running:
@@ -202,6 +202,9 @@ def worker_payload(data_dir: Path | None) -> dict[str, Any]:
         payload["children"] = list(active.get("children") or []) if mine else []
         payload["errors"] = list(active.get("errors") or []) if mine else []
         payload["skips"] = list(active.get("skips") or []) if mine else []
+        survey = active.get("leeboard_holds") if mine else None
+        if isinstance(survey, list):
+            payload["leeboard_holds"] = survey
     return payload
 
 

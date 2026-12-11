@@ -405,7 +405,7 @@ class TestStatus:
     def test_none_without_record(self, data_dir: Path):
         result = worker("status", "--json", data_dir=data_dir)
         assert result.exit_code == 0, result.output
-        assert json.loads(result.output) == {"state": "none"}
+        assert json.loads(result.output) == {"state": "none", "leeboard_holds": []}
 
     def test_running_shows_record_and_tail(self, data_dir: Path, stub_argv: Any, reaper: list[int]):
         record = start_worker(data_dir, reaper, "--json")
@@ -876,7 +876,7 @@ class TestStatusJson:
     def test_status_json_worker_none_without_a_record(self, data_dir: Path):
         result = runner.invoke(app, ["status", "--json", "--data-dir", str(data_dir)])
         assert result.exit_code == 0, result.output
-        assert json.loads(result.output)["worker"] == {"state": "none"}
+        assert json.loads(result.output)["worker"] == {"state": "none", "leeboard_holds": []}
 
     def test_status_json_worker_shows_children_and_limit(
         self, data_dir: Path, stub_argv: Any, reaper, cli_env: dict

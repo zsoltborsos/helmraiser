@@ -13,6 +13,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
+from helmraiser.loop import spend
 from helmraiser.task.model import ModelSpec
 
 JOB_ID_PATTERN = re.compile(r"^batch-[0-9a-f]{8}$")
@@ -217,3 +218,56 @@ def estimate(
             f"pi models store: {cast(_ModelPrices, prices)._model}" if prices is not None else None
         ),
     }
+
+
+def refusal(
+    config: dict[str, Any],
+    usage_payload: dict[str, Any],
+    provider: str,
+    model: str,
+    cost_usd: float | None,
+) -> dict[str, Any] | None:
+    sub = spend.subscriptions(config).get(provider)
+    if sub is None or sub.get("stop_at") is None or spend.is_live_only(sub) or cost_usd is None:
+        return None
+    stop_at = float(sub["stop_at"])
+    limit = spend.model_limit(sub, model)
+    windows = usage_payload.get(provider) or {}
+    for window in spend.SUBSCRIPTION_WINDOWS:
+        data = windows.get(window)
+        if data is None:
+            continue
+        fraction = float(data["fraction"])
+        projected = cost_usd / (limit * spend.window_share(sub, window))
+        if fraction + projected >= stop_at:
+            return {
+                "reason": f"usage:{provider}:{window}",
+                "until": data.get("resets_at"),
+                "fraction": fraction,
+                "projected": projected,
+                "stop_at": stop_at,
+            }
+    return None
+
+
+def notes_for(
+    config: dict[str, Any],
+    usage_payload: dict[str, Any],
+    provider: str,
+    *,
+    unpriced_model: str | None = None,
+) -> tuple[list[str], list[str]]:
+    sub = spend.subscriptions(config).get(provider)
+    if sub is None:
+        return [], []
+    notes = []
+    if sub.get("stop_at") is None or spend.is_live_only(sub):
+        notes.append(f"{provider} has no stop_at: this job is not capped by subscription usage")
+    elif unpriced_model is not None:
+        notes.append(f"stop_at not checked: no price for {unpriced_model} in pi's models store")
+    windows = {
+        window: {**data, "warn_at": sub.get("warn_at", 0.8)}
+        for window, data in (usage_payload.get(provider) or {}).items()
+        if window in spend.SUBSCRIPTION_WINDOWS and data is not None
+    }
+    return notes, spend.subscription_warnings(config, {provider: windows})

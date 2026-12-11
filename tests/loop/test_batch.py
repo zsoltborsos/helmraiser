@@ -12,8 +12,10 @@ from helmraiser.loop.batch import (
     estimate,
     model_prices,
     new_job_id,
+    notes_for,
     pi_agent_dir,
     read_items,
+    refusal,
     snapshot_items,
 )
 
@@ -221,3 +223,72 @@ def test_estimate(agent_dir: Path) -> None:
         "price_basis": "pi models store: provider/free",
     }
     assert model_prices("other/nested/id") == {"input": 100, "output": 200, "tiers": []}
+
+
+def test_refusal() -> None:
+    sub = {
+        "default_monthly_limit_usd": 64,
+        "monthly_limit_usd": {"id": 16},
+        "window_share": {"5h": 0.25, "week": 0.5},
+        "stop_at": 0.75,
+        "projection_usd": 0.01,
+    }
+    config = {"subscriptions": {"provider": sub}}
+    five_hour = {"fraction": 0.5, "resets_at": 789}
+    week = {"fraction": 0.625, "resets_at": 800}
+    usage = {"provider": {"week": week, "5h": five_hour}}
+    model = "provider/id:high"
+    assert refusal(config, usage, "provider", model, 0.9999) is None
+    assert refusal(config, usage, "provider", model, 1.0) == {
+        "reason": "usage:provider:5h",
+        "until": 789,
+        "fraction": 0.5,
+        "projected": 0.25,
+        "stop_at": 0.75,
+    }
+    assert refusal(config, {"provider": {"week": week}}, "provider", model, 1.0) == {
+        "reason": "usage:provider:week",
+        "until": 800,
+        "fraction": 0.625,
+        "projected": 0.125,
+        "stop_at": 0.75,
+    }
+    assert refusal(config, usage, "provider", "provider/default", 1.0) is None
+    assert refusal(config, usage, "provider", model, None) is None
+    assert refusal(config, usage, "unsubscribed", model, 10.0) is None
+    assert (
+        refusal({"subscriptions": {"provider": {"stop_at": 0.75}}}, usage, "provider", model, 10.0)
+        is None
+    )
+    sub["stop_at"] = None
+    assert refusal(config, usage, "provider", model, 10.0) is None
+
+
+def test_notes_for() -> None:
+    config = {
+        "subscriptions": {
+            "live": {"stop_at": 0.5},
+            "priced": {"default_monthly_limit_usd": 20, "stop_at": 0.9, "warn_at": None},
+            "no-stop": {"default_monthly_limit_usd": 20},
+        }
+    }
+    usage = {
+        "live": {"week": {"fraction": 0.85, "resets_at": 0, "warn_at": 0.99}},
+        "priced": {"5h": {"fraction": 1.0, "warn_at": 0.8}},
+        "outsider": {"5h": {"fraction": 1.0, "warn_at": 0.8}},
+    }
+    assert notes_for(config, usage, "live", unpriced_model="live/id") == (
+        ["live has no stop_at: this job is not capped by subscription usage"],
+        ["live week usage 85% (warn at 80%), resets Thu 00:00 UTC"],
+    )
+    assert usage["live"]["week"]["warn_at"] == 0.99
+    assert notes_for(config, usage, "no-stop") == (
+        ["no-stop has no stop_at: this job is not capped by subscription usage"],
+        [],
+    )
+    assert notes_for(config, usage, "priced", unpriced_model="priced/id:low") == (
+        ["stop_at not checked: no price for priced/id:low in pi's models store"],
+        [],
+    )
+    assert notes_for(config, usage, "priced") == ([], [])
+    assert notes_for(config, usage, "outsider", unpriced_model="outsider/id") == ([], [])

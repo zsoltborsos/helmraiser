@@ -112,6 +112,7 @@ line is one queued task; delete it once its run merges.
 
 - Drafted, queued after the chains above: `preflight-checks-take-a-slot` (checks run one at a time and take a worker slot) and `cli-lazy-heavy-imports` (light commands skip the runner, supervisor, scout and eval imports).
 - `admission-leeboard-survey`: the worker surveys Leeboard holds once per pass through admission.
+- `rework-rebase-mechanical`: a conflict-free `rework --rebase` rebases, verifies and reviews with no implement session (Mandy KI-388 finding 6).
 - `experiment-brake-shares-readings`: `fork_decision` takes admission's usage reading instead of reading codex usage per task (strict xfail `test_decide_shares_readings_with_experiment_brake` marks it).
 
 ## Batch jobs (agreed 2026-12-10, after the admission tasks)

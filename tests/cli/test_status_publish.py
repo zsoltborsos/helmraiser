@@ -12,6 +12,8 @@ from helmraiser.config import SUBSCRIPTION_TEMPLATES, save_config
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import status as status_module
 from tests.cli.test_add_intake_queue import COMPLETE, use_adapter, write_task
+from tests.cli.test_scout_drafts import candidate, intake_proposal
+from tests.loop.test_preflight import srt_log  # noqa: F401 -- mock sandbox fixture
 
 runner = CliRunner()
 
@@ -171,6 +173,51 @@ def test_drafts_settings_publish_lens(cli_env, data_dir):
     docs = read_status(cli_env)["scouts"]["lenses"]["docs"]
     assert docs["auto"] is False
     assert docs["source"]["auto"] == "default"
+
+
+def test_scout_publishes_drafts_and_recent_outcome(
+    cli_env, data_dir, tmp_project, fake_pi, srt_log, monkeypatch
+):
+    fake_pi.write_script(
+        {
+            "sessions": {
+                "*-scout": {"text": json.dumps([candidate(files=["tests/new_test.py"])])},
+                "*-intake": {"text": intake_proposal()},
+            }
+        }
+    )
+    missing_test = "ERROR: file or directory not found: tests/new_test.py"
+    monkeypatch.setattr(
+        "helmraiser.loop.intake.run_preflight_steps",
+        lambda *args, **kwargs: {
+            "commands": [
+                {
+                    "name": "tests",
+                    "exit_code": 1,
+                    "passed": False,
+                    "seconds": 0.2,
+                    "output": missing_test,
+                    "tail": missing_test,
+                    "hints": [],
+                }
+            ],
+            "error": None,
+        },
+    )
+
+    scout = invoke_json("scout", str(tmp_project), "--force", data_dir=data_dir)
+
+    snapshot = read_status(cli_env)
+    assert snapshot["drafts"] == {str(tmp_project): 1}
+    (recent,) = snapshot["scouts"]["recent"]
+    assert (recent["scout_id"], recent["ok"], recent["drafts"]) == (scout["scout_id"], True, 1)
+
+
+def test_refused_scout_does_not_publish(cli_env, data_dir, tmp_project):
+    previous = stale_snapshot(cli_env)
+    result = invoke("scout", str(tmp_project), "--lens", "invalid", "--json", data_dir=data_dir)
+    assert result.exit_code == 2, result.output
+    assert file_state(cli_env) == previous
 
 
 def test_status_poll_does_not_rewrite(cli_env, data_dir, monkeypatch, configured_config):

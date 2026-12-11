@@ -426,6 +426,8 @@ def scout(
         raise typer.Exit(code=EXIT_ERROR) from None
     except (ScoutError, ValueError) as exc:
         _fail(str(exc), as_json=as_json, lens=lens or "state")
+    if outcome.outcome == "succeeded":
+        write_status(ledger, base)
     if as_json:
         typer.echo(json.dumps(outcome.as_dict()))
     elif outcome.outcome == "succeeded":

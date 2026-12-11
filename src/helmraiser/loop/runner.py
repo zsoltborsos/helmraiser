@@ -1012,6 +1012,12 @@ class GovernedRun:
         # Before the services: a run they fail keeps its work and resumes here, not at start.
         self._commit_retry_work()
         self._start_services()
+        if not self._verify_existing_head():
+            failed = ", ".join(r.name for r in self.last_results if not r.passed)
+            raise _RunFailed("failed", f"verify_failed: {failed}")
+        return await self._finish_after_verify(plan)
+
+    def _verify_existing_head(self) -> bool:
         self.head_commit = self._git("rev-parse", "HEAD").stdout.strip()
         self.ledger.update_run(self.run_id, status="verifying")
         results = self._run_verify(self.implement_session_id, self.iteration, stage="verify")
@@ -1031,9 +1037,9 @@ class GovernedRun:
                 verify_passed=passed,
                 verify_results=[r.as_dict() for r in results],
             )
-        if not passed:
-            failed = ", ".join(r.name for r in results if not r.passed)
-            raise _RunFailed("failed", f"verify_failed: {failed}")
+        return passed
+
+    async def _finish_after_verify(self, plan: str | None) -> tuple[str, str | None]:
         self.run_evidence()
         if plan is None:
             verdict = await self.run_review()

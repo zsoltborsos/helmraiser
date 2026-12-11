@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop.budget import completed_active_minutes
+from helmraiser.loop.runner import run_record
 from helmraiser.loop.transitions import settle_run
 from helmraiser.storage.state import StateManager
 
@@ -202,3 +205,223 @@ def test_settle_run(
         assert f"- {options['summary_note']}" in summary
     status_json = json.loads(status_file.read_text(encoding="utf-8"))
     assert status_json["awaiting_count"] == (1 if status == "awaiting_approval" else 0)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_settle_run_preserves_pending_approval(ledger, data_dir, make_task, existing):
+    task = make_task()
+    run_id = str(uuid4())
+    _record_run(ledger, task, run_id, "awaiting_approval" if existing else "running")
+    if existing:
+        ledger.record_approval(run_id, "plan", "pending")
+    before = ledger.approvals(run_id)
+
+    settle_run(
+        ledger, run_id, "awaiting_approval", state=None, data_dir=data_dir, pending_approval="merge"
+    )
+
+    approvals = ledger.approvals(run_id)
+    if existing:
+        assert approvals == before
+    else:
+        (approval,) = approvals
+        assert (approval["kind"], approval["decision"]) == ("merge", "pending")
+
+
+def _claim_pair(ledger, task, config):
+    experiment_id = ledger.start_experiment(
+        "e",
+        {"A": {}, "B": {"models": {"implement": {"model": "test/arm-b", "thinking": "high"}}}},
+        quota_brake=0.85,
+    )
+    run_x, run_y = str(uuid4()), str(uuid4())
+    ledger.claim_queued_run(
+        run_record(task, run_x, pi_version="0.87.1", started_at=1000.0),
+        snapshot=task.source_path.read_text(encoding="utf-8"),
+        config=config,
+        pair={
+            "experiment_id": experiment_id,
+            "arm_x": "B",
+            "arm_y": "A",
+            "run": run_record(task, run_y, pi_version="0.87.1", started_at=1000.0),
+            "events": [],
+        },
+    )
+    return run_x, run_y
+
+
+@pytest.mark.parametrize("pick", [True, False])
+def test_settle_run_picks_only_when_enabled(ledger, data_dir, make_task, config, pick):
+    run_x, run_y = _claim_pair(ledger, make_task(), config)
+    ledger.close_run(run_x, "failed", "verify_exhausted")
+    ledger.append_event(run_y, "helmraiser", "merge_decision", {"action": "keep"})
+
+    settle_run(
+        ledger,
+        run_y,
+        "awaiting_approval",
+        state=None,
+        data_dir=data_dir,
+        pending_approval="merge",
+        pick=pick,
+    )
+
+    assert ledger.get_run(run_y)["status"] == "awaiting_approval"
+    (approval,) = ledger.approvals(run_y)
+    assert (approval["kind"], approval["decision"]) == ("merge", "pending")
+    pair = ledger.pair_for_run(run_y)
+    events = ledger.events(run_y, types=("run_end", "pair_pick"))
+    if pick:
+        assert (pair["pick"], pair["decided_by"]) == ("Y", "failure")
+        assert [event["type"] for event in events] == ["run_end", "pair_pick"]
+    else:
+        assert pair["pick"] is None
+        assert [event["type"] for event in events] == ["run_end"]
+
+
+@pytest.mark.parametrize(
+    "previous_end, active_minutes, expected",
+    [
+        pytest.param(True, None, 0.5, id="no-open-segment"),
+        pytest.param(False, None, 120.0, id="elapsed-open-segment"),
+        pytest.param(False, 0.0, 0.0, id="zero-minute-segment"),
+    ],
+)
+def test_completed_active_minutes_from_settle_events(
+    ledger, data_dir, make_task, monkeypatch, previous_end, active_minutes, expected
+):
+    task = make_task()
+    run_id = str(uuid4())
+    now = 1000.0
+    monkeypatch.setattr("helmraiser.ledger.db.time", SimpleNamespace(time=lambda: now))
+    _record_run(ledger, task, run_id)
+    ledger.append_event(run_id, "helmraiser", "run_start", {})
+    if previous_end:
+        now = 1030.0
+        settle_run(
+            ledger, run_id, "awaiting_approval", state=None, data_dir=data_dir, active_minutes=0.5
+        )
+    now = 8200.0
+
+    settle_run(
+        ledger, run_id, "failed", state=None, data_dir=data_dir, active_minutes=active_minutes
+    )
+
+    events = ledger.events(run_id)
+    if active_minutes is None:
+        assert "active_minutes" not in events[-1]["payload"]
+    else:
+        assert events[-1]["payload"]["active_minutes"] == 0.0
+    run = ledger.get_run(run_id)
+    assert (
+        completed_active_minutes(events, started_at=run["started_at"], ended_at=run["ended_at"])
+        == expected
+    )
+
+
+def test_settle_run_tolerates_summary_oserror(
+    ledger, data_dir, make_task, runtime_dir, monkeypatch
+):
+    task = make_task()
+    run_id = str(uuid4())
+    _record_run(ledger, task, run_id, "awaiting_approval")
+    summary = RunDir(run_id, data_dir).create().summary_md
+    before = "## Task — awaiting_approval\n".encode()
+    summary.write_bytes(before)
+
+    def fail(*args, **kwargs):
+        raise OSError("summary unavailable")
+
+    monkeypatch.setattr("helmraiser.loop.transitions.restamp_summary", fail)
+    settle_run(ledger, run_id, "failed", "rejected", state=None, data_dir=data_dir)
+
+    assert ledger.get_run(run_id)["status"] == ledger.get_task(task.task_id)["status"] == "failed"
+    assert summary.read_bytes() == before
+    status = json.loads((runtime_dir / "helmraiser" / "status.json").read_text(encoding="utf-8"))
+    assert status["awaiting_count"] == 0
+
+
+def test_settle_run_releases_lock_when_state_write_raises(
+    ledger, data_dir, make_task, runtime_dir, monkeypatch
+):
+    task = make_task()
+    run_id = str(uuid4())
+    _record_run(ledger, task, run_id)
+    state = StateManager(task.project / ".helmraiser" / "state.db")
+    state.create_run(run_id, task.id)
+    assert state.acquire_lock(run_id, task.id, os.getpid())
+
+    def fail(self, run_id, status):
+        raise RuntimeError("state write failed")
+
+    monkeypatch.setattr(StateManager, "update_run_status", fail)
+    with pytest.raises(RuntimeError, match="state write failed"):
+        settle_run(ledger, run_id, "landed", state=state, data_dir=data_dir, lock_topic=task.id)
+
+    assert ledger.get_run(run_id)["status"] == ledger.get_task(task.task_id)["status"] == "landed"
+    assert state.get_lock(task.id) is None
+    assert ledger.events(run_id) == []
+    assert not RunDir(run_id, data_dir).events_jsonl.exists()
+    assert not (runtime_dir / "helmraiser" / "status.json").exists()
+
+
+def test_settle_run_without_state(ledger, data_dir, make_task, runtime_dir):
+    task = make_task()
+    run_id = str(uuid4())
+    _record_run(ledger, task, run_id, "resuming")
+
+    settle_run(
+        ledger,
+        run_id,
+        "aborted",
+        "aborted: before it started",
+        state=None,
+        data_dir=data_dir,
+        active_minutes=0.0,
+        pick=False,
+    )
+
+    assert ledger.get_run(run_id)["status"] == ledger.get_task(task.task_id)["status"] == "aborted"
+    (event,) = ledger.events(run_id)
+    assert event["type"] == "run_end"
+    assert event["payload"] == {
+        "status": "aborted",
+        "failure_reason": "aborted: before it started",
+        "active_minutes": 0.0,
+    }
+    rundir = RunDir(run_id, data_dir)
+    (line,) = rundir.events_jsonl.read_text(encoding="utf-8").splitlines()
+    assert json.loads(line)["payload"] == event["payload"]
+    assert not rundir.summary_md.exists()
+    assert not (task.project / ".helmraiser" / "state.db").exists()
+    status = json.loads((runtime_dir / "helmraiser" / "status.json").read_text(encoding="utf-8"))
+    assert status["awaiting_count"] == 0
+
+
+def test_settle_run_unknown_run_is_noop(ledger, data_dir, make_task, runtime_dir):
+    task = make_task()
+    run_id = str(uuid4())
+    state = StateManager(task.project / ".helmraiser" / "state.db")
+    state.create_run(run_id, task.id)
+    assert state.acquire_lock(run_id, task.id, os.getpid())
+    before_run = state.get_run(run_id)
+    before_lock = state.get_lock(task.id)
+    before_task = ledger.get_task(task.task_id)
+
+    settle_run(
+        ledger,
+        run_id,
+        "awaiting_approval",
+        state=state,
+        data_dir=data_dir,
+        lock_topic=task.id,
+        pending_approval="merge",
+    )
+
+    assert state.get_run(run_id) == before_run
+    assert state.get_lock(task.id) == before_lock
+    assert ledger.get_task(task.task_id) == before_task
+    assert ledger.get_run(run_id) is None
+    assert ledger.events(run_id) == ledger.approvals(run_id) == []
+    assert not RunDir(run_id, data_dir).path.exists()
+    assert not (runtime_dir / "helmraiser" / "status.json").exists()

@@ -7,7 +7,7 @@ from helmraiser.loop.batch_run import PARSE_RETRY_NOTE, classify_error, retry_hi
 from helmraiser.loop.budget import PAUSE_SECONDS
 from helmraiser.pi.protocol import PiSessionResult, Usage
 from tests.loop.conftest import FakeSleep
-from tests.loop.test_batch_run import NOW, read_rows, seed_job
+from tests.loop.test_batch_run import NOW, HoldingAdapter, read_rows, seed_job
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 
@@ -195,3 +195,105 @@ async def test_usage_limit_holds_provider_and_leaves_item_for_resume(ledger, tmp
     assert ledger.batch_progress(job_id)["calls"] == 4
     assert outcome["outcome"] == "done" and outcome["items_done"] == 3
     assert outcome["cost_usd"] == 0.25
+
+
+@pytest.mark.parametrize(
+    ("max_calls", "max_cost_usd", "n_sent", "reason"),
+    [
+        (1, None, 1, "max_calls"),
+        (None, 0.25, 1, "max_cost"),
+        (1, 0.25, 1, "max_calls"),
+        (0, None, 0, "max_calls"),
+        (None, 0.0, 0, "max_cost"),
+        (None, None, 2, None),
+        (2, 0.5, 2, None),
+    ],
+)
+async def test_per_job_limits(ledger, tmp_path, max_calls, max_cost_usd, n_sent, reason):
+    prompts = ["first", "second"]
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": prompt, "prompt": prompt} for prompt in prompts]
+    )
+    if max_calls is not None or max_cost_usd is not None:
+        assert ledger.set_batch_limits(job_id, max_calls=max_calls, max_cost_usd=max_cost_usd)
+    adapter = ScriptedPiAdapter({"batch": PiScript(usage=Usage(1, 2, 0.25))})
+
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter, clock=lambda: NOW)
+
+    assert outcome["outcome"] == ("paused" if reason else "done")
+    assert outcome["items_done"] == ledger.batch_progress(job_id)["calls"] == n_sent
+    assert outcome["cost_usd"] == 0.25 * n_sent
+    assert [req.prompt for req in adapter.calls] == prompts[:n_sent]
+    assert [row["id"] for row in read_rows(results)] == prompts[:n_sent]
+    job = ledger.get_batch_job(job_id)
+    assert job["pause_reason"] == reason and job["pause_kind"] == ("limit" if reason else None)
+
+
+async def test_per_job_limit_drains_in_flight_calls(ledger, tmp_path):
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": i, "prompt": i} for i in "abc"], concurrency=2
+    )
+    assert ledger.set_batch_limits(job_id, max_calls=1)
+    adapter = HoldingAdapter()
+    task = asyncio.create_task(run_job(ledger, {}, tmp_path, job_id, adapter=adapter))
+    try:
+        await asyncio.wait_for(adapter.two_active.wait(), 5)
+        assert adapter.started == ["a", "b"]
+        assert ledger.batch_progress(job_id)["calls"] == 0
+    finally:
+        adapter.release.set()
+        outcome = await asyncio.wait_for(task, 5)
+
+    assert adapter.started == ["a", "b"]
+    assert {row["id"] for row in read_rows(results)} == {"a", "b"}
+    assert ledger.batch_progress(job_id)["calls"] == outcome["items_done"] == 2
+    assert outcome["outcome"] == "paused"
+    job = ledger.get_batch_job(job_id)
+    assert job["pause_reason"] == "max_calls" and job["pause_kind"] == "limit"
+
+
+@pytest.mark.parametrize("transient", [False, True])
+async def test_limit_blocks_item_follow_up(ledger, tmp_path, transient):
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": "a", "prompt": "judge this"}], expect="json"
+    )
+    assert ledger.set_batch_limits(job_id, max_calls=1)
+    first = quota("429 Too Many Requests") if transient else PiScript(final_text="not JSON")
+    adapter = ScriptedPiAdapter(prompts={"judge this": [first, PiScript(final_text="42")]})
+    sleep = FakeSleep()
+
+    for _ in range(2):
+        outcome = await run_job(
+            ledger, {}, tmp_path, job_id, adapter=adapter, clock=lambda: NOW, sleep=sleep
+        )
+        assert sleep.calls == []
+        assert [req.prompt for req in adapter.calls] == ["judge this"]
+        assert ledger.batch_progress(job_id)["calls"] == 1
+        assert read_rows(results) == []
+        assert outcome["outcome"] == "paused" and outcome["items_done"] == 0
+        job = ledger.get_batch_job(job_id)
+        assert job["pause_reason"] == "max_calls" and job["pause_kind"] == "limit"
+        assert ledger.move_batch_job(job_id, "queued", from_=["paused"])
+        assert ledger.claim_batch_job(job_id, os.getpid())
+
+    assert ledger.set_batch_limits(job_id, max_calls=2)
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter, clock=lambda: NOW)
+    assert [req.prompt for req in adapter.calls] == ["judge this", "judge this"]
+    (row,) = read_rows(results)
+    assert row["parsed_json"] == 42 and row["parse_retries"] == row["retries"] == 0
+    assert outcome["outcome"] == "done" and ledger.batch_progress(job_id)["calls"] == 2
+
+
+async def test_limit_rechecked_after_transient_wait(ledger, tmp_path):
+    job_id, results = seed_job(ledger, tmp_path, [{"id": "a", "prompt": "judge this"}])
+    adapter = ScriptedPiAdapter(prompts={"judge this": [quota("429"), PiScript()]})
+
+    async def sleep(_seconds):
+        assert ledger.set_batch_limits(job_id, max_calls=1)
+
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter, sleep=sleep)
+
+    assert [req.prompt for req in adapter.calls] == ["judge this"]
+    assert read_rows(results) == []
+    assert outcome["outcome"] == "paused"
+    assert ledger.get_batch_job(job_id)["pause_reason"] == "max_calls"

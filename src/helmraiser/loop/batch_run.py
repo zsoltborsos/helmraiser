@@ -133,6 +133,7 @@ async def _run_item(
     adapter: PiAdapter,
     clock: Callable[[], float],
     sleep: Callable[[float], Awaitable[None]],
+    stop_before_call: Callable[[], bool],
 ) -> tuple[dict[str, Any] | None, Literal["quota", "contract"] | None, str | None]:
     job_id = job["job_id"]
     model = ModelSpec.parse(job["model"])
@@ -167,8 +168,12 @@ async def _run_item(
         if classification == "usage_limit":
             return None, "quota", result.error_message
         if classification == "transient" and retries < MAX_TRANSIENT_RETRIES:
+            if stop_before_call():
+                return None, None, None
             retries += 1
             await sleep(retry_hint_seconds(result.error_message or "") or DEFAULT_RETRY_WAIT_S)
+            if stop_before_call():
+                return None, None, None
             continue
         if not (expect_json and result.ok):
             break
@@ -180,6 +185,8 @@ async def _run_item(
             if parse_retries:
                 parse_fields["parse_error"] = {"message": str(exc), "raw_texts": raw_texts}
                 break
+            if stop_before_call():
+                return None, None, None
             parse_retries += 1
             prompt += "\n\n" + PARSE_RETRY_NOTE
         else:
@@ -220,7 +227,17 @@ def _get_job(ledger: Ledger, job_id: str) -> dict[str, Any]:
 
 
 def _stop_reason(job_id: str, ledger: Ledger) -> str | None:
-    return "owner" if _get_job(ledger, job_id)["status"] != "running" else None
+    job = _get_job(ledger, job_id)
+    if job["status"] != "running":
+        return "owner"
+    max_calls, max_cost = job["max_calls"], job["max_cost_usd"]
+    if max_calls is not None or max_cost is not None:
+        progress = ledger.batch_progress(job_id)
+        if max_calls is not None and progress["calls"] >= max_calls:
+            return "max_calls"
+        if max_cost is not None and progress["cost_usd"] >= max_cost:
+            return "max_cost"
+    return None
 
 
 def _outcome(ledger: Ledger, job_id: str, results_path: Path) -> dict[str, Any]:
@@ -329,19 +346,41 @@ async def run_job(
             append_lock = asyncio.Lock()
             contract_broken = write_failed = False
 
+            def stop_before_call() -> bool:
+                nonlocal stop_reason
+                if stop_reason is not None:
+                    return True
+                # Recovery can be interrupted before the caller reaches the shield.
+                if executor is not None and executor.cancelling():
+                    raise asyncio.CancelledError
+                stop_reason = _stop_reason(job_id, ledger)
+                if stop_reason is not None and stop_reason != "owner":
+                    ledger.move_batch_job(
+                        job_id,
+                        "paused",
+                        from_=["running"],
+                        pause_reason=stop_reason,
+                        pause_kind="limit",
+                    )
+                return stop_reason is not None
+
             async def run_item(ordinal: int, item: dict[str, Any]) -> KeyboardInterrupt | None:
                 nonlocal stop_reason, done, failed, needs_separator
                 nonlocal contract_broken, queue_pause_error, write_failed
                 async with slots:
                     try:
-                        stop_reason = stop_reason or _stop_reason(job_id, ledger)
-                        if stop_reason is not None:
+                        if stop_before_call():
                             return None
-                        # Recovery can be interrupted before the caller reaches the shield.
-                        if executor is not None and executor.cancelling():
-                            raise asyncio.CancelledError
                         row, signal, detail = await _run_item(
-                            ledger, job, item, ordinal, system, adapter, clock, sleep
+                            ledger,
+                            job,
+                            item,
+                            ordinal,
+                            system,
+                            adapter,
+                            clock,
+                            sleep,
+                            stop_before_call,
                         )
                         if signal == "quota":
                             provider = job["provider"]

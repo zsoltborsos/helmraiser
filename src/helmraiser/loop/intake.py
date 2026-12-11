@@ -577,12 +577,10 @@ def prepare(
     approve: bool,
     allow_auto: bool = False,
     check: bool = False,
-    source_text: str | None = None,
     on_proposal: Callable[[TaskSpec], None] | None = None,
 ) -> Prepared | Refused:
     """Prepare without saving; notify the caller of a valid proposal before checking it."""
-    if source_text is None:
-        source_text = spec.source_path.read_bytes().decode("utf-8")
+    source_text = spec.source_path.read_bytes().decode("utf-8")
     was_queued = spec.status == "queued"
     requires_approval = load_project_defaults(spec.project).require_approval
     outcome = run_intake(

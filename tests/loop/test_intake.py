@@ -15,7 +15,7 @@ from helmraiser.cli import app, commands
 from helmraiser.ledger.db import Ledger, TaskActive, default_data_dir
 from helmraiser.loop import intake
 from helmraiser.loop.preflight import PreflightError
-from helmraiser.task.loader import load_task, render_task
+from helmraiser.task.loader import TaskLoadError, load_task, render_task
 from helmraiser.task.model import TaskSpec
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
@@ -290,6 +290,27 @@ def green_check(monkeypatch):
             "commands": [{"name": step.name, "exit_code": 0} for step in steps]
         },
     )
+
+
+@pytest.mark.parametrize("command", ["add", "intake"])
+def test_cli_renders_shared_task_loader_refusals(
+    tmp_project, configured_config, tmp_path, monkeypatch, command
+):
+    spec = _task(tmp_project, configured_config, acceptance=ACCEPTANCE)
+
+    def refuse_load(path, config):
+        assert path == spec.source_path
+        raise TaskLoadError("refused by task loader")
+
+    monkeypatch.setattr(commands, "load_task", refuse_load, raising=False)
+    monkeypatch.setattr(commands, "load_config", lambda: configured_config)
+    monkeypatch.setattr(commands, "get_intake_adapter", lambda _config: _adapter())
+    result = CliRunner().invoke(
+        app, [command, str(spec.source_path), "--data-dir", str(tmp_path / "data"), "--json"]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.output) == {"error": "refused by task loader"}
 
 
 def test_queue_cannot_be_overwritten_by_a_checked_proposal(

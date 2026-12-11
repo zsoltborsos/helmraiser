@@ -736,3 +736,66 @@ def test_batch_job_queue_order(
         assert result.next_task == ledger.get_task(task.task_id)
         assert result.task.task_id == task.task_id
         assert result.routing == records and result.fork is fork
+
+
+@pytest.mark.parametrize("reset", [None, NOW + 3600])
+def test_batch_job_checks_provider_and_caps(ledger, config, fake_lb, reset):
+    until = NOW + 1800
+    held = queue_batch(ledger, provider="held", snapshot=False)
+    capped = queue_batch(ledger, 2, provider="capped", snapshot=False)
+    ready = queue_batch(ledger, 3)
+    later = queue_batch(ledger, 4, snapshot=False)
+    ledger.hold_provider("held", until, "quota")
+    config["subscriptions"]["capped"] = {"stop_at": 0.9}
+    readings = {"capped": {"5h": {"fraction": 0.9, "resets_at": reset}}}
+    fake_lb.write_script({"check": {"exit": 3, "stdout": json.dumps(HOLDS)}})
+    opts = {"batches": True, "gate": HoldGate(pytest.fail), "now": NOW, "readings": readings}
+    scope = ProjectScope()
+
+    selected = admission.decide(ledger, config, scope, **opts)
+    survey = admission.decide(ledger, config, scope, survey=True, **opts)
+
+    cap_text = "usage:capped:5h"
+    if reset is not None:
+        cap_text += f" (90% used; fits again at {datetime.fromtimestamp(reset):%H:%M})"
+    assert selected.batch_skips == [
+        admission.Skip(
+            "provider",
+            held,
+            f"held out of quota until {datetime.fromtimestamp(until):%H:%M}",
+            {"reason": "quota:held", "until": until},
+        ),
+        admission.Skip(
+            "caps", capped, cap_text, {"reason": "usage:capped:5h", "until": reset, "fraction": 0.9}
+        ),
+    ]
+    assert survey.batch_skips[:2] == selected.batch_skips
+    assert [(skip.kind, skip.task_id) for skip in survey.batch_skips[2:]] == [("invalid", later)]
+    assert selected.next_batch == survey.next_batch == ledger.get_batch_job(ready)
+    assert selected.skips == survey.skips == []
+    assert fake_lb.calls() == []
+
+    bypassed = admission.decide(ledger, config, scope, no_caps=True, **opts)
+    assert [(skip.kind, skip.task_id) for skip in bypassed.batch_skips] == [
+        ("provider", held),
+        ("invalid", capped),
+    ]
+
+
+def test_batch_job_shares_task_admission_inputs(ledger, config, tmp_project, monkeypatch):
+    task = queue_spec(ledger, tmp_project, "task", priority="critical")
+    queue_batch(ledger)
+    holds = Mock(wraps=ledger.provider_holds)
+    live = Mock(return_value={})
+    usage = Mock(return_value={})
+    monkeypatch.setattr(ledger, "provider_holds", holds)
+    monkeypatch.setattr(admission, "live_for", live)
+    monkeypatch.setattr(admission, "usage", usage)
+
+    result = admission.decide(ledger, config, ProjectScope(), batches=True, now=NOW, forks=False)
+
+    assert result.next_task == ledger.get_task(task.task_id)
+    assert result.next_batch is None and result.batch_skips == []
+    holds.assert_called_once_with(NOW)
+    live.assert_called_once_with(ledger, config, NOW)
+    usage.assert_called_once_with(ledger, config, NOW, live=live.return_value)

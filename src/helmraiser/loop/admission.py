@@ -14,6 +14,7 @@ from helmraiser.leeboard import HoldGate
 from helmraiser.loop.batch import batch_dir
 from helmraiser.loop.routing import overflow_setting, route_dispatch
 from helmraiser.loop.spend import (
+    batch_stop_block,
     caps_enforcement,
     live_for,
     never_startable_text,
@@ -144,6 +145,17 @@ def _models_skip(task_id: str, task: TaskSpec, config: dict[str, Any]) -> Skip |
     )
 
 
+def _provider_skip(item_id: str, name: str, hold: Mapping[str, Any]) -> Skip:
+    until = float(hold["until"])
+    local = datetime.fromtimestamp(until).strftime("%H:%M")
+    return Skip(
+        "provider",
+        item_id,
+        f"{name} out of quota until {local}",
+        {"reason": f"quota:{name}", "until": until},
+    )
+
+
 def _check(
     task_id: str,
     task: TaskSpec,
@@ -175,14 +187,7 @@ def _check(
     )
     if held is not None:
         name, hold = held
-        until = float(hold["until"])
-        local = datetime.fromtimestamp(until).strftime("%H:%M")
-        return Skip(
-            "provider",
-            task_id,
-            f"{name} out of quota until {local}",
-            {"reason": f"quota:{name}", "until": until},
-        )
+        return _provider_skip(task_id, name, hold)
     enforced, _source = caps_enforcement(inputs.ledger, config)
     if enforced and not no_caps:
         block = stop_block(inputs.readings(), config, task, inputs.now)
@@ -207,6 +212,26 @@ def _check(
         hold_check = gate.check(str(task.project))
         if hold_check.status == "blocked":
             return Skip("leeboard", task_id, hold_check.skip_text(), hold_check.skip_payload())
+    return None
+
+
+def _check_batch(job: dict[str, Any], inputs: _AdmissionInputs, *, no_caps: bool) -> Skip | None:
+    job_id, name = job["job_id"], job["provider"]
+    held = inputs.provider_holds().get(name)
+    if held is not None:
+        return _provider_skip(job_id, name, held)
+    enforced, _source = caps_enforcement(inputs.ledger, inputs.config)
+    if enforced and not no_caps:
+        block = batch_stop_block(inputs.readings(), inputs.config, name)
+        if block is not None:
+            detail = str(block["reason"])
+            if block.get("until") is not None:
+                local = datetime.fromtimestamp(float(block["until"])).strftime("%H:%M")
+                detail += f" ({block['fraction']:.0%} used; fits again at {local})"
+            return Skip("caps", job_id, detail, block)
+    if not (batch_dir(inputs.ledger.db_path.parent, job_id) / "items.jsonl").is_file():
+        message = "items file missing"
+        return Skip("invalid", job_id, f"invalid: {message}", {"errors": [message]})
     return None
 
 
@@ -302,14 +327,10 @@ def decide(
     batch_skips: list[Skip] = []
     if batches and scope.include is None:
         for job in ledger.list_batch_jobs("queued"):
-            job_id = job["job_id"]
-            if job_id in exclude:
+            if job["job_id"] in exclude:
                 continue
-            if not (batch_dir(ledger.db_path.parent, job_id) / "items.jsonl").is_file():
-                message = "items file missing"
-                batch_skips.append(
-                    Skip("invalid", job_id, f"invalid: {message}", {"errors": [message]})
-                )
+            if batch_skip := _check_batch(job, inputs, no_caps=no_caps):
+                batch_skips.append(batch_skip)
             elif next_batch is None:
                 next_batch = job
                 if not survey:

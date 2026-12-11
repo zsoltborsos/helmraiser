@@ -4,6 +4,7 @@ import sqlite3
 
 import pytest
 
+from helmraiser.ledger.db import Ledger
 from helmraiser.loop import spend
 from helmraiser.loop.batch_run import PARSE_RETRY_NOTE, classify_error, retry_hint_seconds, run_job
 from helmraiser.loop.budget import PAUSE_SECONDS
@@ -86,7 +87,7 @@ async def test_transient_waits_then_succeeds(ledger, tmp_path):
     release = asyncio.Event()
 
     async def sleep(seconds):
-        waits.append(seconds)
+        waits.append((len(adapter.calls), seconds))
         if len(waits) == 1:
             waiting.set()
             await asyncio.wait_for(release.wait(), 5)
@@ -104,7 +105,8 @@ async def test_transient_waits_then_succeeds(ledger, tmp_path):
         outcome = await asyncio.wait_for(task, 5)
 
     assert [req.prompt for req in adapter.calls] == ["retry me"] * 3 + ["next item"]
-    assert waits == [20.0, 60.0]
+    assert [sum(s for call, s in waits if call == n) for n in (1, 2)] == [20.0, 60.0]
+    assert waits == [(1, 5.0)] * 4 + [(2, 5.0)] * 12
     first, second = read_rows(results)
     assert (first["id"], second["id"]) == ("a", "b")
     assert first["error"] is None and first["raw_text"] == "success"
@@ -123,13 +125,17 @@ async def test_transient_waits_then_succeeds(ledger, tmp_path):
 async def test_transient_retries_exhausted(ledger, tmp_path):
     job_id, results = seed_job(ledger, tmp_path, [{"id": "a", "prompt": "retry me"}])
     adapter = ScriptedPiAdapter(prompts={"retry me": quota("529 overloaded")})
-    sleep = FakeSleep()
+    waits = []
+
+    async def sleep(seconds):
+        waits.append((len(adapter.calls), seconds))
 
     outcome = await run_job(
         ledger, {}, tmp_path, job_id, adapter=adapter, clock=lambda: NOW, sleep=sleep
     )
 
-    assert sleep.calls == [60.0] * 5
+    assert [sum(s for call, s in waits if call == n) for n in range(1, 6)] == [60.0] * 5
+    assert waits == [(n, 5.0) for n in range(1, 6) for _ in range(12)]
     assert [req.prompt for req in adapter.calls] == ["retry me"] * 6
     assert ledger.batch_progress(job_id)["calls"] == 6
     (row,) = read_rows(results)
@@ -153,7 +159,7 @@ async def test_transient_during_parse_retry(ledger, tmp_path):
         ledger, {}, tmp_path, job_id, adapter=adapter, clock=lambda: NOW, sleep=sleep
     )
 
-    assert sleep.calls == [60.0]
+    assert sum(sleep.calls) == 60.0 and sleep.calls == [5.0] * 12
     assert [req.prompt for req in adapter.calls] == [prompt, amended, amended]
     (row,) = read_rows(results)
     assert row["retries"] == row["parse_retries"] == 1
@@ -261,7 +267,7 @@ async def test_retry_sleep_wakes_when_invocation_stops(ledger, tmp_path, interru
     started = []
 
     async def sleep(seconds):
-        assert seconds == 900.0
+        assert seconds == 5.0
         sleep_started.set()
         try:
             await release_sleep.wait()
@@ -311,6 +317,38 @@ async def test_retry_sleep_wakes_when_invocation_stops(ledger, tmp_path, interru
     assert job["status"] == "paused"
     assert job["pause_kind"] == ("system" if interrupt else "quota")
     assert job["pause_reason"] == ("interrupted" if interrupt else "quota:example")
+
+
+@pytest.mark.parametrize("status", ["paused", "cancelled"])
+async def test_retry_wait_polls_for_external_stop(ledger, tmp_path, status):
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": "a", "prompt": "retry me"}, {"id": "b", "prompt": "next item"}]
+    )
+    adapter = ScriptedPiAdapter(prompts={"retry me": quota("429 Too Many Requests")})
+    clock = FakeClock(NOW)
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock.advance(seconds)
+        if clock() >= NOW + 10:
+            with Ledger(ledger.db_path) as owner:
+                assert owner.move_batch_job(
+                    job_id,
+                    status,
+                    from_=["running"],
+                    pause_kind="owner" if status == "paused" else None,
+                )
+
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter, clock=clock, sleep=sleep)
+
+    assert waits == [5.0, 5.0] and clock() == NOW + 10
+    assert outcome["outcome"] == status
+    assert [req.prompt for req in adapter.calls] == ["retry me"]
+    assert read_rows(results) == []
+    assert ledger.batch_progress(job_id)["calls"] == 1
+    job = ledger.get_batch_job(job_id)
+    assert job["pause_kind"] == ("owner" if status == "paused" else None)
 
 
 @pytest.mark.parametrize(
@@ -459,6 +497,30 @@ async def test_owner_cancel_during_usage_refresh_stops_dispatch(ledger, tmp_path
     assert outcome["outcome"] == "cancelled"
     assert adapter.calls == [] and read_rows(results) == []
     assert ledger.batch_progress(job_id)["calls"] == 0
+
+
+async def test_interrupt_during_usage_refresh_stops_dispatch(ledger, tmp_path, monkeypatch):
+    job_id, results = seed_job(ledger, tmp_path, [{"id": "a", "prompt": "judge this"}])
+    config = {"subscriptions": {"example": {"stop_at": 0.9}}}
+
+    def live_for(_ledger, _config, _now):
+        task.cancel()
+        return {"example": {"5h": {"fraction": 0.8}}}
+
+    monkeypatch.setattr(spend, "live_for", live_for)
+    adapter = ScriptedPiAdapter()
+    task = asyncio.create_task(
+        run_job(ledger, config, tmp_path, job_id, adapter=adapter, clock=lambda: NOW)
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+
+    assert adapter.calls == [] and read_rows(results) == []
+    assert ledger.batch_progress(job_id)["calls"] == 0
+    job = ledger.get_batch_job(job_id)
+    assert job["status"] == "paused"
+    assert job["pause_reason"] == "interrupted" and job["pause_kind"] == "system"
 
 
 async def test_subscription_usage_check_interval(ledger, tmp_path, monkeypatch):

@@ -1,10 +1,13 @@
+import asyncio
 import fcntl
 import json
 import re
 import sqlite3
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from typer.testing import CliRunner
@@ -14,6 +17,7 @@ from helmraiser.ledger.db import Ledger, default_db_path
 from helmraiser.loop import batch_run
 from helmraiser.loop.batch import batch_dir
 from helmraiser.loop.batch_run import BATCH_OUTCOME_KEYS
+from helmraiser.pi.protocol import Usage
 from tests.ledger.test_db import make_v12_ledger
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
@@ -245,6 +249,69 @@ def test_batch_run_keeps_original_ledger_diagnostic(data_dir, monkeypatch, fake_
     [(job_id, status, sources, detail)] = transitions
     assert (job_id, status, list(sources)) == (job, "failed", ["running"])
     assert "cannot record call" in detail
+
+
+def test_batch_run_reports_result_write_error_after_quota_pause(data_dir, monkeypatch):
+    job = submit(data_dir, "--concurrency", "2")
+    results_path = batch_dir(data_dir, job) / "results.jsonl"
+    sibling_started = asyncio.Event()
+    quota_paused = asyncio.Event()
+    move = Ledger.move_batch_job
+    open_path = Path.open
+
+    class GatedAdapter(ScriptedPiAdapter):
+        async def run(self, req, on_event, run_id):
+            if req.prompt == "first item":
+                await asyncio.wait_for(sibling_started.wait(), 5)
+            else:
+                sibling_started.set()
+                await asyncio.wait_for(quota_paused.wait(), 5)
+            return await super().run(req, on_event, run_id)
+
+    adapter = GatedAdapter(
+        prompts={
+            "first item": PiScript(
+                ok=False, error_kind="quota", error_message="usage limit reached"
+            ),
+            "second item": PiScript(usage=Usage(1, 2, 0.25)),
+        }
+    )
+
+    def signal_quota_pause(self, job_id, status, **kwargs):
+        moved = move(self, job_id, status, **kwargs)
+        if moved and kwargs.get("pause_kind") == "quota":
+            quota_paused.set()
+        return moved
+
+    @contextmanager
+    def broken_output(path):
+        with open_path(path, "a+b") as stream:
+            output = MagicMock(wraps=stream)
+            output.__iter__.side_effect = lambda: iter(stream)
+            output.write.side_effect = OSError("cannot append result row")
+            yield output
+
+    def open_results(path, mode="r", *args, **kwargs):
+        if path == results_path and mode == "a+b":
+            return broken_output(path)
+        return open_path(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(batch_commands, "get_batch_adapter", lambda _config: adapter)
+    monkeypatch.setattr(Ledger, "move_batch_job", signal_quota_pause)
+    monkeypatch.setattr(Path, "open", open_results)
+
+    result = runner.invoke(app, batch_args(data_dir, "run", job))
+
+    assert one_object(result, 1) == {"error": "cannot append result row"}
+    assert [req.prompt for req in adapter.calls] == ["first item", "second item"]
+    assert results_path.read_bytes() == b""
+    with Ledger(default_db_path(data_dir)) as ledger:
+        stored = ledger.get_batch_job(job)
+        assert stored["status"] == "paused" and stored["pause_kind"] == "quota"
+        assert stored["pause_reason"] == "quota:example" and stored["error"] is None
+        assert stored["items_done"] == 0
+        progress = ledger.batch_progress(job)
+        assert progress["calls"] == 2 and progress["cost_usd"] == 0.25
 
 
 def test_raising_adapter_settles_claim_and_reports_error(data_dir, monkeypatch):

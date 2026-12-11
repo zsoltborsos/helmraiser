@@ -38,6 +38,7 @@ _RETRY_HINT = re.compile(
     re.I,
 )
 DEFAULT_RETRY_WAIT_S = 60.0
+RETRY_STATUS_CHECK_S = 5.0
 MAX_TRANSIENT_RETRIES = 5
 MAX_CONSECUTIVE_ERRORS = 10
 USAGE_CHECK_S = 30.0
@@ -331,6 +332,7 @@ async def run_job(
     results_path = directory / "results.jsonl"
     stopping = asyncio.Event()
     queue_pause_error: Exception | None = None
+    result_write_error: OSError | None = None
     destination = None
     path = items_path
     last_usage_check: float | None = None
@@ -369,7 +371,7 @@ async def run_job(
             ledger.set_batch_items(job_id, done, failed)
             slots = asyncio.Semaphore(job["concurrency"])
             append_lock = asyncio.Lock()
-            contract_broken = write_failed = False
+            contract_broken = False
             consecutive_errors = 0
 
             def stop_before_call() -> bool:
@@ -379,6 +381,9 @@ async def run_job(
                 if executor is not None and executor.cancelling():
                     raise asyncio.CancelledError
                 reason = _stop_reason(job_id, ledger, refresh_stop_reason)
+                # A synchronous usage refresh may have been interrupted before returning.
+                if executor is not None and executor.cancelling():
+                    raise asyncio.CancelledError
                 if reason is None:
                     return False
                 stopping.set()
@@ -392,9 +397,18 @@ async def run_job(
                     )
                 return True
 
+            async def sleep_until_retry(remaining: float) -> None:
+                while remaining > 0 and not stopping.is_set():
+                    interval = min(remaining, RETRY_STATUS_CHECK_S)
+                    await sleep(interval)
+                    # An external pause or cancel cannot signal this invocation's event.
+                    if not stopping.is_set() and _get_job(ledger, job_id)["status"] != "running":
+                        stopping.set()
+                    remaining -= interval
+
             async def wait_to_retry(seconds: float) -> None:
                 # Race only the retry sleep against the stop, never a provider call.
-                delay = asyncio.ensure_future(sleep(seconds))
+                delay = asyncio.create_task(sleep_until_retry(seconds))
                 stopped = asyncio.create_task(stopping.wait())
                 try:
                     await asyncio.wait((delay, stopped), return_when=asyncio.FIRST_COMPLETED)
@@ -407,7 +421,7 @@ async def run_job(
 
             async def run_item(ordinal: int, item: dict[str, Any]) -> KeyboardInterrupt | None:
                 nonlocal done, failed, needs_separator, consecutive_errors
-                nonlocal contract_broken, queue_pause_error, write_failed
+                nonlocal contract_broken, queue_pause_error, result_write_error
                 async with slots:
                     try:
                         if stop_before_call():
@@ -455,15 +469,15 @@ async def run_job(
                                 error=f"pi_contract: {detail}",
                             )
                         async with append_lock:
-                            if write_failed:
+                            if result_write_error is not None:
                                 # The last write may have left a torn tail. Do not append to it.
                                 return None
                             line = json.dumps(row, allow_nan=False).encode("utf-8") + b"\n"
                             try:
                                 output.write(b"\n" + line if needs_separator else line)
                                 output.flush()
-                            except OSError:
-                                write_failed = True
+                            except OSError as exc:
+                                result_write_error = exc
                                 raise
                             needs_separator = False
                             done += 1
@@ -517,6 +531,8 @@ async def run_job(
             for error in errors:
                 if isinstance(error, sqlite3.Error):
                     raise error
+            if result_write_error is not None:
+                raise result_write_error
             if interrupt is not None:
                 raise interrupt
             for error in errors:
@@ -531,7 +547,12 @@ async def run_job(
     except Exception as exc:
         ledger_error = exc is queue_pause_error or isinstance(exc, sqlite3.Error)
         if not ledger_error and isinstance(exc, (OSError, ValueError, RecursionError)):
-            ledger.move_batch_job(job_id, "failed", from_=["running"], error=f"{path}: {exc}")
+            settled = ledger.move_batch_job(
+                job_id, "failed", from_=["running"], error=f"{path}: {exc}"
+            )
+            if not settled and result_write_error is not None:
+                # A paused job stays paused, but a charged call lost its row.
+                raise result_write_error from None
         else:
             # Settle a live claim without replacing a pause or owner decision made during drain.
             source = "ledger" if ledger_error else "executor"

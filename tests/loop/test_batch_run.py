@@ -2,8 +2,9 @@ import asyncio
 import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
@@ -531,6 +532,60 @@ async def test_interruption_drains_active_call_and_does_not_admit_more(
         assert job["status"] == "cancelled" and job["pause_reason"] is None
     else:
         assert job["status"] == "paused" and job["pause_reason"] == "interrupted"
+
+
+async def test_interruption_preserves_pause_when_result_append_fails(ledger, tmp_path, monkeypatch):
+    job_id, results = seed_job(ledger, tmp_path, [{"id": i, "prompt": i} for i in "ab"])
+    active = asyncio.Event()
+    release = asyncio.Event()
+    failure = OSError("cannot append result row")
+    open_path = Path.open
+
+    @contextmanager
+    def broken_output(path):
+        with open_path(path, "a+b") as stream:
+            output = MagicMock(wraps=stream)
+            output.__iter__.side_effect = lambda: iter(stream)
+            output.write.side_effect = failure
+            yield output
+
+    def open_results(path, mode="r", *args, **kwargs):
+        if path == results and mode == "a+b":
+            return broken_output(path)
+        return open_path(path, mode, *args, **kwargs)
+
+    class InterruptAdapter(ScriptedPiAdapter):
+        async def run(self, req, on_event, run_id):
+            active.set()
+            await asyncio.wait_for(release.wait(), 5)
+            return await super().run(req, on_event, run_id)
+
+    monkeypatch.setattr(Path, "open", open_results)
+    adapter = InterruptAdapter({"batch": PiScript(usage=Usage(4, 7, 0.25))})
+    task = asyncio.create_task(run_job(ledger, {}, tmp_path, job_id, adapter=adapter))
+    try:
+        await asyncio.wait_for(active.wait(), 5)
+        task.cancel()
+        await asyncio.sleep(0)  # Let the cancellation reach the executor before the append.
+    finally:
+        release.set()
+        with pytest.raises(OSError) as caught:
+            await asyncio.wait_for(task, 5)
+
+    assert caught.value is failure
+    assert [req.prompt for req in adapter.calls] == ["a"]
+    assert ledger.batch_progress(job_id) == {
+        "calls": 1,
+        "tokens_in": 4,
+        "tokens_out": 7,
+        "cost_usd": 0.25,
+    }
+    assert results.read_bytes() == b""
+    job = ledger.get_batch_job(job_id)
+    assert job["status"] == "paused" and job["error"] is None
+    assert job["pause_reason"] == "interrupted" and job["pause_kind"] == "system"
+    assert job["items_done"] == 0
+    assert ledger.move_batch_job(job_id, "queued", from_=["paused"])
 
 
 async def test_contract_failure_stops_admission_and_pauses_queue(ledger, tmp_path):

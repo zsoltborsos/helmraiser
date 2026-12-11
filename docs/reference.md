@@ -1136,8 +1136,8 @@ The executor appends and flushes one JSON object per finished item:
 | `raw_text` | Last call's reply, unchanged, including any fences. |
 | `parsed_json` | Any successfully parsed JSON value, including `null`; only with `--expect json`. |
 | `parse_error` | If both replies were unparseable, an object with `message` and `raw_texts` (both original replies). |
-| `usage.tokens_in`, `usage.tokens_out` | Input and output token totals over the item's calls. |
-| `cost` | USD total over the item's calls. |
+| `usage.tokens_in`, `usage.tokens_out` | Input and output token totals for the item's calls in the invocation that wrote this row. |
+| `cost` | USD total for the item's calls in the invocation that wrote this row. |
 | `latency_ms` | Duration of the last call in milliseconds. |
 | `started_at` | Item start as ISO-8601 UTC. |
 | `error` | `null` or `"<error_kind>: <message>"` for a failed pi call. |
@@ -1168,9 +1168,9 @@ parse retry. The executor handles call errors as follows:
   the running job. After fixing the issue, use `helmraiser queue resume`.
 
 Every returned call records tokens and cost under the requested model, including
-failed calls and all retries. Job `cost_usd` comes from those ledger records, so
-it can include calls for items with no result row. Batch spend counts toward
-provider spend and subscription usage. It also contributes to `report`'s
+failed calls and all retries. Job `cost_usd` comes from those ledger records,
+including earlier calls that did not produce a result row. Batch spend counts
+toward provider spend and subscription usage. It also contributes to `report`'s
 `cost.by_model` and `cost.total_usd` for the report window.
 
 ## Task files

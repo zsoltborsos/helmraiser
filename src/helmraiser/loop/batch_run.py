@@ -333,6 +333,7 @@ async def run_job(
     stopping = asyncio.Event()
     queue_pause_error: Exception | None = None
     result_write_error: OSError | None = None
+    interrupt: KeyboardInterrupt | asyncio.CancelledError | None = None
     destination = None
     path = items_path
     last_usage_check: float | None = None
@@ -512,7 +513,6 @@ async def run_job(
                 *(run_item(n, item) for n, item in enumerate(items, 1) if item["id"] not in seen),
                 return_exceptions=True,
             )
-            interrupt: KeyboardInterrupt | asyncio.CancelledError | None = None
             try:
                 errors = await asyncio.shield(pending)
             except (KeyboardInterrupt, asyncio.CancelledError) as exc:
@@ -547,6 +547,10 @@ async def run_job(
     except Exception as exc:
         ledger_error = exc is queue_pause_error or isinstance(exc, sqlite3.Error)
         if not ledger_error and isinstance(exc, (OSError, ValueError, RecursionError)):
+            if result_write_error is not None and interrupt is not None:
+                # Keep the job resumable, but don't hide the error that lost the row.
+                pause_interrupted_job(ledger, job_id, interrupt)
+                raise result_write_error from interrupt
             settled = ledger.move_batch_job(
                 job_id, "failed", from_=["running"], error=f"{path}: {exc}"
             )

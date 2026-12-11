@@ -199,8 +199,16 @@ async def test_usage_limit_holds_provider_and_leaves_item_for_resume(ledger, tmp
     outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=resumed, clock=lambda: NOW)
 
     assert [req.prompt for req in resumed.calls] == prompts[1:]
-    assert [row["id"] for row in read_rows(results)] == prompts
-    assert ledger.batch_progress(job_id)["calls"] == 4
+    rows = read_rows(results)
+    assert [row["id"] for row in rows] == prompts
+    assert rows[1]["usage"] == {"tokens_in": 0, "tokens_out": 0}
+    assert rows[1]["cost"] == 0.0
+    assert ledger.batch_progress(job_id) == {
+        "calls": 4,
+        "tokens_in": 2,
+        "tokens_out": 3,
+        "cost_usd": 0.25,
+    }
     assert outcome["outcome"] == "done" and outcome["items_done"] == 3
     assert outcome["cost_usd"] == 0.25
 

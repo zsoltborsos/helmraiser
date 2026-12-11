@@ -10,12 +10,15 @@ from typer.testing import CliRunner
 from helmraiser.cli import app, monitor
 from helmraiser.config import SUBSCRIPTION_TEMPLATES, save_config
 from helmraiser.ledger.db import Ledger
+from helmraiser.loop import experiments
 from helmraiser.loop import status as status_module
 from tests.cli.test_add_intake_queue import COMPLETE, use_adapter, write_task
 from tests.cli.test_approve_reject import queue_and_run
+from tests.cli.test_experiment_forking import queue_task, start_experiment
+from tests.cli.test_pair_lifecycle import script, work_once
 from tests.cli.test_record_landed import failed_run, merge_by_hand
 from tests.cli.test_retry import blocked_run
-from tests.cli.test_scope_request import park_on_scope
+from tests.cli.test_scope_request import REQUEST, park_on_scope
 from tests.cli.test_scout_drafts import candidate, intake_proposal
 from tests.loop.test_preflight import srt_log  # noqa: F401 -- mock sandbox fixture
 
@@ -333,3 +336,38 @@ def test_inspection_commands_leave_stale_snapshot_untouched(
         result = invoke(*args, "--json", data_dir=data_dir)
         assert result.exit_code == 0, (args, result.output, result.exception)
         assert file_state(cli_env) == previous, args
+
+
+def test_reject_publishes_after_pick_by_failure_once(
+    cli_env, data_dir, tmp_project, fake_pi, monkeypatch
+):
+    monkeypatch.setattr(experiments, "codex_weekly_fraction", lambda *args: 0.2)
+    task_id = queue_task(tmp_project, data_dir, extra='paths: ["done.txt"]\n')
+    start_experiment(data_dir)
+    script(fake_pi)
+    winner = work_once(data_dir)
+    fake_pi.write_script(
+        {"sessions": {"*-implement": {"text": REQUEST, "files": [["done.txt", "part\n"]]}}}
+    )
+    rejected = work_once(data_dir)
+    assert winner["pending_approval"] == "merge"
+    assert rejected["pending_approval"] == "scope"
+
+    write = status_module.write_status_atomic
+    publishes = []
+
+    def record_publish(payload, path):
+        publishes.append(path)
+        return write(payload, path)
+
+    monkeypatch.setattr(status_module, "write_status_atomic", record_publish)
+    invoke_json("reject", rejected["run_id"], data_dir=data_dir)
+
+    assert publishes == [cli_env]
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        pair = ledger.pair_for_task(task_id)
+        assert (pair["pick"], pair["decided_by"]) == ("X", "failure")
+        assert ledger.get_run(winner["run_id"])["status"] == "awaiting_approval"
+    snapshot = read_status(cli_env)
+    assert snapshot["awaiting_count"] == 1
+    assert snapshot["awaiting_pick_count"] == 0

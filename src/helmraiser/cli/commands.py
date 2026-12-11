@@ -74,7 +74,7 @@ from helmraiser.loop.budget import completed_active_minutes
 from helmraiser.loop.cleanup import discard_landed_worktree
 from helmraiser.loop.delivery import open_pull_request, pr_body
 from helmraiser.loop.intake import _intake_model_overrides, get_intake_adapter
-from helmraiser.loop.pairs import FAILED_RUN_STATUSES, arms, auto_pick, task_pair
+from helmraiser.loop.pairs import FAILED_RUN_STATUSES, arms, task_pair
 from helmraiser.loop.prompts import REBASE_NOTE, initial_prompt
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile, remove_orphaned_services
 from helmraiser.loop.report import pending_scope_request
@@ -1701,6 +1701,7 @@ def _settle_run(
     ended_at: float | None = None,
     summary_note: str | None = None,
     active_minutes: float | None = None,
+    pick: bool = False,
 ) -> None:
     settle_run(
         ledger,
@@ -1712,7 +1713,7 @@ def _settle_run(
         active_minutes=active_minutes,
         ended_at=ended_at,
         summary_note=summary_note,
-        pick=False,
+        pick=pick,
     )
 
 
@@ -2212,10 +2213,8 @@ def reject(
     run_id = str(row["run_id"])
     if row["status"] == "resuming" and not ledger.claim_resumable(run_id):
         _fail(f"run {run_id} was just resumed by the worker", as_json=as_json, code=EXIT_ERROR)
-    payload = _reject_run(ledger, row, task, note, base)
     # An arm rejected before it reached its merge approval leaves the other to win.
-    if auto_pick(ledger, run_id) is not None:
-        write_status(ledger, base)
+    payload = _reject_run(ledger, row, task, note, base, pick=True)
     hint = _eligible_hint(ledger, task.project, data_dir, config)
     if hint:
         payload["eligible"] = hint
@@ -2230,7 +2229,13 @@ def reject(
 
 
 def _reject_run(
-    ledger: Ledger, row: dict[str, Any], task: TaskSpec, note: str | None, base: Path
+    ledger: Ledger,
+    row: dict[str, Any],
+    task: TaskSpec,
+    note: str | None,
+    base: Path,
+    *,
+    pick: bool = False,
 ) -> dict[str, Any]:
     """Reject and settle a run without rendering command output: worktree and metadata
     removed, branch kept, run failed as ``rejected``."""
@@ -2248,7 +2253,7 @@ def _reject_run(
         ledger.decide_approval(int(pending["id"]), "rejected", note)
     else:
         ledger.record_approval(run_id, kind, "rejected", note)
-    _settle_run(ledger, task, run_id, "failed", base, "rejected")
+    _settle_run(ledger, task, run_id, "failed", base, "rejected", pick=pick)
     return {
         "rejected": kind,
         "run_id": run_id,

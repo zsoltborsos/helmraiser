@@ -252,12 +252,16 @@ class HoldGate:
 
     def __init__(self, warn: Callable[[str], None]) -> None:
         self.warn = warn
-        self._checks: dict[str, HoldCheck] = {}
+        self._checks: dict[str, HoldCheck | Exception] = {}
         self._warned: str | None = None
 
     def check(self, project: str) -> HoldCheck:
         if project not in self._checks:
-            result = check_hold(Path(project))
+            try:
+                result = check_hold(Path(project))
+            except Exception as exc:
+                self._checks[project] = exc
+                raise
             self._checks[project] = result
             if result.status == "unavailable":
                 if result.detail != self._warned:
@@ -268,7 +272,15 @@ class HoldGate:
                     self._warned = result.detail
             else:
                 self._warned = None
-        return self._checks[project]
+        cached = self._checks[project]
+        if isinstance(cached, Exception):
+            raise cached
+        return cached
+
+    def raise_if_failed(self) -> None:
+        for cached in self._checks.values():
+            if isinstance(cached, Exception):
+                raise cached
 
     def clear(self) -> None:
         self._checks.clear()

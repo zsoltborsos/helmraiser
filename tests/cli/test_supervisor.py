@@ -23,6 +23,7 @@ import pytest
 from typer.testing import CliRunner
 
 import helmraiser
+from helmraiser import leeboard
 from helmraiser.cli import app, commands, supervisor, worker_commands
 from helmraiser.cli.supervisor import (
     NO_RUN_BACKOFF_S,
@@ -1326,11 +1327,12 @@ class TestLeeboardSurvey:
         project = tmp_path / "blocked"
         queue_real(ledger, project, "later")
         block_survey_project(fake_lb, project)
-        worker = capture_survey_worker(ledger, data_dir, harness, monkeypatch, at_capacity=True)
+        worker = capture_survey_worker(ledger, data_dir, harness, monkeypatch, at_capacity=False)
         active_path = data_dir / "worker.active.json"
         assert worker._fill() == 0
         assert json.loads(active_path.read_text())["leeboard_holds"]
         before = fake_lb.calls()
+        assert len(before) == 1  # Scheduling and the survey share the same check.
 
         ledger.pause_queue("maintenance")
         assert worker._fill() == 0
@@ -1371,6 +1373,45 @@ class TestLeeboardSurvey:
         assert {"leeboard_survey_error": "survey read failed"} in logged
         if publish_fails:
             assert {"leeboard_survey_publish_error": "status write failed"} in logged
+
+    def test_leeboard_survey_check_failure_discards_partial_result(
+        self, ledger, data_dir, harness, tmp_path, monkeypatch, fake_lb, capsys
+    ):
+        blocked = tmp_path / "blocked"
+        blocked_id = queue_real(ledger, blocked, "blocked")
+        broken = tmp_path / "broken"
+        queue_real(ledger, broken, "first")
+        queue_real(ledger, broken, "second")
+        block_survey_project(fake_lb, blocked)
+        worker = capture_survey_worker(ledger, data_dir, harness, monkeypatch, at_capacity=True)
+        active_path = data_dir / "worker.active.json"
+        assert worker._fill() == 0
+        (previous,) = json.loads(active_path.read_text())["leeboard_holds"]
+        assert previous["task_id"] == blocked_id
+        real_check = leeboard.check_hold
+        attempts = []
+
+        def check_hold(project):
+            attempts.append(project)
+            if project == broken:
+                raise RuntimeError("broken Leeboard check")
+            return real_check(project)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(leeboard, "check_hold", check_hold)
+            harness.now += 1
+            assert worker._fill() == 0
+
+        assert sorted(attempts) == [blocked, broken]
+        assert worker.backoff == {}
+        assert json.loads(active_path.read_text())["leeboard_holds"] == []
+        assert {"leeboard_survey_error": "broken Leeboard check"} in events(capsys.readouterr().out)
+
+        harness.now += 1
+        assert worker._fill() == 0
+        assert json.loads(active_path.read_text())["leeboard_holds"] == [
+            {**previous, "checked_at": harness.now}
+        ]
 
 
 def break_project_toml(project: Path) -> Path:

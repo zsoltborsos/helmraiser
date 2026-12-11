@@ -1396,9 +1396,12 @@ def _supervise(
         )
 
     def survey_holds(scope: ProjectScope, now: float) -> admission.Decision:
-        return admission.decide(
+        decision = admission.decide(
             ledger, config, scope, gate=holds, no_caps=no_caps, survey=True, forks=False, now=now
         )
+        # Admission treats per-task exceptions as invalid skips in survey mode.
+        holds.raise_if_failed()
+        return decision
 
     # Restart on new Helmraiser code: only a long-running worker, and not with --max,
     # whose count a restart would reset.

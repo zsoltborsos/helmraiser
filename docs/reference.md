@@ -3047,14 +3047,20 @@ checked against the adopted base. If verify passes, the worker runs evidence and
 review and returns the run to merge approval without an implement session or a
 new iteration. Failed evidence makes the verdict `uncertain` without starting implement.
 
-If Git integration fails, the worker aborts the attempt before handing off to
-implement with the conflict paths or Git diagnostic. If it cannot restore the branch
-and clear the Git operation, the run fails rather than starting implement. If integration
-succeeds but verify fails, the worker hands the implementer the failed verify results
-without undoing the integration. The ledger records `rebase_mechanical_fallback` with the
-base branch, a detail, and reason `conflict` (Git integration failed) or
-`verify_failed`. If the verify gate has not adopted the base (for example, it moved
-again), the prompt still includes the base update instructions.
+Before integrating, the worker checks the worktree. If a merge or rebase is already
+in progress, it fails the run as blocked and leaves the operation untouched. If there
+are staged or unstaged tracked edits, it hands off to implement without changing them.
+If Git integration fails or times out, the worker aborts its attempt and checks that
+it restored the original branch, commit and clean tracked state with no integration
+in progress. It hands off the conflict paths or Git diagnostic only after successful
+restoration; otherwise the run fails rather than starting implement.
+
+If integration succeeds but verify fails, the worker hands the implementer the failed
+verify results without undoing the integration. The ledger records
+`rebase_mechanical_fallback` with the base branch, a detail, and reason `conflict`
+(integration failed or was skipped due to tracked edits) or `verify_failed`. If the
+verify gate has not adopted the base (for example, it moved again), the prompt still
+includes the base update instructions.
 
 With `--rebase --note`, the implementer integrates the base from the start. For
 an unpublished branch the prompt starts with `git rebase <base branch>` instructions;

@@ -3,7 +3,8 @@
 Mirrors ``ScriptedAgentRunner``: scripts are keyed by stage (``intake``,
 ``implement``, ``review``, ...) taken from ``PiRequest.stage``. A list scripts
 successive calls to the same stage; the last entry repeats once exhausted.
-Unscripted stages succeed with a stock answer. Nothing here spawns a process.
+Prompt substrings can override stage selection, with their own call counts.
+Unscripted calls succeed with a stock answer. Nothing here spawns a process.
 
 Usage:
     adapter = ScriptedPiAdapter({
@@ -50,21 +51,33 @@ class PiScript:
 
 
 class ScriptedPiAdapter:
-    """PiAdapter implementation that dispatches on ``req.stage``."""
+    """PiAdapter implementation that dispatches on prompt substring, then stage."""
 
-    def __init__(self, scripts: dict[str, PiScript | list[PiScript]] | None = None):
+    def __init__(
+        self,
+        scripts: dict[str, PiScript | list[PiScript]] | None = None,
+        *,
+        prompts: dict[str, PiScript | list[PiScript]] | None = None,
+    ):
         self.scripts = scripts or {}
+        self.prompts = prompts or {}
         self.calls: list[PiRequest] = []
         self.run_ids: list[str] = []
-        self._call_counts: dict[str, int] = {}
+        self._call_counts: dict[tuple[str, str], int] = {}
 
     def calls_for(self, stage: str) -> list[PiRequest]:
         return [c for c in self.calls if c.stage == stage]
 
-    def _script_for(self, stage: str) -> PiScript:
-        entry = self.scripts.get(stage)
-        n = self._call_counts.get(stage, 0)
-        self._call_counts[stage] = n + 1
+    def _script_for(self, req: PiRequest) -> PiScript:
+        match = next((key for key in self.prompts if key in req.prompt), None)
+        if match is not None:
+            counter = ("prompt", match)
+            entry = self.prompts[match]
+        else:
+            counter = ("stage", req.stage)
+            entry = self.scripts.get(req.stage)
+        n = self._call_counts.get(counter, 0)
+        self._call_counts[counter] = n + 1
         if entry is None:
             return PiScript()
         if isinstance(entry, list):
@@ -74,7 +87,7 @@ class ScriptedPiAdapter:
     async def run(self, req: PiRequest, on_event: OnEvent, run_id: str) -> PiSessionResult:
         self.calls.append(req)
         self.run_ids.append(run_id)
-        script = self._script_for(req.stage)
+        script = self._script_for(req)
 
         if script.side_effect is not None:
             raise script.side_effect

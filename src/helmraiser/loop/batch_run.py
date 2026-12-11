@@ -23,6 +23,19 @@ BATCH_OUTCOME_KEYS = frozenset(
 PARSE_RETRY_NOTE = "Your previous reply was not valid JSON. Reply again with only the JSON value."
 
 
+def unwrap_fence(text: str) -> tuple[str, bool]:
+    """Remove one surrounding plain or JSON code fence, never prose or nested fences."""
+    lines = text.strip().replace("\r\n", "\n").split("\n")
+    if (
+        len(lines) >= 2
+        and lines[0] in ("```", "```json")
+        and lines[-1] == "```"
+        and not any(line.lstrip().startswith("```") for line in lines[1:-1])
+    ):
+        return "\n".join(lines[1:-1]), True
+    return text, False
+
+
 async def _attempt(
     adapter: PiAdapter,
     model: ModelSpec,
@@ -77,22 +90,48 @@ async def _run_item(
     job_id = job["job_id"]
     model = ModelSpec.parse(job["model"])
     started_at = datetime.fromtimestamp(clock(), UTC).isoformat()
-    start = time.monotonic()
-    result, message = await _attempt(
-        adapter, model, f"{job_id}-{ordinal}", item["prompt"], item.get("system", system)
-    )
-    latency_ms = int((time.monotonic() - start) * 1000)
-    usage = result.usage
-    ledger.record_batch_call(
-        job_id,
-        item["id"],
-        job["model"],
-        tokens_in=usage.tokens_in,
-        tokens_out=usage.tokens_out,
-        cost_usd=usage.cost_usd,
-        ok=result.ok,
-        ts=clock(),
-    )
+    prompt = item["prompt"]
+    system = item.get("system", system)
+    expect_json = job["expect"] == "json"
+    parse_fields: dict[str, Any] = {"fenced": False} if expect_json else {}
+    raw_texts: list[str] = []
+    tokens_in = tokens_out = 0
+    cost = 0.0
+    for parse_retries in range(2):
+        start = time.monotonic()
+        result, message = await _attempt(adapter, model, f"{job_id}-{ordinal}", prompt, system)
+        latency_ms = int((time.monotonic() - start) * 1000)
+        usage = result.usage
+        ledger.record_batch_call(
+            job_id,
+            item["id"],
+            job["model"],
+            tokens_in=usage.tokens_in,
+            tokens_out=usage.tokens_out,
+            cost_usd=usage.cost_usd,
+            ok=result.ok,
+            ts=clock(),
+        )
+        tokens_in += usage.tokens_in
+        tokens_out += usage.tokens_out
+        cost += usage.cost_usd
+        if not (expect_json and result.ok):
+            break
+        raw_texts.append(result.final_text)
+        candidate, fenced = unwrap_fence(result.final_text)
+        try:
+            parsed = json.loads(candidate)
+            # Python accepts NaN and can decode an exponent as infinity. Neither
+            # can be written to the JSONL result as a JSON value.
+            json.dumps(parsed, allow_nan=False)
+        except (ValueError, RecursionError) as exc:
+            if parse_retries:
+                parse_fields["parse_error"] = {"message": str(exc), "raw_texts": raw_texts}
+            else:
+                prompt += "\n\n" + PARSE_RETRY_NOTE
+        else:
+            parse_fields.update(parsed_json=parsed, fenced=fenced)
+            break
     message = message or {}
     row = {
         "id": item["id"],
@@ -100,8 +139,8 @@ async def _run_item(
         "response_model": message.get("responseModel"),
         "thinking": message.get("thinkingLevel") or model.thinking,
         "raw_text": result.final_text,
-        "usage": {"tokens_in": usage.tokens_in, "tokens_out": usage.tokens_out},
-        "cost": usage.cost_usd,
+        "usage": {"tokens_in": tokens_in, "tokens_out": tokens_out},
+        "cost": cost,
         "latency_ms": latency_ms,
         "started_at": started_at,
         "error": (
@@ -110,7 +149,8 @@ async def _run_item(
             else f"{result.error_kind or 'protocol'}: {result.error_message or 'pi call failed'}"
         ),
         "retries": 0,
-        "parse_retries": 0,
+        "parse_retries": parse_retries,
+        **parse_fields,
     }
     if "metadata" in item:
         row["metadata"] = item["metadata"]
@@ -201,7 +241,7 @@ async def run_job(
                 output.flush()
                 needs_separator = False
                 done += 1
-                failed += bool(row["error"])
+                failed += bool(row["error"] or row.get("parse_error"))
                 ledger.set_batch_items(job_id, done, failed)
     except (OSError, ValueError, RecursionError) as exc:
         ledger.move_batch_job(job_id, "failed", from_=["running"], error=f"{path}: {exc}")

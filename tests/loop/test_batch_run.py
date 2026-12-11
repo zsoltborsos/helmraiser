@@ -9,7 +9,7 @@ import pytest
 
 from helmraiser.ledger.db import Ledger, default_db_path
 from helmraiser.loop.batch import new_job_id, snapshot_items
-from helmraiser.loop.batch_run import BATCH_OUTCOME_KEYS, run_job
+from helmraiser.loop.batch_run import BATCH_OUTCOME_KEYS, PARSE_RETRY_NOTE, run_job, unwrap_fence
 from helmraiser.pi.protocol import PiEvent, Usage
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
@@ -239,3 +239,93 @@ async def test_resume_rejects_corrupt_complete_line(ledger, tmp_path, corruption
     assert f"{results}: line 2:" in ledger.get_batch_job(job_id)["error"]
     assert adapter.calls == []
     assert results.read_bytes() == content
+
+
+@pytest.mark.parametrize(
+    ("text", "candidate", "fenced"),
+    [
+        ('```\n{"a": 4}\n```', '{"a": 4}', True),
+        ("```json\r\n[1, 2]\r\n```   \r\n", "[1, 2]", True),
+        ('```json\n"```"\n```', '"```"', True),
+        ("  plain answer\n", None, False),
+        ("prose\n```json\n1\n```", None, False),
+        ("```json\n1\n```\nprose", None, False),
+        ("```yaml\n1\n```", None, False),
+        ("```json \n1\n```", None, False),
+        ("```json\n1\n```\n```\n2\n```", None, False),
+        ("```json\n1\n", None, False),
+    ],
+)
+def test_unwrap_fence(text, candidate, fenced):
+    assert unwrap_fence(text) == (text if candidate is None else candidate, fenced)
+
+
+@pytest.mark.parametrize(
+    ("replies", "parsed", "fenced", "retry_fails"),
+    [
+        (['{"verdict":true}'], {"verdict": True}, False, False),
+        (["```json\nnull\n```"], None, True, False),
+        (["not JSON", "42"], 42, False, False),
+        (["1e999", "```\n[NaN]\n```"], None, False, False),
+        (["not JSON", "true"], None, False, True),
+    ],
+)
+async def test_expect_json(ledger, tmp_path, replies, parsed, fenced, retry_fails):
+    job_id, results = seed_job(
+        ledger, tmp_path, [{"id": "a", "prompt": "judge this"}], expect="json"
+    )
+    scripts = [
+        PiScript(
+            final_text=reply,
+            events=[message_end(responseModel=f"response-{i}", thinkingLevel="high")],
+            ok=not (retry_fails and i == 2),
+            error_kind="timeout" if retry_fails and i == 2 else None,
+            usage=Usage(i, 2 * i, 0.25 * i),
+        )
+        for i, reply in enumerate(replies, 1)
+    ]
+    adapter = ScriptedPiAdapter(
+        {"batch": PiScript(final_text="unexpected fallback")}, prompts={"judge this": scripts}
+    )
+    outcome = await run_job(ledger, {}, tmp_path, job_id, adapter=adapter)
+    assert outcome["outcome"] == "done" and outcome["items_done"] == 1
+    (row,) = read_rows(results)
+    retried = len(replies) == 2
+    assert row["retries"] == 0
+    assert row["parse_retries"] == int(retried)
+    assert row["fenced"] is fenced
+    assert row["raw_text"] == replies[-1]
+    assert row["response_model"] == f"response-{len(replies)}"
+    assert row["thinking"] == "high"
+    assert row["usage"] == {"tokens_in": 3 if retried else 1, "tokens_out": 6 if retried else 2}
+    assert row["cost"] == outcome["cost_usd"] == (0.75 if retried else 0.25)
+    expected_prompts = ["judge this"]
+    if retried:
+        expected_prompts.append(f"judge this\n\n{PARSE_RETRY_NOTE}")
+        assert adapter.calls[0].cwd != adapter.calls[1].cwd
+        assert adapter.run_ids[0] != adapter.run_ids[1]
+    assert [req.prompt for req in adapter.calls] == expected_prompts
+    with closing(sqlite3.connect(default_db_path(tmp_path))) as conn:
+        calls = conn.execute(
+            "SELECT item_id, ok, tokens_in, tokens_out, cost_usd "
+            "FROM batch_calls WHERE job_id = ? ORDER BY id",
+            (job_id,),
+        )
+        assert list(calls) == [("a", 1, 1, 2, 0.25)] + (
+            [("a", int(not retry_fails), 2, 4, 0.5)] if retried else []
+        )
+    if retry_fails:
+        assert row["error"] == "timeout: pi call failed"
+        assert "parsed_json" not in row and "parse_error" not in row
+        assert outcome["items_failed"] == 1
+    elif retried and parsed is None:
+        assert row["error"] is None
+        assert "parsed_json" not in row
+        assert row["parse_error"]["raw_texts"] == replies
+        assert row["parse_error"]["message"]
+        assert outcome["items_failed"] == 1
+    else:
+        assert row["error"] is None
+        assert row["parsed_json"] == parsed
+        assert "parse_error" not in row
+        assert outcome["items_failed"] == 0

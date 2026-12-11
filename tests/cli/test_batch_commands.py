@@ -379,3 +379,112 @@ def test_batch_submit_upgrade_pending(data_dir: Path, source: Path, config: dict
     with Ledger(path, read_only=True) as ledger:
         assert ledger.schema_version == 12
     assert not (data_dir / "batches").exists()
+
+
+def test_batch_lifecycle(data_dir: Path) -> None:
+    job = "batch-00000001"
+    with Ledger(default_db_path(data_dir)) as ledger:
+        seed_job(ledger, job)
+        assert ledger.set_batch_limits(job, max_calls=10, max_cost_usd=2)
+    paused = invoke(data_dir, "pause", job)
+    assert paused.exit_code == 0, paused.output
+    first = json.loads(paused.stdout)
+    assert first["status"] == "paused"
+    assert first["pause_reason"] == first["pause_kind"] == "owner"
+    assert first["started_at"] is None
+    resumed = invoke(data_dir, "resume", job, "--max-calls", "20")
+    assert resumed.exit_code == 0, resumed.output
+    queued = json.loads(resumed.stdout)
+    assert queued["status"] == "queued"
+    assert queued["max_calls"] == 20
+    assert queued["max_cost_usd"] == 2
+    assert queued["pause_reason"] is queued["pause_kind"] is None
+    with Ledger(default_db_path(data_dir)) as ledger:
+        assert ledger.claim_batch_job(job, pid=2345)
+    paused_running = invoke(data_dir, "pause", job)
+    assert paused_running.exit_code == 0, paused_running.output
+    running_payload = json.loads(paused_running.stdout)
+    assert running_payload["status"] == "paused"
+    assert running_payload["pause_reason"] == running_payload["pause_kind"] == "owner"
+    assert running_payload["started_at"] is not None
+    invalid = invoke(data_dir, "resume", job, "--max-calls", "25", "--max-cost", "nan")
+    assert invalid.exit_code == 2, invalid.output
+    assert "--max-cost" in json.loads(invalid.stdout)["error"]
+    assert json.loads(invoke(data_dir, "status", job).stdout) == running_payload
+    resumed = invoke(data_dir, "resume", job, "--max-calls", "0", "--max-cost", "0.5")
+    assert resumed.exit_code == 0, resumed.output
+    second = json.loads(resumed.stdout)
+    assert second["status"] == "queued"
+    assert second["max_calls"] == 0 and second["max_cost_usd"] == 0.5
+    assert second["pause_reason"] is second["pause_kind"] is None
+    cancelled = invoke(data_dir, "cancel", job)
+    assert cancelled.exit_code == 0, cancelled.output
+    final = json.loads(cancelled.stdout)
+    assert final["status"] == "cancelled"
+    assert final["started_at"] == running_payload["started_at"]
+    assert final["ended_at"] is not None
+    assert json.loads(invoke(data_dir, "status", job).stdout) == final
+    assert not (data_dir / "batches").exists()
+
+
+@pytest.mark.parametrize(
+    "status, command, options",
+    [
+        ("queued", "resume", ("--max-calls", "3", "--max-cost", "1")),
+        ("running", "resume", ("--max-calls", "3")),
+        ("paused", "pause", ()),
+        ("cancelled", "pause", ()),
+        ("cancelled", "resume", ("--max-cost", "1")),
+        ("cancelled", "cancel", ()),
+        ("done", "cancel", ()),
+        ("failed", "resume", ("--max-calls", "3")),
+    ],
+)
+def test_batch_illegal_transition(
+    data_dir: Path, status: str, command: str, options: tuple
+) -> None:
+    job = "batch-00000001"
+    with Ledger(default_db_path(data_dir)) as ledger:
+        seed_job(ledger, job)
+        assert ledger.set_batch_limits(job, max_calls=10, max_cost_usd=2)
+        if status in ("running", "done", "failed"):
+            assert ledger.claim_batch_job(job, pid=2345)
+        if status not in ("queued", "running"):
+            assert ledger.move_batch_job(job, status, pause_kind="owner", pause_reason="owner")
+        before = ledger.get_batch_job(job)
+    result = invoke(data_dir, command, job, *options)
+    assert result.exit_code == 5, result.output
+    assert f"from {status}" in json.loads(result.stdout)["error"]
+    with Ledger(default_db_path(data_dir), read_only=True) as ledger:
+        assert ledger.get_batch_job(job) == before
+
+
+@pytest.mark.parametrize("command", ["pause", "resume", "cancel"])
+def test_batch_move_unknown_job(data_dir: Path, command: str) -> None:
+    result = invoke(data_dir, command, "batch-00000001")
+    assert result.exit_code == 4, result.output
+    assert json.loads(result.stdout) == {"error": "unknown batch job: batch-00000001"}
+    assert not data_dir.exists()
+    with Ledger(default_db_path(data_dir)) as ledger:
+        seed_job(ledger, "batch-00000002")
+    result = invoke(data_dir, command, "batch-00000001")
+    assert result.exit_code == 4, result.output
+
+
+def test_batch_transition_reports_stale_source(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = "batch-00000001"
+    with Ledger(default_db_path(data_dir)) as ledger:
+        seed_job(ledger, job)
+    move = Ledger.move_batch_job
+
+    def claim_before_move(ledger: Ledger, job_id: str, to: str, **kwargs) -> bool:
+        assert ledger.claim_batch_job(job_id, pid=2345)
+        return move(ledger, job_id, to, **kwargs)
+
+    monkeypatch.setattr(Ledger, "move_batch_job", claim_before_move)
+    result = invoke(data_dir, "pause", job)
+    assert result.exit_code == 5, result.output
+    assert "status changed" in json.loads(result.stdout)["error"]
+    assert json.loads(invoke(data_dir, "status", job).stdout)["status"] == "running"

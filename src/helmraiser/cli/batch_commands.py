@@ -17,7 +17,7 @@ from click.exceptions import UsageError
 from typer.core import TyperCommand
 
 from helmraiser.config import load_config
-from helmraiser.ledger.db import Ledger, default_data_dir, default_db_path
+from helmraiser.ledger.db import BATCH_TRANSITIONS, Ledger, default_data_dir, default_db_path
 from helmraiser.loop import batch, spend
 from helmraiser.loop.batch import JOB_ID_PATTERN, UnknownBatchJob, batch_payload
 from helmraiser.task.model import PRIORITY_RANK, ModelSpec
@@ -239,3 +239,64 @@ def batch_status(
                     )
                     payload = {"jobs": [batch_payload(ledger, base, job["job_id"]) for job in jobs]}
     _emit(payload, as_json)
+
+
+def _move(
+    job_id: str,
+    to: str,
+    data_dir: Path | None,
+    *,
+    as_json: bool,
+    max_calls: int | None = None,
+    max_cost: float | None = None,
+) -> None:
+    base = _base_dir(data_dir, as_json=as_json)
+    with _batch_ledger(base, as_json=as_json) as ledger:
+        job = _get_job(ledger, job_id)
+        assert ledger is not None  # _get_job found a row.
+        source = job["status"]
+        if to not in BATCH_TRANSITIONS[source]:
+            _fail(f"cannot move {job_id} from {source} to {to}", as_json=as_json, code=5)
+        _validate_limits(max_calls, max_cost, as_json=as_json)
+        if max_calls is not None or max_cost is not None:
+            ledger.set_batch_limits(job_id, max_calls=max_calls, max_cost_usd=max_cost)
+        owner = "owner" if to == "paused" else None
+        if not ledger.move_batch_job(
+            job_id, to, from_=(source,), pause_kind=owner, pause_reason=owner
+        ):
+            _fail(f"status changed: could not move {job_id} to {to}", as_json=as_json, code=5)
+        with ledger.read_snapshot():
+            payload = batch_payload(ledger, base, job_id)
+    _emit(payload, as_json)
+
+
+@batch_app.command("pause", cls=_BatchCommand)
+def batch_pause(
+    job_id: str = typer.Argument(..., metavar="JOB"),
+    as_json: bool = typer.Option(False, "--json"),
+    data_dir: Path | None = typer.Option(None, "--data-dir"),
+) -> None:
+    """Pause a queued or running batch job."""
+    _move(job_id, "paused", data_dir, as_json=as_json)
+
+
+@batch_app.command("resume", cls=_BatchCommand)
+def batch_resume(
+    job_id: str = typer.Argument(..., metavar="JOB"),
+    max_calls: int | None = typer.Option(None, "--max-calls"),
+    max_cost: float | None = typer.Option(None, "--max-cost"),
+    as_json: bool = typer.Option(False, "--json"),
+    data_dir: Path | None = typer.Option(None, "--data-dir"),
+) -> None:
+    """Queue a paused batch job again, optionally replacing its limits."""
+    _move(job_id, "queued", data_dir, as_json=as_json, max_calls=max_calls, max_cost=max_cost)
+
+
+@batch_app.command("cancel", cls=_BatchCommand)
+def batch_cancel(
+    job_id: str = typer.Argument(..., metavar="JOB"),
+    as_json: bool = typer.Option(False, "--json"),
+    data_dir: Path | None = typer.Option(None, "--data-dir"),
+) -> None:
+    """Cancel a queued, running or paused batch job."""
+    _move(job_id, "cancelled", data_dir, as_json=as_json)

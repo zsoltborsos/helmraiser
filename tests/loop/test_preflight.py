@@ -11,8 +11,11 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -39,6 +42,7 @@ from helmraiser.task.loader import TaskLoadError, parse_task, render_task
 from helmraiser.task.model import EvidenceStep, VerifyStep, project_slug
 from helmraiser.task.project import worktree_manager
 from helmraiser.task.schema import validate_task
+from helmraiser.utils.process import process_start_token
 from tests.conftest import FakeDocker
 from tests.isolation.test_process_settings import REAL_SRT, needs_real_srt
 
@@ -930,6 +934,118 @@ class TestRunPreflight:
         assert fake_docker.containers() == {}
         assert_cleaned_up(tmp_project, tmp_path / "d", seen[0])
         assert not seen[1].exists()
+
+    def test_check_slot_waits_for_other_repo(
+        self, tmp_project, tmp_path, config, srt_log, monkeypatch, git_init
+    ):
+        other_repo = tmp_path / "other-project"
+        other_repo.mkdir()
+        git_init(other_repo)
+        data_dir = tmp_path / "data"
+        first_entered = Event()
+        release_first = Event()
+        second_progress = Event()
+        second_entered = Event()
+        first_worktree: list[Path] = []
+        notices: list[str] = []
+
+        def run_shell(command, worktree, *args):
+            if command == "first":
+                first_worktree.append(worktree)
+                first_entered.set()
+                assert release_first.wait(15), "first check was not released"
+            else:
+                second_entered.set()
+                assert not first_worktree[0].exists()
+            return ShellResult(0, 0, "")
+
+        def progress(message):
+            if message.startswith("waiting for another preflight check"):
+                notices.append(message)
+            second_progress.set()
+
+        monkeypatch.setattr(verify, "run_shell", run_shell)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(
+                run_preflight, tmp_project, ["first"], config=config, data_dir=data_dir
+            )
+            try:
+                assert first_entered.wait(5)
+                second = pool.submit(
+                    run_preflight,
+                    other_repo,
+                    ["second"],
+                    config=config,
+                    data_dir=data_dir,
+                    progress=progress,
+                )
+                assert second_progress.wait(5)
+                expected = [
+                    f"waiting for another preflight check (pid {os.getpid()}, {tmp_project})"
+                ]
+                assert notices == expected
+                assert not second_entered.is_set()
+            finally:
+                release_first.set()
+            assert first.result(timeout=5)["ok"]
+            assert second.result(timeout=5)["ok"]
+            assert notices == expected
+
+    @pytest.mark.parametrize("raises", [False, True])
+    def test_check_slot_active_record_is_cleaned_up(
+        self, tmp_project, tmp_path, config, srt_log, monkeypatch, raises
+    ):
+        data_dir = tmp_path / "data"
+        record_path = data_dir / "preflight.active.json"
+        started = time.time()
+        seen: list[Path] = []
+        error = RuntimeError("step raised")
+
+        def run_shell(command, worktree, *args):
+            seen.append(worktree)
+            record = json.loads(record_path.read_text())
+            assert record == {
+                "pid": os.getpid(),
+                "process_start_token": process_start_token(os.getpid()),
+                "repo": str(tmp_project),
+                "started_at": record["started_at"],
+            }
+            assert started <= record["started_at"] <= time.time()
+            assert preflight.active_check(data_dir) == record
+            if raises:
+                raise error
+            return ShellResult(0, 0, "")
+
+        monkeypatch.setattr(verify, "run_shell", run_shell)
+        if raises:
+            with pytest.raises(RuntimeError) as caught:
+                run_preflight(tmp_project, ["mocked"], config=config, data_dir=data_dir)
+            assert caught.value is error
+        else:
+            assert run_preflight(tmp_project, ["mocked"], config=config, data_dir=data_dir)["ok"]
+        assert not record_path.exists()
+        assert preflight.active_check(data_dir) is None
+        assert_cleaned_up(tmp_project, data_dir, seen[0])
+
+    def test_check_slot_rejects_stale_record(self, tmp_project, tmp_path):
+        # Reap a real, short-lived process; never signal it.
+        with subprocess.Popen(["true"]) as child:
+            pid = child.pid
+            token = process_start_token(pid)
+            assert child.wait(timeout=5) == 0
+        record_path = tmp_path / "preflight.active.json"
+        for stale_pid, stale_token in [(pid, token), (os.getpid(), "not-the-current-token")]:
+            record = json.dumps(
+                {
+                    "pid": stale_pid,
+                    "process_start_token": stale_token,
+                    "repo": str(tmp_project),
+                    "started_at": time.time(),
+                }
+            )
+            record_path.write_text(record)
+            assert preflight.active_check(tmp_path) is None
+            assert record_path.read_text() == record
 
     def test_unavailable_sandbox_is_refused_before_a_worktree_exists(
         self, tmp_project: Path, tmp_path: Path, config: dict, monkeypatch: pytest.MonkeyPatch

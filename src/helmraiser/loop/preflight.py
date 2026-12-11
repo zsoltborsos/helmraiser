@@ -11,11 +11,17 @@ Ctrl-C. Nothing is written to the ledger.
 
 from __future__ import annotations
 
+import fcntl
+import json
+import math
+import os
 import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -36,14 +42,94 @@ from helmraiser.loop.shell import SANDBOX_SRT, run_shell, tail_lines
 from helmraiser.loop.verify import run_step
 from helmraiser.pipeline.run_identity import resolve_run_id
 from helmraiser.task.model import VerifyStep
-from helmraiser.task.project import load_project_defaults, worktree_manager
+from helmraiser.task.project import ProjectDefaults, load_project_defaults, worktree_manager
+from helmraiser.utils.process import is_process_alive, process_start_token
 
 # Kept whole so the hints see every line; the report shows only the tail.
 FULL_OUTPUT_LINES = 1_000_000
+CHECK_SLOT_WAIT = "waiting for another preflight check"
+_ACTIVE_CHECK = "preflight.active.json"
 
 
 class PreflightError(Exception):
-    """Preflight cannot start: not a repository, no sandbox, or a broken project.toml."""
+    """Preflight cannot start."""
+
+
+def active_check(data_dir: Path) -> dict[str, Any] | None:
+    """Read the live check record without taking the slot or changing any files."""
+    try:
+        record = json.loads((data_dir / _ACTIVE_CHECK).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    pid = record.get("pid")
+    token = record.get("process_start_token")
+    repo = record.get("repo")
+    started_at = record.get("started_at")
+    if (
+        type(pid) is not int
+        or not 0 < pid < 2**22  # Linux's maximum pid_max is 2**22, exclusive.
+        or not isinstance(token, str)
+        or not token
+        or not isinstance(repo, str)
+        or not repo
+        or type(started_at) not in (int, float)
+        or (isinstance(started_at, float) and not math.isfinite(started_at))
+    ):
+        return None
+    return record if is_process_alive(pid, token) else None
+
+
+@contextmanager
+def _check_slot(data_dir: Path, repo: Path, progress: Callable[[str], None]) -> Iterator[None]:
+    lock_path = data_dir / "preflight.lock"
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        lock = lock_path.open("a")
+    except OSError as exc:
+        raise PreflightError(f"cannot open preflight lock {lock_path}: {exc}") from exc
+
+    # Close to release; never unlink the lock file, as waiters are using the same inode.
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = active_check(data_dir)
+            message = CHECK_SLOT_WAIT
+            if holder:
+                message += f" (pid {holder['pid']}, {holder['repo']})"
+            progress(message)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            except OSError as exc:
+                raise PreflightError(f"cannot acquire preflight lock {lock_path}: {exc}") from exc
+        except OSError as exc:
+            raise PreflightError(f"cannot acquire preflight lock {lock_path}: {exc}") from exc
+
+        active = data_dir / _ACTIVE_CHECK
+        pending = data_dir / f".{_ACTIVE_CHECK}.tmp"
+        try:
+            try:
+                pid = os.getpid()
+                record = {
+                    "pid": pid,
+                    "process_start_token": process_start_token(pid),
+                    "repo": str(repo),
+                    "started_at": time.time(),
+                }
+                pending.write_text(json.dumps(record), encoding="utf-8")
+                pending.replace(active)
+            except (OSError, IndexError) as exc:
+                raise PreflightError(f"cannot publish preflight check {active}: {exc}") from exc
+            try:
+                yield
+            finally:
+                active.unlink(missing_ok=True)
+        finally:
+            # A failed publication can leave a temporary file; don't mask the error.
+            with suppress(OSError):
+                pending.unlink(missing_ok=True)
 
 
 def _is_missing_target_diagnostic(line: str, path: str) -> bool:
@@ -246,6 +332,32 @@ def run_preflight_steps(
     reason = isolation.check_available()
     if reason is not None:
         raise PreflightError(f"process isolation is unavailable: {reason}")
+    with _check_slot(data_dir, repo, progress):
+        return _run_preflight_in_slot(
+            repo,
+            steps,
+            config=config,
+            data_dir=data_dir,
+            tail=tail,
+            progress=progress,
+            ref=ref,
+            defaults=defaults,
+            isolation=isolation,
+        )
+
+
+def _run_preflight_in_slot(
+    repo: Path,
+    steps: Sequence[VerifyStep],
+    *,
+    config: dict[str, Any],
+    data_dir: Path,
+    tail: int,
+    progress: Callable[[str], None],
+    ref: str,
+    defaults: ProjectDefaults,
+    isolation: ProcessIsolation,
+) -> dict[str, Any]:
     run_id = resolve_run_id(None)
     configured_tmpdir = config.get("isolation", {}).get("tmpdir")
     temp_root = (

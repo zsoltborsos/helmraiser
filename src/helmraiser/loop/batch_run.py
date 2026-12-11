@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -13,7 +15,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop.batch import UnknownBatchJob, batch_dir, load_batch_json, read_items
@@ -26,12 +28,44 @@ BATCH_OUTCOME_KEYS = frozenset(
     {"job_id", "outcome", "items_done", "items_failed", "cost_usd", "results_path"}
 )
 PARSE_RETRY_NOTE = "Your previous reply was not valid JSON. Reply again with only the JSON value."
+USAGE_LIMIT_PATTERN = re.compile(r"usage.?limit|quota|insufficient|exceeded your", re.I)
+TRANSIENT_PATTERN = re.compile(r"429|rate.?limit|overloaded|529|too many requests", re.I)
+_RETRY_HINT = re.compile(
+    r"\b(?:retry after|try again in)\s+(?P<amount>\d+(?:\.\d+)?)\s+(?P<unit>seconds?|minutes?)\b"
+    r"|\bretry-after:\s*(?P<seconds>\d+(?:\.\d+)?)(?!\w|\.\d)",
+    re.I,
+)
+DEFAULT_RETRY_WAIT_S = 60.0
+MAX_TRANSIENT_RETRIES = 5
+MAX_CONSECUTIVE_ERRORS = 10
+USAGE_CHECK_S = 30.0
 
 
 class BatchPiJsonAdapter(PiJsonAdapter):
     def _prompt_needs_file(self, req: PiRequest) -> bool:
         # pi interprets a positional @path as a host file, and argv cannot contain NUL.
         return req.prompt.startswith("@") or "\x00" in req.prompt or super()._prompt_needs_file(req)
+
+
+def classify_error(res: PiSessionResult) -> Literal["ok", "transient", "usage_limit", "error"]:
+    if res.ok:
+        return "ok"
+    if res.error_kind != "quota":
+        return "error"
+    message = res.error_message or ""
+    if TRANSIENT_PATTERN.search(message) and not USAGE_LIMIT_PATTERN.search(message):
+        return "transient"
+    return "usage_limit"
+
+
+def retry_hint_seconds(message: str) -> float | None:
+    hint = _RETRY_HINT.search(message)
+    if hint is None:
+        return None
+    wait = float(hint["seconds"] or hint["amount"])
+    if hint["unit"] and hint["unit"].lower().startswith("minute"):
+        wait *= 60
+    return wait if math.isfinite(wait) else None
 
 
 def unwrap_fence(text: str) -> tuple[str, bool]:

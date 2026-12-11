@@ -142,15 +142,17 @@ Owner decisions from the grilling session:
 - CLI: `batch submit|status|pause|resume|cancel|results`, all `--json`; `wait`, `status` and
   the widget cover batch jobs.
 - Tasks, in order: `batch-job-ledger`, `batch-job-pi-options`, `batch-job-submit`,
-  `batch-job-executor` (`batch run <job>`, runnable by hand) and `batch-job-pacing` (all
-  landed 2026-12-11), then `batch-job-scheduling` (worker,
-  admission, wait, spend totals; after `admission-leeboard-survey`) and `batch-job-status`.
+  `batch-job-executor` (`batch run <job>`, runnable by hand), `batch-job-pacing` and
+  `batch-job-scheduling` (worker, admission, auto-resume; all landed 2026-12-11), then
+  `batch-job-status`.
 
 Bug (2026-12-11, caused a machine-wide I/O stall): the schema 12->13 upgrade backs up the whole ledger (3.25 GB) in every process that opens it while the upgrade is pending, before any process wins. About fifteen opens from the widget, the node server, `approve` and `retry` copied the ledger in parallel for about 17 minutes, and new opens kept starting more copies. Fix before the next schema bump: one upgrader under a lock taken before the backup, and openers that only read (`status`, `drafts list`) open at the old version without backing up. Also find out why the ledger is 3.25 GB.
 
 Known gap (found reviewing `admission-readers`, already on main): `ledger.held_tasks` runs before admission's per-task error handling, and dependency checks parse each queued snapshot. A malformed snapshot (for example a YAML `.inf` verify timeout, which raises `OverflowError`) makes `status`, `next` and status.json writes fail instead of reporting that one task.
 
 Known gaps (found reviewing `rework-rebase-mechanical`, landed 2026-12-11; none new to it): (1) a worker-run rebase or merge, mechanical or not, overwrites an ignored file in the worktree when the moved base starts tracking that path; (2) the implement loop has no clean-tree gate, so in a repo with `status.showUntrackedFiles=no` an untracked file the implementer leaves behind can pass verify without being in the reviewed commit (the mechanical path checks with `--untracked-files=normal`, but its fallback to implement does not); (3) if service startup fails after a mechanical rebase, the ledger keeps the old base and the rework request is spent: recover with `retry --adopt-base`.
+
+Known gaps (found reviewing `batch-job-scheduling`, landed 2026-12-11): (1) `load_config()` rewrites a config file it cannot parse with the defaults, and `save_config` writes in place, so any `load_config` caller (CLI commands, the worker's worktree sweep) that reads during another process's save can erase `~/.helmraiser/config.json`; the worker then schedules batch jobs against the default subscriptions and can resume a `usage`-paused job. Fix in `config.py`: save atomically (temp file and rename) and never write on a parse error. (2) `Supervisor._finish_batch` unlinks the child's output before settling it, so an `OSError` there (the `worker-children` directory replaced or unwritable while the child runs) ends the worker without settling the job; make that cleanup best-effort as `_start_batch` now does.
 
 Known gap found on the way: scout spend is stored on `scouts` rows but not counted in the
 caps spend totals (`loop/spend.py` reads runs and iterations only).

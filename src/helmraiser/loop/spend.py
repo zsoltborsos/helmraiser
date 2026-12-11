@@ -533,6 +533,27 @@ def stop_block(
     return None
 
 
+def batch_stop_block(
+    usage_payload: dict[str, Any], config: dict[str, Any], provider: str
+) -> dict[str, Any] | None:
+    """The first window at or over the batch provider's stop_at, without projection."""
+    stop_at = subscriptions(config).get(provider, {}).get("stop_at")
+    if stop_at is None:
+        return None
+    threshold = float(stop_at)
+    windows = usage_payload.get(provider) or {}
+    for window in SUBSCRIPTION_WINDOWS:
+        data = windows.get(window) or {}
+        reading = data.get("fraction")
+        if reading is not None and (fraction := float(reading)) >= threshold:
+            return {
+                "reason": f"usage:{provider}:{window}",
+                "until": data.get("resets_at"),
+                "fraction": fraction,
+            }
+    return None
+
+
 def caps_payload(
     ledger: Ledger, config: dict[str, Any], now: float, refresh: bool = False
 ) -> dict[str, Any]:

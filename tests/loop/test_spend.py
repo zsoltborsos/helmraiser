@@ -13,6 +13,7 @@ from helmraiser.config import SUBSCRIPTION_TEMPLATES
 from helmraiser.loop.spend import (
     SUBSCRIPTION_WINDOWS,
     WINDOWS,
+    batch_stop_block,
     never_startable,
     never_startable_text,
     provider,
@@ -338,6 +339,47 @@ def test_stop_block_skips_only_when_stop_at_set(ledger, make_task):
     tiny = GoTask
     tiny.budget = Budget(0.0, 90, 4)
     assert stop_block(usage(ledger, under, now), under, tiny, now) is None
+
+
+@pytest.mark.parametrize(
+    ("subscriptions", "windows", "expected"),
+    [
+        ({"example": {"stop_at": 0.9}}, {"5h": {"fraction": 0.89}}, None),
+        (
+            {"example": {"stop_at": 0.9}},
+            {"5h": {"fraction": 0.9, "resets_at": 100}},
+            {"reason": "usage:example:5h", "until": 100, "fraction": 0.9},
+        ),
+        (
+            {"example": {"stop_at": "0.9"}},
+            {"month": {"fraction": "0.95"}},
+            {"reason": "usage:example:month", "until": None, "fraction": 0.95},
+        ),
+        (
+            {"example": {"stop_at": 0.9}},
+            {
+                "month": {"fraction": 1.0, "resets_at": 300},
+                "week": {"fraction": 1.0, "resets_at": 200},
+                "5h": {"fraction": 0.95, "resets_at": 100},
+            },
+            {"reason": "usage:example:5h", "until": 100, "fraction": 0.95},
+        ),
+        (
+            {"example": {"stop_at": 0.9}},
+            {"5h": {}, "week": {"fraction": 0.91, "resets_at": 200}},
+            {"reason": "usage:example:week", "until": 200, "fraction": 0.91},
+        ),
+        ({"example": {"stop_at": 0.9}}, {"5h": {"fraction": None}}, None),
+        ({"example": {"stop_at": 0.9}}, {}, None),
+        ({"example": {"warn_at": 0.8}}, {"5h": {"fraction": 1.0}}, None),
+        ({"example": {"stop_at": None}}, {"5h": {"fraction": 1.0}}, None),
+        ({"other": {"stop_at": 0.9}}, {"5h": {"fraction": 1.0}}, None),
+    ],
+)
+def test_batch_stop_block(subscriptions, windows, expected):
+    assert batch_stop_block({"example": windows}, {"subscriptions": subscriptions}, "example") == (
+        expected
+    )
 
 
 def test_projection_is_capped_so_a_small_limit_model_can_start() -> None:

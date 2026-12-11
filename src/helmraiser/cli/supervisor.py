@@ -707,11 +707,15 @@ class Supervisor:
         return self.spawn_batch is not None and self.scope.include is None
 
     def _reconcile_batches(self) -> None:
-        child_pids = {child.process.pid for child in self.children}
+        children = {child.process.pid: child for child in self.children}
         for job in self.ledger.list_batch_jobs("running"):
             pid, job_id = job["pid"], job["job_id"]
             if type(pid) is int and pid > 1:
-                if pid in child_pids or batch_pid_alive(pid, job_id):
+                child = children.get(pid)
+                if child is not None:
+                    if child.kind == "batch" and child.job_id == job_id:
+                        continue
+                elif batch_pid_alive(pid, job_id):
                     continue
             self._pause_lost_batch(job_id, pid, "worker lost")
 
@@ -730,16 +734,22 @@ class Supervisor:
             on_error=lambda job_id, error: self._batch_check_error(job_id, "resume", error),
         ):
             job_id = job["job_id"]
-            # The owner may have resumed and paused the job again during the
-            # eligibility check. Match the old kind in the UPDATE, not a prior read.
-            with self.ledger._write() as conn:
-                cursor = conn.execute(
-                    "UPDATE batch_jobs SET status = 'queued', pause_kind = NULL, "
-                    "pause_reason = NULL, error = NULL "
-                    "WHERE job_id = ? AND status = 'paused' AND pause_kind = ?",
-                    (job_id, job["pause_kind"]),
-                )
-            if cursor.rowcount == 1:
+            # The owner may have changed the pause during the eligibility check.
+            # Serialize the recheck and transition with `batch pause|resume|cancel`.
+            try:
+                with (self.data_dir / "batch-move.lock").open("ab") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue  # An owner action is in progress. Retry next pass.
+                    current = self.ledger.get_batch_job(job_id)
+                    if current is None or current["pause_kind"] != job["pause_kind"]:
+                        continue
+                    moved = self.ledger.move_batch_job(job_id, "queued", from_=["paused"])
+            except OSError as exc:
+                self._batch_check_error(job_id, "resume", str(exc))
+                continue
+            if moved:
                 reason = job["pause_reason"] or job["pause_kind"]
                 self._say(
                     {"batch_resumed": {"job_id": job_id, "reason": reason}},
@@ -766,7 +776,12 @@ class Supervisor:
         for payload in self.base_sync.check(self.ledger, sync_scope, config=self.run_config):
             self._say({"base_sync": payload}, base_sync_text(payload))
         if self.begin_pass is not None:
-            self.begin_pass()
+            try:
+                self.begin_pass()
+            except Exception as exc:
+                # Never schedule against stale caps if configuration can't be loaded.
+                self._say({"scheduling_error": str(exc)}, f"scheduling pass failed: {exc}")
+                return 0
         checked_at = self.wall_clock()
         if batches_enabled:
             self._resume_batches(checked_at)
@@ -1213,16 +1228,23 @@ class Supervisor:
     def _pause_lost_batch(self, job_id: str, pid: Any, reason: str) -> None:
         # Hold the batch run invocation lock across the PID check and transition.
         # A new invocation cannot claim the job between the two ledger calls.
-        with (self.data_dir / f".{job_id}.run.lock").open("ab") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
-            job = self.ledger.get_batch_job(job_id)
-            if job is not None and job["status"] == "running" and job["pid"] == pid:
-                self.ledger.move_batch_job(
-                    job_id, "paused", from_=["running"], pause_kind="system", pause_reason=reason
-                )
+        try:
+            with (self.data_dir / f".{job_id}.run.lock").open("ab") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return
+                job = self.ledger.get_batch_job(job_id)
+                if job is not None and job["status"] == "running" and job["pid"] == pid:
+                    self.ledger.move_batch_job(
+                        job_id,
+                        "paused",
+                        from_=["running"],
+                        pause_kind="system",
+                        pause_reason=reason,
+                    )
+        except OSError as exc:
+            self._batch_check_error(job_id, "reconcile", str(exc))
 
     def _finish_batch(self, child: Child, exit_code: int) -> None:
         try:

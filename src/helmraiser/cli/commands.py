@@ -1418,9 +1418,25 @@ def _supervise(
     def spawn_batch(job_id: str, output: Path) -> subprocess.Popen[bytes]:
         return _spawn_child(_batch_child_argv(job_id, data_dir=base, no_caps=no_caps), output)
 
+    # Keep startup settings, but refresh the subscription policy shared by admission
+    # and auto-resume. A batch child reads these settings when it starts.
+    scheduling_config = config.copy()
+
+    def begin_pass() -> None:
+        holds.clear()
+        if scope.include is None:
+            scheduling_config["subscriptions"] = load_config().get("subscriptions", {})
+
     def survey_holds(scope: ProjectScope, now: float) -> admission.Decision:
         decision = admission.decide(
-            ledger, config, scope, gate=holds, no_caps=no_caps, survey=True, forks=False, now=now
+            ledger,
+            scheduling_config,
+            scope,
+            gate=holds,
+            no_caps=no_caps,
+            survey=True,
+            forks=False,
+            now=now,
         )
         # Admission treats per-task exceptions as invalid skips in survey mode.
         holds.raise_if_failed()
@@ -1450,12 +1466,18 @@ def _supervise(
         spawn_scout=spawn_scout,
         spawn_batch=spawn_batch,
         no_caps=no_caps,
-        run_config=config,
+        run_config=scheduling_config,
         scout_config=config,
         decide=lambda scope, exclude: admission.decide(
-            ledger, config, scope, gate=holds, exclude=exclude, no_caps=no_caps, batches=True
+            ledger,
+            scheduling_config,
+            scope,
+            gate=holds,
+            exclude=exclude,
+            no_caps=no_caps,
+            batches=True,
         ),
-        begin_pass=holds.clear,
+        begin_pass=begin_pass,
         survey_holds=survey_holds,
         notify=lambda outcome: _notify_run(outcome, notify),
         as_json=as_json,

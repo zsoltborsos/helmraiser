@@ -8,6 +8,7 @@ and finishes after a few fake seconds. One test spawns real children
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import signal
@@ -33,6 +34,7 @@ from helmraiser.cli.supervisor import (
     SupervisorResult,
 )
 from helmraiser.cli.worker_commands import update_record
+from helmraiser.config import save_config
 from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.loop import admission
 from helmraiser.loop.batch import snapshot_items
@@ -1250,6 +1252,35 @@ class TestBatchSupervisor:
             capsys.readouterr().out
         )
 
+    def test_batch_job_orphan_pid_reused_by_local_batch(self, ledger, data_dir, harness):
+        orphan, local = queue_batch(ledger), queue_batch(ledger, 2)
+        child = self.child(data_dir, harness, local)
+        for job_id in (orphan, local):
+            assert ledger.claim_batch_job(job_id, child.process.pid)
+        instance, _ = make_supervisor(ledger, data_dir, harness, batches=True, children=[child])
+
+        assert instance._fill() == 0
+        assert ledger.get_batch_job(orphan)["pause_reason"] == "worker lost"
+        assert ledger.get_batch_job(local)["status"] == "running"
+
+    def test_batch_job_orphan_run_lock_error_does_not_block_others(
+        self, ledger, data_dir, harness, monkeypatch, capsys
+    ):
+        orphan, ready = queue_batch(ledger), queue_batch(ledger, 2)
+        assert ledger.claim_batch_job(orphan, 800)
+        before = ledger.get_batch_job(orphan)
+        lock_path = data_dir / f".{orphan}.run.lock"
+        lock_path.mkdir()  # Opening for append fails even if the suite runs as root.
+        monkeypatch.setattr(supervisor, "batch_pid_alive", lambda pid, job_id: False)
+        instance, _ = make_supervisor(ledger, data_dir, harness, batches=True)
+
+        assert instance._fill() == 1
+        assert ledger.get_batch_job(orphan) == before
+        assert [entry["job_id"] for entry in harness.batch_spawned] == [ready]
+        issue = events(capsys.readouterr().out)[0]["batch_check_error"]
+        assert (issue["job_id"], issue["stage"]) == (orphan, "reconcile")
+        assert str(lock_path) in issue["error"]
+
     def test_batch_job_orphan(self, ledger, data_dir, harness, monkeypatch):
         dead, live, local, reused, missing = (queue_batch(ledger, i) for i in range(1, 6))
         attached = self.child(data_dir, harness, local)
@@ -1368,6 +1399,43 @@ class TestBatchSupervisor:
             assert [entry["job_id"] for entry in harness.batch_spawned] == [quota]
             assert output[0] == {"batch_resumed": {"job_id": quota, "reason": "provider quota"}}
             assert output[1]["batch_started"]["job_id"] == quota
+
+    def test_batch_job_auto_resume_uses_locked_ledger_transition(
+        self, ledger, data_dir, harness, monkeypatch
+    ):
+        job_id = queue_batch(ledger)
+        assert ledger.move_batch_job(job_id, "paused", pause_kind="quota")
+        instance, _ = make_supervisor(ledger, data_dir, harness, batches=True)
+        move = ledger.move_batch_job
+        moved = []
+
+        def locked_move(job_id, to, *, from_):
+            with (data_dir / "batch-move.lock").open("ab") as second_fd:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(second_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            moved.append((job_id, to, list(from_)))
+            return move(job_id, to, from_=from_)
+
+        monkeypatch.setattr(ledger, "move_batch_job", locked_move)
+        assert instance._fill() == 1
+        assert moved == [(job_id, "queued", ["paused"])]
+        assert ledger.get_batch_job(job_id)["status"] == "queued"
+
+    def test_batch_job_config_read_error_defers_scheduling(self, ledger, data_dir, harness, capsys):
+        paused, queued = queue_batch(ledger), queue_batch(ledger, 2)
+        assert ledger.move_batch_job(paused, "paused", pause_kind="usage")
+
+        def unreadable():
+            raise PermissionError("cannot read config")
+
+        instance, _ = make_supervisor(
+            ledger, data_dir, harness, batches=True, begin_pass=unreadable
+        )
+        assert instance._fill() == 0
+        assert ledger.get_batch_job(paused)["status"] == "paused"
+        assert ledger.get_batch_job(queued)["status"] == "queued"
+        assert harness.batch_spawned == []
+        assert events(capsys.readouterr().out) == [{"scheduling_error": "cannot read config"}]
 
     def test_batch_job_usage_scan_does_not_override_new_owner_pause(
         self, ledger, data_dir, harness, monkeypatch, capsys
@@ -3000,6 +3068,47 @@ class TestWorkCommand:
         ]
         assert spawned == [(argv + flags, output)]
         assert json.loads(result.output.splitlines()[-1])["runs"] == []
+
+    def test_batch_job_worker_reloads_stop_at_for_resume_and_admission(
+        self, ledger, data_dir, harness, fake_pi, fake_supervisor, monkeypatch
+    ):
+        config = configured_test_config()
+        config["subscriptions"] = {"a": {"stop_at": 0.95}}
+        save_config(config)
+        monkeypatch.setattr(admission, "live_for", lambda *args: {})
+        monkeypatch.setattr(admission, "usage", lambda *a, **kw: {"a": {"5h": {"fraction": 0.8}}})
+        result = work("--watch", "--max-parallel", "1", "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        (options,) = fake_supervisor
+        instance = Supervisor(**{**options, "spawn_batch": harness.spawn_batch})
+
+        first = queue_batch(ledger, priority="critical")
+        queued = queue_batch(ledger, 2)
+        other = queue_batch(ledger, 3, provider="b", priority="low")
+        assert instance._fill() == 1
+        assert [entry["job_id"] for entry in harness.batch_spawned] == [first]
+
+        # A newly started batch run reads the tighter cap and pauses its claim.
+        config["subscriptions"]["a"]["stop_at"] = 0.75
+        save_config(config)
+        child = harness.children[0]
+        assert ledger.claim_batch_job(first, child.pid)
+        assert ledger.move_batch_job(first, "paused", from_=["running"], pause_kind="usage")
+        child.finish = lambda: 0
+        harness.now += harness.duration
+        assert instance._reap()
+        assert instance._fill() == 1
+        assert ledger.get_batch_job(first)["status"] == "paused"
+        assert ledger.get_batch_job(queued)["status"] == "queued"
+        assert [entry["job_id"] for entry in harness.batch_spawned] == [first, other]
+
+        config["subscriptions"]["a"]["stop_at"] = 0.85
+        save_config(config)
+        harness.now += harness.duration
+        assert instance._reap()
+        assert instance._fill() == 1
+        assert ledger.get_batch_job(first)["status"] == "queued"
+        assert [entry["job_id"] for entry in harness.batch_spawned] == [first, other, first]
 
     def test_child_argv(self, tmp_path: Path):
         argv = commands._child_argv("/p1", data_dir=tmp_path, no_caps=True)

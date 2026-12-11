@@ -1109,8 +1109,10 @@ calls; the cost limit is not a strict dollar ceiling. If a stop prevents a
 follow-up call, the item stays unfinished and the calls already made still count.
 
 The unfiltered worker automatically requeues `quota` and `usage` pauses once the
-provider hold expires or usage falls below `stop_at`, respectively. Disabling caps
-also lets the worker requeue a `usage`-paused job. Requeued jobs keep their original queue
+provider hold expires or usage falls below `stop_at`, respectively. The worker rereads
+subscription settings each scheduling pass, so changes to `stop_at` apply to both
+resuming and admitting jobs without a worker restart. Disabling caps also lets the
+worker requeue a `usage`-paused job. Requeued jobs keep their original queue
 time. If a batch child crashes without an outcome after claiming a job, or the worker
 finds a running job with no live process for it, the job is paused with kind `system`.
 Use `batch resume JOB` for `owner`, `max_calls`, `max_cost` and `system` pauses.
@@ -3358,7 +3360,9 @@ run_id, kind, started_at}}`, `{"finished": {…, "exit_code", "runs": [outcome�
 `{"batch_started": {…, "job_id"}}`, `{"batch_finished": {…, "exit_code", "job_id",
 "outcome", "items_done", "items_failed", "cost_usd", "results_path"}}`,
 `{"batch_resumed": {job_id, reason}}`, `{"batch_start_error": {job_id, error}}`,
-`{"batch_check_error": {job_id, stage, error}}` (`stage` is `admission` or `resume`),
+`{"batch_check_error": {job_id, stage, error}}` (`stage` is `admission`, `resume` or
+`reconcile`), `{"scheduling_error": error}` when configuration cannot be reloaded
+(the worker skips that pass rather than using stale caps),
 `{"batch_child_error": {…, "exit_code", "job_id", "error"}}` for a failed child without
 an outcome (exit 5 is a refusal, not an error),
 `{"skipped": task, …}` (once per task and reason; see [Leeboard events](#leeboard-optional)),

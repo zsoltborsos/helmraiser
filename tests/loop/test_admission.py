@@ -128,6 +128,28 @@ def test_work_dry_run_agrees_with_limited_decide(
     assert fake_pi.calls() == []
 
 
+@pytest.mark.parametrize("as_json", [False, True])
+def test_work_reports_missing_task_override_despite_configured_profile(
+    ledger, tmp_project, config, data_dir, fake_pi, monkeypatch, as_json
+):
+    task = queue_spec(ledger, tmp_project, "empty-plan", models={"plan": ModelSpec("", "high")})
+    monkeypatch.setattr(commands, "load_config", lambda: config)
+    args = ["work", "--once", "--dry-run", "--data-dir", str(data_dir)]
+    if as_json:
+        args.append("--json")
+
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 2, result.output
+    if as_json:
+        assert json.loads(result.output) == {"error": "models_not_configured", "missing": ["plan"]}
+    else:
+        assert result.output.strip() == models_not_configured_message(["plan"])
+    assert ledger.get_task(task.task_id)["status"] == "queued"
+    assert ledger.list_runs() == []
+    assert fake_pi.calls() == []
+
+
 @pytest.fixture
 def second_project(tmp_path, git_init):
     project = tmp_path / "second"

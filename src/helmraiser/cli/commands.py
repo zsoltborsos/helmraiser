@@ -1202,7 +1202,14 @@ def work(
         if decision.skips:
             (skip,) = decision.skips
             if skip.kind == "models":
-                require_models(config, skip.payload["missing"], as_json=as_json)
+                typer.echo(
+                    json.dumps(
+                        {"error": "models_not_configured", "missing": skip.payload["missing"]}
+                    )
+                    if as_json
+                    else skip.text
+                )
+                raise typer.Exit(code=EXIT_VALIDATION)
             excluded_task_ids.add(skip.task_id)
             if as_json:
                 typer.echo(json.dumps(skip.to_json()))

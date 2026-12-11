@@ -483,13 +483,18 @@ class Ledger:
         ``BEGIN IMMEDIATE`` transaction, checking the version and the runs again under
         that lock; an opener that loses the race to another upgrader deletes its backup.
         """
-        if self.read_only:
-            self.upgrade_pending = (
-                f"ledger upgrade to version {SCHEMA_VERSION} pending: opened read-only"
-            )
-            return version
-        if self._defer_upgrade(self._get_conn()):
-            return version
+        with self.read_snapshot():
+            conn = self._get_conn()
+            # A run started after a concurrent upgrade must not defer this open.
+            if self._schema_version(conn) == SCHEMA_VERSION:
+                return SCHEMA_VERSION
+            if self.read_only:
+                self.upgrade_pending = (
+                    f"ledger upgrade to version {SCHEMA_VERSION} pending: opened read-only"
+                )
+                return version
+            if self._defer_upgrade(conn):
+                return version
         now = datetime.now(UTC)
         stamp = now.strftime("%Y%m%dT%H%M%SZ")
         backup = self.db_path.with_name(f"{self.db_path.name}.v{version}-{stamp}.bak")
@@ -1907,6 +1912,8 @@ class Ledger:
         self._require_batches()
         if to == "paused" and pause_kind not in BATCH_PAUSE_KINDS:
             raise ValueError(f"invalid batch pause_kind: {pause_kind!r}")
+        if isinstance(from_, str):
+            from_ = (from_,)
         sources = [
             status
             for status, targets in BATCH_TRANSITIONS.items()

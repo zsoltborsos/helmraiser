@@ -665,6 +665,46 @@ class TestUpgradeFromVersion12:
         with closing(sqlite3.connect(path)) as conn:
             assert frozen_shape(conn) == expected_shape(13)
 
+    def test_concurrent_upgrade_followed_by_live_run_does_not_defer(
+        self, tmp_path: Path, monkeypatch
+    ):
+        path = tmp_path / "helmraiser.db"
+        make_v12_ledger(path)
+        checking_live_runs = threading.Event()
+        run_started = threading.Event()
+        main_thread = threading.current_thread()
+        real_defer = Ledger._defer_upgrade
+
+        def check_after_run_starts(self, conn):
+            if threading.current_thread() is not main_thread:
+                # The slow opener has already read v12. The winner commits v13 and
+                # a live run before the slow opener reads the run table.
+                checking_live_runs.set()
+                assert run_started.wait(timeout=10)
+            return real_defer(self, conn)
+
+        monkeypatch.setattr(Ledger, "_defer_upgrade", check_after_run_starts)
+
+        def open_ledger() -> None:
+            with Ledger(path) as ledger:
+                assert ledger.schema_version == SCHEMA_VERSION
+                assert ledger.upgrade_pending is None
+                assert ledger.batches_available
+                assert ledger.get_run("run-2")["status"] == "running"
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            opener = pool.submit(open_ledger)
+            try:
+                assert checking_live_runs.wait(timeout=10)
+                with Ledger(path) as winner:
+                    assert winner.schema_version == SCHEMA_VERSION
+                    winner.create_run(run_row("run-2", "p:t1", "/repo"))
+            finally:
+                run_started.set()
+            opener.result()
+
+        assert len(backups(path, version=12)) == 1
+
 
 class TestExperiments:
     ARMS = {"A": {"skills": "default"}, "B": {"skills": "none"}}
@@ -1292,6 +1332,14 @@ class TestBatchJobs:
         assert not ledger.move_batch_job("batch-ffffffff", "cancelled")
         assert ledger.move_batch_job(job_id, "cancelled", from_={"queued", "running"})
         assert not ledger.move_batch_job(job_id, "queued", from_={"cancelled"})
+
+    def test_move_source_filter_matches_strings_exactly(self, ledger):
+        job = self.job()
+        job_id = job["job_id"]
+        ledger.create_batch_job(job)
+        assert not ledger.move_batch_job(job_id, "cancelled", from_="not_queued")
+        assert ledger.get_batch_job(job_id)["status"] == "queued"
+        assert ledger.move_batch_job(job_id, "cancelled", from_="queued")
 
     @pytest.mark.parametrize("kind", [None, "unknown"])
     def test_move_rejects_invalid_pause_kind(self, ledger, kind):

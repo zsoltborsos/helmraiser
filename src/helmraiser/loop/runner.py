@@ -89,6 +89,7 @@ from helmraiser.loop.services import RunningService, ServiceError, start_service
 from helmraiser.loop.shell import SANDBOX_HOST, UNCONFINED_NOTE, Wrap, run_shell, tail_lines
 from helmraiser.loop.spend import provider
 from helmraiser.loop.status import write_status
+from helmraiser.loop.transitions import STATE_STATUS as STATE_STATUS
 from helmraiser.loop.verify import VerifyResult, all_passed, last_verify_results, run_verify
 from helmraiser.pi.adapter import check_auth, session_id_for
 from helmraiser.pi.directives import (
@@ -139,15 +140,6 @@ PLAN_TOOLS: tuple[str, ...] = REVIEW_TOOLS
 AdapterFactory = Callable[[StateManager, Isolation], PiAdapter]
 AuthCheck = Callable[[ModelSpec], str | None]
 Sleep = Callable[[float], Awaitable[None]]
-
-# Ledger status → per-project state.db status (the lease/abort anchor). A run that
-# awaits approval has no process left to abort, so it is terminal there.
-STATE_STATUS = {
-    "landed": "succeeded",
-    "failed": "failed",
-    "aborted": "aborted",
-    "awaiting_approval": "succeeded",
-}
 
 
 @dataclass

@@ -144,9 +144,10 @@ Owner decisions from the grilling session:
 - Per-item tokens and estimated cost in the ledger, counted in the caps spend totals.
 - CLI: `batch submit|status|pause|resume|cancel|results`, all `--json`; `wait`, `status` and
   the widget cover batch jobs.
-- Tasks: `batch-job-submit` (ledger table, snapshot, estimate, commands; nothing runs),
-  `batch-job-executor` (`batch run <job>`, runnable by hand), `batch-job-scheduling` (worker,
-  admission, status, wait, widget, spend totals).
+- Tasks, in order: `batch-job-ledger` and `batch-job-pi-options` (queued 2026-12-11; no deps),
+  then `batch-job-submit` (snapshot, estimate, commands; nothing runs), `batch-job-executor`
+  (`batch run <job>`, runnable by hand), `batch-job-pacing`, `batch-job-scheduling` (worker,
+  admission, wait, spend totals; after `admission-leeboard-survey`) and `batch-job-status`.
 
 Known gap found on the way: scout spend is stored on `scouts` rows but not counted in the
 caps spend totals (`loop/spend.py` reads runs and iterations only).

@@ -26,8 +26,8 @@ from helmraiser.config import load_config
 from helmraiser.task.model import PRIORITY_RANK, TaskSpec
 
 # Bump on schema changes: a new ledger is created at this ``user_version``, a ledger at
-# one of ``UPGRADABLE_SCHEMA_VERSIONS`` is upgraded when opened if no run is live
-# (``Ledger._open_previous``), and a ledger at any other version is refused.
+# one of ``UPGRADABLE_SCHEMA_VERSIONS`` is upgraded on an upgrade-enabled writable open
+# if no run is live (``Ledger._open_previous``), and a ledger at any other version is refused.
 SCHEMA_VERSION = 13
 PREVIOUS_SCHEMA_VERSION = 12
 UPGRADABLE_SCHEMA_VERSIONS = (11, 12)
@@ -398,9 +398,12 @@ class ScoutRequestUnavailable(ValueError):
 class Ledger:
     """Thread-safe SQLite ledger."""
 
-    def __init__(self, db_path: Path | str | None = None, *, read_only: bool = False):
+    def __init__(
+        self, db_path: Path | str | None = None, *, read_only: bool = False, upgrade: bool = True
+    ):
         self.db_path = Path(db_path) if db_path is not None else default_db_path()
         self.read_only = read_only
+        self._upgrade = upgrade
         if not read_only:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
@@ -477,9 +480,10 @@ class Ledger:
         ``work --once`` children stay on their old code snapshot, which cannot open a
         newer ledger. So upgrade only when no run is in a ``LIVE_RUN_STATUSES`` status;
         otherwise open at the old version and say why in ``upgrade_pending``.
-        A later open upgrades. The sibling file lock serializes upgrades from before
-        the backup through migration. The backup is a consistent snapshot taken outside
-        the SQLite write lock, so a multi-gigabyte copy does not block other writers.
+        A later upgrade-enabled writable open can upgrade. The sibling file lock
+        serializes upgrades from before the backup through migration. The backup is a
+        consistent snapshot taken outside the SQLite write lock, so a multi-gigabyte
+        copy does not block other writers.
         """
         conn = self._get_conn()
         with self.read_snapshot():
@@ -490,6 +494,12 @@ class Ledger:
             if self.read_only:
                 self.upgrade_pending = (
                     f"ledger upgrade to version {SCHEMA_VERSION} pending: opened read-only"
+                )
+                return version
+            if not self._upgrade:
+                self.upgrade_pending = (
+                    f"ledger upgrade to version {SCHEMA_VERSION} pending: "
+                    "not upgraded by this command"
                 )
                 return version
             if self._defer_upgrade(conn):

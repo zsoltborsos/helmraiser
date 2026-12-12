@@ -277,6 +277,20 @@ class TestSchema:
         finally:
             conn.close()
 
+    @pytest.mark.parametrize("empty_file", [False, True], ids=["missing", "empty"])
+    def test_no_upgrade_open_creates_new_ledger(self, tmp_path: Path, empty_file: bool):
+        path = tmp_path / "helmraiser.db"
+        if empty_file:
+            path.touch()
+
+        with Ledger(path, upgrade=False) as ledger:
+            assert ledger.schema_version == SCHEMA_VERSION
+            assert ledger.upgrade_pending is None
+        with closing(sqlite3.connect(path)) as conn:
+            assert frozen_shape(conn) == expected_shape(13)
+        assert list(tmp_path.glob("*.bak")) == []
+        assert not (tmp_path / "helmraiser.db.upgrade.lock").exists()
+
     @pytest.mark.parametrize(
         "version",
         [
@@ -866,6 +880,24 @@ class TestUpgradeFromVersion12:
             opener.result()
 
         assert len(backups(path, version=12)) == 1
+
+
+@pytest.mark.parametrize("seed, version", [(make_v11_ledger, 11), (make_v12_ledger, 12)])
+def test_no_upgrade_open_keeps_old_version(tmp_path: Path, seed, version: int):
+    path = tmp_path / "helmraiser.db"
+    seed(path)
+
+    with Ledger(path, upgrade=False) as ledger:
+        assert ledger.schema_version == version
+        assert ledger.upgrade_pending == (
+            f"ledger upgrade to version {SCHEMA_VERSION} pending: not upgraded by this command"
+        )
+        ledger.pause_queue("maintenance")
+        assert ledger.is_paused() == {"reason": "maintenance", "until": None}
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == version
+    assert list(tmp_path.glob("*.bak")) == []
+    assert not (tmp_path / "helmraiser.db.upgrade.lock").exists()
 
 
 class TestExperiments:

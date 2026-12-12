@@ -148,6 +148,12 @@ Known gap (found reviewing `batch-job-scheduling`, landed 2026-12-11): `Supervis
 Known gap found on the way: scout spend is stored on `scouts` rows but not counted in the
 caps spend totals (`loop/spend.py` reads runs and iterations only).
 
+## Review and feedback (retro 2026-12-12, queued)
+
+Owner decision: an in-run fix round runs only when the review does not pass; a passing review's minor findings go to the approver.
+
+- `review-severity-and-feedback`: one severity rule in both review prompts, the reviewer told that plan/status files are the queueing session's, and in-run fix rounds only for severe findings or unmet, unassessed or failed evidence.
+
 ## Next
 
 - **Done 2026-11-30: review model decided.** Replay (`~/.helmraiser/eval/experiment-replay-1/NOTES.md`):

@@ -50,6 +50,12 @@ guards in verify commands too: neither intake nor scope approval rewrites them,
 and omitted tests can stop an otherwise valid change.
 See [Task files](../../docs/reference.md#task-files) and [Policies](../../docs/reference.md#policies).
 
+When the task comes from a review card, an issue or a plan, list every item it promised
+under the brief's change, or name it as out of scope: review checks the diff against the
+brief, so an item dropped there goes unnoticed. State each constraint with its reason,
+and check the reason against the code before writing it: a constraint without one is
+followed literally, even where it forces a worse design.
+
 ## 4. Keep the brief safe to share
 
 Briefs go to hosted models and into PR bodies. Describe weaknesses factually,
@@ -116,7 +122,9 @@ step: approval is not a trial CI run.
 
 While awaiting **merge** approval, fix with
 `helmraiser rework <run> --note "<feedback>"`, never by editing the run branch by
-hand. PR delivery removes the worktree and records delivery before the PR merges.
+hand. A note names the change and the output wanted; it never predicts a behaviour
+change you have not reproduced, because the implementer builds the prediction.
+PR delivery removes the worktree and records delivery before the PR merges.
 While the PR remains OPEN, `helmraiser rework <run> --note '<feedback>'` restores
 its worktree and hands the same run back for implementation and governed checks;
 subsequent approval updates the original PR. Closed or merged PRs cannot be

@@ -385,6 +385,7 @@ def test_changed_implicit_red_inputs_expose_failure(
     preflight.exit_code = 1
     preflight.output = f"ERROR: file or directory not found: {candidate}"
     assert check(draft, data_dir)["check"]["summary"] == "expected red"
+    assert "reused" in check(draft, data_dir)["check"]
 
     if changed == "draft":
         draft.write_text(original)
@@ -430,6 +431,7 @@ def test_expired_entry_runs_again_and_prunes_other_old_entries(
         ("incomplete result", False),
         ("unexpected stored tail", False),
         ("green with nonzero exit", False),
+        ("expected red without candidate files", False),
         ("expected red with zero exit", True),
         ("expected red without exit", True),
         ("expected red with sandbox hint", True),
@@ -457,6 +459,9 @@ def test_bad_entry_runs_again(draft, data_dir, preflight, bad, declared_red):
             step["tail"] = "unexpected output"
         elif bad == "green with nonzero exit":
             step["exit_code"] = 1
+        elif bad == "expected red without candidate files":
+            step["exit_code"] = 1
+            stored["result"]["summary"] = step["class"] = "expected red"
         elif bad == "expected red with sandbox hint":
             step["hint"] = "Sandbox denied access"
         else:

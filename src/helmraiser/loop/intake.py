@@ -566,7 +566,7 @@ def _acceptance_setup_write_roots(
 
 
 def _acceptance_cache_key(
-    spec: TaskSpec, steps: list[VerifyStep], data_dir: Path
+    spec: TaskSpec, steps: list[VerifyStep], data_dir: Path, *, candidates: tuple[str, ...]
 ) -> tuple[str, str] | None:
     from helmraiser.cli.supervisor import code_version
     from helmraiser.loop.runner import helmraiser_env
@@ -605,15 +605,13 @@ def _acceptance_cache_key(
             "worktree_dir": str(worktree_manager(project).worktree_dir),
             "code_tree": version.tree,
         }
-        if any(not step.red_on_base for step in steps):
-            candidates = _preflight_candidate_files(spec)
-            if candidates:
-                # Implicit expected-red checks look for candidate files at checkout HEAD,
-                # even when the acceptance commands run on a different branch.
-                inputs["candidates"] = candidates
-                inputs["candidate_head"] = (
-                    commit if ref == "HEAD" else _acceptance_commit(project, "HEAD")
-                )
+        if candidates:
+            # Implicit expected-red checks look for candidate files at checkout HEAD,
+            # even when the acceptance commands run on a different branch.
+            inputs["candidates"] = candidates
+            inputs["candidate_head"] = (
+                commit if ref == "HEAD" else _acceptance_commit(project, "HEAD")
+            )
         encoded = json.dumps(inputs, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (OSError, subprocess.SubprocessError, TypeError, ValueError, RuntimeError):
         return None
@@ -636,7 +634,9 @@ def _load_acceptance_entry(path: Path) -> tuple[dict[str, Any], int | float]:
     return entry, created_at
 
 
-def _valid_cached_result(result: object, steps: list[VerifyStep]) -> TypeGuard[dict[str, Any]]:
+def _valid_cached_result(
+    result: object, steps: list[VerifyStep], *, has_candidates: bool
+) -> TypeGuard[dict[str, Any]]:
     if (
         not isinstance(result, dict)
         or result.keys() != {"summary", "error", "steps"}
@@ -664,6 +664,8 @@ def _valid_cached_result(result: object, steps: list[VerifyStep]) -> TypeGuard[d
             return False
         if record["class"] != ("green" if exit_code == 0 else "expected red"):
             return False
+        if record["class"] == "expected red" and not (step.red_on_base or has_candidates):
+            return False
     summary = (
         "expected red"
         if any(step["class"] == "expected red" for step in result["steps"])
@@ -673,7 +675,7 @@ def _valid_cached_result(result: object, steps: list[VerifyStep]) -> TypeGuard[d
 
 
 def _read_acceptance_cache(
-    path: Path, commit: str, steps: list[VerifyStep]
+    path: Path, commit: str, steps: list[VerifyStep], *, has_candidates: bool
 ) -> dict[str, Any] | None:
     try:
         entry, created_at = _load_acceptance_entry(path)
@@ -681,7 +683,7 @@ def _read_acceptance_cache(
         if (
             entry.get("commit") == commit
             and 0 <= time() - created_at < _ACCEPTANCE_CACHE_TTL
-            and _valid_cached_result(result, steps)
+            and _valid_cached_result(result, steps, has_candidates=has_candidates)
         ):
             return {
                 **result,
@@ -737,14 +739,19 @@ def check_acceptance(
 ) -> dict[str, Any]:
     """Return the normalized acceptance check without preparing retry feedback."""
     steps = _acceptance_steps(spec)
-    identity = _acceptance_cache_key(spec, steps, data_dir)
+    candidates = (
+        _preflight_candidate_files(spec) if any(not step.red_on_base for step in steps) else ()
+    )
+    identity = _acceptance_cache_key(spec, steps, data_dir, candidates=candidates)
     if identity is None:
         return run_acceptance_check(spec, config=config, data_dir=data_dir).result
 
     key, commit = identity
     path = data_dir / "intake-checks" / f"{key}.json"
-    if not recheck and (cached := _read_acceptance_cache(path, commit, steps)) is not None:
-        return cached
+    if not recheck:
+        cached = _read_acceptance_cache(path, commit, steps, has_candidates=bool(candidates))
+        if cached is not None:
+            return cached
 
     checked = run_acceptance_check(spec, config=config, data_dir=data_dir)
     if not _check_passed(checked.result):
@@ -754,7 +761,7 @@ def check_acceptance(
     elif (
         checked.payload is not None
         and checked.payload.get("head") == commit
-        and _acceptance_cache_key(spec, steps, data_dir) == identity
+        and _acceptance_cache_key(spec, steps, data_dir, candidates=candidates) == identity
     ):
         _write_acceptance_cache(path, commit, checked.result)
     return checked.result

@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import re
 import shutil
 import subprocess
 import tempfile
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from contextlib import suppress
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from time import time
 from typing import Any
 
 import yaml
@@ -467,12 +471,8 @@ class AcceptanceCheck:
         )
 
 
-def run_acceptance_check(
-    spec: TaskSpec, *, config: dict[str, Any], data_dir: Path
-) -> AcceptanceCheck:
-    """Preflight verify then evidence on the task's base branch (HEAD without one),
-    as a run would start from it, without pi or ledger access."""
-    steps = [
+def _acceptance_steps(spec: TaskSpec) -> list[VerifyStep]:
+    return [
         *spec.verify,
         *(
             VerifyStep(
@@ -481,13 +481,25 @@ def run_acceptance_check(
             for step in spec.evidence
         ),
     ]
+
+
+def _acceptance_ref(spec: TaskSpec) -> str:
+    return f"refs/heads/{spec.base}" if spec.base is not None else "HEAD"
+
+
+def run_acceptance_check(
+    spec: TaskSpec, *, config: dict[str, Any], data_dir: Path
+) -> AcceptanceCheck:
+    """Preflight verify then evidence on the task's base branch (HEAD without one),
+    as a run would start from it, without pi or ledger access."""
+    steps = _acceptance_steps(spec)
     try:
         payload = run_preflight_steps(
             spec.project,
             steps,
             config=config,
             data_dir=data_dir,
-            ref=f"refs/heads/{spec.base}" if spec.base is not None else "HEAD",
+            ref=_acceptance_ref(spec),
         )
     except PreflightError as exc:
         return AcceptanceCheck(failed_scout_preflight(str(exc)), tuple(steps), spec, None)
@@ -495,9 +507,91 @@ def run_acceptance_check(
     return AcceptanceCheck(result, tuple(steps), spec, payload)
 
 
+def _check_passed(result: dict[str, Any]) -> bool:
+    return not result.get("error") and all(
+        step["class"] in ("green", "expected red") for step in result["steps"]
+    )
+
+
+def _acceptance_commit(project: Path, ref: str) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    ).stdout.strip()
+
+
+def _acceptance_cache_key(spec: TaskSpec, steps: list[VerifyStep]) -> tuple[str, str] | None:
+    from helmraiser.cli.supervisor import code_version
+
+    try:
+        version = code_version()
+        if version is None:
+            return None
+        project = spec.project.resolve(strict=True)
+        ref = _acceptance_ref(spec)
+        commit = _acceptance_commit(project, ref)
+        defaults = load_project_defaults(project)
+        inputs = {
+            "project": str(project),
+            "commit": commit,
+            "steps": [asdict(step) for step in steps],
+            "setup": defaults.setup,
+            "setup_config": asdict(defaults.setup_config),
+            "env": defaults.env,
+            "services": [asdict(service) for service in defaults.services],
+            "deny_read": defaults.deny_read,
+            "worktree_dir": defaults.worktree_dir,
+            "code_tree": version.tree,
+        }
+        if any(not step.red_on_base for step in steps):
+            candidates = _preflight_candidate_files(spec)
+            if candidates:
+                # Implicit expected-red checks look for candidate files at checkout HEAD,
+                # even when the acceptance commands run on a different branch.
+                inputs["candidates"] = candidates
+                inputs["candidate_head"] = (
+                    commit if ref == "HEAD" else _acceptance_commit(project, "HEAD")
+                )
+        encoded = json.dumps(inputs, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError, RuntimeError):
+        return None
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest(), commit
+
+
+def _write_acceptance_cache(path: Path, commit: str, result: dict[str, Any]) -> None:
+    temp_path = None
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as tmp:
+            temp_path = Path(tmp.name)
+            json.dump(
+                {"created_at": time(), "commit": commit, "result": result}, tmp, allow_nan=False
+            )
+        temp_path.replace(path)
+    except (OSError, TypeError, ValueError, RecursionError):
+        if temp_path is not None:
+            with suppress(OSError):
+                temp_path.unlink(missing_ok=True)
+
+
 def check_acceptance(spec: TaskSpec, *, config: dict[str, Any], data_dir: Path) -> dict[str, Any]:
     """Return the normalized acceptance check without preparing retry feedback."""
-    return run_acceptance_check(spec, config=config, data_dir=data_dir).result
+    steps = _acceptance_steps(spec)
+    identity = _acceptance_cache_key(spec, steps)
+    checked = run_acceptance_check(spec, config=config, data_dir=data_dir)
+    if identity is not None and checked.payload is not None and _check_passed(checked.result):
+        key, commit = identity
+        if checked.payload.get("head") == commit and _acceptance_cache_key(spec, steps) == identity:
+            _write_acceptance_cache(
+                data_dir / "intake-checks" / f"{key}.json", commit, checked.result
+            )
+    return checked.result
 
 
 def _scope_warnings(spec: TaskSpec) -> list[str]:
@@ -527,10 +621,7 @@ class Prepared:
 
     @property
     def passed(self) -> bool:
-        return self.check is None or (
-            not self.check.get("error")
-            and all(step["class"] in ("green", "expected red") for step in self.check["steps"])
-        )
+        return self.check is None or _check_passed(self.check)
 
     @property
     def scope_notes(self) -> list[str]:

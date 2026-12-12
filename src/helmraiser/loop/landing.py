@@ -346,6 +346,7 @@ def integrate(project: Path, branch: str, base: str, head: str, run_id: str) -> 
                 "diff",
                 "--name-only",
                 "--no-renames",
+                "--ignore-submodules=none",
                 merge_base,
                 tip,
                 "--",

@@ -194,6 +194,38 @@ def test_integrate_refuses_overlapping_paths(remote):
     assert git(origin, *refs) == origin_before
 
 
+def test_integrate_refuses_overlapping_ignored_submodule_updates(remote):
+    project, origin = remote
+    # A gitlink stores a commit ID; no submodule checkout is needed for this merge.
+    old_pointer = git(project, "rev-parse", "main")
+    new_pointer = git(project, "rev-parse", "run")
+    git(project, "update-index", "--add", "--cacheinfo", f"160000,{old_pointer},dep")
+    git(project, "commit", "-m", "record dependency")
+    git(project, "checkout", "-b", "topic")
+    git(project, "update-index", "--cacheinfo", f"160000,{new_pointer},dep")
+    git(project, "commit", "-m", "topic updates dependency")
+    head = git(project, "rev-parse", "HEAD")
+    landing.push_branch(project, "topic")
+    git(project, "checkout", "main")
+    git(project, "update-index", "--cacheinfo", f"160000,{new_pointer},dep")
+    git(project, "commit", "-m", "main updates dependency")
+    git(project, "push", "origin", "main")
+    git(project, "config", "diff.ignoreSubmodules", "all")
+    git(
+        project, "merge-tree", "--write-tree", head, "origin/main"
+    )  # Identical updates merge cleanly.
+    refs = ("for-each-ref", "--format=%(refname) %(objectname)")
+    local_before, origin_before = git(project, *refs), git(origin, *refs)
+
+    with pytest.raises(
+        RuntimeError, match="overlapping paths: dep; .*helmraiser rework id --rebase"
+    ):
+        landing.integrate(project, "topic", "main", head, "id")
+
+    assert git(project, *refs) == local_before
+    assert git(origin, *refs) == origin_before
+
+
 def test_integrate_refuses_file_directory_conflict(remote):
     project, origin = remote
     git(project, "checkout", "run")

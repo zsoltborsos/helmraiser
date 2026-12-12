@@ -3604,9 +3604,13 @@ direct entry-file edits or deliberate `LEEBOARD_HARNESS` overrides. Explicit tas
 
 - **Ledger schema version.** Schema version 13 adds `batch_jobs` and `batch_calls` to
   the ledger (`$HELMRAISER_DATA_DIR/helmraiser.db`). Versions 11 and 12 upgrade
-  directly to 13 on the first writable open while no run is `starting`, `running`,
-  `verifying`, `reviewing` or `aborting`. The upgrade first saves a backup beside
-  the ledger as `helmraiser.db.v11-<UTC time>.bak` or `helmraiser.db.v12-<UTC time>.bak`.
+  directly to 13 on an upgrade-enabled writable open while no run is `starting`,
+  `running`, `verifying`, `reviewing` or `aborting`. One upgrader at a time holds the
+  sibling `helmraiser.db.upgrade.lock` from before the backup through migration.
+  Other would-be upgraders wait, then skip the backup if the ledger is already current.
+  The backup is saved as `helmraiser.db.v11-<UTC time>.bak` or
+  `helmraiser.db.v12-<UTC time>.bak`. `status`, `doctor` and `drafts list` never
+  upgrade an existing ledger and can work at the older supported version.
   While the upgrade is pending (for example, `ledger upgrade to version 13 pending:
   N runs still running`), ordinary task and run operations still work. Version 11
   lacks both experiment and batch tables; version 12 still supports experiments but

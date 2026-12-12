@@ -7,6 +7,7 @@ runs under ``_write_lock`` inside ``BEGIN IMMEDIATE``.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -476,33 +477,50 @@ class Ledger:
         ``work --once`` children stay on their old code snapshot, which cannot open a
         newer ledger. So upgrade only when no run is in a ``LIVE_RUN_STATUSES`` status;
         otherwise open at the old version and say why in ``upgrade_pending``.
-        A later open upgrades. The upgrade backs the ledger up beside it first, outside
-        any lock: a ledger can be gigabytes, and holding the write lock for the copy
-        would make every other opener time out. The backup is one read transaction, a
-        consistent snapshot. Then it adds the tables and sets the version in one
-        ``BEGIN IMMEDIATE`` transaction, checking the version and the runs again under
-        that lock; an opener that loses the race to another upgrader deletes its backup.
+        A later open upgrades. The sibling file lock serializes upgrades from before
+        the backup through migration. The backup is a consistent snapshot taken outside
+        the SQLite write lock, so a multi-gigabyte copy does not block other writers.
         """
         conn = self._get_conn()
-        while True:
-            with self.read_snapshot():
-                version = self._schema_version(conn)
-                assert version is not None  # _init_db already found the schema.
-                if version == SCHEMA_VERSION:
-                    return version
-                if self.read_only:
-                    self.upgrade_pending = (
-                        f"ledger upgrade to version {SCHEMA_VERSION} pending: opened read-only"
-                    )
-                    return version
-                if self._defer_upgrade(conn):
-                    return version
-            opened_version = self._upgrade_if_unchanged(version)
-            if opened_version is not None:
-                return opened_version
+        with self.read_snapshot():
+            version = self._schema_version(conn)
+            assert version is not None  # _init_db already found the schema.
+            if version == SCHEMA_VERSION:
+                return version
+            if self.read_only:
+                self.upgrade_pending = (
+                    f"ledger upgrade to version {SCHEMA_VERSION} pending: opened read-only"
+                )
+                return version
+            if self._defer_upgrade(conn):
+                return version
+
+        lock_path = self.db_path.with_name(f"{self.db_path.name}.upgrade.lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                while True:
+                    # Recheck after waiting, and again if a legacy upgrader raced us.
+                    with self.read_snapshot():
+                        version = self._schema_version(conn)
+                        assert version is not None
+                        if version == SCHEMA_VERSION or self._defer_upgrade(conn):
+                            return version
+                    opened_version = self._upgrade_if_unchanged(version)
+                    if opened_version is not None:
+                        return opened_version
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
     def _upgrade_if_unchanged(self, version: int) -> int | None:
-        """Back up and migrate; retry from a fresh snapshot if another upgrader won."""
+        """Back up under the file lock, then recheck and migrate under BEGIN IMMEDIATE.
+
+        If a legacy upgrader changed the version, discard the unused backup and return
+        None so the caller retries from a fresh snapshot.
+        """
         now = datetime.now(UTC)
         stamp = now.strftime("%Y%m%dT%H%M%SZ")
         backup = self.db_path.with_name(f"{self.db_path.name}.v{version}-{stamp}.bak")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import gc
 import json
 import sqlite3
@@ -714,6 +715,89 @@ class TestUpgradeFromVersion12:
             assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
         with closing(sqlite3.connect(path)) as conn:
             assert frozen_shape(conn) == expected_shape(13)
+
+    def test_upgrade_lock_second_opener_waits_and_makes_no_backup(
+        self, tmp_path: Path, monkeypatch
+    ):
+        path = tmp_path / "helmraiser.db"
+        make_v12_ledger(path)
+        first_in_backup = threading.Event()
+        release_backup = threading.Event()
+        second_attempted = threading.Event()
+        opener = threading.local()
+        backup_attempts: list[str] = []
+        real_connect = sqlite3.connect
+        real_flock = fcntl.flock
+
+        def connect(target, *args, **kwargs):
+            if str(target).endswith(".bak"):
+                backup_attempts.append(opener.name)
+                if opener.name == "first":
+                    first_in_backup.set()
+                    assert release_backup.wait(timeout=10)
+                else:
+                    second_attempted.set()  # Without the lock, the second reaches here.
+            return real_connect(target, *args, **kwargs)
+
+        def flock(fd, operation):
+            if opener.name == "second" and operation != fcntl.LOCK_UN:
+                try:
+                    assert operation == fcntl.LOCK_EX
+                    with pytest.raises(BlockingIOError):
+                        real_flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    second_attempted.set()
+            return real_flock(fd, operation)
+
+        def open_ledger(name):
+            opener.name = name
+            with Ledger(path) as ledger:
+                return ledger.schema_version
+
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        monkeypatch.setattr(fcntl, "flock", flock)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(open_ledger, "first")
+            try:
+                assert first_in_backup.wait(timeout=10)
+                second = pool.submit(open_ledger, "second")
+                assert second_attempted.wait(timeout=10)
+                assert backup_attempts == ["first"]
+                assert not second.done()
+            finally:
+                release_backup.set()
+            assert first.result(timeout=10) == second.result(timeout=10) == SCHEMA_VERSION
+
+        assert backup_attempts == ["first"]
+        assert len(backups(path, version=12)) == 1
+
+    def test_upgrade_lock_released_after_failed_backup(self, tmp_path: Path, monkeypatch):
+        path = tmp_path / "helmraiser.db"
+        make_v12_ledger(path)
+        lock = tmp_path / "helmraiser.db.upgrade.lock"
+        real_connect = sqlite3.connect
+
+        def fail_backup(target, *args, **kwargs):
+            if str(target).endswith(".bak"):
+                raise sqlite3.OperationalError("cannot open backup")
+            return real_connect(target, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", fail_backup)
+            with Ledger(path) as ledger:
+                assert ledger.schema_version == 12
+                assert ledger.upgrade_pending is not None
+                assert "failed: cannot open backup" in ledger.upgrade_pending
+                assert backups(path, version=12) == []
+                # Probe while the first Ledger is open, so a leak can't hang the retry.
+                with lock.open("rb") as probe:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        with Ledger(path) as ledger:
+            assert ledger.schema_version == SCHEMA_VERSION
+            assert ledger.upgrade_pending is None
+        assert len(backups(path, version=12)) == 1
+        assert lock.is_file()
 
     def test_concurrent_upgrade_during_failed_backup(self, tmp_path, monkeypatch, distinct_stamps):
         path = tmp_path / "helmraiser.db"

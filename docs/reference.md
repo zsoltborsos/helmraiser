@@ -2264,6 +2264,12 @@ per command.
 
 `<run>` accepts a full run ID or a unique prefix. `abort` needs the full UUID4.
 
+Newly recorded pi tool results are stored as text character and image counts, not
+result content, in the ledger's `run_events` table and `runs/<run>/events.jsonl`.
+The `helmraiser log` timeline shows these counts for `toolResult` messages, and
+`--json` shows the stored summary. The full content stays in pi's session file
+under `runs/<run>/sessions/`. Existing events are not rewritten.
+
 ### Waiting for a run
 
 ```bash

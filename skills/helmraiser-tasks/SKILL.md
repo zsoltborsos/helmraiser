@@ -10,10 +10,13 @@ links from this skill's source directory in the checkout.
 
 ## 1. Test assumptions before writing the brief
 
-Prove each claim about a library, tool, service or sandbox with a one-line
-`helmraiser preflight <repo> --run '<probe>'` before putting it in the brief. For
-example, check a service container's reported address or a template engine's
-sandbox behaviour. Plausible assumptions can be false in the actual sandbox.
+Every mechanism a brief prescribes is a claim: a library's or tool's behaviour, an
+environment variable it reads, a flag, a service, the sandbox. Prove each with a
+one-line probe (`helmraiser preflight <repo> --run '<probe>'` for the sandbox) before
+putting it in the brief. For example, check a service container's reported address,
+a template engine's sandbox behaviour, or whether a library still reads an
+environment variable once loaded. Plausible assumptions are often false, and a run
+implements a false one faithfully.
 See [Trying commands in the sandbox](../../docs/reference.md#trying-commands-in-the-sandbox).
 
 ## 2. Prove acceptance before queueing
@@ -28,6 +31,10 @@ For a single command, use `helmraiser preflight`.
 Expect only failures the task explicitly intends to fix; investigate any others.
 Steps run under `bash -o pipefail`, so `cmd | grep -q x` fails whenever `cmd` exits
 non-zero, even on a match: capture the output first (`out=$(cmd || true)`), then grep it.
+Let a step pass or fail on its exit code rather than on grepped output, whose
+decoration differs from what you expect (pytest prints `=== 1 passed … ===`). For a
+test marked xfail on the base, select that one test and run it with `pytest
+--runxfail`: it fails on the base and passes once fixed.
 Intake proposals can choose an environment variable a
 tool ignores or a type-check gate that already fails on the base. Broken
 acceptance wastes implementation runs.
@@ -77,8 +84,9 @@ section) in your own commit on the base branch, **before** `intake`, so the run 
 from it. Remove the line yourself once the run has merged: after `land` for
 `delivery: pr` (`pick` and `approve` only open the PR), after `approve` or `pick` for
 merge delivery. Do not commit to the base branch while a `delivery: pr` run is in flight:
-`land` then refuses until `rework <run> --rebase` (no `--note`; see §8). Keep `TASKS.md` out of the task's `paths`, or
-every sibling task overlaps.
+`land` then refuses until `rework <run> --rebase` (no `--note`; see §8). Keep `TASKS.md` and `CURRENT_STATE.md` out
+of the task's `paths` and its change list, or every sibling task overlaps: the run
+leaves plan and status files to you, and you update both in your commit after it lands.
 
 Diff guards must use `$HELMRAISER_BASE_SHA`, so scope checks use the captured base
 rather than a moving branch. Keep fetch/rebase commands out of task bodies;
@@ -141,7 +149,8 @@ a full implement session.
 Review each rework's own diff, from the head you reviewed to the new head, before
 approving again: gates and acceptance pass even when an assertion has been deleted.
 Count assertions per test file across that diff (some repos ship a script for this,
-such as `scripts/removed-assertions.sh`), and treat any drop the rework note did not
+such as `scripts/assertion-counts.sh BASE HEAD` in Helmraiser or `scripts/removed-assertions.sh`
+in Leeboard), and treat any drop the rework note did not
 ask for as a defect.
 Use `helmraiser land <run>` for governed PR landing. A PR run reads `landed` once its PR
 opens; whether it merged is `land`'s exit code 0 or `last_land.result == "merged"` in

@@ -112,7 +112,6 @@ worker stopped, never as part of an upgrade; the widget shows batch jobs read-on
 One line per task; delete it once its run merges.
 
 - Owner step: stop the worker and run `helmraiser ledger compact` once (it landed 2026-12-12). Then check the ledger and delete the v12 backup only with the owner's OK.
-- `intake-check-reuse`: a queueing `--check` reuses a passing check (under 24 h) of the same steps on the same base commit, project setup and Helmraiser code; `--recheck` forces a run (Leeboard request 3a12).
 
 ## Batch jobs (agreed 2026-12-10, after the admission tasks)
 

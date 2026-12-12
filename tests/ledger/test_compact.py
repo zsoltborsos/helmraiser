@@ -1,10 +1,10 @@
 """Historical tool output compaction against real ledgers and run directories."""
 
 import json
-import os
 import shutil
 import sqlite3
 import stat
+import weakref
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -130,6 +130,35 @@ def test_compact_rows_commits_chunks(ledger: Ledger):
     assert ledger.events(_RUN_ID)[-1]["payload"] == _TOOL_SLIMMED
 
 
+def test_compact_rows_releases_previous_chunk_before_fetching_next(ledger: Ledger):
+    ids = [
+        ledger.append_event(_RUN_ID, "pi", "tool_execution_end", _TOOL_PAYLOAD) for _ in range(501)
+    ]
+
+    class TrackedRow(list):
+        pass
+
+    # Track a row in the first chunk without keeping it alive ourselves.
+    first_row = None
+
+    def track_row(cursor, values):
+        nonlocal first_row
+        row = TrackedRow(values)
+        if row[0] == ids[0]:
+            first_row = weakref.ref(row)
+        elif row[0] == ids[-1]:
+            assert first_row is not None and first_row() is None
+        return row
+
+    conn = ledger._get_conn()
+    prev_factory = conn.row_factory
+    conn.row_factory = track_row
+    try:
+        assert _compact_rows(ledger) == (501, 501, 0)
+    finally:
+        conn.row_factory = prev_factory
+
+
 def _mirror_record(event_type, payload, source="pi"):
     return {
         "event_type": event_type,
@@ -235,7 +264,17 @@ def test_rewrite_run_file_keeps_original_on_replace_failure(tmp_path: Path, monk
     assert list(path.parent.iterdir()) == [path]
 
 
-def test_compact_vacuums_and_is_idempotent(ledger: Ledger, tmp_path: Path, monkeypatch):
+def _sqlite_temp_directory(conn: sqlite3.Connection) -> str:
+    row = conn.execute("PRAGMA temp_store_directory").fetchone()
+    return row[0] if row else ""
+
+
+def _set_sqlite_temp_directory(conn: sqlite3.Connection, directory: str) -> None:
+    (quoted,) = conn.execute("SELECT quote(?)", (directory,)).fetchone()
+    conn.execute(f"PRAGMA temp_store_directory = {quoted}")
+
+
+def test_compact_vacuums_and_is_idempotent(ledger: Ledger, tmp_path: Path):
     for _ in range(6):
         ledger.append_event(
             _RUN_ID,
@@ -251,13 +290,23 @@ def test_compact_vacuums_and_is_idempotent(ledger: Ledger, tmp_path: Path, monke
     wal_before = wal.stat().st_size
     assert wal_before > 0
 
-    previous_tmpdir = tmp_path / "previous"
+    previous_tmpdir = tmp_path / "previous's tempdir"
     previous_tmpdir.mkdir()
-    monkeypatch.setenv("SQLITE_TMPDIR", str(previous_tmpdir))
+    original_tmpdir = _sqlite_temp_directory(conn)
+    _set_sqlite_temp_directory(conn, str(previous_tmpdir))
     statements = []
-    conn.set_trace_callback(lambda sql: statements.append((sql, os.environ.get("SQLITE_TMPDIR"))))
-    result = compact(ledger, tmp_path)
-    conn.set_trace_callback(None)
+
+    def trace(sql):
+        if sql.startswith(("VACUUM", "PRAGMA wal_checkpoint")):
+            statements.append((sql, _sqlite_temp_directory(conn)))
+
+    conn.set_trace_callback(trace)
+    try:
+        result = compact(ledger, tmp_path)
+        assert _sqlite_temp_directory(conn) == str(previous_tmpdir)
+    finally:
+        conn.set_trace_callback(None)
+        _set_sqlite_temp_directory(conn, original_tmpdir)
 
     assert ledger.db_path.stat().st_size < main_before
     assert wal.stat().st_size == 0
@@ -270,52 +319,54 @@ def test_compact_vacuums_and_is_idempotent(ledger: Ledger, tmp_path: Path, monke
         "bytes_after": ledger.db_path.stat().st_size + wal.stat().st_size,
         "vacuum": "done",
     }
-    assert [
-        (sql, env) for sql, env in statements if sql.startswith(("VACUUM", "PRAGMA wal_checkpoint"))
-    ] == [
+    assert statements == [
         ("PRAGMA wal_checkpoint(TRUNCATE)", str(tmp_path)),
         ("VACUUM", str(tmp_path)),
         ("PRAGMA wal_checkpoint(TRUNCATE)", str(tmp_path)),
     ]
-    assert os.environ["SQLITE_TMPDIR"] == str(previous_tmpdir)
     again = compact(ledger, tmp_path)
     assert again["rows_examined"] == 7
     assert again["rows_slimmed"] == 0
     assert again["files_rewritten"] == 0
 
 
-def test_compact_uses_symlink_target_for_wal_and_vacuum(
-    ledger: Ledger, tmp_path: Path, monkeypatch
-):
+def test_compact_uses_symlink_target_for_wal_and_vacuum(tmp_path: Path, monkeypatch):
     data_dir = tmp_path / "linked-data"
     data_dir.mkdir()
+    db_dir = tmp_path / "ledger's dir"
+    db_dir.mkdir()
+    db_path = db_dir / "helmraiser.db"
     link = data_dir / "helmraiser.db"
-    link.symlink_to(ledger.db_path)
-    wal = ledger.db_path.with_name("helmraiser.db-wal")
+    link.symlink_to(db_path)
+    wal = db_dir / "helmraiser.db-wal"
     checked_dirs = []
 
     def disk_usage(path):
         checked_dirs.append(path)
-        return SimpleNamespace(free=ledger.db_path.stat().st_size if path == tmp_path else 0)
+        return SimpleNamespace(free=db_path.stat().st_size if path == db_dir else 0)
 
     monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    with Ledger(db_path) as ledger:
+        task_id = ledger.upsert_task(make_spec(tmp_path), "snapshot")
+        ledger.create_run(run_row(_RUN_ID, task_id, str(tmp_path), status="landed"))
     with Ledger(link) as linked:
         linked.append_event(_RUN_ID, "pi", "tool_execution_end", _TOOL_PAYLOAD)
         assert wal.stat().st_size > 0
-        before = ledger.db_path.stat().st_size + wal.stat().st_size
+        before = db_path.stat().st_size + wal.stat().st_size
         tempdirs = []
+        conn = linked._get_conn()
 
         def trace(sql):
             if sql == "VACUUM":
-                tempdirs.append(os.environ.get("SQLITE_TMPDIR"))
+                tempdirs.append(_sqlite_temp_directory(conn))
 
-        linked._get_conn().set_trace_callback(trace)
+        conn.set_trace_callback(trace)
         result = compact(linked, data_dir)
         assert result["bytes_before"] == before
-        assert checked_dirs == [tmp_path]
+        assert checked_dirs == [db_dir]
         assert result["vacuum"] == "done"
-        assert tempdirs == [str(tmp_path)]
-        assert result["bytes_after"] == ledger.db_path.stat().st_size + wal.stat().st_size
+        assert tempdirs == [str(db_dir)]
+        assert result["bytes_after"] == db_path.stat().st_size + wal.stat().st_size
         assert result["rows_slimmed"] == 1
     assert link.is_symlink()
 
@@ -365,7 +416,8 @@ def test_compact_run_files_flag_and_scope(ledger: Ledger, tmp_path: Path):
 
 def test_compact_skips_vacuum_when_space_is_low(ledger: Ledger, tmp_path: Path, monkeypatch):
     ledger.append_event(_RUN_ID, "pi", "tool_execution_end", _TOOL_PAYLOAD)
-    monkeypatch.delenv("SQLITE_TMPDIR", raising=False)
+    conn = ledger._get_conn()
+    previous_tmpdir = _sqlite_temp_directory(conn)
 
     def low_space(path):
         assert path == ledger.db_path.parent
@@ -373,24 +425,29 @@ def test_compact_skips_vacuum_when_space_is_low(ledger: Ledger, tmp_path: Path, 
 
     monkeypatch.setattr(shutil, "disk_usage", low_space)
     statements = []
-    ledger._get_conn().set_trace_callback(statements.append)
+    conn.set_trace_callback(statements.append)
     result = compact(ledger, tmp_path)
+    conn.set_trace_callback(None)
     assert result["vacuum"] == f"skipped: 0 bytes free, {ledger.db_path.stat().st_size} needed"
     assert result["rows_slimmed"] == 1
     assert ledger.events(_RUN_ID)[0]["payload"] == _TOOL_SLIMMED
-    assert not any(sql.startswith(("VACUUM", "PRAGMA wal_checkpoint")) for sql in statements)
-    assert "SQLITE_TMPDIR" not in os.environ
+    assert not any(
+        sql.startswith(("VACUUM", "PRAGMA wal_checkpoint", "PRAGMA temp_store_directory"))
+        for sql in statements
+    )
+    assert _sqlite_temp_directory(conn) == previous_tmpdir
 
 
-def test_compact_reports_busy_checkpoint(ledger: Ledger, tmp_path: Path, monkeypatch):
+def test_compact_reports_busy_checkpoint(ledger: Ledger, tmp_path: Path):
     ledger.append_event(_RUN_ID, "pi", "tool_execution_end", _TOOL_PAYLOAD)
-    monkeypatch.delenv("SQLITE_TMPDIR", raising=False)
-    ledger._get_conn().execute("PRAGMA busy_timeout=0")
+    conn = ledger._get_conn()
+    previous_tmpdir = _sqlite_temp_directory(conn)
+    conn.execute("PRAGMA busy_timeout=0")
     with Ledger(ledger.db_path, read_only=True) as reader, reader.read_snapshot():
         assert reader.events(_RUN_ID)[0]["payload"] == _TOOL_PAYLOAD
         with pytest.raises(sqlite3.OperationalError, match="checkpoint is busy"):
             compact(ledger, tmp_path)
-    assert "SQLITE_TMPDIR" not in os.environ
+    assert _sqlite_temp_directory(conn) == previous_tmpdir
     assert ledger.events(_RUN_ID)[0]["payload"] == _TOOL_SLIMMED
     assert compact(ledger, tmp_path)["vacuum"] == "done"
-    assert "SQLITE_TMPDIR" not in os.environ
+    assert _sqlite_temp_directory(conn) == previous_tmpdir

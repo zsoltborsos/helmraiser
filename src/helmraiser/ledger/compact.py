@@ -49,6 +49,7 @@ def _compact_rows(ledger: Ledger) -> tuple[int, int, int]:
                     slimmed += 1
         if len(rows) < _CHUNK_SIZE:
             return examined, slimmed, unparseable
+        del rows  # Release this chunk before materializing the next one.
 
 
 def _slim_run_line(line: bytes) -> bytes:
@@ -139,6 +140,12 @@ def _truncate_wal(conn: sqlite3.Connection) -> None:
         raise sqlite3.OperationalError("ledger WAL checkpoint is busy")
 
 
+def _set_temp_directory(conn: sqlite3.Connection, directory: str) -> None:
+    # PRAGMA assignments do not accept bound parameters.
+    escaped = directory.replace("'", "''")
+    conn.execute(f"PRAGMA temp_store_directory = '{escaped}'")
+
+
 def _vacuum(ledger: Ledger, db_path: Path) -> str:
     db_dir = db_path.parent
     free = shutil.disk_usage(db_dir).free
@@ -146,18 +153,21 @@ def _vacuum(ledger: Ledger, db_path: Path) -> str:
     if free < size:
         return f"skipped: {free} bytes free, {size} needed"
 
-    previous_tmpdir = os.environ.get("SQLITE_TMPDIR")
-    os.environ["SQLITE_TMPDIR"] = str(db_dir)
+    conn = ledger._get_conn()
+    previous = conn.execute("PRAGMA temp_store_directory").fetchone()
+    # This PRAGMA changes SQLite's process-wide setting; restore it before returning.
+    _set_temp_directory(conn, str(db_dir))
     try:
-        conn = ledger._get_conn()
+        current = conn.execute("PRAGMA temp_store_directory").fetchone()
+        if current is None or current[0] != str(db_dir):
+            raise sqlite3.OperationalError(
+                f"could not set SQLite's temporary directory to {db_dir}"
+            )
         _truncate_wal(conn)
         conn.execute("VACUUM")
         _truncate_wal(conn)
     finally:
-        if previous_tmpdir is None:
-            del os.environ["SQLITE_TMPDIR"]
-        else:
-            os.environ["SQLITE_TMPDIR"] = previous_tmpdir
+        _set_temp_directory(conn, previous[0] if previous else "")
     return "done"
 
 

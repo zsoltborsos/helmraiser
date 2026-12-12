@@ -2285,10 +2285,11 @@ counts in `run_events` and its `runs/<run>/events.jsonl` mirrors. It leaves pi's
 full session files under `runs/<run>/sessions/` untouched. Use `--no-run-files`
 to leave the mirrors untouched too.
 
-SQLite `VACUUM` runs by default, with the ledger directory set as SQLite's temp
-directory. It is skipped if the filesystem has less free space than the current
-main database file size. A low-space skip is not an error; `--no-vacuum` skips
-this step explicitly. Reported sizes cover only the database and WAL, not the
+SQLite `VACUUM` runs by default. Compaction sets SQLite's `temp_store_directory`
+to the resolved database file's directory and restores the previous setting
+when done. It skips `VACUUM` if the filesystem has less free space than the
+current main database file size. A low-space skip is not an error; `--no-vacuum`
+skips this step explicitly. Reported sizes cover only the database and WAL, not the
 mirrors: the human output uses MB and `--json` reports bytes. If compaction
 fails partway through, completed batches of rows and replaced files stay changed.
 It is safe to rerun the command; already slimmed results are left unchanged.

@@ -691,22 +691,13 @@ class TestUpgradeFromVersion12:
     def test_concurrent_openers_upgrade_once(self, tmp_path: Path, monkeypatch):
         path = tmp_path / "helmraiser.db"
         before = make_v12_ledger(path)
-        barrier = threading.Barrier(2, timeout=10)
-        real_write = Ledger._write
 
         class Clock(datetime):
             @classmethod
             def now(cls, tz=None):
                 return datetime(2026, 11, 25, 12, tzinfo=UTC)
 
-        @contextmanager
-        def write_after_both_backups(self):
-            barrier.wait()
-            with real_write(self) as conn:
-                yield conn
-
         monkeypatch.setattr(ledger_db, "datetime", Clock)
-        monkeypatch.setattr(Ledger, "_write", write_after_both_backups)
 
         def open_ledger() -> int:
             with Ledger(path) as ledger:
@@ -728,20 +719,29 @@ class TestUpgradeFromVersion12:
         path = tmp_path / "helmraiser.db"
         make_v12_ledger(path)
         real_connect = sqlite3.connect
+        legacy_backup = tmp_path / "helmraiser.db.v12-20261125T120001Z.bak"
 
-        def fail_backup_after_other_opener(target, *args, **kwargs):
+        def fail_backup_after_legacy_upgrade(target, *args, **kwargs):
             if str(target).endswith(".bak"):
-                monkeypatch.setattr(sqlite3, "connect", real_connect)
-                Ledger(path).close()
+                # Simulate an older Helmraiser that doesn't take the upgrade lock.
+                with (
+                    closing(real_connect(path)) as source,
+                    closing(real_connect(legacy_backup)) as backup,
+                ):
+                    source.backup(backup)
+                with closing(real_connect(path)) as conn:
+                    conn.executescript("BEGIN IMMEDIATE;" + ledger_db._BATCH_SCHEMA)
+                    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                    conn.commit()
                 raise sqlite3.OperationalError("cannot open backup")
             return real_connect(target, *args, **kwargs)
 
-        monkeypatch.setattr(sqlite3, "connect", fail_backup_after_other_opener)
+        monkeypatch.setattr(sqlite3, "connect", fail_backup_after_legacy_upgrade)
         with Ledger(path) as ledger:
             assert ledger.schema_version == SCHEMA_VERSION
             assert ledger.batches_available
             assert ledger.upgrade_pending is None
-        assert len(backups(path, version=12)) == 1
+        assert backups(path, version=12) == [legacy_backup]
 
     def test_concurrent_upgrade_followed_by_live_run_does_not_defer(
         self, tmp_path: Path, monkeypatch

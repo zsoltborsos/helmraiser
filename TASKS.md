@@ -120,7 +120,6 @@ worker stopped, never as part of an upgrade; the widget shows batch jobs read-on
 One line per task; delete it once its run merges.
 
 - Owner step: stop the worker and run `helmraiser ledger compact` once (it landed 2026-12-12). Then check the ledger and delete the v12 backup only with the owner's OK.
-- `widget-batch-jobs`: bar count and a panel section for `status.json` `batches`, read-only.
 - `intake-check-reuse`: a queueing `--check` reuses a passing check (under 24 h) of the same steps on the same base commit, project setup and Helmraiser code; `--recheck` forces a run (Leeboard request 3a12).
 
 ## Batch jobs (agreed 2026-12-10, after the admission tasks)
@@ -156,8 +155,6 @@ Owner decisions from the grilling session:
   `batch-job-executor` (`batch run <job>`, runnable by hand), `batch-job-pacing`,
   `batch-job-scheduling` (worker, admission, auto-resume) and `batch-job-status`
   (`status.json` `batches`, status lines, `wait <job>`): all landed by 2026-12-12.
-- Still open: the bar widget (`omarchy/zsolt.helmraiser/`) does not show `status.json`
-  `batches` yet.
 
 Known gap (found reviewing `admission-readers`, already on main): `ledger.held_tasks` runs before admission's per-task error handling, and dependency checks parse each queued snapshot. A malformed snapshot (for example a YAML `.inf` verify timeout, which raises `OverflowError`) makes `status`, `next` and status.json writes fail instead of reporting that one task.
 

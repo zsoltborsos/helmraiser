@@ -119,7 +119,6 @@ kept in the run's session file, not the ledger; `ledger compact` is run by hand 
 worker stopped, never as part of an upgrade; the widget shows batch jobs read-only first.
 One line per task; delete it once its run merges.
 
-- `config-atomic-save`: `save_config` writes a temp file and renames it; `load_config` raises `ConfigError` on a file it cannot parse and never overwrites it.
 - `ledger-upgrade-lock`: one upgrader under a file lock taken before the backup; other openers use the old version without copying.
 - `ledger-slim-tool-events`: `run_events` keeps tool name, error flag and size of tool results, not their content (pi's session file keeps it).
 - `ledger-compact`: `helmraiser ledger compact` slims existing rows and vacuums (worker stopped, no live runs). After it, check the ledger and delete the v12 backup (ask the owner).
@@ -167,7 +166,7 @@ Known gap (found reviewing `admission-readers`, already on main): `ledger.held_t
 
 Known gaps (found reviewing `rework-rebase-mechanical`, landed 2026-12-11; none new to it): (1) a worker-run rebase or merge, mechanical or not, overwrites an ignored file in the worktree when the moved base starts tracking that path; (2) the implement loop has no clean-tree gate, so in a repo with `status.showUntrackedFiles=no` an untracked file the implementer leaves behind can pass verify without being in the reviewed commit (the mechanical path checks with `--untracked-files=normal`, but its fallback to implement does not); (3) if service startup fails after a mechanical rebase, the ledger keeps the old base and the rework request is spent: recover with `retry --adopt-base`.
 
-Known gaps (found reviewing `batch-job-scheduling`, landed 2026-12-11): (1) `load_config()` rewrites a config file it cannot parse with the defaults, and `save_config` writes in place, so any `load_config` caller (CLI commands, the worker's worktree sweep) that reads during another process's save can erase `~/.helmraiser/config.json`; the worker then schedules batch jobs against the default subscriptions and can resume a `usage`-paused job. Fix in `config.py`: save atomically (temp file and rename) and never write on a parse error. (2) `Supervisor._finish_batch` unlinks the child's output before settling it, so an `OSError` there (the `worker-children` directory replaced or unwritable while the child runs) ends the worker without settling the job; make that cleanup best-effort as `_start_batch` now does.
+Known gap (found reviewing `batch-job-scheduling`, landed 2026-12-11): `Supervisor._finish_batch` unlinks the child's output before settling it, so an `OSError` there (the `worker-children` directory replaced or unwritable while the child runs) ends the worker without settling the job; make that cleanup best-effort as `_start_batch` now does.
 
 Known gap found on the way: scout spend is stored on `scouts` rows but not counted in the
 caps spend totals (`loop/spend.py` reads runs and iterations only).

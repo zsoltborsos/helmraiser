@@ -463,6 +463,37 @@ def test_land_integration_refuses_changed_pr_head_after_ci(env, approved, tmp_pa
     assert git(env.origin, "rev-parse", "main") == advanced
 
 
+def test_land_refuses_integration_published_by_another_attempt_during_ci(
+    env, approved, tmp_path, monkeypatch
+):
+    out, delivered = approved
+    branch = out["branch_name"]
+    real_wait = landing.wait_for_checks
+    integrations = []
+
+    def wait(*args, **kwargs):
+        assert kwargs["expected_head"] == delivered["head_commit"]
+        detail = real_wait(*args, **kwargs)
+        _advance_origin(env, tmp_path)
+        git(env.project, "fetch", "origin", "main")
+        info = landing.integrate(
+            env.project, branch, "main", delivered["head_commit"], out["run_id"]
+        )
+        integrations.append(info)
+        return detail
+
+    monkeypatch.setattr(landing, "wait_for_checks", wait)
+    result = env.land(out)
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.output)
+    (info,) = integrations
+    assert payload["steps"][-1]["name"] == "sync"
+    assert info["head"] in payload["error"] and "differs from CI head" in payload["error"]
+    assert git(env.origin, "rev-parse", "main") == info["base_commit"]
+    assert git(env.origin, "rev-parse", branch) == info["head"]
+
+
 def test_land_integration_overlap_refuses(env, approved, tmp_path):
     out, delivered = approved
     advanced = _advance_origin(env, tmp_path, path="done.txt")

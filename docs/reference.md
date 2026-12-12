@@ -1929,15 +1929,17 @@ the files changed on each side since their merge base do not overlap and Git can
 cleanly. CI runs on the merge commit without a new LLM review. Each integration updates
 the run's `head_commit` and `base_commit` and records a `rebased` event with `by: land`
 before waiting for CI. If files overlap or Git reports a conflict, `land` refuses with
-the `helmraiser rework <run> --rebase` hint.
+the `helmraiser rework <run> --rebase` hint. Integration also refuses before pushing
+if the PR branch is checked out in any local worktree.
 
 For each CI wait, `land` requires GitHub to report the expected PR head before it
 reads the checks. After CI it fetches the base again. If the base moved during CI,
 `land` integrates and waits for CI on the new head. It integrates at most three times
 per invocation; if the base keeps moving, run `helmraiser land <run>` again. Once the
-fetched base is an ancestor and the local and remote PR heads match, `land` non-force
-pushes the head to `origin`'s run base, attempts a safe local fast-forward, and confirms
-the PR shows `MERGED`. No `gh pr merge`, force-push or branch deletion is used.
+fetched base is an ancestor and both the local and remote PR refs still match the head
+that `land` waited on, `land` non-force pushes that exact head to `origin`'s run base,
+attempts a safe local fast-forward, and confirms the PR shows `MERGED`. No `gh pr merge`,
+force-push or branch deletion is used.
 The base must have no upstream configured or track exactly `origin/<base>`.
 Direct write permission to `<base>` is required: a protected base can reject the push,
 and `land` reports git's refusal.

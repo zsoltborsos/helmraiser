@@ -163,9 +163,8 @@ def land_run(
                 record(current, "warn", f"origin/{base} moved during CI")
                 integrate_base()
                 continue
-            if integrations and synced_head != head:
+            if synced_head != head:
                 raise RuntimeError(f"PR branch head {synced_head} differs from CI head {head}")
-            head = synced_head
             record(current, "ok", f"origin/{base} is an ancestor; PR branch matches {head}")
             break
         current = "push"
@@ -389,6 +388,9 @@ def integrate(project: Path, branch: str, base: str, head: str, run_id: str) -> 
         raise RuntimeError(f"local {branch} head {local_head} differs from expected head {head}")
     _require_remote_head(project, branch, head)
     ref = f"refs/heads/{branch}"
+    checkout = _checked(["git", "for-each-ref", "--format=%(worktreepath)", ref], project)
+    if checkout:
+        raise RuntimeError(f"{branch} is checked out in {checkout}; switch branches before landing")
     _checked(["git", "push", "--no-follow-tags", "origin", f"{merged}:{ref}"], project)
     _checked(["git", "update-ref", ref, merged, head], project)
     return {

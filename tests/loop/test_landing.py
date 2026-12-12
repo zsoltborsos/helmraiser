@@ -140,6 +140,33 @@ def test_integrate_disjoint_base_move(remote):
     assert git(origin, "rev-parse", "refs/heads/main") == base_commit
 
 
+@pytest.mark.parametrize("linked", [False, True])
+def test_integrate_refuses_checked_out_pr_branch(remote, tmp_path, linked):
+    project, origin = remote
+    head = git(project, "rev-parse", "run")
+    (project / "upstream.txt").write_text("upstream\n")
+    git(project, "add", "upstream.txt")
+    git(project, "commit", "-m", "upstream")
+    git(project, "push", "origin", "main")
+    base_commit = git(origin, "rev-parse", "main")
+    git(project, "fetch", "origin", "main")
+    checkout = project
+    if linked:
+        checkout = tmp_path / "inspection"
+        git(project, "worktree", "add", str(checkout), "run")
+    else:
+        git(project, "checkout", "run")
+    assert git(checkout, "status", "--porcelain", "--untracked-files=no") == ""
+
+    with pytest.raises(RuntimeError, match="run is checked out"):
+        landing.integrate(project, "run", "main", head, "id")
+
+    assert git(project, "rev-parse", "refs/heads/run") == head
+    assert git(origin, "rev-parse", "refs/heads/run") == head
+    assert git(origin, "rev-parse", "refs/heads/main") == base_commit
+    assert git(checkout, "status", "--porcelain", "--untracked-files=no") == ""
+
+
 def test_integrate_refuses_overlapping_paths(remote):
     project, origin = remote
     git(project, "checkout", "run")
@@ -413,7 +440,6 @@ def operation(monkeypatch, tmp_path):
     monkeypatch.setattr(landing, "_fetch_base", lambda *a: None)
     monkeypatch.setattr(landing, "_base_is_ancestor", lambda *a: True)
     monkeypatch.setattr(landing, "wait_for_checks", lambda *a, **kw: "passed")
-    monkeypatch.setattr(landing, "sync_head", lambda *a: "sha")
     monkeypatch.setattr(landing, "pr_state", lambda *a: "OPEN")
 
     class Manager:
@@ -428,6 +454,7 @@ def operation(monkeypatch, tmp_path):
         "branch_name": "run",
         "base_branch": "main",
     }
+    monkeypatch.setattr(landing, "sync_head", lambda *a: row.get("head_commit", "sha"))
 
     def approve():
         calls.append("approve")

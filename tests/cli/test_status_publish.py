@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 from helmraiser.cli import app, monitor
 from helmraiser.config import SUBSCRIPTION_TEMPLATES, save_config
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop import experiments
+from helmraiser.loop import live_usage
 from helmraiser.loop import status as status_module
 from tests.cli.test_add_intake_queue import COMPLETE, use_adapter, write_task
 from tests.cli.test_approve_reject import queue_and_run
@@ -340,9 +340,19 @@ def test_inspection_commands_leave_stale_snapshot_untouched(
 
 
 def test_reject_publishes_after_pick_by_failure_once(
-    cli_env, data_dir, tmp_project, fake_pi, monkeypatch
+    cli_env, data_dir, tmp_project, fake_pi, monkeypatch, configured_config
 ):
-    monkeypatch.setattr(experiments, "codex_weekly_fraction", lambda *args: 0.2)
+    configured_config["subscriptions"]["openai-codex"] = {
+        "live": None,
+        "stop_at": None,
+        "warn_at": None,
+    }
+    save_config(configured_config)
+    monkeypatch.setattr(
+        live_usage,
+        "live_usage",
+        lambda *args, **kwargs: {"openai-codex": {"week": {"fraction": 0.2, "resets_at": None}}},
+    )
     task_id = queue_task(tmp_project, data_dir, extra='paths: ["done.txt"]\n')
     start_experiment(data_dir)
     script(fake_pi)

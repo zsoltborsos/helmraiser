@@ -5,14 +5,18 @@ approve or reject runs that await approval, and drop pending drafts.
 
 ## What it shows
 
-The bar button shows an airplane-takeoff glyph followed by counts. `1▶` means one run is running,
+The bar button shows an airplane-takeoff glyph followed by counts. `1▶` means one run is
+running. The `≣` count follows the run count and adds up running and queued batch jobs.
 `2?` means two runs await approval, `3⊘` means three queued tasks are held (their
 project has a run that has not ended, such as one awaiting approval), `4✎` means four
 drafts await intake, and `‖` means the queue is paused. The draft count follows the held
-count, before the pause marker. Counts of zero are left out. The button uses the bar's urgent colour when the queue is paused or a
-run awaits approval. It hides itself when no status is available: `status.json` is
-missing and `helmraiser status --json` fails. The tooltip repeats the counts and has one
-line per held task with the run that holds it, for example
+count, before the pause marker. Counts of zero are left out. The button uses the bar's
+urgent colour when the queue is paused, a run awaits approval, or a batch job is paused
+for anything other than `quota` or `usage` (which resume automatically). It hides itself
+when no status is available: `status.json` is missing and `helmraiser status --json`
+fails. The tooltip repeats the counts and shows a line with running, queued and paused
+batch counts if any are nonzero. It also has one line per held task with the run that
+holds it, for example
 `held: alpha:ci-cache by run 11111111 (awaiting merge approval)`. After the held lines
 and before failures, it shows `1 draft awaiting intake` or `<n> drafts awaiting intake`
 when drafts exist. Drafts alone do not make the button urgent.
@@ -27,7 +31,9 @@ The panel lists the following:
   (`1/2 runs`), with **Start** / **Stop**
 - subscription usage meters for the 5-hour, weekly and monthly windows, plus an
   **On** / **Off** control for caps enforcement
-- each running run: task, stage, iteration, cost and minutes
+- a read-only **Batch jobs** section with job IDs and status-specific details such as
+  progress, wait reasons or how to resume a pause. Active jobs come before jobs that
+  ended in the last 24 hours; `None` when empty
 - each run awaiting approval (merge or plan), with **Approve** and **Reject** buttons
 - a **Drafts** section with a count, each draft's title, project, size, age and intake
   status (including any intake error), and a **Drop** button; `No drafts` when empty
@@ -49,8 +55,9 @@ The panel lists the following:
 `status.json` changes only when a helmraiser command writes it. The widget therefore runs
 `<helmraiserBin> status --json` every `refreshIntervalSec`, when the panel opens, and on a
 right click or `r`. That command also rewrites the file. Its output includes the
-awaiting and failed rows, which the file does not have. The widget also watches for
-writes that `work`, `approve` and `reject` make between ticks. It looks for the file at
+awaiting and failed rows, which the file does not have. Both sources include batch job
+counts and rows. The widget also watches for writes that `work`, `approve` and `reject`
+make between ticks. It looks for the file at
 `$XDG_RUNTIME_DIR/helmraiser/status.json`, then `$HELMRAISER_DATA_DIR/status.json`, then
 `~/.helmraiser/status.json`. After the first successful poll it uses the `status_path`
 that the CLI reports.

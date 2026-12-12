@@ -88,7 +88,7 @@ def land_run(
             current,
             "ok",
             f"merged origin/{base} ({info['base_commit']}) into {branch} as {head}; "
-            f"{info['moved_paths']} moved files",
+            f"moved files: {info['moved_paths']}",
         )
         if on_integrated is not None:
             on_integrated(info)

@@ -331,6 +331,185 @@ def _advance_origin(env, tmp_path, *, path="upstream.txt"):
     return git(writer, "rev-parse", "HEAD")
 
 
+@pytest.fixture
+def approved(env):
+    out = env.new()
+    result = invoke("approve", out["run_id"], "--json", data_dir=env.data)
+    assert result.exit_code == 0, result.output
+    return out, env.ledger.get_run(out["run_id"])
+
+
+def test_land_integrates_moved_base(env, approved, tmp_path):
+    out, delivered = approved
+    run_id, old_head = out["run_id"], delivered["head_commit"]
+    advanced = _advance_origin(env, tmp_path)
+    env.visible_head.write_text(old_head)
+    (env.checks_by_head / old_head).write_text("1|old red\n")
+    calls_before = len(env.calls())
+
+    result = env.land(out)
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    merged = payload["head"]
+    assert git(env.origin, "rev-parse", "main") == merged
+    assert git(env.origin, "show", "-s", "--format=%P", merged).split() == [old_head, advanced]
+    steps = payload["steps"]
+    assert [s["name"] for s in steps] == [*STEP_NAMES[:3], "integrate", *STEP_NAMES[3:]]
+    assert steps[3]["status"] == "ok"
+    assert all(text in steps[3]["detail"] for text in (merged, advanced, "moved files: 1"))
+    calls = env.calls()[calls_before:]
+    (head_read,) = [i for i, call in enumerate(calls) if call.endswith("--json headRefOid")]
+    assert head_read < next(i for i, call in enumerate(calls) if call.startswith("pr checks"))
+    assert env.visible_head.read_text().strip() == merged
+    row = env.ledger.get_run(run_id)
+    assert (row["head_commit"], row["base_commit"]) == (merged, advanced)
+    (event,) = env.ledger.events(run_id, types=("rebased",))
+    assert (event["source"], event["stage"]) == ("helmraiser", "land")
+    assert event["payload"] == {
+        "base_branch": "main",
+        "base_commit": advanced,
+        "previous": delivered["base_commit"],
+        "head": merged,
+        "previous_head": old_head,
+        "by": "land",
+    }
+    assert _show(env, out)["last_land"]["result"] == "merged"
+
+
+def test_land_integrates_when_base_moves_during_ci(env, approved, tmp_path, monkeypatch):
+    out, delivered = approved
+    real_wait = landing.wait_for_checks
+    heads, advances = [], []
+
+    def wait(*args, **kwargs):
+        heads.append(kwargs["expected_head"])
+        detail = real_wait(*args, **kwargs)
+        if len(heads) == 1:
+            advances.append(_advance_origin(env, tmp_path))
+        return detail
+
+    monkeypatch.setattr(landing, "wait_for_checks", wait)
+    result = env.land(out)
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    merged = payload["head"]
+    assert heads == [delivered["head_commit"], merged]
+    assert [(s["name"], s["status"]) for s in payload["steps"][3:8]] == [
+        ("ci", "ok"),
+        ("sync", "warn"),
+        ("integrate", "ok"),
+        ("ci", "ok"),
+        ("sync", "ok"),
+    ]
+    assert "moved during CI" in payload["steps"][4]["detail"]
+    assert git(env.origin, "rev-parse", "main") == merged
+    assert git(env.origin, "show", "-s", "--format=%P", merged).split() == [heads[0], advances[0]]
+
+
+def test_land_integration_gives_up_after_three(env, approved, tmp_path, monkeypatch):
+    out, delivered = approved
+    real_wait = landing.wait_for_checks
+    advances = []
+
+    def wait(*args, **kwargs):
+        detail = real_wait(*args, **kwargs)
+        attempt = len(advances) + 1
+        assert attempt <= 4, "waited again after three integrations"
+        directory = tmp_path / f"advance-{attempt}"
+        directory.mkdir()
+        advances.append(_advance_origin(env, directory, path=f"upstream-{attempt}.txt"))
+        return detail
+
+    monkeypatch.setattr(landing, "wait_for_checks", wait)
+    result = env.land(out)
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.output)
+    steps = [(s["name"], s["status"]) for s in payload["steps"]]
+    assert len(advances) == steps.count(("ci", "ok")) == 4
+    assert steps.count(("integrate", "ok")) == 3
+    assert steps[-1] == ("sync", "failed")
+    assert "origin/main kept moving" in payload["error"]
+    assert f"run helmraiser land {out['run_id']} again" in payload["error"]
+    assert not any(name == "push" for name, _ in steps)
+    assert git(env.origin, "rev-parse", "main") == advances[-1]
+    assert git(env.origin, "rev-list", "--count", f"{delivered['base_commit']}..main") == "4"
+
+
+def test_land_integration_refuses_changed_pr_head_after_ci(env, approved, tmp_path, monkeypatch):
+    out, _ = approved
+    branch = out["branch_name"]
+    advanced = _advance_origin(env, tmp_path)
+    real_wait = landing.wait_for_checks
+
+    def wait(*args, **kwargs):
+        detail = real_wait(*args, **kwargs)
+        head = kwargs["expected_head"]
+        tree = git(env.project, "rev-parse", f"{head}^{{tree}}")
+        other = git(env.project, "commit-tree", tree, "-p", head, "-m", "untested PR update")
+        git(env.project, "update-ref", f"refs/heads/{branch}", other, head)
+        landing.push_branch(env.project, branch)
+        return detail
+
+    monkeypatch.setattr(landing, "wait_for_checks", wait)
+    result = env.land(out)
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.output)
+    assert payload["steps"][-1]["name"] == "sync"
+    assert "differs from CI head" in payload["error"]
+    assert git(env.origin, "rev-parse", "main") == advanced
+
+
+def test_land_integration_overlap_refuses(env, approved, tmp_path):
+    out, delivered = approved
+    advanced = _advance_origin(env, tmp_path, path="done.txt")
+
+    result = env.land(out)
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.output)
+    steps = payload["steps"]
+    assert (steps[-1]["name"], steps[-1]["status"]) == ("integrate", "failed")
+    assert "overlapping paths: done.txt" in payload["error"]
+    assert f"helmraiser rework {out['run_id']} --rebase" in payload["error"]
+    assert not any(s["name"] in ("ci", "push") for s in steps)
+    assert git(env.origin, "rev-parse", "main") == advanced
+    assert env.ledger.get_run(out["run_id"])["head_commit"] == delivered["head_commit"]
+
+
+def test_land_integration_records_head_before_ci_failure(env, approved, tmp_path):
+    out, delivered = approved
+    run_id = out["run_id"]
+    advanced = _advance_origin(env, tmp_path)
+    env.checks.write_text("1|test failed\n")
+
+    result = env.land(out)
+
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.output)["steps"][-1]["name"] == "ci"
+    assert git(env.origin, "rev-parse", "main") == advanced
+    merged = git(env.origin, "rev-parse", out["branch_name"])
+    assert merged != delivered["head_commit"]
+    row = env.ledger.get_run(run_id)
+    assert (row["head_commit"], row["base_commit"]) == (merged, advanced)
+    events = env.ledger.events(run_id, types=("rebased",))
+    assert len(events) == 1
+
+    env.checks.write_text("0|passed\n")
+    env.visible_head.write_text(delivered["head_commit"])
+    result = env.land(out)
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert [s["name"] for s in payload["steps"]] == STEP_NAMES
+    assert payload["head"] == env.visible_head.read_text().strip() == merged
+    assert git(env.origin, "rev-parse", "main") == merged
+    assert env.ledger.events(run_id, types=("rebased",)) == events
+
+
 @pytest.mark.parametrize("as_json", [False, True])
 def test_stale_base_other_worktree_refuses_at_approval(env, tmp_path, as_json):
     out = env.new()

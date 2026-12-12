@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import typer
 
@@ -103,6 +103,27 @@ def land(
     def progress(step: dict[str, str]) -> None:
         typer.echo(f"{step['name']}: {step['status']}: {step['detail']}")
 
+    def on_integrated(info: dict[str, Any]) -> None:
+        ledger.update_run(run_id, head_commit=info["head"], base_commit=info["base_commit"])
+        try:
+            manager.adopt_base(run_id, info["base_commit"])
+        except RuntimeError:
+            pass  # PR delivery normally removes the recoverable worktree state.
+        ledger.append_event(
+            run_id,
+            "helmraiser",
+            "rebased",
+            {
+                "base_branch": row["base_branch"],
+                "base_commit": info["base_commit"],
+                "previous": info["previous_base"],
+                "head": info["head"],
+                "previous_head": info["previous_head"],
+                "by": "land",
+            },
+            stage="land",
+        )
+
     result = landing.land_run(
         row,
         task.project,
@@ -112,6 +133,7 @@ def land(
         interval=interval,
         no_ci=no_ci,
         progress=None if as_json else progress,
+        on_integrated=on_integrated,
     )
     if (ledger.get_run(run_id) or {}).get("status") == "landed":
         ledger.append_event(run_id, "helmraiser", "land", land_event(result))

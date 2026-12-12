@@ -119,7 +119,6 @@ kept in the run's session file, not the ledger; `ledger compact` is run by hand 
 worker stopped, never as part of an upgrade; the widget shows batch jobs read-only first.
 One line per task; delete it once its run merges.
 
-- `ledger-upgrade-lock`: one upgrader under a file lock taken before the backup; other openers use the old version without copying.
 - `ledger-compact`: `helmraiser ledger compact` slims existing rows and vacuums (worker stopped, no live runs). After it, check the ledger and delete the v12 backup (ask the owner).
 - `widget-batch-jobs`: bar count and a panel section for `status.json` `batches`, read-only.
 - `intake-check-reuse`: a queueing `--check` reuses a passing check (under 24 h) of the same steps on the same base commit, project setup and Helmraiser code; `--recheck` forces a run (Leeboard request 3a12).
@@ -159,8 +158,6 @@ Owner decisions from the grilling session:
   (`status.json` `batches`, status lines, `wait <job>`): all landed by 2026-12-12.
 - Still open: the bar widget (`omarchy/zsolt.helmraiser/`) does not show `status.json`
   `batches` yet.
-
-Bug (2026-12-11, caused a machine-wide I/O stall): the schema 12->13 upgrade backs up the whole ledger (3.25 GB) in every process that opens it while the upgrade is pending, before any process wins. About fifteen opens from the widget, the node server, `approve` and `retry` copied the ledger in parallel for about 17 minutes, and new opens kept starting more copies. Fix before the next schema bump: one upgrader under a lock taken before the backup, and openers that only read (`status`, `drafts list`) open at the old version without backing up. Also find out why the ledger is 3.25 GB.
 
 Known gap (found reviewing `admission-readers`, already on main): `ledger.held_tasks` runs before admission's per-task error handling, and dependency checks parse each queued snapshot. A malformed snapshot (for example a YAML `.inf` verify timeout, which raises `OverflowError`) makes `status`, `next` and status.json writes fail instead of reporting that one task.
 

@@ -94,6 +94,25 @@ class TestLoadConfig:
         assert config["subscriptions"] == {}
         assert json.loads(isolated_config.CONFIG_FILE.read_text())["subscriptions"] == {}
 
+    def test_atomic_config_initialization_keeps_concurrent_save(self, isolated_config, monkeypatch):
+        path = isolated_config.CONFIG_FILE
+        staged = path.with_name("user-config.json")
+        original = b'{"pi_bin": "/opt/custom-pi"}'
+        staged.write_bytes(original)
+        fsync = isolated_config.os.fsync
+
+        def publish_user_config(fd):
+            fsync(fd)
+            # The defaults have been staged, but config.json has not been published yet.
+            assert not path.exists()
+            staged.replace(path)
+
+        monkeypatch.setattr(isolated_config.os, "fsync", publish_user_config)
+
+        assert isolated_config.load_config()["pi_bin"] == "/opt/custom-pi"
+        assert path.read_bytes() == original
+        assert list(path.parent.iterdir()) == [path]
+
     @pytest.mark.parametrize(
         "data, expected",
         [({}, False), ({"pi_rpc_implement": False}, False), ({"pi_rpc_implement": True}, True)],

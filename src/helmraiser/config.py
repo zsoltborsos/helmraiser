@@ -200,9 +200,7 @@ class ConfigError(ValueError):
 
 def load_config() -> dict[str, Any]:
     """Load ~/.helmraiser/config.json, creating defaults only if it is missing."""
-    if not CONFIG_FILE.exists():
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        save_config(DEFAULT_CONFIG)
+    if not CONFIG_FILE.exists() and _write_config(DEFAULT_CONFIG, replace=False):
         return copy.deepcopy(DEFAULT_CONFIG)
 
     try:
@@ -250,11 +248,18 @@ def load_config() -> dict[str, Any]:
 
 def save_config(config: dict[str, Any]) -> None:
     """Save configuration to ~/.helmraiser/config.json atomically."""
+    _write_config(config, replace=True)
+
+
+def _write_config(config: dict[str, Any], *, replace: bool) -> bool:
+    """Publish a complete config, returning False if another file won first creation."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        existing_mode = stat.S_IMODE(CONFIG_FILE.stat().st_mode)
-    except FileNotFoundError:
-        existing_mode = None
+    existing_mode = None
+    if replace:
+        try:
+            existing_mode = stat.S_IMODE(CONFIG_FILE.stat().st_mode)
+        except FileNotFoundError:
+            pass
 
     tmp = CONFIG_DIR / f".config.json.{uuid4().hex}.tmp"
     # Let the umask set the default mode for a new config; otherwise start private.
@@ -267,7 +272,14 @@ def save_config(config: dict[str, Any]) -> None:
             if existing_mode is not None:
                 os.chmod(tmp, existing_mode)
             os.fsync(f.fileno())
-        os.replace(tmp, CONFIG_FILE)
-    except BaseException:
+        if replace:
+            os.replace(tmp, CONFIG_FILE)
+        else:
+            # Linking publishes the complete file only if the destination is still absent.
+            try:
+                os.link(tmp, CONFIG_FILE)
+            except FileExistsError:
+                return False
+        return True
+    finally:
         tmp.unlink(missing_ok=True)
-        raise

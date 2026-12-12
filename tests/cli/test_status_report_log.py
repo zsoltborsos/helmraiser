@@ -1696,6 +1696,29 @@ class TestLog:
         assert jsonl.exit_code == 0, jsonl.output
         assert [json.loads(line)["payload"] for line in jsonl.output.splitlines()] == payloads
 
+    def test_slim_tool_result_timeline_and_jsonl(self, ledger, data_dir, tmp_project):
+        task_id = seed_task(ledger, tmp_project)
+        seed_run(ledger, task_id, "r-1", "landed", started_at=time.time(), ended_at=time.time())
+        payloads = [
+            {"type": "message_end", "message": {"role": "toolResult", "content": content}}
+            for content in (
+                {"omitted": True, "text_chars": 7, "images": 1},
+                [{"type": "text", "text": "legacy tool text"}],
+            )
+        ]
+        for payload in payloads:
+            ledger.append_event("r-1", "pi", "message_end", payload, stage="implement")
+
+        human = invoke("log", "r-1", data_dir=data_dir)
+        assert human.exit_code == 0, human.output
+        slimmed, legacy = human.output.splitlines()
+        assert "message_end" in slimmed and slimmed.endswith("toolResult: (7 chars, 1 images)")
+        assert "message_end" in legacy and legacy.endswith("toolResult: legacy tool text")
+
+        jsonl = invoke("log", "r-1", "--json", data_dir=data_dir)
+        assert jsonl.exit_code == 0, jsonl.output
+        assert [json.loads(line)["payload"] for line in jsonl.output.splitlines()] == payloads
+
     def test_since_id_timeline_and_jsonl(self, ledger: Ledger, data_dir: Path, tmp_project: Path):
         task_id = seed_task(ledger, tmp_project)
         seed_run(ledger, task_id, "r-1", "landed", started_at=time.time(), ended_at=time.time())

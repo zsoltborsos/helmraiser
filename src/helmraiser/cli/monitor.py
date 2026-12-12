@@ -1114,12 +1114,23 @@ def summarize_payload(event_type: str, payload: dict[str, Any]) -> str:
     text: str
     if event_type == "message_end" and isinstance(payload.get("message"), dict):
         message = payload["message"]
-        parts = [
-            c.get("text", "")
-            for c in message.get("content") or []
-            if isinstance(c, dict) and c.get("type") == "text"
-        ]
-        text = f"{message.get('role', '?')}: " + " ".join(parts).strip()
+        role = message.get("role", "?")
+        content = message.get("content")
+        if (
+            role == "toolResult"
+            and isinstance(content, dict)
+            and content.get("omitted") is True
+            and "text_chars" in content
+            and "images" in content
+        ):
+            text = f"toolResult: ({content['text_chars']} chars, {content['images']} images)"
+        else:
+            parts = [
+                c.get("text", "")
+                for c in content or []
+                if isinstance(c, dict) and c.get("type") == "text"
+            ]
+            text = f"{role}: " + " ".join(parts).strip()
     elif event_type == "tool_execution_start":
         args = payload.get("args")
         text = f"{payload.get('toolName', '?')} {json.dumps(args, default=str) if args else ''}"

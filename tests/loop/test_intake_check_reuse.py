@@ -12,6 +12,8 @@ import pytest
 from typer.testing import CliRunner, Result
 
 from helmraiser.cli import app, commands, supervisor
+from helmraiser.cli.supervisor import code_version as resolve_code_version
+from helmraiser.code_snapshot import PACKAGE_PATH, SNAPSHOT_ENV, SOURCE_REPO_ENV
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import intake
 from helmraiser.task.model import VerifyStep
@@ -128,7 +130,10 @@ def test_passing_check_stores_normalized_result(
     assert stored == {
         "commit": head,
         "created_at": cache_clock.now,
-        "result": payload["check"],
+        "result": {
+            **payload["check"],
+            "steps": [{**step, "tail": ""} for step in payload["check"]["steps"]],
+        },
     }
     assert "reused" not in payload["check"]
 
@@ -178,7 +183,11 @@ def test_check_then_check_yes_reuses_and_queues(
     monkeypatch.setattr(supervisor, "code_version", lambda: supervisor.CodeVersion("def", "tree"))
 
     preview = check(draft, data_dir)
-    assert preview["check"] == {**fresh, "reused": reused}
+    assert preview["check"] == {
+        **fresh,
+        "steps": [{**step, "tail": ""} for step in fresh["steps"]],
+        "reused": reused,
+    }
     assert preview["status"] == "draft"
     assert draft.read_bytes() == original
     assert not (data_dir / "helmraiser.db").exists()
@@ -230,6 +239,39 @@ def test_changed_inputs_run_again(draft, data_dir, preflight, changed, tmp_proje
     assert len(preflight.calls) == 2
     if changed == "base":
         assert preflight.calls[1][:2] == (ref, new_head)
+
+
+@pytest.mark.parametrize("snapshot_available", [True, False])
+def test_snapshot_does_not_borrow_pass_from_source_head(
+    draft, data_dir, preflight, tmp_path, git_init, monkeypatch, snapshot_available
+):
+    source = tmp_path / "helmraiser-source"
+    source.mkdir()
+    git_init(source)
+    package = source / PACKAGE_PATH / "__init__.py"
+    package.parent.mkdir(parents=True)
+    package.write_text("# snapshot package\n")
+    git(source, "add", PACKAGE_PATH)
+    git(source, "commit", "-m", "Code snapshot")
+    snapshot = git(source, "rev-parse", "HEAD")
+    package.write_text("# newer package\n")
+    git(source, "commit", "-am", "Advance source checkout")
+    assert git(source, "rev-parse", f"{snapshot}:{PACKAGE_PATH}") != git(
+        source, "rev-parse", f"HEAD:{PACKAGE_PATH}"
+    )
+    monkeypatch.setenv(SOURCE_REPO_ENV, str(source))
+    monkeypatch.setattr(supervisor, "code_version", resolve_code_version)
+    check(draft, data_dir)
+    assert "reused" in check(draft, data_dir)["check"]
+
+    monkeypatch.setenv(SNAPSHOT_ENV, snapshot if snapshot_available else "0" * len(snapshot))
+    assert "reused" not in check(draft, data_dir)["check"]
+    assert len(preflight.calls) == 2
+    assert ("reused" in check(draft, data_dir)["check"]) is snapshot_available
+    assert len(preflight.calls) == (2 if snapshot_available else 3)
+    assert len(list((data_dir / "intake-checks").glob("*.json"))) == (
+        2 if snapshot_available else 1
+    )
 
 
 @pytest.mark.parametrize(
@@ -307,34 +349,29 @@ def test_setup_write_root_depending_on_run_stays_uncached(draft, data_dir, prefl
     assert not (data_dir / "intake-checks").exists()
 
 
-@pytest.mark.parametrize(
-    "project_toml",
-    [
-        '[defaults.env]\nBUILD_TOKEN = "$INTAKE_TEST_SECRET"\n',
-        '[[services]]\nname = "db"\nimage = "test-db"\nport = 5432\n'
-        'env = { BUILD_TOKEN = "${INTAKE_TEST_SECRET}-${HELMRAISER_RUN_ID}" }\n',
-    ],
-    ids=["project secret", "service secret with runtime reference"],
-)
-@pytest.mark.parametrize("value", ["test-secret-not-for-cache", "s3cr"])
-def test_sensitive_passing_tail_stays_live_but_uncached(
-    draft, data_dir, preflight, tmp_project, monkeypatch, project_toml, value
-):
+def test_passing_step_output_is_not_cached(draft, data_dir, preflight, tmp_project, monkeypatch):
     project_config = tmp_project / ".helmraiser" / "project.toml"
     project_config.parent.mkdir()
-    project_config.write_text(project_toml)
-    monkeypatch.setenv("INTAKE_TEST_SECRET", value)
-    preflight.tail = f"BUILD_TOKEN={value}"
-    if "HELMRAISER_RUN_ID" in project_toml:
-        preflight.tail += "-example-run"
+    project_config.write_text(
+        '[defaults.env]\nAPI_TOKEN = "private-prefix-${HELMRAISER_BASE_SHA}"\n'
+    )
+    monkeypatch.delenv("HELMRAISER_BASE_SHA", raising=False)
+    head = git(tmp_project, "rev-parse", "HEAD")
+    preflight.tail = f"API_TOKEN=private-prefix-{head}"
 
-    for _ in range(2):
-        checked = check(draft, data_dir)["check"]
-        assert checked["summary"] == "green"
-        assert checked["steps"][0]["tail"] == preflight.tail
-        assert "reused" not in checked
-    assert len(preflight.calls) == 2
-    assert not list((data_dir / "intake-checks").glob("*.json"))
+    checked = check(draft, data_dir)["check"]
+    assert checked["summary"] == "green"
+    assert checked["steps"][0]["tail"] == preflight.tail
+    assert "reused" not in checked
+    (entry,) = (data_dir / "intake-checks").glob("*.json")
+    stored = entry.read_text()
+    assert "private-prefix" not in stored
+    assert [step["tail"] for step in json.loads(stored)["result"]["steps"]] == ["", ""]
+
+    reused = check(draft, data_dir)["check"]
+    assert "reused" in reused
+    assert [step["tail"] for step in reused["steps"]] == ["", ""]
+    assert len(preflight.calls) == 1
 
 
 @pytest.mark.parametrize("changed", ["draft", "checkout HEAD"])
@@ -391,6 +428,7 @@ def test_expired_entry_runs_again_and_prunes_other_old_entries(
     [
         ("broken JSON", False),
         ("incomplete result", False),
+        ("unexpected stored tail", False),
         ("green with nonzero exit", False),
         ("expected red with zero exit", True),
         ("expected red without exit", True),
@@ -415,6 +453,8 @@ def test_bad_entry_runs_again(draft, data_dir, preflight, bad, declared_red):
         step = stored["result"]["steps"][0]
         if bad == "incomplete result":
             del step["tail"]
+        elif bad == "unexpected stored tail":
+            step["tail"] = "unexpected output"
         elif bad == "green with nonzero exit":
             step["exit_code"] = 1
         elif bad == "expected red with sandbox hint":
@@ -478,6 +518,7 @@ def test_recheck_refreshes_passing_entry(draft, data_dir, preflight, cache_clock
     reused = check(draft, data_dir)["check"]
     assert reused == {
         **fresh,
+        "steps": [{**step, "tail": ""} for step in fresh["steps"]],
         "reused": {
             "created_at": datetime.fromtimestamp(cache_clock.now, UTC).isoformat(),
             "commit": preflight.calls[1][1],
@@ -521,6 +562,7 @@ def test_human_reuse_notice_precedes_steps(draft, data_dir, preflight, cache_clo
         "tests: green",
         "evidence: green",
     ]
+    assert "step output is not kept in the cache" in reused.output.splitlines()
     assert len(preflight.calls) == 1
 
 

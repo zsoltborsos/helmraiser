@@ -24,9 +24,10 @@ from typing import Any, TypeGuard
 
 import yaml
 
+from helmraiser.code_snapshot import SNAPSHOT_ENV
 from helmraiser.config import CONFIG_FILE
 from helmraiser.isolation import ProcessIsolation
-from helmraiser.isolation.environment import command_environment, is_stripped
+from helmraiser.isolation.environment import command_environment
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger, TaskActive
 from helmraiser.loop.preflight import (
     PreflightError,
@@ -571,7 +572,8 @@ def _acceptance_cache_key(
     from helmraiser.loop.runner import helmraiser_env
 
     try:
-        version = code_version()
+        snapshot = os.environ.get(SNAPSHOT_ENV)
+        version = code_version(ref=snapshot) if snapshot is not None else code_version()
         if version is None:
             return None
         project = spec.project.resolve(strict=True)
@@ -652,7 +654,7 @@ def _valid_cached_result(result: object, steps: list[VerifyStep]) -> TypeGuard[d
             and type(record["seconds"]) in (int, float)
             and 0 <= record["seconds"] < float("inf")
             and (record["hint"] is None or isinstance(record["hint"], str))
-            and isinstance(record["tail"], str)
+            and record["tail"] == ""
         ):
             return False
         exit_code = record["exit_code"]
@@ -711,12 +713,16 @@ def _write_acceptance_cache(path: Path, commit: str, result: dict[str, Any]) -> 
     temp_path = None
     now = time()
     try:
+        # Keep the live result intact, but never persist command output.
+        cached_result = {**result, "steps": [{**step, "tail": ""} for step in result["steps"]]}
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=path.parent, delete=False
         ) as tmp:
             temp_path = Path(tmp.name)
-            json.dump({"created_at": now, "commit": commit, "result": result}, tmp, allow_nan=False)
+            json.dump(
+                {"created_at": now, "commit": commit, "result": cached_result}, tmp, allow_nan=False
+            )
         temp_path.replace(path)
     except (OSError, TypeError, ValueError, RecursionError):
         if temp_path is not None:
@@ -724,41 +730,6 @@ def _write_acceptance_cache(path: Path, commit: str, result: dict[str, Any]) -> 
                 temp_path.unlink(missing_ok=True)
         return
     _prune_acceptance_cache(path.parent, now)
-
-
-def _cacheable_acceptance_tails(checked: AcceptanceCheck) -> bool:
-    if checked.payload is None:
-        return False
-    try:
-        defaults = load_project_defaults(checked.spec.project)
-        host_env = dict(os.environ)
-        envs = [
-            step_environment_values(
-                defaults.env, defaults.services, checked.payload.get("services") or []
-            ),
-            *(expand_env(service.env, host_env) for service in defaults.services),
-        ]
-        # A configured value can mix a host secret with a per-run variable. Check
-        # the referenced host values too, so a partial match still prevents storage.
-        envs.append(
-            {
-                name: host_env[name]
-                for configured in (defaults.env, *(service.env for service in defaults.services))
-                for template in configured.values()
-                for name in Template(template).get_identifiers()
-                if name in host_env
-            }
-        )
-    except (OSError, KeyError, TypeError, ValueError):
-        return False
-    for step in checked.result["steps"]:
-        tail = step["tail"]
-        for env in envs:
-            if redact_output(tail, env) != tail or any(
-                value and is_stripped(name) and value in tail for name, value in env.items()
-            ):
-                return False
-    return True
 
 
 def check_acceptance(
@@ -784,7 +755,6 @@ def check_acceptance(
         checked.payload is not None
         and checked.payload.get("head") == commit
         and _acceptance_cache_key(spec, steps, data_dir) == identity
-        and _cacheable_acceptance_tails(checked)
     ):
         _write_acceptance_cache(path, commit, checked.result)
     return checked.result

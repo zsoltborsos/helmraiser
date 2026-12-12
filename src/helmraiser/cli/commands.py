@@ -416,6 +416,8 @@ def intake(
                         typer.echo(step["tail"])
                     if step["hint"]:
                         typer.echo(step["hint"])
+            if reused:
+                typer.echo("step output is not kept in the cache")
             if checked.get("error"):
                 typer.echo(checked["error"])
         if not passed or check_only:

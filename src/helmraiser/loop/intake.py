@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path, PurePosixPath
 from stat import S_ISREG
+from string import Template
 from time import time
 from typing import Any, TypeGuard
 
@@ -25,6 +26,7 @@ import yaml
 
 from helmraiser.config import CONFIG_FILE
 from helmraiser.isolation import ProcessIsolation
+from helmraiser.isolation.environment import command_environment, is_stripped
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger, TaskActive
 from helmraiser.loop.preflight import (
     PreflightError,
@@ -46,12 +48,15 @@ from helmraiser.task.loader import (
     spec_to_frontmatter,
     write_task,
 )
-from helmraiser.task.model import ISOLATIONS, ModelSpec, TaskSpec, VerifyStep
+from helmraiser.task.model import ISOLATIONS, ModelSpec, TaskSpec, VerifyStep, project_slug
 from helmraiser.task.project import (
+    ProjectDefaults,
     effective_env,
     effective_setup,
     expand_env,
     load_project_defaults,
+    setup_write_paths,
+    worktree_manager,
 )
 from helmraiser.task.schema import protected_path_errors, validate_task
 from helmraiser.task.structural import (
@@ -534,8 +539,36 @@ def _acceptance_commit(project: Path, ref: str) -> str:
     ).stdout.strip()
 
 
-def _acceptance_cache_key(spec: TaskSpec, steps: list[VerifyStep]) -> tuple[str, str] | None:
+def _acceptance_setup_write_roots(
+    project: Path,
+    data_dir: Path,
+    defaults: ProjectDefaults,
+    host_env: dict[str, str],
+    run_env: dict[str, str],
+) -> list[str]:
+    setup = defaults.setup_config
+    if not defaults.setup or setup.sandbox == "host" or not setup.write:
+        return []
+    project_env = expand_env(defaults.env, {**host_env, **run_env})
+    env = command_environment({**run_env, **project_env}, base=host_env)
+    # Match prepare_setup's environment defaults without creating its directories.
+    cache = data_dir.expanduser().resolve() / "setup-cache" / project_slug(project)
+    env.setdefault("npm_config_cache", str(cache / "npm"))
+    env.setdefault("PIP_CACHE_DIR", str(cache / "pip"))
+    for template in setup.write:
+        expanded = Template(template).safe_substitute(env)
+        if "\0" in expanded or (
+            (expanded == "~" or expanded.startswith("~/")) and "\0" in env.get("HOME", "")
+        ):
+            raise ValueError("setup write root depends on a particular preflight run")
+    return [str(root) for root in setup_write_paths(setup, project, env)]
+
+
+def _acceptance_cache_key(
+    spec: TaskSpec, steps: list[VerifyStep], data_dir: Path
+) -> tuple[str, str] | None:
     from helmraiser.cli.supervisor import code_version
+    from helmraiser.loop.runner import helmraiser_env
 
     try:
         version = code_version()
@@ -546,30 +579,28 @@ def _acceptance_cache_key(spec: TaskSpec, steps: list[VerifyStep]) -> tuple[str,
         commit = _acceptance_commit(project, ref)
         defaults = load_project_defaults(project)
         host_env = dict(os.environ)
-        # Preflight supplies these via runner.helmraiser_env; host values don't affect it.
-        for name in (
-            "HELMRAISER_RUN_ID",
-            "HELMRAISER_WORKTREE",
-            "HELMRAISER_EVIDENCE_DIR",
-            "HELMRAISER_BASE_SHA",
-        ):
-            host_env.pop(name, None)
+        # NUL marks per-run values that cannot be resolved to a stable path.
+        run_env = helmraiser_env("\0", Path("\0"), Path("\0"), commit)
+        template_env = {name: value for name, value in host_env.items() if name not in run_env}
         inputs = {
             "project": str(project),
             "commit": commit,
             "steps": [asdict(step) for step in steps],
             "setup": defaults.setup,
             "setup_config": asdict(defaults.setup_config),
+            "setup_write_roots": _acceptance_setup_write_roots(
+                project, data_dir, defaults, host_env, run_env
+            ),
             # Keep templates too: a runtime reference and its escaped literal can
             # expand to the same string here but have different values in preflight.
             "env": defaults.env,
-            "expanded_env": expand_env(defaults.env, host_env),
+            "expanded_env": expand_env(defaults.env, template_env),
             "services": [
-                {**asdict(service), "expanded_env": expand_env(service.env, host_env)}
+                {**asdict(service), "expanded_env": expand_env(service.env, template_env)}
                 for service in defaults.services
             ],
             "deny_read": defaults.deny_read,
-            "worktree_dir": defaults.worktree_dir,
+            "worktree_dir": str(worktree_manager(project).worktree_dir),
             "code_tree": version.tree,
         }
         if any(not step.red_on_base for step in steps):
@@ -695,12 +726,47 @@ def _write_acceptance_cache(path: Path, commit: str, result: dict[str, Any]) -> 
     _prune_acceptance_cache(path.parent, now)
 
 
+def _cacheable_acceptance_tails(checked: AcceptanceCheck) -> bool:
+    if checked.payload is None:
+        return False
+    try:
+        defaults = load_project_defaults(checked.spec.project)
+        host_env = dict(os.environ)
+        envs = [
+            step_environment_values(
+                defaults.env, defaults.services, checked.payload.get("services") or []
+            ),
+            *(expand_env(service.env, host_env) for service in defaults.services),
+        ]
+        # A configured value can mix a host secret with a per-run variable. Check
+        # the referenced host values too, so a partial match still prevents storage.
+        envs.append(
+            {
+                name: host_env[name]
+                for configured in (defaults.env, *(service.env for service in defaults.services))
+                for template in configured.values()
+                for name in Template(template).get_identifiers()
+                if name in host_env
+            }
+        )
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+    for step in checked.result["steps"]:
+        tail = step["tail"]
+        for env in envs:
+            if redact_output(tail, env) != tail or any(
+                value and is_stripped(name) and value in tail for name, value in env.items()
+            ):
+                return False
+    return True
+
+
 def check_acceptance(
     spec: TaskSpec, *, config: dict[str, Any], data_dir: Path, recheck: bool = False
 ) -> dict[str, Any]:
     """Return the normalized acceptance check without preparing retry feedback."""
     steps = _acceptance_steps(spec)
-    identity = _acceptance_cache_key(spec, steps)
+    identity = _acceptance_cache_key(spec, steps, data_dir)
     if identity is None:
         return run_acceptance_check(spec, config=config, data_dir=data_dir).result
 
@@ -717,7 +783,8 @@ def check_acceptance(
     elif (
         checked.payload is not None
         and checked.payload.get("head") == commit
-        and _acceptance_cache_key(spec, steps) == identity
+        and _acceptance_cache_key(spec, steps, data_dir) == identity
+        and _cacheable_acceptance_tails(checked)
     ):
         _write_acceptance_cache(path, commit, checked.result)
     return checked.result

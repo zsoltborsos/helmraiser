@@ -742,9 +742,12 @@ leaves the file and ledger unchanged.
 
 Both `--check` and `--check --yes` reuse a passing result less than 24 hours old when
 the project, base commit, ordered steps, project defaults used by the check, Helmraiser
-package tree, and inputs to `expected red` classification match. Use `--check --recheck`
-to force a fresh check. On a hit, human output shows the check time and base commit;
-JSON reports them as `check.reused.created_at` and `check.reused.commit`.
+package tree, and inputs to `expected red` classification match. The check uses the
+resolved setup write roots and worktree directory for this comparison. Intake skips
+caching when setup write roots depend on a particular run or when a passing step's
+output tail contains a recognized secret. Use `--check --recheck` to force a fresh
+check. On a hit, human output shows the check time and base commit; JSON reports them
+as `check.reused.created_at` and `check.reused.commit`.
 
 For a newly queued task with `paths:`, `intake --yes` (with or without `--check`)
 appends the tracked related tests it detects, up to 20 tests. A related test must use

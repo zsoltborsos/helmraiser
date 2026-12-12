@@ -50,6 +50,7 @@ class Preflight:
     error: str | None = None
     exit_code: int = 0
     output: str = "regression marker"
+    tail: str = "shown output"
 
     def run(self, repo: Path, steps: list[VerifyStep], *, config, data_dir, ref: str) -> dict:
         head = git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
@@ -66,7 +67,7 @@ class Preflight:
                     "exit_code": self.exit_code if index == 0 else 0,
                     "seconds": 0.25,
                     "output": self.output,
-                    "tail": "shown output",
+                    "tail": self.tail,
                     "hints": [],
                 }
                 for index, step in enumerate(steps)
@@ -261,6 +262,79 @@ def test_reuse_tracks_expanded_host_env(
     monkeypatch.setenv("HELMRAISER_WORKTREE", "/different-host-worktree")
     assert "reused" in check(draft, data_dir)["check"]
     assert len(preflight.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "project_toml",
+    [
+        '[defaults]\nsetup = "echo setup"\n[setup]\nwrite = ["$CACHE_ROOT"]\n',
+        '[defaults]\nworktree_dir = "$CACHE_ROOT/worktrees"\n',
+    ],
+    ids=["setup write root", "worktree directory"],
+)
+def test_reuse_tracks_resolved_paths(
+    draft, data_dir, preflight, tmp_project, monkeypatch, project_toml
+):
+    project_config = tmp_project / ".helmraiser" / "project.toml"
+    project_config.parent.mkdir()
+    project_config.write_text(project_toml)
+    monkeypatch.setenv("CACHE_ROOT", str(tmp_project / "first"))
+    assert check(draft, data_dir)["check"]["summary"] == "green"
+
+    monkeypatch.setenv("CACHE_ROOT", str(tmp_project / "second"))
+    preflight.error = "could not prepare the worktree"
+    queued = invoke(draft, data_dir, "--check", "--yes", "--json")
+    assert queued.exit_code == 2, queued.output
+    assert len(preflight.calls) == 2
+    assert not (data_dir / "helmraiser.db").exists()
+
+    monkeypatch.setenv("CACHE_ROOT", str(tmp_project / "first"))
+    assert "reused" in check(draft, data_dir)["check"]
+    assert len(preflight.calls) == 2
+
+
+def test_setup_write_root_depending_on_run_stays_uncached(draft, data_dir, preflight, tmp_project):
+    project_config = tmp_project / ".helmraiser" / "project.toml"
+    project_config.parent.mkdir()
+    project_config.write_text(
+        '[defaults]\nsetup = "echo setup"\n[defaults.env]\nCACHE = "$HELMRAISER_WORKTREE/cache"\n'
+        '[setup]\nwrite = ["${CACHE}/nested"]\n'
+    )
+
+    for _ in range(2):
+        assert "reused" not in check(draft, data_dir)["check"]
+    assert len(preflight.calls) == 2
+    assert not (data_dir / "intake-checks").exists()
+
+
+@pytest.mark.parametrize(
+    "project_toml",
+    [
+        '[defaults.env]\nBUILD_TOKEN = "$INTAKE_TEST_SECRET"\n',
+        '[[services]]\nname = "db"\nimage = "test-db"\nport = 5432\n'
+        'env = { BUILD_TOKEN = "${INTAKE_TEST_SECRET}-${HELMRAISER_RUN_ID}" }\n',
+    ],
+    ids=["project secret", "service secret with runtime reference"],
+)
+@pytest.mark.parametrize("value", ["test-secret-not-for-cache", "s3cr"])
+def test_sensitive_passing_tail_stays_live_but_uncached(
+    draft, data_dir, preflight, tmp_project, monkeypatch, project_toml, value
+):
+    project_config = tmp_project / ".helmraiser" / "project.toml"
+    project_config.parent.mkdir()
+    project_config.write_text(project_toml)
+    monkeypatch.setenv("INTAKE_TEST_SECRET", value)
+    preflight.tail = f"BUILD_TOKEN={value}"
+    if "HELMRAISER_RUN_ID" in project_toml:
+        preflight.tail += "-example-run"
+
+    for _ in range(2):
+        checked = check(draft, data_dir)["check"]
+        assert checked["summary"] == "green"
+        assert checked["steps"][0]["tail"] == preflight.tail
+        assert "reused" not in checked
+    assert len(preflight.calls) == 2
+    assert not list((data_dir / "intake-checks").glob("*.json"))
 
 
 @pytest.mark.parametrize("changed", ["draft", "checkout HEAD"])

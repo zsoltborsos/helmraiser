@@ -28,8 +28,9 @@ def _compact_rows(ledger: Ledger) -> tuple[int, int, int]:
     examined = slimmed = unparseable = last_id = 0
     while True:
         with ledger._write() as conn:
+            # Fetch raw bytes so malformed SQLite TEXT cannot fail the whole chunk.
             rows = conn.execute(
-                "SELECT id, type, payload FROM run_events "
+                "SELECT id, type, CAST(payload AS BLOB) FROM run_events "
                 "WHERE source = 'pi' AND type IN (?, ?, ?) AND id > ? ORDER BY id LIMIT ?",
                 (*_EVENT_TYPES, last_id, _CHUNK_SIZE),
             ).fetchall()
@@ -68,24 +69,36 @@ def _slim_run_line(line: bytes) -> bytes:
 
 def _rewrite_run_file(path: Path) -> bool:
     temp_path = None
-    changed = False
     try:
-        with (
-            path.open("rb") as original,
-            tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp,
-        ):
-            temp_path = Path(temp.name)
+        with path.open("rb") as original:
+            prefix_bytes = 0
             for line in original:
                 updated = _slim_run_line(line)
                 if updated != line:
-                    changed = True
+                    break
+                prefix_bytes += len(line)
+            else:
+                return False
+
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+                temp_path = Path(temp.name)
+                # Copy the unchanged prefix verbatim without holding it in memory.
+                original.seek(0)
+                while prefix_bytes:
+                    block = original.read(min(prefix_bytes, 64 * 1024))
+                    if not block:
+                        raise OSError(f"{path} ended while copying the unchanged prefix")
+                    temp.write(block)
+                    prefix_bytes -= len(block)
+                original.seek(len(line), os.SEEK_CUR)
                 temp.write(updated)
+                for line in original:
+                    temp.write(_slim_run_line(line))
             mode = stat.S_IMODE(os.fstat(original.fileno()).st_mode)
-        if changed:
-            temp_path.chmod(mode)
-            os.replace(temp_path, path)
-            temp_path = None
-        return changed
+        temp_path.chmod(mode)
+        os.replace(temp_path, path)
+        temp_path = None
+        return True
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
@@ -126,10 +139,10 @@ def _truncate_wal(conn: sqlite3.Connection) -> None:
         raise sqlite3.OperationalError("ledger WAL checkpoint is busy")
 
 
-def _vacuum(ledger: Ledger) -> str:
-    db_dir = ledger.db_path.parent
+def _vacuum(ledger: Ledger, db_path: Path) -> str:
+    db_dir = db_path.parent
     free = shutil.disk_usage(db_dir).free
-    size = ledger.db_path.stat().st_size
+    size = db_path.stat().st_size
     if free < size:
         return f"skipped: {free} bytes free, {size} needed"
 
@@ -152,16 +165,17 @@ def compact(
     ledger: Ledger, data_dir: Path, *, vacuum: bool = True, run_files: bool = True
 ) -> dict[str, Any]:
     """Slim stored tool results with no active writers, optionally reclaiming DB space."""
-    bytes_before = _ledger_bytes(ledger.db_path)
+    db_path = ledger.db_path.resolve(strict=True)
+    bytes_before = _ledger_bytes(db_path)
     rows_examined, rows_slimmed, rows_unparseable = _compact_rows(ledger)
     files_rewritten = _compact_run_files(data_dir) if run_files else 0
-    vacuum_result = _vacuum(ledger) if vacuum else "off"
+    vacuum_result = _vacuum(ledger, db_path) if vacuum else "off"
     return {
         "rows_examined": rows_examined,
         "rows_slimmed": rows_slimmed,
         "rows_unparseable": rows_unparseable,
         "files_rewritten": files_rewritten,
         "bytes_before": bytes_before,
-        "bytes_after": _ledger_bytes(ledger.db_path),
+        "bytes_after": _ledger_bytes(db_path),
         "vacuum": vacuum_result,
     }

@@ -83,6 +83,31 @@ def test_compact_rows(ledger: Ledger):
     assert _compact_rows(ledger) == (7, 0, 3)
 
 
+def test_compact_rows_preserves_malformed_sqlite_text(ledger: Ledger):
+    with ledger._write() as conn:
+        conn.execute(
+            "INSERT INTO run_events (run_id, ts, source, type, payload) "
+            "VALUES (?, 1, 'pi', 'tool_execution_end', CAST(X'FF' AS TEXT))",
+            (_RUN_ID,),
+        )
+    valid = ledger.append_event(_RUN_ID, "pi", "tool_execution_end", _TOOL_PAYLOAD)
+    assert _compact_rows(ledger) == (2, 1, 1)
+    conn = ledger._get_conn()
+    assert [
+        tuple(row)
+        for row in conn.execute(
+            "SELECT typeof(payload), hex(payload) FROM run_events WHERE id < ?", (valid,)
+        )
+    ] == [("text", "FF")]
+    assert (
+        json.loads(
+            conn.execute("SELECT payload FROM run_events WHERE id = ?", (valid,)).fetchone()[0]
+        )
+        == _TOOL_SLIMMED
+    )
+    assert _compact_rows(ledger) == (2, 0, 1)
+
+
 def test_compact_rows_commits_chunks(ledger: Ledger):
     ids = [
         ledger.append_event(_RUN_ID, "pi", "tool_execution_end", _TOOL_PAYLOAD) for _ in range(501)
@@ -138,14 +163,20 @@ def test_rewrite_run_file(tmp_path: Path):
         + _mirror_line(_mirror_record("tool_execution_end", [_TOOL_PAYLOAD]))
         + b'{"bad":\n\xffnot utf-8\r\n[1, 2]\n'
     )
+    prefix = b"\r\n" + b"\xff" * 70_000 + b"\n" + unchanged
     path.write_bytes(
-        _mirror_line(end) + unchanged + _mirror_line(update, b"\r\n") + _mirror_line(result, b"")
+        prefix
+        + _mirror_line(end)
+        + unchanged
+        + _mirror_line(update, b"\r\n")
+        + _mirror_line(result, b"")
     )
     path.chmod(0o640)
 
     assert _rewrite_run_file(path) is True
     expected = (
-        json.dumps({**end, "payload": _TOOL_SLIMMED}).encode()
+        prefix
+        + json.dumps({**end, "payload": _TOOL_SLIMMED}).encode()
         + b"\n"
         + unchanged
         + json.dumps({**update, "payload": {"partialResult": _TOOL_SLIMMED["result"]}}).encode()
@@ -172,6 +203,19 @@ def test_rewrite_run_file(tmp_path: Path):
     assert (after_noop.st_ino, after_noop.st_mtime_ns) == (rewritten.st_ino, rewritten.st_mtime_ns)
     assert path.read_bytes() == expected
     assert list(path.parent.iterdir()) == [path]
+
+
+def test_rewrite_run_file_noop_does_not_need_temp_space(tmp_path: Path, monkeypatch):
+    path = tmp_path / "events.jsonl"
+    unchanged = _mirror_line(_mirror_record("tool_execution_end", _TOOL_SLIMMED))
+    path.write_bytes(unchanged)
+
+    def no_space(*args, **kwargs):
+        raise OSError("no space to create a temporary file")
+
+    monkeypatch.setattr("helmraiser.ledger.compact.tempfile.NamedTemporaryFile", no_space)
+    assert _rewrite_run_file(path) is False
+    assert path.read_bytes() == unchanged
 
 
 def test_rewrite_run_file_keeps_original_on_replace_failure(tmp_path: Path, monkeypatch):
@@ -238,6 +282,42 @@ def test_compact_vacuums_and_is_idempotent(ledger: Ledger, tmp_path: Path, monke
     assert again["rows_examined"] == 7
     assert again["rows_slimmed"] == 0
     assert again["files_rewritten"] == 0
+
+
+def test_compact_uses_symlink_target_for_wal_and_vacuum(
+    ledger: Ledger, tmp_path: Path, monkeypatch
+):
+    data_dir = tmp_path / "linked-data"
+    data_dir.mkdir()
+    link = data_dir / "helmraiser.db"
+    link.symlink_to(ledger.db_path)
+    wal = ledger.db_path.with_name("helmraiser.db-wal")
+    checked_dirs = []
+
+    def disk_usage(path):
+        checked_dirs.append(path)
+        return SimpleNamespace(free=ledger.db_path.stat().st_size if path == tmp_path else 0)
+
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    with Ledger(link) as linked:
+        linked.append_event(_RUN_ID, "pi", "tool_execution_end", _TOOL_PAYLOAD)
+        assert wal.stat().st_size > 0
+        before = ledger.db_path.stat().st_size + wal.stat().st_size
+        tempdirs = []
+
+        def trace(sql):
+            if sql == "VACUUM":
+                tempdirs.append(os.environ.get("SQLITE_TMPDIR"))
+
+        linked._get_conn().set_trace_callback(trace)
+        result = compact(linked, data_dir)
+        assert result["bytes_before"] == before
+        assert checked_dirs == [tmp_path]
+        assert result["vacuum"] == "done"
+        assert tempdirs == [str(tmp_path)]
+        assert result["bytes_after"] == ledger.db_path.stat().st_size + wal.stat().st_size
+        assert result["rows_slimmed"] == 1
+    assert link.is_symlink()
 
 
 def test_compact_run_files_flag_and_scope(ledger: Ledger, tmp_path: Path):

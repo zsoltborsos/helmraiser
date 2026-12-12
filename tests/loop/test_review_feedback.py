@@ -10,7 +10,7 @@ from helmraiser.loop import runner
 from helmraiser.loop.prompts import review_feedback_prompt
 from helmraiser.loop.report import build_report, render_report
 from helmraiser.pi.protocol import Usage
-from tests.loop.test_evidence_review_merge import verdict_text
+from tests.loop.test_evidence_review_merge import EVIDENCE, SHOTS_MET, verdict_text
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 SEVERE = [{"severity": "severe", "file": "done.txt", "line": 1, "note": "race remains"}]
@@ -81,11 +81,13 @@ async def test_severe_review_gets_fix_round_and_second_review(
 
 
 @pytest.mark.parametrize("verdict", ["concerns", "pass"])
-async def test_minor_review_gets_fix_round_and_second_review(
+async def test_minor_only_review_forced_uncertain_runs_round(
     make_task, make_run, ledger, data_dir, verdict
 ):
-    first_review = verdict_text(verdict, MINOR)
-    clean_review = verdict_text("pass")
+    first_review = verdict_text(
+        verdict, MINOR, evidence_checks=[{"name": "shots", "meets_criteria": None}]
+    )
+    clean_review = verdict_text("pass", evidence_checks=SHOTS_MET)
     adapter = ScriptedPiAdapter(
         {
             "implement": [
@@ -98,7 +100,7 @@ async def test_minor_review_gets_fix_round_and_second_review(
             ],
         }
     )
-    run, _ = make_run(make_task(), adapter)
+    run, _ = make_run(make_task(evidence=EVIDENCE), adapter)
 
     outcome = await run.run()
 
@@ -119,9 +121,43 @@ async def test_minor_review_gets_fix_round_and_second_review(
     assert (run_dir / "review.md").read_text() == clean_review
     assert outcome.verify_results and all(result["passed"] for result in outcome.verify_results)
     events = ledger.events(run.run_id)
+    first_verdict = next(e["payload"] for e in events if e["type"] == "review_verdict")
+    assert first_verdict["verdict"] == "uncertain"
+    assert first_verdict["forced"] == "evidence check shots not assessed"
+    assert first_verdict["findings"] == MINOR
     feedback = [e for e in events if e["type"] == "review_feedback"]
     assert len(feedback) == 1 and feedback[0]["payload"]["severe"] == 0
     assert not [e for e in events if e["type"] == "escalated"]
+
+
+async def test_minor_only_review_unmet_evidence_runs_round(make_task, make_run, ledger):
+    unmet = [{"name": "shots", "meets_criteria": False}]
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": [
+                PiScript(files=[("done.txt", "first\n")]),
+                PiScript(files=[("done.txt", "clear output\n")]),
+            ],
+            "review": [
+                PiScript(final_text=verdict_text("concerns", MINOR, evidence_checks=unmet)),
+                PiScript(final_text=verdict_text("pass", evidence_checks=SHOTS_MET)),
+            ],
+        }
+    )
+    run, _ = make_run(make_task(evidence=EVIDENCE), adapter)
+
+    outcome = await run.run()
+
+    first_verdict = next(
+        e["payload"] for e in ledger.events(run.run_id) if e["type"] == "review_verdict"
+    )
+    assert first_verdict["verdict"] == "concerns"
+    assert first_verdict["forced"] is None
+    assert first_verdict["evidence_checks"] == unmet
+    assert outcome.review_rounds == 1
+    assert len(adapter.calls_for("review")) == 2
+    assert "done.txt:2: clarify output" in adapter.calls_for("implement")[1].prompt
+    assert outcome.verdict["verdict"] == "pass"
 
 
 @pytest.mark.parametrize("limit", [1, 2])
@@ -135,7 +171,7 @@ async def test_minor_feedback_respects_limit_without_fallback(
                 PiScript(files=[("done.txt", f"version {iteration}\n")])
                 for iteration in range(limit + 1)
             ],
-            "review": PiScript(final_text=verdict_text("concerns", MINOR)),
+            "review": PiScript(final_text=verdict_text("uncertain", MINOR)),
         }
     )
     task = make_task()
@@ -146,7 +182,7 @@ async def test_minor_feedback_respects_limit_without_fallback(
 
     assert outcome.status == "awaiting_approval" and outcome.failure_reason is None
     assert outcome.review_rounds == limit and outcome.iterations == limit + 1
-    assert outcome.verdict["verdict"] == "concerns" and outcome.verdict["findings"] == MINOR
+    assert outcome.verdict["verdict"] == "uncertain" and outcome.verdict["findings"] == MINOR
     assert not outcome.escalated
     assert len(adapter.calls_for("implement")) == len(adapter.calls_for("review")) == limit + 1
     for call in adapter.calls_for("implement"):
@@ -193,6 +229,7 @@ async def test_remaining_severe_escalates_fallback_for_review(make_task, make_ru
 @pytest.mark.parametrize("findings", [SEVERE, MINOR], ids=["severe", "minor"])
 async def test_failed_review_fix_is_rolled_back(make_task, make_run, ledger, findings):
     task = make_task(verify=[("clean", "test ! -f broken.txt")], max_iterations=2)
+    verdict = "uncertain" if findings == MINOR else "concerns"
     adapter = ScriptedPiAdapter(
         {
             "implement": [
@@ -200,7 +237,7 @@ async def test_failed_review_fix_is_rolled_back(make_task, make_run, ledger, fin
                 PiScript(files=[("broken.txt", "bad\n")]),
                 PiScript(files=[("broken.txt", "bad\n")]),
             ],
-            "review": PiScript(final_text=verdict_text("concerns", findings)),
+            "review": PiScript(final_text=verdict_text(verdict, findings)),
         }
     )
     run, _ = make_run(task, adapter)
@@ -269,13 +306,14 @@ async def test_review_fix_scope_feedback_and_rollback(
 @pytest.mark.parametrize("findings", [SEVERE, MINOR], ids=["severe", "minor"])
 async def test_budget_during_review_fix_is_rolled_back(make_task, make_run, ledger, findings):
     task = make_task(max_cost_usd=0.01)
+    verdict = "uncertain" if findings == MINOR else "concerns"
     adapter = ScriptedPiAdapter(
         {
             "implement": [
                 PiScript(files=[("done.txt", "first\n")]),
                 PiScript(files=[("fixed.txt", "fixed\n")], usage=Usage(cost_usd=0.02)),
             ],
-            "review": PiScript(final_text=verdict_text("concerns", findings)),
+            "review": PiScript(final_text=verdict_text(verdict, findings)),
         }
     )
     run, _ = make_run(task, adapter)

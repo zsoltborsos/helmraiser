@@ -2,12 +2,13 @@
 
 import json
 import sqlite3
+import stat
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from helmraiser.ledger.compact import _compact_rows
+from helmraiser.ledger.compact import _compact_rows, _rewrite_run_file
 from helmraiser.ledger.db import Ledger
 from tests.ledger.test_db import make_spec, run_row
 
@@ -99,3 +100,89 @@ def test_compact_rows_commits_chunks(ledger: Ledger):
     conn.execute("DROP TRIGGER fail_update")
     assert _compact_rows(ledger) == (501, 1, 0)
     assert ledger.events(_RUN_ID)[-1]["payload"] == _TOOL_SLIMMED
+
+
+def _mirror_record(event_type, payload, source="pi"):
+    return {
+        "event_type": event_type,
+        "source": source,
+        "agent_id": None,
+        "timestamp": "2026-12-12T01:00:00+00:00",
+        "stage": "implement",
+        "payload": payload,
+    }
+
+
+def _mirror_line(record, ending=b"\n"):
+    return json.dumps(record, separators=(",", ":")).encode("utf-8") + ending
+
+
+def test_rewrite_run_file(tmp_path: Path):
+    path = tmp_path / "run" / "events.jsonl"
+    path.parent.mkdir()
+    end = _mirror_record("tool_execution_end", _TOOL_PAYLOAD)
+    update = _mirror_record("tool_execution_update", {"partialResult": _TOOL_PAYLOAD["result"]})
+    message = {
+        "role": "toolResult",
+        "content": [{"type": "image", "mimeType": "image/png", "data": "YWJj"}],
+        "toolName": "capture",
+    }
+    result = _mirror_record("message_end", {"message": message})
+    unchanged = (
+        _mirror_line(_mirror_record("message_end", {"message": {"role": "assistant"}}))
+        + _mirror_line(_mirror_record("tool_execution_end", _TOOL_PAYLOAD, "helmraiser"), b"\r\n")
+        + _mirror_line(_mirror_record("tool_execution_start", _TOOL_PAYLOAD))
+        + _mirror_line(_mirror_record("tool_execution_end", [_TOOL_PAYLOAD]))
+        + b'{"bad":\n\xffnot utf-8\r\n[1, 2]\n'
+    )
+    path.write_bytes(
+        _mirror_line(end) + unchanged + _mirror_line(update, b"\r\n") + _mirror_line(result, b"")
+    )
+    path.chmod(0o640)
+
+    assert _rewrite_run_file(path) is True
+    expected = (
+        json.dumps({**end, "payload": _TOOL_SLIMMED}).encode()
+        + b"\n"
+        + unchanged
+        + json.dumps({**update, "payload": {"partialResult": _TOOL_SLIMMED["result"]}}).encode()
+        + b"\r\n"
+        + json.dumps(
+            {
+                **result,
+                "payload": {
+                    "message": {
+                        **message,
+                        "content": {"omitted": True, "text_chars": 0, "images": 1},
+                    }
+                },
+            }
+        ).encode()
+    )
+    assert path.read_bytes() == expected
+    rewritten = path.stat()
+    assert stat.S_IMODE(rewritten.st_mode) == 0o640
+    assert list(path.parent.iterdir()) == [path]
+
+    assert _rewrite_run_file(path) is False
+    after_noop = path.stat()
+    assert (after_noop.st_ino, after_noop.st_mtime_ns) == (rewritten.st_ino, rewritten.st_mtime_ns)
+    assert path.read_bytes() == expected
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_rewrite_run_file_keeps_original_on_replace_failure(tmp_path: Path, monkeypatch):
+    path = tmp_path / "run" / "events.jsonl"
+    path.parent.mkdir()
+    original = _mirror_line(_mirror_record("tool_execution_end", _TOOL_PAYLOAD))
+    path.write_bytes(original)
+
+    def fail_replace(source, target):
+        assert source.parent == target.parent == path.parent
+        raise OSError("test replace failure")
+
+    monkeypatch.setattr("helmraiser.ledger.compact.os.replace", fail_replace)
+    with pytest.raises(OSError, match="test replace failure"):
+        _rewrite_run_file(path)
+    assert path.read_bytes() == original
+    assert list(path.parent.iterdir()) == [path]

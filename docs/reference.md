@@ -1505,7 +1505,12 @@ allowed_domains = ["registry.npmjs.org"]
 ## Model profiles and budgets
 
 `~/.helmraiser/config.json` (or `$HELMRAISER_CONFIG_DIR/config.json`) is created on
-first use. Fresh configurations contain no model IDs and `"subscriptions": {}`: no subscription is
+first use. If the file cannot be parsed as a JSON object, Helmraiser stops the
+operation with an error naming the file and leaves it unchanged instead of
+resetting it to defaults. Fix or remove the file. Helmraiser saves this file
+atomically.
+
+Fresh configurations contain no model IDs and `"subscriptions": {}`: no subscription is
 metered or fetched live unless named under `subscriptions`. Missing keys are filled
 in on load. The subscription block below is an opt-in example, not a default;
 the other settings show the defaults.

@@ -13,6 +13,9 @@ def remote(tmp_project, tmp_path):
     origin = tmp_path / "origin.git"
     git(tmp_path, "init", "--bare", "-b", "main", str(origin))
     git(tmp_project, "remote", "add", "origin", str(origin))
+    (tmp_project / "shared.txt").write_text("first\na\nb\nc\nd\ne\nf\nlast\n")
+    git(tmp_project, "add", "shared.txt")
+    git(tmp_project, "commit", "-m", "shared file")
     git(tmp_project, "push", "origin", "main")
     git(tmp_project, "checkout", "-b", "run")
     (tmp_project / "result.txt").write_text("result")
@@ -106,6 +109,90 @@ def test_sync_origin_ahead(remote):
     git(project, "push", "origin", "main")
     with pytest.raises(RuntimeError, match="helmraiser rework id --rebase"):
         landing.sync_head(project, "run", "main", "id")
+
+
+def test_integrate_disjoint_base_move(remote):
+    project, origin = remote
+    head = git(project, "rev-parse", "run")
+    previous_base = git(project, "rev-parse", "main")
+    (project / "upstream.txt").write_text("upstream\n")
+    git(project, "add", "upstream.txt")
+    git(project, "commit", "-m", "upstream")
+    git(project, "push", "origin", "main")
+    base_commit = git(origin, "rev-parse", "main")
+    git(project, "fetch", "origin", "main")
+
+    info = landing.integrate(project, "run", "main", head, "id")
+
+    merged = info["head"]
+    assert info == {
+        "head": merged,
+        "previous_head": head,
+        "base_commit": base_commit,
+        "previous_base": previous_base,
+        "moved_paths": 1,
+    }
+    assert git(project, "show", "-s", "--format=%P", merged).split() == [head, base_commit]
+    assert git(project, "show", f"{merged}:result.txt") == "result"
+    assert git(project, "show", f"{merged}:upstream.txt") == "upstream"
+    assert git(project, "rev-parse", "refs/heads/run") == merged
+    assert git(origin, "rev-parse", "refs/heads/run") == merged
+    assert git(origin, "rev-parse", "refs/heads/main") == base_commit
+
+
+def test_integrate_refuses_overlapping_paths(remote):
+    project, origin = remote
+    git(project, "checkout", "run")
+    shared = project / "shared.txt"
+    shared.write_text(shared.read_text().replace("first", "run edit"))
+    git(project, "commit", "-am", "run edit")
+    head = git(project, "rev-parse", "HEAD")
+    landing.push_branch(project, "run")
+    git(project, "checkout", "main")
+    shared.write_text(shared.read_text().replace("last", "base edit"))
+    git(project, "commit", "-am", "base edit")
+    git(project, "push", "origin", "main")
+    git(project, "fetch", "origin", "main")
+    git(project, "merge-tree", "--write-tree", head, "origin/main")  # Clean in Git, but overlaps.
+    refs = ("for-each-ref", "--format=%(refname) %(objectname)")
+    local_before, origin_before = git(project, *refs), git(origin, *refs)
+
+    with pytest.raises(RuntimeError, match="overlapping paths: shared.txt") as caught:
+        landing.integrate(project, "run", "main", head, "id")
+
+    assert str(caught.value).endswith(
+        "update local main from origin if it is behind, then helmraiser rework id --rebase"
+    )
+    assert git(project, *refs) == local_before
+    assert git(origin, *refs) == origin_before
+
+
+def test_integrate_refuses_file_directory_conflict(remote):
+    project, origin = remote
+    git(project, "checkout", "run")
+    (project / "d").mkdir()
+    (project / "d/f").write_text("run\n")
+    git(project, "add", "d/f")
+    git(project, "commit", "-m", "add directory")
+    head = git(project, "rev-parse", "HEAD")
+    landing.push_branch(project, "run")
+    git(project, "checkout", "main")
+    (project / "d").write_text("base\n")
+    git(project, "add", "d")
+    git(project, "commit", "-m", "add file")
+    git(project, "push", "origin", "main")
+    git(project, "fetch", "origin", "main")
+    refs = ("for-each-ref", "--format=%(refname) %(objectname)")
+    local_before, origin_before = git(project, *refs), git(origin, *refs)
+
+    with pytest.raises(RuntimeError, match="conflicted paths: d") as caught:
+        landing.integrate(project, "run", "main", head, "id")
+
+    assert str(caught.value).endswith(
+        "update local main from origin if it is behind, then helmraiser rework id --rebase"
+    )
+    assert git(project, *refs) == local_before
+    assert git(origin, *refs) == origin_before
 
 
 @pytest.mark.parametrize("missing", [True, False])

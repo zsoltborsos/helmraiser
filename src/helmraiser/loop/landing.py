@@ -167,7 +167,7 @@ def _run(
         raise RuntimeError(f"{' '.join(argv)} failed: {exc}") from exc
 
 
-def _checked(argv: list[str], cwd: Path) -> str:
+def _checked(argv: list[str], cwd: Path, *, raw: bool = False) -> str:
     result = _run(argv, cwd)
     if result.returncode:
         raise RuntimeError(
@@ -175,7 +175,7 @@ def _checked(argv: list[str], cwd: Path) -> str:
             or result.stdout.strip()
             or f"{' '.join(argv)} exited {result.returncode}"
         )
-    return result.stdout.strip()
+    return result.stdout if raw else result.stdout.strip()
 
 
 def push_branch(worktree: Path, branch: str, remote: str = "origin") -> None:
@@ -233,6 +233,27 @@ def preflight(project: Path, branch: str, base: str) -> None:
         raise RuntimeError(f"unsupported upstream for {base}; land requires origin/{base}")
 
 
+def _local_head(project: Path, branch: str) -> str:
+    return _checked(["git", "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}"], project)
+
+
+def _require_remote_head(project: Path, branch: str, head: str) -> None:
+    ref = f"refs/heads/{branch}"
+    output = _checked(["git", "ls-remote", "--heads", "origin", ref], project)
+    remote_head = next(
+        (line.split()[0] for line in output.splitlines() if line.split()[1:] == [ref]), "missing"
+    )
+    if remote_head != head:
+        raise RuntimeError(f"origin/{branch} head {remote_head} differs from local head {head}")
+
+
+def _rework_hint(base: str, run_id: str) -> str:
+    return (
+        f"update local {base} from origin if it is behind, then "
+        f"helmraiser rework {run_id} --rebase"
+    )
+
+
 def sync_head(project: Path, branch: str, base: str, run_id: str) -> str:
     """Fetch the base and require ancestry plus exact local/remote PR head equality."""
     _checked(
@@ -246,25 +267,88 @@ def sync_head(project: Path, branch: str, base: str, run_id: str) -> str:
         ],
         project,
     )
-    head = _checked(["git", "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}"], project)
+    head = _local_head(project, branch)
     result = _run(
         ["git", "merge-base", "--is-ancestor", f"refs/remotes/origin/{base}", head], project
     )
     if result.returncode == 1:
         raise RuntimeError(
-            f"origin/{base} is not an ancestor of {branch}; update local {base} from "
-            f"origin if it is behind, then helmraiser rework {run_id} --rebase"
+            f"origin/{base} is not an ancestor of {branch}; {_rework_hint(base, run_id)}"
         )
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or "cannot check origin base ancestry")
-    ref = f"refs/heads/{branch}"
-    output = _checked(["git", "ls-remote", "--heads", "origin", ref], project)
-    remote_head = next(
-        (line.split()[0] for line in output.splitlines() if line.split()[1:] == [ref]), "missing"
-    )
-    if remote_head != head:
-        raise RuntimeError(f"origin/{branch} head {remote_head} differs from local head {head}")
+    _require_remote_head(project, branch, head)
     return head
+
+
+def integrate(project: Path, branch: str, base: str, head: str, run_id: str) -> dict[str, Any]:
+    """Merge a fetched, moved base into the PR branch without a worktree."""
+    base_commit = _checked(
+        ["git", "rev-parse", "--verify", f"refs/remotes/origin/{base}^{{commit}}"], project
+    )
+    merge_base = _checked(["git", "merge-base", head, base_commit], project)
+
+    def paths(tip: str) -> set[str]:
+        # Quoted records preserve path boundaries, including filenames with newlines.
+        output = _checked(
+            [
+                "git",
+                "-c",
+                "core.quotePath=true",
+                "diff",
+                "--name-only",
+                "--no-renames",
+                merge_base,
+                tip,
+                "--",
+            ],
+            project,
+            raw=True,
+        )
+        return {path for path in output.split("\n") if path}
+
+    moved = paths(base_commit)
+    overlap = paths(head) & moved
+    if overlap:
+        names = ", ".join(sorted(overlap)[:5])
+        raise RuntimeError(f"overlapping paths: {names}; {_rework_hint(base, run_id)}")
+
+    argv = ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", head, base_commit]
+    result = _run(argv, project)
+    if result.returncode == 1:
+        names = ", ".join(path for path in result.stdout.split("\n")[1:] if path)
+        raise RuntimeError(f"conflicted paths: {names}; {_rework_hint(base, run_id)}")
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or f"{' '.join(argv)} exited {result.returncode}")
+    tree = result.stdout.partition("\n")[0]
+    merged = _checked(
+        [
+            "git",
+            "commit-tree",
+            tree,
+            "-p",
+            head,
+            "-p",
+            base_commit,
+            "-m",
+            f"Merge branch '{base}' into {branch}",
+        ],
+        project,
+    )
+    local_head = _local_head(project, branch)
+    if local_head != head:
+        raise RuntimeError(f"local {branch} head {local_head} differs from expected head {head}")
+    _require_remote_head(project, branch, head)
+    ref = f"refs/heads/{branch}"
+    _checked(["git", "push", "--no-follow-tags", "origin", f"{merged}:{ref}"], project)
+    _checked(["git", "update-ref", ref, merged, head], project)
+    return {
+        "head": merged,
+        "previous_head": head,
+        "base_commit": base_commit,
+        "previous_base": merge_base,
+        "moved_paths": len(moved),
+    }
 
 
 def push_base(project: Path, base: str, head: str) -> None:

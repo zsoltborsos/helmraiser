@@ -73,6 +73,7 @@ const batchPayload = {
 }
 
 const emptyBatches = { queuedCount: 0, runningCount: 0, pausedCount: 0, active: [], recent: [] }
+const pausedBatchPayload = { ...cliPayload.batches, paused_count: 1, active: [batchPayload.active[2]] }
 
 test("statusPath follows XDG_RUNTIME_DIR, then HELMRAISER_DATA_DIR, then ~/.helmraiser", () => {
   assert.equal(Model.statusPath({ XDG_RUNTIME_DIR: "/run/user/1000", HOME: "/h" }), "/run/user/1000/helmraiser/status.json")
@@ -207,6 +208,32 @@ test("isUrgent when paused or when a run awaits approval", () => {
 test("tooltipText summarises counts, pause and failures", () => {
   const s = Model.parseStatus({ ...cliPayload, paused: { reason: "manual", until: null } })
   assert.equal(Model.tooltipText(s), "Helmraiser: 1 running, 2 awaiting approval, 3 queued\nPaused: manual\n1 failed in the last 24 h")
+})
+
+test("labelText puts the batch count after the run count", () => {
+  const s = Model.parseStatus({ ...cliPayload, batches: batchPayload })
+  assert.equal(Model.labelText(s), Model.GLYPH + " 1▶ 2≣ 2?")
+  assert.equal(Model.labelText(Model.parseStatus(cliPayload)), Model.GLYPH + " 1▶ 2?")
+  assert.equal(Model.labelText(Model.parseStatus({ ...cliPayload, batches: pausedBatchPayload })), Model.GLYPH + " 1▶ 2?")
+})
+
+test("tooltipText adds one batch summary line", () => {
+  const s = Model.parseStatus({ ...cliPayload, batches: batchPayload, paused: { reason: "manual" } })
+  const summary = "Helmraiser: 1 running, 2 awaiting approval, 3 queued"
+  const failures = "1 failed in the last 24 h"
+  assert.equal(Model.tooltipText(s), [summary, "Batch: 1 running, 1 queued, 1 paused", "Paused: manual", failures].join("\n"))
+  assert.equal(Model.tooltipText(Model.parseStatus({ ...cliPayload, batches: pausedBatchPayload })),
+    [summary, "Batch: 0 running, 0 queued, 1 paused", failures].join("\n"))
+  assert.equal(Model.tooltipText(Model.parseStatus(cliPayload)), [summary, failures].join("\n"))
+})
+
+test("isUrgent distinguishes owner and automatic batch pauses", () => {
+  for (const [pause_kind, urgent] of [["owner", true], ["quota", false], ["usage", false]]) {
+    const s = Model.parseStatus({ ...cliPayload, awaiting_count: 0, paused: null, batches: {
+      ...pausedBatchPayload, active: [{ ...pausedBatchPayload.active[0], pause_kind }]
+    } })
+    assert.equal(Model.isUrgent(s), urgent, pause_kind)
+  }
 })
 
 // Two queued tasks of a project whose run awaits merge approval, and one of a

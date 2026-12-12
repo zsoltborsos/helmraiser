@@ -208,16 +208,25 @@ function shouldListDrafts(lastListedCounts, status, fromTimer) {
   })
 }
 
-function isUrgent(status) {
-  return !!status && (!!status.paused || status.awaitingCount > 0)
+function batchAutoResumes(pauseKind) {
+  return pauseKind === "quota" || pauseKind === "usage"
 }
 
-// "<glyph> 1▶ 2? 3⊘ 4✎": running, awaiting approval, held tasks, drafts, then "‖" when
-// paused. Zero counts are left out so an idle queue is just the glyph.
+function isUrgent(status) {
+  return !!status && (!!status.paused || status.awaitingCount > 0
+    || status.batches.active.some(function(row) {
+      return row.status === "paused" && !batchAutoResumes(row.pauseKind)
+    }))
+}
+
+// "<glyph> 1▶ 2≣ 3? 4⊘ 5✎": running runs, running + queued batch jobs, awaiting
+// approval, held tasks, drafts, then "‖" when paused. Zero counts are omitted.
 function labelText(status) {
   if (!status) return ""
   var parts = [GLYPH]
   if (status.running.length > 0) parts.push(status.running.length + "▶")
+  var batchCount = status.batches.runningCount + status.batches.queuedCount
+  if (batchCount) parts.push(batchCount + "≣")
   if (status.awaitingCount > 0) parts.push(status.awaitingCount + "?")
   if (list(status.held).length > 0) parts.push(status.held.length + "⊘")
   if (status.draftCount > 0) parts.push(status.draftCount + "✎")
@@ -229,6 +238,10 @@ function tooltipText(status) {
   if (!status) return "Helmraiser"
   var held = list(status.held)
   var lines = ["Helmraiser: " + status.running.length + " running, " + status.awaitingCount + " awaiting approval, " + status.queuedCount + " queued" + (held.length ? " (" + held.length + " held)" : "")]
+  var batches = status.batches
+  if (batches.runningCount || batches.queuedCount || batches.pausedCount) {
+    lines.push("Batch: " + batches.runningCount + " running, " + batches.queuedCount + " queued, " + batches.pausedCount + " paused")
+  }
   if (status.paused) lines.push(pausedText(status.paused))
   held.forEach(function(row) { lines.push(heldLine(row)) })
   if (status.draftCount > 0) lines.push(status.draftCount + (status.draftCount === 1 ? " draft" : " drafts") + " awaiting intake")

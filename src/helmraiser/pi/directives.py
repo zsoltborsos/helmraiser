@@ -210,8 +210,9 @@ def render_implement_directives(
 
 # Repo instructions often ask every agent to update plan/status files per slice; in a run
 # that would only produce scope requests the owner declines.
+STATE_FILES_LIST = "TASKS.md, CURRENT_STATE.md, …"
 STATE_FILES_NOTE = (
-    "Plan/status files (TASKS.md, CURRENT_STATE.md, …) are the queueing session's, "
+    f"Plan/status files ({STATE_FILES_LIST}) are the queueing session's, "
     "after landing: never edit them or request scope for them."
 )
 
@@ -220,7 +221,9 @@ def _render_path_scope(paths: tuple[str, ...] | None, *, review: bool) -> str:
     if paths is None:
         return ""
     instruction = (
-        "Check the diff against these allowed paths."
+        "Check the diff against these allowed paths.\n"
+        f"Plan/status files ({STATE_FILES_LIST}) are the queueing session's to update "
+        "after landing; judge the diff without expecting updates to them."
         if review
         else "Out-of-scope changes fail before Helmraiser runs verify. Restore/remove forbidden "
         "changes; do not broaden the declaration. If the task needs a file outside them,\n"

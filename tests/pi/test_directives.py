@@ -130,6 +130,23 @@ def test_conditional_path_constraints():
     assert "Check the diff against these allowed paths" in text
 
 
+def test_review_status_files_note():
+    review_note = (
+        "Plan/status files (TASKS.md, CURRENT_STATE.md, …) are the queueing session's to update "
+        "after landing; judge the diff without expecting updates to them."
+    )
+    args = {"run_id": "r1", "title": "T", "worktree": WORKTREE}
+    assert review_note in render_review_directives(**args, paths=("src/",))
+    unscoped = render_review_directives(**args)
+    assert "TASKS.md" not in unscoped and "CURRENT_STATE.md" not in unscoped
+    implement = _implement(paths=("src/",))
+    assert (
+        "Plan/status files (TASKS.md, CURRENT_STATE.md, …) are the queueing session's, "
+        "after landing: never edit them or request scope for them."
+    ) in implement
+    assert review_note not in implement
+
+
 class TestImplementDirectives:
     def test_under_1_5_kb_with_realistic_values(self):
         assert len(_implement().encode("utf-8")) < 1536

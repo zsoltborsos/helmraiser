@@ -286,3 +286,5 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
   hang silently; close stdin with `</dev/null`, as the loop does.
 
 `config.json` is saved atomically (temp file, then rename; an existing file keeps its mode), and a missing file is created with the defaults. A file that cannot be parsed as a JSON object raises `ConfigError` naming it and is never overwritten. Creating the default file uses a hard link, so the config directory must be on a filesystem that supports them.
+
+New pi tool results are stored in the ledger (`run_events`) and `runs/<run>/events.jsonl` as their size (text characters and image count), not their content; pi's session file under `runs/<run>/sessions/` keeps the content. `helmraiser log` shows the sizes. Rows recorded earlier are unchanged until `ledger-compact` lands.

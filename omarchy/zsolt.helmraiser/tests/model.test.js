@@ -14,6 +14,7 @@ const cliPayload = {
   held: [],
   worker: { state: "running", pid: 1234, started_at: "2026-09-23T09:32:00+00:00", argv: [], log: "/tmp/worker.log" },
   running: [{ run_id: "r1", task: "proj:fix-bug", stage: "implement", iteration: 2, cost_usd: 0.1234, minutes: 75 }],
+  batches: { queued_count: 0, running_count: 0, paused_count: 0, active: [], recent: [] },
   awaiting_count: 2,
   failed_24h_count: 1,
   spend: { "openai-codex": { "5h": 1.5, "7d": 2, "30d": 3 }, "opencode-go": { "5h": 0.5, "7d": 1, "30d": 1 } },
@@ -38,7 +39,7 @@ const cliPayload = {
   status_path: "/run/user/1000/helmraiser/status.json"
 }
 
-// status.json as helmraiser.loop.status.build_status writes it.
+// An older status.json without batch data or CLI-only detail rows.
 const filePayload = {
   updated_at: "2026-09-23T10:05:00+00:00",
   queued_count: 2,
@@ -56,6 +57,22 @@ const filePayload = {
   caps_enforced: true,
   paused: { reason: "cap:opencode-go:5h", until: null }
 }
+
+const batchPayload = {
+  queued_count: 1,
+  running_count: 1,
+  paused_count: 1,
+  active: [
+    { job_id: "b1", status: "queued", model: "go/judge", items_done: 0, items_total: 12, items_failed: 0, cost_usd: 0, wait_reason: "slots busy", pause_kind: null, pause_reason: null, error: null },
+    { job_id: "b2", status: "running", model: "go/judge", items_done: 3, items_total: 10, items_failed: 1, cost_usd: 0.0123, wait_reason: null, pause_kind: null, pause_reason: null, error: null },
+    { job_id: "b3", status: "paused", model: "go/judge", items_done: 2, items_total: 8, items_failed: 0, cost_usd: 0.005, wait_reason: null, pause_kind: "owner", pause_reason: "manual pause", error: null }
+  ],
+  recent: [
+    { job_id: "b4", status: "done", model: "go/judge", items_done: 6, items_total: 6, items_failed: 0, cost_usd: 0.025, pause_kind: null, pause_reason: null, error: null }
+  ]
+}
+
+const emptyBatches = { queuedCount: 0, runningCount: 0, pausedCount: 0, active: [], recent: [] }
 
 test("statusPath follows XDG_RUNTIME_DIR, then HELMRAISER_DATA_DIR, then ~/.helmraiser", () => {
   assert.equal(Model.statusPath({ XDG_RUNTIME_DIR: "/run/user/1000", HOME: "/h" }), "/run/user/1000/helmraiser/status.json")
@@ -120,6 +137,55 @@ test("mergeStatus keeps CLI rows across a file reload until the counts drop to z
   assert.equal(Model.mergeStatus(cli, null), null)
   const fresh = Model.parseStatus(cliPayload)
   assert.equal(Model.mergeStatus(merged, fresh), fresh)
+})
+
+test("parseStatus reads batch counts and rows", () => {
+  const s = Model.parseStatus(JSON.stringify({ ...cliPayload, batches: batchPayload }))
+  assert.deepEqual(s.batches, {
+    queuedCount: 1,
+    runningCount: 1,
+    pausedCount: 1,
+    active: [
+      { jobId: "b1", status: "queued", model: "go/judge", itemsDone: 0, itemsTotal: 12, itemsFailed: 0, costUsd: 0, waitReason: "slots busy", pauseKind: "", pauseReason: "", error: "" },
+      { jobId: "b2", status: "running", model: "go/judge", itemsDone: 3, itemsTotal: 10, itemsFailed: 1, costUsd: 0.0123, waitReason: "", pauseKind: "", pauseReason: "", error: "" },
+      { jobId: "b3", status: "paused", model: "go/judge", itemsDone: 2, itemsTotal: 8, itemsFailed: 0, costUsd: 0.005, waitReason: "", pauseKind: "owner", pauseReason: "manual pause", error: "" }
+    ],
+    recent: [
+      { jobId: "b4", status: "done", model: "go/judge", itemsDone: 6, itemsTotal: 6, itemsFailed: 0, costUsd: 0.025, waitReason: "", pauseKind: "", pauseReason: "", error: "" }
+    ]
+  })
+})
+
+test("parseStatus defaults missing and malformed batch data", () => {
+  assert.deepEqual(Model.parseStatus(filePayload).batches, emptyBatches)
+  for (const batches of ["junk", [], null, { active: [null], recent: "junk" }]) {
+    assert.deepEqual(Model.parseStatus({ ...filePayload, batches }).batches, emptyBatches)
+  }
+
+  const s = Model.parseStatus({ ...filePayload, batches: {
+    queued_count: "2",
+    active: [null, "junk", [], { status: "queued" }, { job_id: "b5" }, batchPayload.active[0]]
+  } })
+  assert.equal(s.batches.queuedCount, 2)
+  assert.deepEqual(s.batches.active.map(row => row.jobId), ["b1"])
+
+  const malformed = Model.parseStatus(JSON.stringify({ ...filePayload, batches: {
+    ...batchPayload, queued_count: { toString: null }
+  } }))
+  assert.equal(malformed.updatedAt, filePayload.updated_at)
+  assert.deepEqual(malformed.batches, emptyBatches)
+})
+
+test("mergeStatus replaces batch rows on file reload", () => {
+  const cli = Model.parseStatus({ ...cliPayload, batches: batchPayload })
+  const file = Model.parseStatus({ ...filePayload, batches: {
+    running_count: 1, active: [{ ...batchPayload.active[1], job_id: "b5" }], recent: []
+  } })
+  const merged = Model.mergeStatus(cli, file)
+  assert.deepEqual(merged.batches, file.batches)
+  assert.deepEqual(merged.batches.active.map(row => row.jobId), ["b5"])
+  assert.deepEqual(merged.batches.recent, [])
+  assert.deepEqual(Model.mergeStatus(merged, Model.parseStatus(filePayload)).batches, emptyBatches)
 })
 
 test("labelText shows running and awaiting counts, and marks a pause", () => {

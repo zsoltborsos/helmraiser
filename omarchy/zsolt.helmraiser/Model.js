@@ -35,9 +35,9 @@ function text(value) {
   return value === undefined || value === null ? "" : String(value)
 }
 
-// Accepts both status.json (counts only) and `helmraiser status --json`
-// (counts plus `awaiting` and `failed` rows). Returns null for anything that
-// is not a status object, so a half-written or foreign file shows nothing.
+// Accepts both status.json and `helmraiser status --json`. The `awaiting` and
+// `failed` rows are CLI-only. Returns null for anything that is not a status
+// object, so a half-written or foreign file shows nothing.
 function parseStatus(raw) {
   var data
   try {
@@ -122,6 +122,7 @@ function parseStatus(raw) {
     draftCount: draftCount,
     worker: worker,
     running: running,
+    batches: parseBatches(data.batches),
     awaitingCount: number(data.awaiting_count),
     awaiting: awaiting,
     failedCount: number(data.failed_24h_count),
@@ -133,6 +134,46 @@ function parseStatus(raw) {
     statusPath: text(data.status_path),
     hasDetails: hasDetails
   }
+}
+
+function parseBatches(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) data = {}
+  try {
+    return {
+      queuedCount: number(data.queued_count),
+      runningCount: number(data.running_count),
+      pausedCount: number(data.paused_count),
+      active: batchJobRows(data.active),
+      recent: batchJobRows(data.recent)
+    }
+  } catch (e) {
+    // A malformed field can throw on coercion. Keep the rest of the status.
+    return { queuedCount: 0, runningCount: 0, pausedCount: 0, active: [], recent: [] }
+  }
+}
+
+function batchJobRows(rows) {
+  var jobs = []
+  list(rows).forEach(function(row) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return
+    var jobId = text(row.job_id)
+    var status = text(row.status)
+    if (!jobId || !status) return
+    jobs.push({
+      jobId: jobId,
+      status: status,
+      model: text(row.model),
+      itemsDone: number(row.items_done),
+      itemsTotal: number(row.items_total),
+      itemsFailed: number(row.items_failed),
+      costUsd: number(row.cost_usd),
+      waitReason: text(row.wait_reason),
+      pauseKind: text(row.pause_kind),
+      pauseReason: text(row.pause_reason),
+      error: text(row.error)
+    })
+  })
+  return jobs
 }
 
 // The run that holds a queued task's project: {run_id, status, pending}.

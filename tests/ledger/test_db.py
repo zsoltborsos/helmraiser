@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import gc
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -783,6 +785,33 @@ class TestUpgradeFromVersion12:
             assert first.result(timeout=10) == second.result(timeout=10) == SCHEMA_VERSION
 
         assert backup_attempts == ["first"]
+        assert len(backups(path, version=12)) == 1
+
+    def test_upgrade_lock_creation_failure_defers_upgrade(self, tmp_path: Path, monkeypatch):
+        path = tmp_path / "helmraiser.db"
+        make_v12_ledger(path)
+        lock = tmp_path / "helmraiser.db.upgrade.lock"
+        real_open = os.open
+
+        def open_without_free_inodes(target, *args, **kwargs):
+            if str(target) == str(lock):
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), lock)
+            return real_open(target, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", open_without_free_inodes)
+            with Ledger(path) as ledger:
+                assert ledger.schema_version == 12
+                assert ledger.get_run("run-1")["status"] == "awaiting_approval"
+                assert ledger.upgrade_pending is not None
+                assert f"cannot open upgrade lock {lock}" in ledger.upgrade_pending
+                assert os.strerror(errno.ENOSPC) in ledger.upgrade_pending
+        assert not lock.exists()
+        assert backups(path, version=12) == []
+
+        with Ledger(path) as ledger:
+            assert ledger.schema_version == SCHEMA_VERSION
+            assert ledger.upgrade_pending is None
         assert len(backups(path, version=12)) == 1
 
     def test_upgrade_lock_released_after_failed_backup(self, tmp_path: Path, monkeypatch):

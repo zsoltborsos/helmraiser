@@ -506,7 +506,18 @@ class Ledger:
                 return version
 
         lock_path = self.db_path.with_name(f"{self.db_path.name}.upgrade.lock")
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            # The ledger may still be usable even if the directory has no free inodes.
+            version = self._schema_version(conn)
+            assert version is not None
+            if version != SCHEMA_VERSION:
+                self.upgrade_pending = (
+                    f"ledger upgrade to version {SCHEMA_VERSION} pending: "
+                    f"cannot open upgrade lock {lock_path}: {exc}"
+                )
+            return version
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:

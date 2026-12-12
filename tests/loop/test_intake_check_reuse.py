@@ -231,6 +231,38 @@ def test_changed_inputs_run_again(draft, data_dir, preflight, changed, tmp_proje
         assert preflight.calls[1][:2] == (ref, new_head)
 
 
+@pytest.mark.parametrize(
+    "env_config",
+    [
+        '[defaults.env]\nMODE = "$CHECK_MODE"\nROOT = "${HELMRAISER_WORKTREE}"\n',
+        '[[services]]\nname = "db"\nimage = "test-db"\nport = 5432\n'
+        'env = { MODE = "$CHECK_MODE", ROOT = "${HELMRAISER_WORKTREE}" }\n',
+    ],
+    ids=["project env", "service env"],
+)
+def test_reuse_tracks_expanded_host_env(
+    draft, data_dir, preflight, tmp_project, monkeypatch, env_config
+):
+    project_config = tmp_project / ".helmraiser" / "project.toml"
+    project_config.parent.mkdir()
+    project_config.write_text(env_config)
+    monkeypatch.setenv("CHECK_MODE", "a")
+    monkeypatch.setenv("HELMRAISER_WORKTREE", "/original-host-worktree")
+    first = check(draft, data_dir)["check"]
+    assert first["summary"] == "green"
+    assert "reused" not in first
+
+    monkeypatch.setenv("CHECK_MODE", "b")
+    assert "reused" not in check(draft, data_dir)["check"]
+    assert len(preflight.calls) == 2
+
+    monkeypatch.setenv("CHECK_MODE", "a")
+    # Preflight supplies its own HELMRAISER_WORKTREE regardless of the host value.
+    monkeypatch.setenv("HELMRAISER_WORKTREE", "/different-host-worktree")
+    assert "reused" in check(draft, data_dir)["check"]
+    assert len(preflight.calls) == 2
+
+
 @pytest.mark.parametrize("changed", ["draft", "checkout HEAD"])
 def test_changed_implicit_red_inputs_expose_failure(
     draft, data_dir, preflight, tmp_project, changed
@@ -288,6 +320,7 @@ def test_expired_entry_runs_again_and_prunes_other_old_entries(
         ("green with nonzero exit", False),
         ("expected red with zero exit", True),
         ("expected red without exit", True),
+        ("expected red with sandbox hint", True),
         ("green for declared red", True),
         ("unreadable", False),
     ],
@@ -310,6 +343,8 @@ def test_bad_entry_runs_again(draft, data_dir, preflight, bad, declared_red):
             del step["tail"]
         elif bad == "green with nonzero exit":
             step["exit_code"] = 1
+        elif bad == "expected red with sandbox hint":
+            step["hint"] = "Sandbox denied access"
         else:
             step["exit_code"] = None if bad == "expected red without exit" else 0
             if bad == "green for declared red":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -46,7 +47,12 @@ from helmraiser.task.loader import (
     write_task,
 )
 from helmraiser.task.model import ISOLATIONS, ModelSpec, TaskSpec, VerifyStep
-from helmraiser.task.project import effective_env, effective_setup, load_project_defaults
+from helmraiser.task.project import (
+    effective_env,
+    effective_setup,
+    expand_env,
+    load_project_defaults,
+)
 from helmraiser.task.schema import protected_path_errors, validate_task
 from helmraiser.task.structural import (
     RELATED_TESTS_AUTO_ADD_LIMIT,
@@ -539,14 +545,29 @@ def _acceptance_cache_key(spec: TaskSpec, steps: list[VerifyStep]) -> tuple[str,
         ref = _acceptance_ref(spec)
         commit = _acceptance_commit(project, ref)
         defaults = load_project_defaults(project)
+        host_env = dict(os.environ)
+        # Preflight supplies these via runner.helmraiser_env; host values don't affect it.
+        for name in (
+            "HELMRAISER_RUN_ID",
+            "HELMRAISER_WORKTREE",
+            "HELMRAISER_EVIDENCE_DIR",
+            "HELMRAISER_BASE_SHA",
+        ):
+            host_env.pop(name, None)
         inputs = {
             "project": str(project),
             "commit": commit,
             "steps": [asdict(step) for step in steps],
             "setup": defaults.setup,
             "setup_config": asdict(defaults.setup_config),
+            # Keep templates too: a runtime reference and its escaped literal can
+            # expand to the same string here but have different values in preflight.
             "env": defaults.env,
-            "services": [asdict(service) for service in defaults.services],
+            "expanded_env": expand_env(defaults.env, host_env),
+            "services": [
+                {**asdict(service), "expanded_env": expand_env(service.env, host_env)}
+                for service in defaults.services
+            ],
             "deny_read": defaults.deny_read,
             "worktree_dir": defaults.worktree_dir,
             "code_tree": version.tree,
@@ -604,6 +625,8 @@ def _valid_cached_result(result: object, steps: list[VerifyStep]) -> TypeGuard[d
         ):
             return False
         exit_code = record["exit_code"]
+        if exit_code != 0 and record["hint"] is not None:
+            return False  # The live classifier calls this sandbox, not expected red.
         if step.red_on_base and exit_code in (None, 0):
             return False
         if record["class"] != ("green" if exit_code == 0 else "expected red"):

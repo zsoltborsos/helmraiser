@@ -970,13 +970,21 @@ class GovernedRun:
         feedback_limit = max(0, int(self.config.get("review_feedback_rounds", 1)))
         round_abandoned = False
 
-        # Findings go back whatever the verdict: "uncertain" (chosen by the reviewer, or
-        # forced when evidence fails or goes unassessed) still names real defects.
+        # Send all findings back if any are severe, the verdict is uncertain or forced,
+        # or an evidence check is unmet. Otherwise, leave minor findings for the approver.
         while (
             feedback_limit > self.review_rounds
             and self.verdict is not None
             and self.verdict.parsed
             and self.verdict.findings
+            and (
+                self.verdict.severe
+                or self.verdict.verdict == "uncertain"
+                or self.verdict.forced is not None
+                or any(
+                    check.get("meets_criteria") is False for check in self.verdict.evidence_checks
+                )
+            )
         ):
             completed = await self._run_review_round(
                 review_feedback_prompt(self.verdict.findings),

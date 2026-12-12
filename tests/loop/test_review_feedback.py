@@ -81,6 +81,35 @@ async def test_severe_review_gets_fix_round_and_second_review(
 
 
 @pytest.mark.parametrize("verdict", ["concerns", "pass"])
+async def test_minor_only_review_ends_without_round(make_task, make_run, ledger, verdict):
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": [
+                PiScript(files=[("done.txt", "first\n")]),
+                PiScript(files=[("done.txt", "clear output\n")]),
+            ],
+            "review": [
+                PiScript(final_text=verdict_text(verdict, MINOR)),
+                PiScript(final_text=verdict_text("pass")),
+            ],
+        }
+    )
+    run, _ = make_run(make_task(), adapter)
+
+    outcome = await run.run()
+
+    assert outcome.review_rounds == 0
+    assert len(adapter.calls_for("implement")) == len(adapter.calls_for("review")) == 1
+    assert outcome.status == "awaiting_approval" and outcome.failure_reason is None
+    assert outcome.pending_approval == "merge"
+    assert outcome.verdict["verdict"] == verdict
+    assert outcome.verdict["findings"] == MINOR
+    assert not [
+        e for e in ledger.events(run.run_id) if e["type"] in {"review_feedback", "escalated"}
+    ]
+
+
+@pytest.mark.parametrize("verdict", ["concerns", "pass"])
 async def test_minor_only_review_forced_uncertain_runs_round(
     make_task, make_run, ledger, data_dir, verdict
 ):

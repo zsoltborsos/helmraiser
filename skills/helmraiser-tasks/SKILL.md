@@ -18,11 +18,13 @@ See [Trying commands in the sandbox](../../docs/reference.md#trying-commands-in-
 
 ## 2. Prove acceptance before queueing
 
-Queue with `helmraiser intake <file> --check --yes`: it runs every `verify` and
-`evidence` command on the unchanged base (the task's local `base:` branch, else the
-primary checkout's committed HEAD) and queues only when each step is `green`
-or `expected red` (fails only because a file the task creates is missing). Use
-`--check` alone to look first. For a single command, use `helmraiser preflight`.
+Queue with `helmraiser intake <file> --check --yes`: it queues only when each step
+is `green` or `expected red`. A fresh check runs every `verify` and `evidence`
+command on the unchanged base (the task's local `base:` branch, else the primary
+checkout's committed HEAD). Use `--check` alone to look first. The following
+`--check --yes` reuses a recent passing `--check` on the same base commit with
+unchanged check inputs, so looking first need not run the gates twice.
+For a single command, use `helmraiser preflight`.
 Expect only failures the task explicitly intends to fix; investigate any others.
 Steps run under `bash -o pipefail`, so `cmd | grep -q x` fails whenever `cmd` exits
 non-zero, even on a match: capture the output first (`out=$(cmd || true)`), then grep it.

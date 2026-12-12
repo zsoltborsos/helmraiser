@@ -731,14 +731,20 @@ checkout) runs inside `srt` with the same read rules and network allowlist as a 
 Without a working `srt`, intake refuses to ask the model unless
 `isolation.intake_unsandboxed` is `true` in `~/.helmraiser/config.json`.
 
-Before accepting with `--yes`, use `helmraiser intake <file> --check`. The check runs in a
-throwaway worktree of the task's local `base:` branch (`refs/heads/<base>`, the branch a run
-starts from), or of committed HEAD when the task has no `base:`. Check-only never
+Before accepting with `--yes`, use `helmraiser intake <file> --check`. A fresh check runs
+in a throwaway worktree of the task's local `base:` branch (`refs/heads/<base>`, the branch
+a run starts from), or of committed HEAD when the task has no `base:`. Check-only never
 opens an editor or writes to the ledger, and leaves an already-valid file byte-for-byte
 unchanged. If intake needs a model proposal, it saves the validated proposal as a draft
 without an approval stamp, even if the check fails. `--check --propose` is also check-only.
 `--check --yes` queues and approves only after a successful check; on check failure it
 leaves the file and ledger unchanged.
+
+Both `--check` and `--check --yes` reuse a passing result less than 24 hours old when
+the project, base commit, ordered steps, project defaults used by the check, Helmraiser
+package tree, and inputs to `expected red` classification match. Use `--check --recheck`
+to force a fresh check. On a hit, human output shows the check time and base commit;
+JSON reports them as `check.reused.created_at` and `check.reused.commit`.
 
 For a newly queued task with `paths:`, `intake --yes` (with or without `--check`)
 appends the tracked related tests it detects, up to 20 tests. A related test must use
@@ -764,10 +770,10 @@ file and queued snapshot; original YAML formatting and comments are not preserve
 It still updates status, approval metadata, accepted proposal fields and an explicit
 `--origin`.
 
-The check runs verify commands, then evidence commands, serially with each step's own
-timeout and explicit sandbox setting. It uses the same preflight machinery as scout:
-a throwaway worktree of the project's committed HEAD (not dirty working-copy content),
-project setup and services, and the verify sandbox settings. No extra pi session runs
+A fresh check runs verify commands, then evidence commands, serially with each step's
+own timeout and explicit sandbox setting. It uses the same preflight machinery as scout:
+a throwaway worktree at a committed revision (not dirty working-copy content), project
+setup and services, and the verify sandbox settings. No extra pi session runs
 beyond intake's model when a proposal is needed. Each step reports `name: class`:
 `green`, `expected red`, `sandbox`, or `fail`; failures include the diagnostic excerpt
 and any sandbox hint. Exit 0 means all steps are green or expected red; otherwise it

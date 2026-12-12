@@ -31,6 +31,7 @@ The panel lists the following:
   (`1/2 runs`), with **Start** / **Stop**
 - subscription usage meters for the 5-hour, weekly and monthly windows, plus an
   **On** / **Off** control for caps enforcement
+- each running run: task, stage, iteration, cost and minutes
 - a read-only **Batch jobs** section with job IDs and status-specific details such as
   progress, wait reasons or how to resume a pause. Active jobs come before jobs that
   ended in the last 24 hours; `None` when empty

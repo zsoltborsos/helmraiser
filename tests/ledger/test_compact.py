@@ -1,14 +1,17 @@
 """Historical tool output compaction against real ledgers and run directories."""
 
 import json
+import os
+import shutil
 import sqlite3
 import stat
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from helmraiser.ledger.compact import _compact_rows, _rewrite_run_file
+from helmraiser.ledger.compact import _compact_rows, _rewrite_run_file, compact
 from helmraiser.ledger.db import Ledger
 from tests.ledger.test_db import make_spec, run_row
 
@@ -186,3 +189,128 @@ def test_rewrite_run_file_keeps_original_on_replace_failure(tmp_path: Path, monk
         _rewrite_run_file(path)
     assert path.read_bytes() == original
     assert list(path.parent.iterdir()) == [path]
+
+
+def test_compact_vacuums_and_is_idempotent(ledger: Ledger, tmp_path: Path, monkeypatch):
+    for _ in range(6):
+        ledger.append_event(
+            _RUN_ID,
+            "pi",
+            "tool_execution_end",
+            {"result": {"content": [{"type": "text", "text": "x" * 200_000}]}},
+        )
+    conn = ledger._get_conn()
+    assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    main_before = ledger.db_path.stat().st_size
+    ledger.append_event(_RUN_ID, "pi", "tool_execution_end", _TOOL_PAYLOAD)
+    wal = tmp_path / "helmraiser.db-wal"
+    wal_before = wal.stat().st_size
+    assert wal_before > 0
+
+    previous_tmpdir = tmp_path / "previous"
+    previous_tmpdir.mkdir()
+    monkeypatch.setenv("SQLITE_TMPDIR", str(previous_tmpdir))
+    statements = []
+    conn.set_trace_callback(lambda sql: statements.append((sql, os.environ.get("SQLITE_TMPDIR"))))
+    result = compact(ledger, tmp_path)
+    conn.set_trace_callback(None)
+
+    assert ledger.db_path.stat().st_size < main_before
+    assert wal.stat().st_size == 0
+    assert result == {
+        "rows_examined": 7,
+        "rows_slimmed": 7,
+        "rows_unparseable": 0,
+        "files_rewritten": 0,
+        "bytes_before": main_before + wal_before,
+        "bytes_after": ledger.db_path.stat().st_size + wal.stat().st_size,
+        "vacuum": "done",
+    }
+    assert [
+        (sql, env) for sql, env in statements if sql.startswith(("VACUUM", "PRAGMA wal_checkpoint"))
+    ] == [
+        ("PRAGMA wal_checkpoint(TRUNCATE)", str(tmp_path)),
+        ("VACUUM", str(tmp_path)),
+        ("PRAGMA wal_checkpoint(TRUNCATE)", str(tmp_path)),
+    ]
+    assert os.environ["SQLITE_TMPDIR"] == str(previous_tmpdir)
+    again = compact(ledger, tmp_path)
+    assert again["rows_examined"] == 7
+    assert again["rows_slimmed"] == 0
+    assert again["files_rewritten"] == 0
+
+
+def test_compact_run_files_flag_and_scope(ledger: Ledger, tmp_path: Path):
+    runs = tmp_path / "runs"
+    mirror = runs / _RUN_ID / "events.jsonl"
+    session = mirror.parent / "sessions" / "events.jsonl"
+    unchanged = runs / "another-run" / "events.jsonl"
+    symlinked_run_target = tmp_path / "detached-run" / "events.jsonl"
+    for path in (session, unchanged, symlinked_run_target):
+        path.parent.mkdir(parents=True)
+    (runs / "symlinked-run").symlink_to(symlinked_run_target.parent, target_is_directory=True)
+    symlinked_mirror = runs / "run-with-link" / "events.jsonl"
+    symlinked_mirror.parent.mkdir()
+    symlinked_mirror.symlink_to(session)
+    original = _mirror_line(_mirror_record("tool_execution_end", _TOOL_PAYLOAD))
+    for path in (mirror, session, symlinked_run_target):
+        path.write_bytes(original)
+    unchanged.write_bytes(b"not JSON\n")
+    unchanged_inode = unchanged.stat().st_ino
+    mirror_inode = mirror.stat().st_ino
+    ledger.append_event(_RUN_ID, "pi", "tool_execution_end", _TOOL_PAYLOAD)
+
+    off = compact(ledger, tmp_path, vacuum=False, run_files=False)
+    assert off["vacuum"] == "off"
+    assert off["rows_slimmed"] == 1
+    assert off["files_rewritten"] == 0
+    assert mirror.read_bytes() == original
+    assert mirror.stat().st_ino == mirror_inode
+
+    result = compact(ledger, tmp_path, vacuum=False)
+    assert result["files_rewritten"] == 1
+    assert result["rows_slimmed"] == 0
+    assert mirror.stat().st_ino != mirror_inode
+    assert json.loads(mirror.read_bytes())["payload"] == _TOOL_SLIMMED
+    assert unchanged.read_bytes() == b"not JSON\n"
+    assert unchanged.stat().st_ino == unchanged_inode
+    assert session.read_bytes() == original
+    assert symlinked_run_target.read_bytes() == original
+    assert symlinked_mirror.is_symlink()
+
+    again = compact(ledger, tmp_path, vacuum=False)
+    assert again["rows_slimmed"] == 0
+    assert again["files_rewritten"] == 0
+
+
+def test_compact_skips_vacuum_when_space_is_low(ledger: Ledger, tmp_path: Path, monkeypatch):
+    ledger.append_event(_RUN_ID, "pi", "tool_execution_end", _TOOL_PAYLOAD)
+    monkeypatch.delenv("SQLITE_TMPDIR", raising=False)
+
+    def low_space(path):
+        assert path == ledger.db_path.parent
+        return SimpleNamespace(free=0)
+
+    monkeypatch.setattr(shutil, "disk_usage", low_space)
+    statements = []
+    ledger._get_conn().set_trace_callback(statements.append)
+    result = compact(ledger, tmp_path)
+    assert result["vacuum"] == f"skipped: 0 bytes free, {ledger.db_path.stat().st_size} needed"
+    assert result["rows_slimmed"] == 1
+    assert ledger.events(_RUN_ID)[0]["payload"] == _TOOL_SLIMMED
+    assert not any(sql.startswith(("VACUUM", "PRAGMA wal_checkpoint")) for sql in statements)
+    assert "SQLITE_TMPDIR" not in os.environ
+
+
+def test_compact_reports_busy_checkpoint(ledger: Ledger, tmp_path: Path, monkeypatch):
+    ledger.append_event(_RUN_ID, "pi", "tool_execution_end", _TOOL_PAYLOAD)
+    monkeypatch.delenv("SQLITE_TMPDIR", raising=False)
+    ledger._get_conn().execute("PRAGMA busy_timeout=0")
+    with Ledger(ledger.db_path, read_only=True) as reader, reader.read_snapshot():
+        assert reader.events(_RUN_ID)[0]["payload"] == _TOOL_PAYLOAD
+        with pytest.raises(sqlite3.OperationalError, match="checkpoint is busy"):
+            compact(ledger, tmp_path)
+    assert "SQLITE_TMPDIR" not in os.environ
+    assert ledger.events(_RUN_ID)[0]["payload"] == _TOOL_SLIMMED
+    assert compact(ledger, tmp_path)["vacuum"] == "done"
+    assert "SQLITE_TMPDIR" not in os.environ

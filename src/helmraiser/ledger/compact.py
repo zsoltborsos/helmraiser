@@ -2,6 +2,8 @@
 
 import json
 import os
+import shutil
+import sqlite3
 import stat
 import tempfile
 from pathlib import Path
@@ -87,3 +89,79 @@ def _rewrite_run_file(path: Path) -> bool:
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
+
+
+def _compact_run_files(data_dir: Path) -> int:
+    try:
+        runs = os.scandir(data_dir / "runs")
+    except FileNotFoundError:
+        return 0
+    rewritten = 0
+    with runs:
+        for run in runs:
+            if not run.is_dir(follow_symlinks=False):
+                continue
+            path = Path(run.path) / "events.jsonl"
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(mode) and _rewrite_run_file(path):
+                rewritten += 1
+    return rewritten
+
+
+def _ledger_bytes(db_path: Path) -> int:
+    size = db_path.stat().st_size
+    try:
+        size += db_path.with_name(f"{db_path.name}-wal").stat().st_size
+    except FileNotFoundError:
+        pass
+    return size
+
+
+def _truncate_wal(conn: sqlite3.Connection) -> None:
+    busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if busy:
+        raise sqlite3.OperationalError("ledger WAL checkpoint is busy")
+
+
+def _vacuum(ledger: Ledger) -> str:
+    db_dir = ledger.db_path.parent
+    free = shutil.disk_usage(db_dir).free
+    size = ledger.db_path.stat().st_size
+    if free < size:
+        return f"skipped: {free} bytes free, {size} needed"
+
+    previous_tmpdir = os.environ.get("SQLITE_TMPDIR")
+    os.environ["SQLITE_TMPDIR"] = str(db_dir)
+    try:
+        conn = ledger._get_conn()
+        _truncate_wal(conn)
+        conn.execute("VACUUM")
+        _truncate_wal(conn)
+    finally:
+        if previous_tmpdir is None:
+            del os.environ["SQLITE_TMPDIR"]
+        else:
+            os.environ["SQLITE_TMPDIR"] = previous_tmpdir
+    return "done"
+
+
+def compact(
+    ledger: Ledger, data_dir: Path, *, vacuum: bool = True, run_files: bool = True
+) -> dict[str, Any]:
+    """Slim stored tool results with no active writers, optionally reclaiming DB space."""
+    bytes_before = _ledger_bytes(ledger.db_path)
+    rows_examined, rows_slimmed, rows_unparseable = _compact_rows(ledger)
+    files_rewritten = _compact_run_files(data_dir) if run_files else 0
+    vacuum_result = _vacuum(ledger) if vacuum else "off"
+    return {
+        "rows_examined": rows_examined,
+        "rows_slimmed": rows_slimmed,
+        "rows_unparseable": rows_unparseable,
+        "files_rewritten": files_rewritten,
+        "bytes_before": bytes_before,
+        "bytes_after": _ledger_bytes(ledger.db_path),
+        "vacuum": vacuum_result,
+    }

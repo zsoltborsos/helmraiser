@@ -7,6 +7,7 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -89,6 +90,29 @@ def test_no_fork_without_an_active_experiment(make_task, ledger, config, monkeyp
     assert fork_decision(task, ledger, config, NOW) is None
     ledger.end_experiment(start(ledger), "stopped")
     assert fork_decision(task, ledger, config, NOW) is None
+
+
+@pytest.mark.parametrize(("fraction", "paired"), [(0.85, False), (0.4, True)])
+def test_fork_decision_uses_supplied_readings(
+    make_task, ledger, config, monkeypatch, fraction, paired
+):
+    monkeypatch.setattr(
+        experiments, "codex_weekly_fraction", lambda *args: pytest.fail("fallback brake read")
+    )
+    readings = Mock(return_value={"openai-codex": {"week": {"fraction": fraction}}})
+    task = make_task()
+
+    assert fork_decision(task, ledger, config, NOW, readings=readings) is None
+    readings.assert_not_called()
+
+    experiment_id = start(ledger)
+    fork = fork_decision(task, ledger, config, NOW, readings=readings)
+
+    readings.assert_called_once_with()
+    assert fork is not None and fork.experiment_id == experiment_id
+    assert fork.paired is paired
+    if not paired:
+        assert fork.runs() == (RunArm("A"), None)
 
 
 def test_no_fork_on_a_ledger_without_experiment_tables(make_task, config, tmp_path, reading):

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -163,12 +163,21 @@ class Fork:
 def codex_weekly_fraction(ledger: Ledger, config: dict[str, Any], now: float) -> float | None:
     """The codex weekly usage fraction the quota brake compares; None without a reading."""
     readings = usage(ledger, config, now, live=live_for(ledger, config, now))
+    return _codex_weekly_fraction_from_readings(readings)
+
+
+def _codex_weekly_fraction_from_readings(readings: Mapping[str, Any]) -> float | None:
     fraction = ((readings.get(BRAKE_PROVIDER) or {}).get(BRAKE_WINDOW) or {}).get("fraction")
     return None if fraction is None else float(fraction)
 
 
 def fork_decision(
-    task: TaskSpec, ledger: Ledger, config: dict[str, Any], now: float
+    task: TaskSpec,
+    ledger: Ledger,
+    config: dict[str, Any],
+    now: float,
+    *,
+    readings: Callable[[], Mapping[str, Any]] | None = None,
 ) -> Fork | None:
     """Decide, when a worker is about to claim queued ``task``, whether it forks.
 
@@ -178,7 +187,8 @@ def fork_decision(
     experiment has a pair for it that is picked or has a run that did not fail (a
     re-queued task). Otherwise the task forks into a pair, unless codex weekly usage
     is at or above the experiment's quota brake or has no reading: then it runs
-    unpaired on the control arm.
+    unpaired on the control arm. If supplied, ``readings`` is called only when the
+    quota brake needs a usage reading.
 
     An unpicked pair whose two runs both ended as failed or aborted (a retried pair)
     is claimed again: the fork carries its labels, and the claim gives its row the new
@@ -212,7 +222,11 @@ def fork_decision(
             return None
         labels = (str(pair["arm_x"]), str(pair["arm_y"]))
     arms = {name: RunArm.from_overrides(name, experiment["arms"][name]) for name in ARM_NAMES}
-    fraction = codex_weekly_fraction(ledger, config, now)
+    fraction = (
+        _codex_weekly_fraction_from_readings(readings())
+        if readings is not None
+        else codex_weekly_fraction(ledger, config, now)
+    )
     paired = fraction is not None and fraction < float(experiment["quota_brake"])
     return Fork(int(experiment["id"]), arms, paired, labels)
 

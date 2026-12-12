@@ -1922,17 +1922,28 @@ never moved by this check.
 
 **Landing a pull request.** `helmraiser land <run-or-unique-prefix> [--json]` takes a
 `delivery: pr` run awaiting **merge** approval (or an already approved run with a PR)
-through preflight, optional [Leeboard holds](#leeboard-optional), the same delivery as `approve`, CI,
-and a fresh fetch of `origin/<base>`. It requires that fetched base to be an ancestor
-of the run head and the remote PR branch to equal that head, then non-force pushes
-that exact head to `origin`'s run base, attempts a safe local fast-forward, and confirms
+through preflight, optional [Leeboard holds](#leeboard-optional), and the same delivery
+as `approve`. After approval, `land` fetches `origin/<base>`. If the fetched base is
+not an ancestor of the PR head, the `integrate` step merges it into the PR branch when
+the files changed on each side since their merge base do not overlap and Git can merge
+cleanly. CI runs on the merge commit without a new LLM review. Each integration updates
+the run's `head_commit` and `base_commit` and records a `rebased` event with `by: land`
+before waiting for CI. If files overlap or Git reports a conflict, `land` refuses with
+the `helmraiser rework <run> --rebase` hint.
+
+For each CI wait, `land` requires GitHub to report the expected PR head before it
+reads the checks. After CI it fetches the base again. If the base moved during CI,
+`land` integrates and waits for CI on the new head. It integrates at most three times
+per invocation; if the base keeps moving, run `helmraiser land <run>` again. Once the
+fetched base is an ancestor and the local and remote PR heads match, `land` non-force
+pushes the head to `origin`'s run base, attempts a safe local fast-forward, and confirms
 the PR shows `MERGED`. No `gh pr merge`, force-push or branch deletion is used.
 The base must have no upstream configured or track exactly `origin/<base>`.
 Direct write permission to `<base>` is required: a protected base can reject the push,
 and `land` reports git's refusal.
 
-CI polling defaults to `--timeout 1800` seconds and `--interval 10` seconds; interval
-`0` is allowed. Missing checks are retried for a 60-second grace before failing closed.
+CI polling defaults to `--timeout 1800` seconds per head and `--interval 10` seconds;
+interval `0` is allowed. Missing checks are retried for a 60-second grace before failing closed.
 Use `--no-ci` only for repositories without CI: it accepts absent checks immediately,
 but existing checks still must pass. A failed or timed-out landing leaves the approved
 run `landed` with its PR; re-running is safe and skips approval. Each attempt on a run

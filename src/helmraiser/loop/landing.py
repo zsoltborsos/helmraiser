@@ -21,6 +21,11 @@ COMMAND_TIMEOUT = 60.0
 NO_CHECKS_GRACE = 60.0
 CONFIRM_ATTEMPTS = 10
 CONFIRM_INTERVAL = 3.0
+MAX_INTEGRATIONS = 3
+
+
+class _BaseMoved(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -39,6 +44,7 @@ def land_run(
     interval: float = 10,
     no_ci: bool = False,
     progress: Callable[[dict[str, str]], None] | None = None,
+    on_integrated: Callable[[dict[str, Any]], None] | None = None,
 ) -> LandingResult:
     """Land an eligible PR run, stopping at the first failure without rolling back approval."""
     steps: list[dict[str, str]] = []
@@ -48,6 +54,7 @@ def land_run(
     pr_url = str(row.get("pr_url") or "")
     head = str(row.get("head_commit") or "")
     local_status = "skipped"
+    integrations = 0
 
     def record(name: str, status: str, detail: str) -> None:
         step = {"name": name, "status": status, "detail": detail}
@@ -70,6 +77,21 @@ def land_run(
             },
             0,
         )
+
+    def integrate_base() -> None:
+        nonlocal current, head, integrations
+        current = "integrate"
+        info = integrate(project, branch, base, head, run_id)
+        integrations += 1
+        head = info["head"]
+        record(
+            current,
+            "ok",
+            f"merged origin/{base} ({info['base_commit']}) into {branch} as {head}; "
+            f"{info['moved_paths']} moved files",
+        )
+        if on_integrated is not None:
+            on_integrated(info)
 
     current = "preflight"
     try:
@@ -98,9 +120,7 @@ def land_run(
             if state == "CLOSED":
                 raise RuntimeError("pull request closed without merging")
             if state == "MERGED" and not head:
-                head = _checked(
-                    ["git", "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}"], project
-                )
+                head = _local_head(project, branch)
             record(current, "skipped", "already approved")
             if state == "MERGED":
                 for name in ("ci", "sync", "push", "local", "confirm"):
@@ -113,20 +133,41 @@ def land_run(
             pr_url = url
             action = "updated" if row.get("pr_url") else "opened"
             record(current, "ok", f"{action} {pr_url}")
-        current = "ci"
-        detail = wait_for_checks(
-            project,
-            pr_url,
-            run_id,
-            timeout=timeout,
-            interval=interval,
-            no_ci=no_ci,
-            expected_head=head or None,
-        )
-        record(current, "ok", detail)
         current = "sync"
-        head = sync_head(project, branch, base, run_id)
-        record(current, "ok", f"origin/{base} is an ancestor; PR branch matches {head}")
+        if not head:
+            head = _local_head(project, branch)
+        _fetch_base(project, base)
+        if not _base_is_ancestor(project, base, head):
+            integrate_base()
+
+        while True:
+            current = "ci"
+            detail = wait_for_checks(
+                project,
+                pr_url,
+                run_id,
+                timeout=timeout,
+                interval=interval,
+                no_ci=no_ci,
+                expected_head=head,
+            )
+            record(current, "ok", detail)
+            current = "sync"
+            try:
+                synced_head = sync_head(project, branch, base, run_id)
+            except _BaseMoved:
+                if integrations >= MAX_INTEGRATIONS:
+                    raise RuntimeError(
+                        f"origin/{base} kept moving; run helmraiser land {run_id} again"
+                    ) from None
+                record(current, "warn", f"origin/{base} moved during CI")
+                integrate_base()
+                continue
+            if integrations and synced_head != head:
+                raise RuntimeError(f"PR branch head {synced_head} differs from CI head {head}")
+            head = synced_head
+            record(current, "ok", f"origin/{base} is an ancestor; PR branch matches {head}")
+            break
         current = "push"
         push_base(project, base, head)
         record(current, "ok", f"pushed {head} to origin/{base}")
@@ -254,8 +295,7 @@ def _rework_hint(base: str, run_id: str) -> str:
     )
 
 
-def sync_head(project: Path, branch: str, base: str, run_id: str) -> str:
-    """Fetch the base and require ancestry plus exact local/remote PR head equality."""
+def _fetch_base(project: Path, base: str) -> None:
     _checked(
         [
             "git",
@@ -267,16 +307,25 @@ def sync_head(project: Path, branch: str, base: str, run_id: str) -> str:
         ],
         project,
     )
-    head = _local_head(project, branch)
+
+
+def _base_is_ancestor(project: Path, base: str, head: str) -> bool:
     result = _run(
         ["git", "merge-base", "--is-ancestor", f"refs/remotes/origin/{base}", head], project
     )
-    if result.returncode == 1:
-        raise RuntimeError(
+    if result.returncode not in (0, 1):
+        raise RuntimeError(result.stderr.strip() or "cannot check origin base ancestry")
+    return result.returncode == 0
+
+
+def sync_head(project: Path, branch: str, base: str, run_id: str) -> str:
+    """Fetch the base and require ancestry plus exact local/remote PR head equality."""
+    _fetch_base(project, base)
+    head = _local_head(project, branch)
+    if not _base_is_ancestor(project, base, head):
+        raise _BaseMoved(
             f"origin/{base} is not an ancestor of {branch}; {_rework_hint(base, run_id)}"
         )
-    if result.returncode:
-        raise RuntimeError(result.stderr.strip() or "cannot check origin base ancestry")
     _require_remote_head(project, branch, head)
     return head
 

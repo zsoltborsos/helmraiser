@@ -410,6 +410,8 @@ def operation(monkeypatch, tmp_path):
     for name in ("preflight", "push_base", "confirm_merged"):
         monkeypatch.setattr(landing, name, lambda *a, _name=name: calls.append(_name))
     monkeypatch.setattr(landing, "check_hold", lambda *a, **kw: HoldCheck("clear"))
+    monkeypatch.setattr(landing, "_fetch_base", lambda *a: None)
+    monkeypatch.setattr(landing, "_base_is_ancestor", lambda *a: True)
     monkeypatch.setattr(landing, "wait_for_checks", lambda *a, **kw: "passed")
     monkeypatch.setattr(landing, "sync_head", lambda *a: "sha")
     monkeypatch.setattr(landing, "pr_state", lambda *a: "OPEN")

@@ -307,29 +307,25 @@ def test_approval_push_mapping_cannot_bypass_ci(env, destination):
     ]
 
 
-def test_origin_ahead_refuses(env):
+def test_origin_ahead_refuses(env, tmp_path):
     out = env.new()
-    (env.project / "README.md").write_text("origin ahead")
-    git(env.project, "commit", "-am", "origin ahead")
-    git(env.project, "push", "origin", "main")
-    git(env.project, "reset", "--hard", "HEAD^")
-    before = git(env.origin, "rev-parse", "main")
+    before = _advance_origin(env, tmp_path, path="done.txt")
     result = env.land(out)
     assert result.exit_code == 1, result.output
     payload = json.loads(result.stdout)
-    assert payload["steps"][-1]["name"] == "sync"
+    assert payload["steps"][-1]["name"] == "integrate"
     assert f"helmraiser rework {out['run_id']} --rebase" in payload["error"]
     assert "update local main from origin" in payload["error"]
     assert git(env.origin, "rev-parse", "main") == before
 
 
-def _advance_origin(env, tmp_path):
+def _advance_origin(env, tmp_path, *, path="upstream.txt"):
     writer = tmp_path / "writer"
     git(tmp_path, "clone", "--branch", "main", str(env.origin), str(writer))
     git(writer, "config", "user.name", "Test")
     git(writer, "config", "user.email", "test@example.com")
-    (writer / "upstream.txt").write_text("landed elsewhere\n")
-    git(writer, "add", "upstream.txt")
+    (writer / path).write_text("landed elsewhere\n")
+    git(writer, "add", path)
     git(writer, "commit", "-m", "upstream change")
     git(writer, "push", "origin", "main")
     return git(writer, "rev-parse", "HEAD")
@@ -713,21 +709,18 @@ def _show(env, out):
     return json.loads(result.stdout)
 
 
-def test_failed_land_after_approval_shows_in_show(env):
-    """A land that stops at sync leaves the run Landed (its PR is open), and show says so."""
+def test_failed_land_after_approval_shows_in_show(env, tmp_path):
+    """An integration refusal leaves the run Landed (its PR is open), and show says so."""
     out = env.new()
-    (env.project / "README.md").write_text("origin ahead")
-    git(env.project, "commit", "-am", "origin ahead")
-    git(env.project, "push", "origin", "main")
-    git(env.project, "reset", "--hard", "HEAD^")
+    _advance_origin(env, tmp_path, path="done.txt")
     assert env.land(out).exit_code == 1
     shown = _show(env, out)
     assert shown["status"] == "landed"
     land = shown["last_land"]
-    assert (land["result"], land["step"]) == ("failed", "sync")
+    assert (land["result"], land["step"]) == ("failed", "integrate")
     assert f"helmraiser rework {out['run_id']} --rebase" in land["error"]
     text = runner.invoke(app, ["show", out["run_id"], "--data-dir", str(env.data)]).stdout
-    assert "last_land: failed at sync: origin/main is not an ancestor" in text
+    assert "last_land: failed at integrate: overlapping paths:" in text
 
 
 def test_later_merged_land_replaces_failed_one_in_show(env):

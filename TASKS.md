@@ -119,7 +119,7 @@ kept in the run's session file, not the ledger; `ledger compact` is run by hand 
 worker stopped, never as part of an upgrade; the widget shows batch jobs read-only first.
 One line per task; delete it once its run merges.
 
-- `ledger-compact`: `helmraiser ledger compact` slims existing rows and vacuums (worker stopped, no live runs). After it, check the ledger and delete the v12 backup (ask the owner).
+- Owner step: stop the worker and run `helmraiser ledger compact` once (it landed 2026-12-12). Then check the ledger and delete the v12 backup only with the owner's OK.
 - `widget-batch-jobs`: bar count and a panel section for `status.json` `batches`, read-only.
 - `intake-check-reuse`: a queueing `--check` reuses a passing check (under 24 h) of the same steps on the same base commit, project setup and Helmraiser code; `--recheck` forces a run (Leeboard request 3a12).
 

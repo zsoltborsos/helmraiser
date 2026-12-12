@@ -104,14 +104,6 @@ Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks
   and `architecture` (with an import-graph summary as scout input).
 - A scheduled package-health check outside the scout.
 
-## Ledger, config and widget fixes (agreed 2026-12-12, queued in order)
-
-Owner decisions: an unparseable config raises instead of being reset; pi tool output is
-kept in the run's session file, not the ledger; `ledger compact` is run by hand with the
-worker stopped, never as part of an upgrade; the widget shows batch jobs read-only first.
-One line per task; delete it once its run merges.
-
-- Owner step: stop the worker and run `helmraiser ledger compact` once (it landed 2026-12-12). Then check the ledger and delete the v12 backup only with the owner's OK.
 
 ## Batch jobs (agreed 2026-12-10, after the admission tasks)
 

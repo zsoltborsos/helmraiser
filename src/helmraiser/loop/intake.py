@@ -14,9 +14,11 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+from math import isfinite
 from pathlib import Path, PurePosixPath
+from stat import S_ISREG
 from time import time
-from typing import Any
+from typing import Any, TypeGuard
 
 import yaml
 
@@ -72,6 +74,8 @@ _FENCE = re.compile(
     r"^[ \t]*```(?:yaml|yml)[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*\r?$",
     re.DOTALL | re.MULTILINE,
 )
+_ACCEPTANCE_CACHE_TTL = 24 * 60 * 60
+_ACCEPTANCE_CACHE_FILE = re.compile(r"[0-9a-f]{64}\.json")
 
 
 class IntakeSandboxError(ValueError):
@@ -562,35 +566,129 @@ def _acceptance_cache_key(spec: TaskSpec, steps: list[VerifyStep]) -> tuple[str,
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest(), commit
 
 
+def _load_acceptance_entry(path: Path) -> tuple[dict[str, Any], int | float]:
+    if not S_ISREG(path.stat().st_mode):
+        raise ValueError("not a regular cache file")
+    entry: object = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(entry, dict):
+        raise ValueError("invalid cache entry")
+    created_at: object = entry.get("created_at")
+    if (
+        not isinstance(created_at, (int, float))
+        or isinstance(created_at, bool)
+        or not isfinite(created_at)
+    ):
+        raise ValueError("invalid cache timestamp")
+    return entry, created_at
+
+
+def _valid_cached_result(result: object, steps: list[VerifyStep]) -> TypeGuard[dict[str, Any]]:
+    if (
+        not isinstance(result, dict)
+        or result.keys() != {"summary", "error", "steps"}
+        or result["error"] is not None
+        or not isinstance(result["steps"], list)
+        or len(result["steps"]) != len(steps)
+    ):
+        return False
+    for record, step in zip(result["steps"], steps, strict=True):
+        if not (
+            isinstance(record, dict)
+            and record.keys() == {"name", "exit_code", "seconds", "class", "hint", "tail"}
+            and record["name"] == step.name
+            and (record["exit_code"] is None or type(record["exit_code"]) is int)
+            and type(record["seconds"]) in (int, float)
+            and 0 <= record["seconds"] < float("inf")
+            and isinstance(record["class"], str)
+            and (record["hint"] is None or isinstance(record["hint"], str))
+            and isinstance(record["tail"], str)
+        ):
+            return False
+    summary = (
+        "expected red"
+        if any(step["class"] == "expected red" for step in result["steps"])
+        else "green"
+    )
+    return result["summary"] == summary and _check_passed(result)
+
+
+def _read_acceptance_cache(
+    path: Path, commit: str, steps: list[VerifyStep]
+) -> dict[str, Any] | None:
+    try:
+        entry, created_at = _load_acceptance_entry(path)
+        result: object = entry.get("result")
+        if (
+            entry.get("commit") == commit
+            and 0 <= time() - created_at < _ACCEPTANCE_CACHE_TTL
+            and _valid_cached_result(result, steps)
+        ):
+            return {
+                **result,
+                "reused": {
+                    "created_at": datetime.fromtimestamp(created_at, UTC).isoformat(),
+                    "commit": commit,
+                },
+            }
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, OverflowError, RecursionError):
+        pass
+    with suppress(OSError):
+        path.unlink(missing_ok=True)
+    return None
+
+
+def _prune_acceptance_cache(directory: Path, now: float) -> None:
+    with suppress(OSError):
+        for path in directory.iterdir():
+            if _ACCEPTANCE_CACHE_FILE.fullmatch(path.name):
+                with suppress(OSError, ValueError, OverflowError, RecursionError):
+                    _, created_at = _load_acceptance_entry(path)
+                    if now - created_at >= _ACCEPTANCE_CACHE_TTL:
+                        path.unlink()
+
+
 def _write_acceptance_cache(path: Path, commit: str, result: dict[str, Any]) -> None:
     temp_path = None
+    now = time()
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=path.parent, delete=False
         ) as tmp:
             temp_path = Path(tmp.name)
-            json.dump(
-                {"created_at": time(), "commit": commit, "result": result}, tmp, allow_nan=False
-            )
+            json.dump({"created_at": now, "commit": commit, "result": result}, tmp, allow_nan=False)
         temp_path.replace(path)
     except (OSError, TypeError, ValueError, RecursionError):
         if temp_path is not None:
             with suppress(OSError):
                 temp_path.unlink(missing_ok=True)
+        return
+    _prune_acceptance_cache(path.parent, now)
 
 
 def check_acceptance(spec: TaskSpec, *, config: dict[str, Any], data_dir: Path) -> dict[str, Any]:
     """Return the normalized acceptance check without preparing retry feedback."""
     steps = _acceptance_steps(spec)
     identity = _acceptance_cache_key(spec, steps)
+    if identity is None:
+        return run_acceptance_check(spec, config=config, data_dir=data_dir).result
+
+    key, commit = identity
+    path = data_dir / "intake-checks" / f"{key}.json"
+    cached = _read_acceptance_cache(path, commit, steps)
+    if cached is not None:
+        return cached
+
     checked = run_acceptance_check(spec, config=config, data_dir=data_dir)
-    if identity is not None and checked.payload is not None and _check_passed(checked.result):
-        key, commit = identity
-        if checked.payload.get("head") == commit and _acceptance_cache_key(spec, steps) == identity:
-            _write_acceptance_cache(
-                data_dir / "intake-checks" / f"{key}.json", commit, checked.result
-            )
+    if (
+        checked.payload is not None
+        and checked.payload.get("head") == commit
+        and _check_passed(checked.result)
+        and _acceptance_cache_key(spec, steps) == identity
+    ):
+        _write_acceptance_cache(path, commit, checked.result)
     return checked.result
 
 

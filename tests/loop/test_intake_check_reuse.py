@@ -5,14 +5,18 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner, Result
 
 from helmraiser.cli import app, commands, supervisor
+from helmraiser.ledger.db import Ledger
 from helmraiser.loop import intake
 from helmraiser.task.model import VerifyStep
+from helmraiser.utils.markdown import parse_frontmatter
+from tests.loop.conftest import FakeClock
 from tests.mocks.scripted_pi_adapter import ScriptedPiAdapter
 
 DRAFT = """---
@@ -88,6 +92,13 @@ def preflight(monkeypatch, configured_config) -> Preflight:
     return stub
 
 
+@pytest.fixture
+def cache_clock(monkeypatch) -> FakeClock:
+    clock = FakeClock()
+    monkeypatch.setattr(intake, "time", clock)
+    return clock
+
+
 def invoke(draft: Path, data_dir: Path, *options: str) -> Result:
     return CliRunner().invoke(app, ["intake", str(draft), "--data-dir", str(data_dir), *options])
 
@@ -98,7 +109,9 @@ def check(draft: Path, data_dir: Path, *options: str) -> dict:
     return json.loads(result.output)
 
 
-def test_passing_check_stores_normalized_result(draft, data_dir, preflight, tmp_project):
+def test_passing_check_stores_normalized_result(
+    draft, data_dir, preflight, tmp_project, cache_clock
+):
     payload = check(draft, data_dir)
 
     head = git(tmp_project, "rev-parse", "HEAD")
@@ -113,10 +126,9 @@ def test_passing_check_stores_normalized_result(draft, data_dir, preflight, tmp_
     stored = json.loads(entry.read_text())
     assert stored == {
         "commit": head,
-        "created_at": stored["created_at"],
+        "created_at": cache_clock.now,
         "result": payload["check"],
     }
-    assert isinstance(stored["created_at"], (int, float)) and stored["created_at"] > 0
     assert "reused" not in payload["check"]
 
 
@@ -133,3 +145,187 @@ def test_failed_check_is_not_stored(draft, data_dir, preflight, failure):
         assert json.loads(result.output)["check"]["summary"] == "fail(1)"
         assert not list((data_dir / "intake-checks").glob("*.json"))
     assert len(preflight.calls) == 2
+
+
+@pytest.mark.parametrize("classification", ["green", "expected red"])
+def test_check_then_check_yes_reuses_and_queues(
+    draft, data_dir, preflight, classification, cache_clock, monkeypatch
+):
+    if classification == "expected red":
+        draft.write_text(
+            draft.read_text().replace(
+                "    timeout: 12\n",
+                "    timeout: 12\n    red_on_base: true\n    red_output: regression marker\n",
+            )
+        )
+        preflight.exit_code = 1
+    original = draft.read_bytes()
+    fresh = check(draft, data_dir)["check"]
+    assert fresh["summary"] == classification
+    assert "reused" not in fresh
+    _, head, _ = preflight.calls[0]
+    reused = {
+        "created_at": datetime.fromtimestamp(cache_clock.now, UTC).isoformat(),
+        "commit": head,
+    }
+    cache_clock.advance(60)
+    # A docs-only Helmraiser commit doesn't change the package tree.
+    monkeypatch.setattr(supervisor, "code_version", lambda: supervisor.CodeVersion("def", "tree"))
+
+    preview = check(draft, data_dir)
+    assert preview["check"] == {**fresh, "reused": reused}
+    assert preview["status"] == "draft"
+    assert draft.read_bytes() == original
+    assert not (data_dir / "helmraiser.db").exists()
+
+    queued = check(draft, data_dir, "--yes")
+    assert queued["check"] == preview["check"]
+    assert queued["status"] == "queued"
+    assert len(preflight.calls) == 1
+    saved = parse_frontmatter(draft.read_text())["frontmatter"]
+    assert saved["status"] == "queued"
+    assert saved["intake"]["approved_at"]
+    assert Ledger(data_dir / "helmraiser.db").get_task(queued["task_id"])["status"] == "queued"
+
+
+@pytest.mark.parametrize("changed", ["verify", "evidence", "base", "setup", "env", "code tree"])
+def test_changed_inputs_run_again(draft, data_dir, preflight, changed, tmp_project, monkeypatch):
+    project_config = tmp_project / ".helmraiser" / "project.toml"
+    if changed == "base":
+        git(tmp_project, "branch", "intake-base")
+        draft.write_text(
+            draft.read_text().replace("policy: review", "policy: review\nbase: intake-base")
+        )
+    elif changed in ("setup", "env"):
+        project_config.parent.mkdir()
+        project_config.write_text(
+            '[defaults]\nsetup = "echo init"\n[defaults.env]\nMODE = "test"\n'
+        )
+    check(draft, data_dir)
+    assert len(preflight.calls) == 1
+
+    if changed in ("verify", "evidence"):
+        draft.write_text(draft.read_text().replace(f"echo {changed}", f"echo new {changed}"))
+    elif changed == "base":
+        ref, head, _ = preflight.calls[0]
+        assert ref == "refs/heads/intake-base"
+        tree = git(tmp_project, "rev-parse", f"{head}^{{tree}}")
+        new_head = git(tmp_project, "commit-tree", tree, "-p", head, "-m", "Advance the base")
+        git(tmp_project, "update-ref", ref, new_head)
+        assert git(tmp_project, "rev-parse", "HEAD") == head
+    elif changed in ("setup", "env"):
+        old, new = ("echo init", "echo setup") if changed == "setup" else ('"test"', '"new"')
+        project_config.write_text(project_config.read_text().replace(old, new))
+    else:
+        monkeypatch.setattr(
+            supervisor, "code_version", lambda: supervisor.CodeVersion("def", "new")
+        )
+
+    assert "reused" not in check(draft, data_dir)["check"]
+    assert len(preflight.calls) == 2
+    if changed == "base":
+        assert preflight.calls[1][:2] == (ref, new_head)
+
+
+@pytest.mark.parametrize("changed", ["draft", "checkout HEAD"])
+def test_changed_implicit_red_inputs_expose_failure(
+    draft, data_dir, preflight, tmp_project, changed
+):
+    candidate = "tests/new.py"
+    git(tmp_project, "branch", "intake-base")
+    original = draft.read_text().replace("policy: review", "policy: review\nbase: intake-base")
+    draft.write_text(f"{original}\nCreate `{candidate}`.\n")
+    preflight.exit_code = 1
+    preflight.output = f"ERROR: file or directory not found: {candidate}"
+    assert check(draft, data_dir)["check"]["summary"] == "expected red"
+
+    if changed == "draft":
+        draft.write_text(original)
+    else:
+        new_file = tmp_project / candidate
+        new_file.parent.mkdir()
+        new_file.touch()
+        git(tmp_project, "add", candidate)
+        git(tmp_project, "commit", "-m", "Add the candidate on the checkout branch")
+
+    result = invoke(draft, data_dir, "--check", "--yes", "--json")
+    assert result.exit_code == 2, result.output
+    checked = json.loads(result.output)["check"]
+    assert checked["steps"][0]["class"] == "fail"
+    assert "reused" not in checked
+    assert len(preflight.calls) == 2
+    assert preflight.calls[0][:2] == preflight.calls[1][:2]
+    assert not (data_dir / "helmraiser.db").exists()
+
+
+def test_expired_entry_runs_again_and_prunes_other_old_entries(
+    draft, data_dir, preflight, cache_clock
+):
+    check(draft, data_dir)
+    (entry,) = (data_dir / "intake-checks").glob("*.json")
+    old = entry.with_name("0" * 64 + ".json")
+    unrelated = entry.with_name("unrelated.json")
+    for path in (old, unrelated):
+        path.write_bytes(entry.read_bytes())
+    cache_clock.advance(24 * 60 * 60)
+
+    assert "reused" not in check(draft, data_dir)["check"]
+    assert len(preflight.calls) == 2
+    assert json.loads(entry.read_text())["created_at"] == cache_clock.now
+    assert not old.exists()
+    assert unrelated.exists()
+
+
+@pytest.mark.parametrize("bad", ["broken JSON", "incomplete result", "unreadable"])
+def test_bad_entry_runs_again(draft, data_dir, preflight, bad):
+    check(draft, data_dir)
+    (entry,) = (data_dir / "intake-checks").glob("*.json")
+    if bad == "broken JSON":
+        entry.write_text("{")
+    elif bad == "incomplete result":
+        stored = json.loads(entry.read_text())
+        del stored["result"]["steps"][0]["tail"]
+        entry.write_text(json.dumps(stored))
+    else:
+        entry.unlink()
+        entry.mkdir()
+
+    # The malformed entry must neither pass this check nor survive a failed refresh.
+    preflight.exit_code = 1
+    result = invoke(draft, data_dir, "--check", "--json")
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.output)["check"]["error"] is None
+    assert len(preflight.calls) == 2
+    if bad != "unreadable":
+        assert not entry.exists()
+
+    preflight.exit_code = 0
+    assert "reused" not in check(draft, data_dir)["check"]
+    assert len(preflight.calls) == 3
+
+
+def test_missing_code_version_runs_uncached(draft, data_dir, preflight, monkeypatch):
+    monkeypatch.setattr(supervisor, "code_version", lambda: None)
+    for _ in range(2):
+        assert "reused" not in check(draft, data_dir)["check"]
+    assert len(preflight.calls) == 2
+    assert not (data_dir / "intake-checks").exists()
+
+
+@pytest.mark.parametrize("changed", ["base", "setup"])
+def test_inputs_changing_during_preflight_do_not_publish(
+    draft, data_dir, preflight, tmp_project, monkeypatch, changed
+):
+    def run(repo, steps, **kwargs):
+        if changed == "base":
+            git(repo, "commit", "--allow-empty", "-m", "Move HEAD before preflight resolves it")
+        payload = preflight.run(repo, steps, **kwargs)
+        if changed == "setup":
+            config = tmp_project / ".helmraiser" / "project.toml"
+            config.parent.mkdir()
+            config.write_text('[defaults]\nsetup = "echo new setup"\n')
+        return payload
+
+    monkeypatch.setattr(intake, "run_preflight_steps", run)
+    assert check(draft, data_dir)["check"]["summary"] == "green"
+    assert not (data_dir / "intake-checks").exists()

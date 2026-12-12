@@ -6,8 +6,8 @@ import qs.Ui
 import "Model.js" as Model
 
 // The Helmraiser popup: queue, worker and subscription usage controls, running
-// runs, runs awaiting approval (with Approve / Reject), drafts (with Drop),
-// failures in the last 24 h, and how old the status is.
+// runs, batch jobs, runs awaiting approval (with Approve / Reject), drafts
+// (with Drop), failures in the last 24 h, and how old the status is.
 //
 // BarWidget.qml owns the data and the processes; this panel reads
 // `hostWidget.status` and asks the host to act. Keys: r refresh, j/k select
@@ -23,6 +23,7 @@ Panel {
   readonly property var barIdentity: hostWidget || root
 
   readonly property var status: hostWidget ? hostWidget.status : null
+  readonly property var batchRows: status ? status.batches.active.concat(status.batches.recent) : []
   readonly property var awaitingRows: status ? status.awaiting : []
   readonly property var draftRows: hostWidget ? hostWidget.draftRows : []
   readonly property bool busy: hostWidget ? hostWidget.busyRunId !== "" : false
@@ -355,6 +356,31 @@ Panel {
 
               BodyText { text: runRow.modelData.task }
               DetailText { text: Model.runLine(runRow.modelData) }
+            }
+          }
+
+          // ---- Batch jobs.
+          SectionLabel { text: "BATCH JOBS" }
+
+          DetailText {
+            visible: root.batchRows.length === 0
+            text: "None"
+          }
+
+          Repeater {
+            model: root.batchRows
+
+            Column {
+              id: batchRow
+              required property var modelData
+              width: content.width
+
+              BodyText { text: batchRow.modelData.jobId }
+              DetailText {
+                text: Model.batchLine(batchRow.modelData)
+                wrapMode: Text.Wrap
+                elide: Text.ElideNone
+              }
             }
           }
 

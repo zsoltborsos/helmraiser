@@ -112,6 +112,7 @@ def test_root_app_exposes_only_the_governed_loop_commands():
         "queue",
         "caps",
         "batch",
+        "ledger",
         "worker",
         "work",
         "status",

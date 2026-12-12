@@ -3122,6 +3122,7 @@ def register_commands(app: typer.Typer) -> None:
     from helmraiser.cli.eval_commands import eval_app
     from helmraiser.cli.experiment_commands import experiment_app
     from helmraiser.cli.land_commands import land
+    from helmraiser.cli.ledger_commands import ledger_app
     from helmraiser.cli.monitor import register_monitor_commands  # avoids an import cycle
     from helmraiser.cli.pick_commands import pick, pick_packet
     from helmraiser.cli.preflight_commands import preflight
@@ -3151,3 +3152,4 @@ def register_commands(app: typer.Typer) -> None:
     app.add_typer(caps_app, name="caps")
     app.add_typer(worker_app, name="worker")
     app.add_typer(batch_app, name="batch")
+    app.add_typer(ledger_app, name="ledger")

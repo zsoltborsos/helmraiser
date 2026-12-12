@@ -1614,11 +1614,11 @@ whole nested dictionaries.
   share preserves partial work in a commit and escalates. Helmraiser also escalates when
   the iterations run out. The fallback gets a fresh session, the failure history and
   half the iterations. If those also run out, the run fails with `verify_exhausted`.
-  After verify passes, parsed reviews with any findings, whatever the verdict
-  (minor-only `pass` and `uncertain` included), are fed back to the current implement model for half-size
-  fix rounds. `review_feedback_rounds` bounds these rounds (default `1`); set it to `0`
-  to disable review feedback. Only remaining severe findings can trigger review-driven
-  escalation once to a different fallback model.
+  After verify passes, a parsed review with findings triggers a half-size fix round on
+  the current implement model only if it has a severe finding, an `uncertain` or forced
+  verdict, or an explicitly unmet evidence check. `review_feedback_rounds` bounds these
+  rounds (default `1`); set it to `0` to disable review feedback. Only remaining severe
+  findings can trigger review-driven escalation once to a different fallback model.
 - **Helmraiser's own commits.** Changes pi leaves uncommitted are committed as
   `helmraiser: iteration 2 of <task>` (also `review feedback …` and `partial work of …`).
   When most of the last 20 non-merge subjects at the run's base commit are Conventional
@@ -1800,8 +1800,10 @@ test that encodes the old behaviour), the directive tells it not to edit the fil
 commit its in-scope work and to answer with the first line `SCOPE: <path>[, <path>…] —
 <reason>`. With `paths`, the implement and plan directives also say that plan and status
 files (`TASKS.md`, `CURRENT_STATE.md` and the like) belong to the queueing session after
-landing, so the run neither edits them nor requests them. In an implement iteration with no out-of-scope changes, Helmraiser commits any
-uncommitted work, records `scope_requested` (`{n, paths, reason}`) and parks the run as
+landing, so the run neither edits them nor requests them. The review directive tells
+reviewers not to expect those updates in a diff with declared paths. In an implement
+iteration with no out-of-scope changes, Helmraiser commits any uncommitted work, records
+`scope_requested` (`{n, paths, reason}`) and parks the run as
 `awaiting_approval` with a pending `scope` approval, keeping its worktree and branch. It
 runs no verify and no further iteration. Requested paths that `paths` already covers are
 dropped. A request whose iteration also changed out-of-scope files fails at the path
@@ -1877,12 +1879,21 @@ inlined. Other oversized text with very long lines gains a line-wrapped `.readab
 copy referenced in the prompt. Original evidence is never modified; malformed XML and
 binary files keep the path-only fallback. A different model then reviews the
 diff, the verify results and the evidence in a clean, read-only context. It answers
-`pass`, `concerns` or `uncertain`. A `pass` is downgraded when an evidence check is not
-met or not assessed. A missing or malformed verdict, a failed review session, or a failed
-evidence step forces `uncertain`. Any findings, severe or minor, in a parsed review,
-whatever its verdict (a forced `uncertain` included), trigger a fix/verify/evidence/review round before policy is
-decided (bounded by `review_feedback_rounds`); remaining severe findings may trigger the fallback.
-A round that cannot verify or exceeds the budget is rolled back to the reviewed commit.
+`pass`, `concerns` or `uncertain`. A finding is `severe` if the change misses a stated
+requirement of the task or its acceptance block, or has a defect that normal use reaches.
+Everything else is `minor`, including cases that need a hand-edited or corrupted local
+file or deliberate misuse. A `pass` requires no severe findings and every evidence check
+met; minor findings alone do not prevent a `pass`. A `pass` is downgraded when an evidence
+check is not met or not assessed. A missing or malformed verdict, a failed review session,
+or a failed evidence step forces `uncertain`.
+
+Before policy is decided, a parsed review with findings triggers a fix/verify/evidence/review
+round only if there is a severe finding, an `uncertain` or forced verdict, or an explicitly
+unmet evidence check. An eligible round sends every finding, including minor ones, to the
+implementer. Minor findings from a review that does not trigger a round, including a
+passing review, stay in the recorded verdict for the approver if the run awaits approval.
+`review_feedback_rounds` bounds the rounds; remaining severe findings may trigger the
+fallback. A round that cannot verify or exceeds the budget is rolled back to the reviewed commit.
 For findings that remain after the rounds, an uncertain verdict, or your own concerns, use
 `helmraiser rework <run> --note "<feedback>"` to hand a run awaiting merge approval back to the implementer
 rather than fixing it by hand or ending it with `reject`.
@@ -3285,21 +3296,22 @@ Like `retry`, rework first re-reads the task file and makes it the run's snapsho
 edits made since reach the run; an invalid file refuses the rework (exit 2). The worker
 keeps the branch, worktree and delivery mode (`merge` or `pr`). When an implement
 session is needed, its first prompt contains the approver's note (after any rebase
-request), then reviewer findings (minor findings are required feedback), then task
-context and acceptance commands. Only a verify failure from worker-led integration
+request), then all findings from the last review, then task context and acceptance
+commands. Minor findings are required feedback on rework even if they did not trigger
+an in-run fix. Only a verify failure from worker-led integration
 adds verify feedback to that first prompt. Notes do not change declared paths or
 acceptance commands; the task file does. The reviewer gets every recorded rework
 note of the run, oldest first, under `## Owner's rework requests`, as amending
 the task brief and acceptance block. Approved plans remain available. If the run
 enters implement, it starts a fresh escalation ladder, followed by the fallback model
-only within the remaining allowance. Normal verify → evidence → review and
-review-findings feedback run again on that path. Success
-returns to merge approval, **even under the original `auto` policy**; only a subsequent
+only within the remaining allowance. Normal verify → evidence → review runs again on
+that path, and the same in-run fix rules apply after the new review. Success returns
+to merge approval, **even under the original `auto` policy**; only a subsequent
 `approve` performs delivery. Failure follows the usual failure path.
 
 For original task iteration cap `N`, each accepted request grants `A = min(2, N)` new
 iterations beyond those already used. This is **one shared cap** across primary,
-fallback and automatic severe-finding repairs. Unused iterations from earlier rework
+fallback and in-run review fixes. Unused iterations from earlier rework
 requests do not carry forward. Each request adds `max_cost_usd × A/N` dollars and
 `max_minutes × A/N` minutes (fractional minutes are not rounded up). After `R` requests,
 cumulative cost/minute caps equal the original task caps multiplied by `1 + R × A/N`.

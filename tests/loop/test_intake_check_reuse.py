@@ -329,3 +329,46 @@ def test_inputs_changing_during_preflight_do_not_publish(
     monkeypatch.setattr(intake, "run_preflight_steps", run)
     assert check(draft, data_dir)["check"]["summary"] == "green"
     assert not (data_dir / "intake-checks").exists()
+
+
+def test_recheck_refreshes_passing_entry(draft, data_dir, preflight, cache_clock):
+    check(draft, data_dir)
+    cache_clock.advance(60)
+
+    fresh = check(draft, data_dir, "--recheck")["check"]
+    assert "reused" not in fresh
+    assert len(preflight.calls) == 2
+
+    reused = check(draft, data_dir)["check"]
+    assert reused == {
+        **fresh,
+        "reused": {
+            "created_at": datetime.fromtimestamp(cache_clock.now, UTC).isoformat(),
+            "commit": preflight.calls[1][1],
+        },
+    }
+    assert len(preflight.calls) == 2
+
+
+def test_human_reuse_notice_precedes_steps(draft, data_dir, preflight, cache_clock):
+    fresh = invoke(draft, data_dir, "--check")
+    assert fresh.exit_code == 0, fresh.output
+    assert fresh.output.splitlines()[:2] == ["tests: green", "evidence: green"]
+
+    reused = invoke(draft, data_dir, "--check")
+    assert reused.exit_code == 0, reused.output
+    timestamp = datetime.fromtimestamp(cache_clock.now, UTC).isoformat()
+    assert reused.output.splitlines()[:3] == [
+        f"acceptance check reused from {timestamp} (base {preflight.calls[0][1][:8]}); --recheck runs it again",
+        "tests: green",
+        "evidence: green",
+    ]
+    assert len(preflight.calls) == 1
+
+
+def test_recheck_requires_check(draft, data_dir):
+    draft.unlink()  # Invalid options are reported before looking for the task.
+    result = invoke(draft, data_dir, "--yes", "--recheck", "--json")
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.output) == {"error": "--recheck requires --check"}
+    assert not data_dir.exists()

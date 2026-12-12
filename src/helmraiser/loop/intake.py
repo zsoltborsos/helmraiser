@@ -668,7 +668,9 @@ def _write_acceptance_cache(path: Path, commit: str, result: dict[str, Any]) -> 
     _prune_acceptance_cache(path.parent, now)
 
 
-def check_acceptance(spec: TaskSpec, *, config: dict[str, Any], data_dir: Path) -> dict[str, Any]:
+def check_acceptance(
+    spec: TaskSpec, *, config: dict[str, Any], data_dir: Path, recheck: bool = False
+) -> dict[str, Any]:
     """Return the normalized acceptance check without preparing retry feedback."""
     steps = _acceptance_steps(spec)
     identity = _acceptance_cache_key(spec, steps)
@@ -677,8 +679,7 @@ def check_acceptance(spec: TaskSpec, *, config: dict[str, Any], data_dir: Path) 
 
     key, commit = identity
     path = data_dir / "intake-checks" / f"{key}.json"
-    cached = _read_acceptance_cache(path, commit, steps)
-    if cached is not None:
+    if not recheck and (cached := _read_acceptance_cache(path, commit, steps)) is not None:
         return cached
 
     checked = run_acceptance_check(spec, config=config, data_dir=data_dir)
@@ -766,6 +767,7 @@ def prepare(
     approve: bool,
     allow_auto: bool = False,
     check: bool = False,
+    recheck: bool = False,
     on_proposal: Callable[[TaskSpec], None] | None = None,
 ) -> Prepared | Refused:
     """Prepare without saving; notify the caller of a valid proposal before checking it."""
@@ -788,7 +790,11 @@ def prepare(
         return Refused("acceptance block is not valid for queueing", outcome.errors)
     if outcome.proposal is not None and on_proposal is not None:
         on_proposal(outcome.spec)
-    checked = check_acceptance(outcome.spec, config=config, data_dir=data_dir) if check else None
+    checked = (
+        check_acceptance(outcome.spec, config=config, data_dir=data_dir, recheck=recheck)
+        if check
+        else None
+    )
     return Prepared(outcome.spec, outcome.proposal, outcome.notes, checked, source_text, was_queued)
 
 

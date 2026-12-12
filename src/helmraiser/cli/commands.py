@@ -332,6 +332,9 @@ def intake(
         "--check",
         help="Check acceptance on the task's base branch (else committed HEAD) before queueing",
     ),
+    recheck: bool = typer.Option(
+        False, "--recheck", help="Rerun --check even when a passing result is cached"
+    ),
     model: str | None = typer.Option(None, "--model", help="Intake model provider/id[:thinking]"),
     allow_auto: bool = typer.Option(False, "--allow-auto", help="Let intake propose policy auto"),
     origin: str | None = typer.Option(
@@ -342,6 +345,8 @@ def intake(
 ) -> None:
     """Propose and approve the acceptance block, then queue the task."""
     check_only = check and not yes
+    if recheck and not check:
+        _fail("--recheck requires --check", as_json=as_json, code=EXIT_VALIDATION)
     if propose and yes:
         _fail("--propose and --yes are exclusive", as_json=as_json, code=EXIT_VALIDATION)
     requested_origin = _parse_origin_option(origin, as_json=as_json) if origin is not None else None
@@ -376,6 +381,7 @@ def intake(
             allow_auto=allow_auto,
             approve=not (propose or check_only),
             check=check,
+            recheck=recheck,
             on_proposal=save_proposal if check_only else None,
         )
     except ValueError as exc:
@@ -398,6 +404,11 @@ def intake(
     if checked is not None:
         passed = prepared.passed
         if not as_json:
+            if reused := checked.get("reused"):
+                typer.echo(
+                    f"acceptance check reused from {reused['created_at']} "
+                    f"(base {reused['commit'][:8]}); --recheck runs it again"
+                )
             for step in checked["steps"]:
                 typer.echo(f"{step['name']}: {step['class']}")
                 if step["class"] in ("fail", "sandbox"):

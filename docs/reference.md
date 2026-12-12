@@ -2242,6 +2242,7 @@ per command.
 | `helmraiser report [--since 24h\|7d\|30d] [--models [--by model\|setup]]` | Morning report in markdown: Landed, Awaiting your approval, Failed, Cost; `--models` appends a per-implement-model table, or per model setup with `--by setup` |
 | `helmraiser preflight <repo> [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
+| `helmraiser ledger compact [--no-vacuum] [--no-run-files] [--json] [--data-dir PATH]` | Manually slims stored pi tool results and vacuums the ledger with the worker stopped (see [Compacting the ledger](#compacting-the-ledger)) |
 | `helmraiser compare <run-a> <run-b> [--json]` / `helmraiser compare --variant-of <task> [--project P] [--json]` | Judges two runs blind, then reveals their setups (see [Comparing runs](#comparing-runs)) |
 | `helmraiser eval implement <experiment> --out DIR --name NAME [--task ID]… [--json]` | Queues a past experiment's tasks in an eval data dir, each on a branch at its recorded base (see [Implement replay](#implement-replay)) |
 | `helmraiser eval review <cases.json> --variant V… [--case ID]… [--out DIR] [--max-cost USD] [--repeat N] [--review-model M] [--skill DIR]… [--dry-run] [--json]` / `helmraiser eval report <out> [--json]` | Replays past review stages under reviewer variants and scores them against labelled defects (see [Review replay](#review-replay)) |
@@ -2268,7 +2269,29 @@ Newly recorded pi tool results are stored as text character and image counts, no
 result content, in the ledger's `run_events` table and `runs/<run>/events.jsonl`.
 The `helmraiser log` timeline shows these counts for `toolResult` messages, and
 `--json` shows the stored summary. The full content stays in pi's session file
-under `runs/<run>/sessions/`. Existing events are not rewritten.
+under `runs/<run>/sessions/`. Existing events are not rewritten automatically.
+
+### Compacting the ledger
+
+Run `helmraiser ledger compact` by hand. First run `helmraiser worker stop` and
+check `helmraiser worker status` until the worker has exited. Stop or wait for any
+live runs and running batch jobs. Keep the worker, manual runs, and batch jobs
+stopped until compaction finishes. If you use `--data-dir PATH`, use the same
+path for the worker commands. If compaction reports a pending ledger upgrade,
+resolve the reported reason before retrying.
+
+Compaction replaces historical pi tool results with text character and image
+counts in `run_events` and its `runs/<run>/events.jsonl` mirrors. It leaves pi's
+full session files under `runs/<run>/sessions/` untouched. Use `--no-run-files`
+to leave the mirrors untouched too.
+
+SQLite `VACUUM` runs by default, with the ledger directory set as SQLite's temp
+directory. It is skipped if the filesystem has less free space than the current
+main database file size. A low-space skip is not an error; `--no-vacuum` skips
+this step explicitly. Reported sizes cover only the database and WAL, not the
+mirrors: the human output uses MB and `--json` reports bytes. If compaction
+fails partway through, completed batches of rows and replaced files stay changed.
+It is safe to rerun the command; already slimmed results are left unchanged.
 
 ### Waiting for a run
 

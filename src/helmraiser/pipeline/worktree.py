@@ -453,6 +453,7 @@ class WorktreeManager:
         branch_name: str,
         base_branch: str,
         worktree_path: str,
+        recorded_base: str | None = None,
     ) -> dict[str, Any]:
         """Recover a published run at origin's head, without rewriting local history."""
         if branch_name != self._branch(topic_id, run_id):
@@ -512,6 +513,22 @@ class WorktreeManager:
                     base_commit = self._git(
                         "merge-base", f"refs/heads/{base_branch}", head
                     ).stdout.strip()
+                    # The local base can lag behind a base already integrated by land.
+                    if (
+                        recorded_base
+                        and recorded_base != base_commit
+                        and all(
+                            self._git(
+                                "merge-base", "--is-ancestor", "--", older, newer, check=False
+                            ).returncode
+                            == 0
+                            for older, newer in (
+                                (base_commit, recorded_base),
+                                (recorded_base, head),
+                            )
+                        )
+                    ):
+                        base_commit = recorded_base
                     recreated = not path.exists()
                     if local != head:
                         if recreated:

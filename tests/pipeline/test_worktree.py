@@ -763,6 +763,40 @@ def test_restore_pr(repo, tmp_path, retained):
     assert not git(repo, "for-each-ref", "refs/helmraiser/pr-restore")
 
 
+@pytest.mark.parametrize("relation", ["newer", "not_in_head", "diverged"])
+def test_restore_pr_selects_integrated_recorded_base(repo, tmp_path, relation):
+    remote = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", str(remote))
+    git(repo, "remote", "add", "origin", str(remote))
+    manager = WorktreeManager(repo)
+    run_id = new_id()
+    tree = manager.create("topic", run_id)
+    branch = manager.metadata(run_id)["branch_name"]
+    local_base = git(repo, "rev-parse", "trunk")
+    parent = git(repo, "rev-parse", "trunk^") if relation == "diverged" else local_base
+    recorded = git(repo, "commit-tree", f"{parent}^{{tree}}", "-p", parent, "-m", "moved base")
+    git(tree, "commit", "--allow-empty", "-m", "run change")
+    if relation != "not_in_head":
+        git(tree, "merge", "--no-ff", "--no-edit", recorded)
+    head = git(tree, "rev-parse", "HEAD")
+    git(tree, "push", "origin", branch)
+    manager.discard("topic", run_id)
+
+    restored = manager.restore_pr(
+        "topic",
+        run_id,
+        branch_name=branch,
+        base_branch="trunk",
+        worktree_path=str(tree),
+        recorded_base=recorded,
+    )
+
+    expected = recorded if relation == "newer" else local_base
+    assert restored["base_commit"] == manager.metadata(run_id)["base_commit"] == expected
+    assert restored["head_commit"] == git(tree, "rev-parse", "HEAD") == head
+    assert git(repo, "rev-parse", "trunk") == local_base
+
+
 @pytest.mark.parametrize(
     "problem", ["dirty", "path", "branch", "local", "remote", "ahead", "diverged"]
 )

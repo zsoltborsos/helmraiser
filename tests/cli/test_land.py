@@ -541,6 +541,27 @@ def test_land_integration_records_head_before_ci_failure(env, approved, tmp_path
     assert env.ledger.events(run_id, types=("rebased",)) == events
 
 
+def test_rework_preserves_integrated_base_after_ci_failure(env, approved, tmp_path):
+    out, delivered = approved
+    run_id = out["run_id"]
+    advanced = _advance_origin(env, tmp_path)
+    env.checks.write_text("1|test failed\n")
+    result = env.land(out)
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.output)["steps"][-1]["name"] == "ci"
+    assert env.ledger.get_run(run_id)["base_commit"] == advanced
+    assert git(env.project, "rev-parse", "main") == delivered["base_commit"]
+
+    result = invoke("rework", run_id, "--note", "fix failing CI", "--json", data_dir=env.data)
+
+    assert result.exit_code == 0, result.output
+    row = env.ledger.get_run(run_id)
+    assert row["base_commit"] == advanced
+    assert worktree_manager(env.project).metadata(run_id)["base_commit"] == advanced
+    changed = git(Path(row["worktree_path"]), "diff", "--name-only", row["base_commit"], "HEAD")
+    assert changed.splitlines() == ["done.txt"]
+
+
 @pytest.mark.parametrize("as_json", [False, True])
 def test_stale_base_other_worktree_refuses_at_approval(env, tmp_path, as_json):
     out = env.new()

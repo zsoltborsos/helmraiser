@@ -3252,6 +3252,8 @@ It hands the same run back at `resuming` / `implement`, without spawning pi.
 For an open PR, reopening retains the run ID, branch and PR URL without changing historical
 approvals. It fetches the published branch from `origin` and restores a removed worktree
 at that head; local-ahead or divergent branches and dirty trees are refused, never reset.
+If `land` recorded a newer base already contained in the published head, reopening keeps
+that base even when the local base branch is behind.
 A recreated worktree runs setup again before base integration or implementation. The
 ledger records `rework_reopened` and clears the delivered head. Dependents stay held
 during rework and until the newly delivered head is in their local base. The same notes,

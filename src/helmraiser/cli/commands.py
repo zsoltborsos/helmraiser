@@ -2451,6 +2451,7 @@ def _rework_run(
                 branch_name=str(row["branch_name"]),
                 base_branch=str(row["base_branch"]),
                 worktree_path=str(row["worktree_path"]),
+                recorded_base=row["base_commit"],
             )
             if restored["worktree_recreated"]:
 

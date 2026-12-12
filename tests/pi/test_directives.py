@@ -10,8 +10,10 @@ import pytest
 from helmraiser.cli.commands import dry_run_plan
 from helmraiser.isolation.none import NoIsolation
 from helmraiser.ledger.db import Ledger
+from helmraiser.loop.review import VERDICT_INSTRUCTION, build_review_prompt
 from helmraiser.loop.runner import GovernedRun
 from helmraiser.pi.directives import (
+    REVIEW_SEVERITY_RULE,
     STATE_FILES_NOTE,
     render_implement_directives,
     render_plan_directives,
@@ -223,6 +225,39 @@ class TestReviewDirectives:
         assert '"pass" only if no severe findings' in text
         assert "run r1" in text and 'task "T"' in text
         assert len(text.encode()) < 1536
+
+
+def test_severity_rule_in_review_directive():
+    assert REVIEW_SEVERITY_RULE == (
+        '"severe": the change misses a stated requirement of the task or its acceptance '
+        'block, or has a defect that normal use reaches. Everything else is "minor", '
+        "including a case that needs a hand-edited or corrupted local file, or deliberate "
+        'misuse. Minor findings alone still give "pass".'
+    )
+    assert REVIEW_SEVERITY_RULE in render_review_directives(
+        run_id="r1", title="T", worktree=WORKTREE
+    )
+
+
+def test_severity_rule_in_verdict_instruction(tmp_project, tmp_path, configured_config):
+    task = parse_task(
+        f"---\nid: demo\ntitle: Demo\nproject: {tmp_project}\n"
+        "models:\n  implement: p/impl\n  review: p/review\n---\nDo it.\n",
+        tmp_project / "task.md",
+        configured_config,
+    )
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+    prompt = build_review_prompt(
+        task,
+        diff_path=tmp_path / "diff.patch",
+        diff_text="",
+        verify_results=[],
+        evidence_results=[],
+        evidence_dir=evidence_dir,
+    )
+    assert prompt.endswith(VERDICT_INSTRUCTION)
+    assert REVIEW_SEVERITY_RULE in prompt
 
 
 class TestPlanDirectives:

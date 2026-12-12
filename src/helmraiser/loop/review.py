@@ -14,6 +14,7 @@ from helmraiser.loop.evidence import EvidenceResult
 from helmraiser.loop.prompts import acceptance_block, paths_block
 from helmraiser.loop.shell import SANDBOX_HOST, UNCONFINED_NOTE
 from helmraiser.loop.verify import VerifyResult
+from helmraiser.pi.directives import REVIEW_SEVERITY_RULE
 from helmraiser.task.model import TaskSpec
 
 VERDICTS: tuple[str, ...] = ("pass", "concerns", "uncertain")
@@ -28,7 +29,8 @@ JUNIT_MESSAGE_LINES = 3
 JUNIT_MESSAGE_LINE_LIMIT = 300
 READABLE_LINE_LIMIT = 2000
 
-VERDICT_INSTRUCTION = """\
+VERDICT_INSTRUCTION = (
+    """\
 Answer with a fenced JSON block as the LAST thing in your message:
 ```json
 {"verdict": "pass" | "concerns" | "uncertain",
@@ -36,8 +38,11 @@ Answer with a fenced JSON block as the LAST thing in your message:
  "evidence_checks": [{"name": "...", "meets_criteria": true|false|null, "note": "..."}]}
 ```
 Rules: "pass" only if no severe findings and every evidence check meets its criteria.
-Set meets_criteria to null for files you did not read, and true only when their contents
-show the criteria are met. Never modify files."""
+"""
+    f"{REVIEW_SEVERITY_RULE}\n"
+    "Set meets_criteria to null for files you did not read, and true only when their contents\n"
+    "show the criteria are met. Never modify files."
+)
 
 _JSON_FENCE = re.compile(
     r"^[ \t]*```json[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*\r?$", re.DOTALL | re.MULTILINE

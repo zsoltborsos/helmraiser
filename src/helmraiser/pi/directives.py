@@ -55,6 +55,13 @@ Never run `lb release`, `lb revoke`, `lb supersede`, `lb hold`, `lb grant`, `lb 
 No credentials in title/body. Run entries: `helmraiser report`.
 """
 
+REVIEW_SEVERITY_RULE = (
+    '"severe": the change misses a stated requirement of the task or its acceptance '
+    'block, or has a defect that normal use reaches. Everything else is "minor", '
+    "including a case that needs a hand-edited or corrupted local file, or deliberate "
+    'misuse. Minor findings alone still give "pass".'
+)
+
 REVIEW_TEMPLATE = """\
 # Helmraiser run {run_id} — independent review
 
@@ -69,6 +76,7 @@ Answer with a fenced JSON block as the LAST thing in your message:
  "findings": [{{"severity": "severe"|"minor", "file": "...", "line": 0, "note": "..."}}],
  "evidence_checks": [{{"name": "...", "meets_criteria": true|false|null, "note": "..."}}]}}
 Rules: "pass" only if no severe findings and every evidence check meets its criteria.
+{severity_rule}
 Set meets_criteria to null for files you did not read, and true only when their contents
 show the criteria are met. Never modify files.
 {project_notes}"""
@@ -241,6 +249,7 @@ def render_review_directives(
         worktree=worktree,
         project_notes=_render_project_notes(project_notes),
         path_scope=_render_path_scope(paths, review=True),
+        severity_rule=REVIEW_SEVERITY_RULE,
     )
 
 

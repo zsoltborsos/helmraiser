@@ -200,7 +200,7 @@ def _list_drafts(
 ) -> None:
     base = data_dir.expanduser() if data_dir is not None else default_data_dir()
     project_key = str(Path(project).expanduser().resolve()) if project else None
-    rows = draft_rows(Ledger(base / "helmraiser.db"), project=project_key)
+    rows = draft_rows(Ledger(base / "helmraiser.db", upgrade=False), project=project_key)
     if not all_kinds:
         rows = [row for row in rows if row["kind"] == "scout"]
     if as_json:

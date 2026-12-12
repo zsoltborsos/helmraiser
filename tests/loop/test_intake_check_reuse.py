@@ -276,19 +276,25 @@ def test_expired_entry_runs_again_and_prunes_other_old_entries(
     assert unrelated.exists()
 
 
-@pytest.mark.parametrize("bad", ["broken JSON", "incomplete result", "unreadable"])
+@pytest.mark.parametrize(
+    "bad", ["broken JSON", "incomplete result", "green with nonzero exit", "unreadable"]
+)
 def test_bad_entry_runs_again(draft, data_dir, preflight, bad):
     check(draft, data_dir)
     (entry,) = (data_dir / "intake-checks").glob("*.json")
     if bad == "broken JSON":
         entry.write_text("{")
-    elif bad == "incomplete result":
-        stored = json.loads(entry.read_text())
-        del stored["result"]["steps"][0]["tail"]
-        entry.write_text(json.dumps(stored))
-    else:
+    elif bad == "unreadable":
         entry.unlink()
         entry.mkdir()
+    else:
+        stored = json.loads(entry.read_text())
+        step = stored["result"]["steps"][0]
+        if bad == "incomplete result":
+            del step["tail"]
+        else:
+            step["exit_code"] = 1  # Still classified green in the cached result.
+        entry.write_text(json.dumps(stored))
 
     # The malformed entry must neither pass this check nor survive a failed refresh.
     preflight.exit_code = 1
@@ -348,6 +354,28 @@ def test_recheck_refreshes_passing_entry(draft, data_dir, preflight, cache_clock
         },
     }
     assert len(preflight.calls) == 2
+
+
+@pytest.mark.parametrize("failure", ["command", "preflight"])
+def test_failed_recheck_invalidates_prior_pass(draft, data_dir, preflight, failure):
+    original = draft.read_bytes()
+    assert check(draft, data_dir)["check"]["summary"] == "green"
+    if failure == "command":
+        preflight.exit_code = 1
+    else:
+        preflight.error = "setup: exit 1"
+
+    forced = invoke(draft, data_dir, "--check", "--recheck", "--json")
+    assert forced.exit_code == 2, forced.output
+    assert "reused" not in json.loads(forced.output)["check"]
+
+    queued = invoke(draft, data_dir, "--check", "--yes", "--json")
+    assert queued.exit_code == 2, queued.output
+    assert json.loads(queued.output)["check"]["summary"] == "fail(1)"
+    assert len(preflight.calls) == 3
+    assert not list((data_dir / "intake-checks").glob("*.json"))
+    assert draft.read_bytes() == original
+    assert not (data_dir / "helmraiser.db").exists()
 
 
 def test_human_reuse_notice_precedes_steps(draft, data_dir, preflight, cache_clock):

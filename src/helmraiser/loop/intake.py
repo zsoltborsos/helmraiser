@@ -600,6 +600,7 @@ def _valid_cached_result(result: object, steps: list[VerifyStep]) -> TypeGuard[d
             and type(record["seconds"]) in (int, float)
             and 0 <= record["seconds"] < float("inf")
             and isinstance(record["class"], str)
+            and (record["class"] != "green" or record["exit_code"] == 0)
             and (record["hint"] is None or isinstance(record["hint"], str))
             and isinstance(record["tail"], str)
         ):
@@ -683,10 +684,13 @@ def check_acceptance(
         return cached
 
     checked = run_acceptance_check(spec, config=config, data_dir=data_dir)
-    if (
+    if not _check_passed(checked.result):
+        if recheck:
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
+    elif (
         checked.payload is not None
         and checked.payload.get("head") == commit
-        and _check_passed(checked.result)
         and _acceptance_cache_key(spec, steps) == identity
     ):
         _write_acceptance_cache(path, commit, checked.result)

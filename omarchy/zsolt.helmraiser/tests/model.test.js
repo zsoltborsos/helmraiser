@@ -494,6 +494,22 @@ test("formatCost, usageText, formatMinutes, runLine and awaitingLine", () => {
   assert.equal(Model.awaitingLine(s.awaiting[1]), "plan approval · $0.00")
 })
 
+test("batchLine formats every batch job status", () => {
+  const { active: [queued, running, paused], recent: [done] } = Model.parseStatus({ ...filePayload, batches: batchPayload }).batches
+  const owner = { ...paused, jobId: "batch-a1b2c3d4" }
+  assert.equal(Model.batchLine(running), "3/10 items · $0.0123 · go/judge")
+  assert.equal(Model.batchLine(queued), "12 items · slots busy")
+  assert.equal(Model.batchLine({ ...queued, waitReason: "" }), "12 items · ready")
+  assert.equal(Model.batchLine(owner), "paused (manual pause) · helmraiser batch resume batch-a1b2c3d4")
+  assert.equal(Model.batchLine({ ...owner, pauseReason: "" }), "paused (owner) · helmraiser batch resume batch-a1b2c3d4")
+  assert.equal(Model.batchLine({ ...paused, pauseKind: "quota", pauseReason: "quota reached" }), "paused (quota reached) · resumes by itself")
+  assert.equal(Model.batchLine({ ...paused, pauseKind: "usage", pauseReason: "" }), "paused (usage) · resumes by itself")
+  assert.equal(Model.batchLine(done), "done · 6/6 items · $0.0250")
+  assert.equal(Model.batchLine({ ...running, status: "failed", error: "judge failed" }), "failed · 3/10 items · $0.0123 · judge failed")
+  assert.equal(Model.batchLine({ ...queued, status: "cancelled" }), "cancelled · 0/12 items · $0.00")
+  assert.equal(Model.batchLine({ ...queued, status: "unknown" }), "unknown")
+})
+
 test("awaitingLine labels an unpicked pair arm and a scope request", () => {
   const s = Model.parseStatus({
     ...cliPayload,

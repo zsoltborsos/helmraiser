@@ -389,6 +389,20 @@ function runLine(run) {
   return [run.stage || "-", "iter " + run.iteration, formatCost(run.costUsd), formatMinutes(run.minutes)].join(" · ")
 }
 
+function batchLine(row) {
+  if (row.status === "queued") return row.itemsTotal + " items · " + (row.waitReason || "ready")
+  if (row.status === "paused") {
+    var next = batchAutoResumes(row.pauseKind) ? "resumes by itself" : "helmraiser batch resume " + row.jobId
+    return "paused (" + (row.pauseReason || row.pauseKind) + ") · " + next
+  }
+  var progress = row.itemsDone + "/" + row.itemsTotal + " items · " + formatCost(row.costUsd)
+  if (row.status === "running") return progress + " · " + row.model
+  if (row.status === "done" || row.status === "failed" || row.status === "cancelled") {
+    return row.status + " · " + progress + (row.error ? " · " + row.error : "")
+  }
+  return row.status
+}
+
 function awaitingLine(row) {
   var parts = [
     row.awaitingPick
@@ -562,6 +576,7 @@ if (typeof module !== "undefined") {
     formatMinutes: formatMinutes,
     pausedText: pausedText,
     runLine: runLine,
+    batchLine: batchLine,
     awaitingLine: awaitingLine,
     refreshIntervalMs: refreshIntervalMs,
     cliArgv: cliArgv,

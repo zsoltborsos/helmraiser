@@ -599,11 +599,14 @@ def _valid_cached_result(result: object, steps: list[VerifyStep]) -> TypeGuard[d
             and (record["exit_code"] is None or type(record["exit_code"]) is int)
             and type(record["seconds"]) in (int, float)
             and 0 <= record["seconds"] < float("inf")
-            and isinstance(record["class"], str)
-            and (record["class"] != "green" or record["exit_code"] == 0)
             and (record["hint"] is None or isinstance(record["hint"], str))
             and isinstance(record["tail"], str)
         ):
+            return False
+        exit_code = record["exit_code"]
+        if step.red_on_base and exit_code in (None, 0):
+            return False
+        if record["class"] != ("green" if exit_code == 0 else "expected red"):
             return False
     summary = (
         "expected red"

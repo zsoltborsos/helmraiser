@@ -147,17 +147,21 @@ def test_failed_check_is_not_stored(draft, data_dir, preflight, failure):
     assert len(preflight.calls) == 2
 
 
+def declare_red_on_base(draft: Path) -> None:
+    draft.write_text(
+        draft.read_text().replace(
+            "    timeout: 12\n",
+            "    timeout: 12\n    red_on_base: true\n    red_output: regression marker\n",
+        )
+    )
+
+
 @pytest.mark.parametrize("classification", ["green", "expected red"])
 def test_check_then_check_yes_reuses_and_queues(
     draft, data_dir, preflight, classification, cache_clock, monkeypatch
 ):
     if classification == "expected red":
-        draft.write_text(
-            draft.read_text().replace(
-                "    timeout: 12\n",
-                "    timeout: 12\n    red_on_base: true\n    red_output: regression marker\n",
-            )
-        )
+        declare_red_on_base(draft)
         preflight.exit_code = 1
     original = draft.read_bytes()
     fresh = check(draft, data_dir)["check"]
@@ -277,9 +281,21 @@ def test_expired_entry_runs_again_and_prunes_other_old_entries(
 
 
 @pytest.mark.parametrize(
-    "bad", ["broken JSON", "incomplete result", "green with nonzero exit", "unreadable"]
+    ("bad", "declared_red"),
+    [
+        ("broken JSON", False),
+        ("incomplete result", False),
+        ("green with nonzero exit", False),
+        ("expected red with zero exit", True),
+        ("expected red without exit", True),
+        ("green for declared red", True),
+        ("unreadable", False),
+    ],
 )
-def test_bad_entry_runs_again(draft, data_dir, preflight, bad):
+def test_bad_entry_runs_again(draft, data_dir, preflight, bad, declared_red):
+    if declared_red:
+        declare_red_on_base(draft)
+        preflight.exit_code = 1
     check(draft, data_dir)
     (entry,) = (data_dir / "intake-checks").glob("*.json")
     if bad == "broken JSON":
@@ -292,20 +308,25 @@ def test_bad_entry_runs_again(draft, data_dir, preflight, bad):
         step = stored["result"]["steps"][0]
         if bad == "incomplete result":
             del step["tail"]
+        elif bad == "green with nonzero exit":
+            step["exit_code"] = 1
         else:
-            step["exit_code"] = 1  # Still classified green in the cached result.
+            step["exit_code"] = None if bad == "expected red without exit" else 0
+            if bad == "green for declared red":
+                stored["result"]["summary"] = step["class"] = "green"
         entry.write_text(json.dumps(stored))
 
-    # The malformed entry must neither pass this check nor survive a failed refresh.
-    preflight.exit_code = 1
-    result = invoke(draft, data_dir, "--check", "--json")
+    # The malformed entry must neither queue the task nor survive a failed refresh.
+    preflight.exit_code = 0 if declared_red else 1
+    result = invoke(draft, data_dir, "--check", "--yes", "--json")
     assert result.exit_code == 2, result.output
     assert json.loads(result.output)["check"]["error"] is None
     assert len(preflight.calls) == 2
+    assert not (data_dir / "helmraiser.db").exists()
     if bad != "unreadable":
         assert not entry.exists()
 
-    preflight.exit_code = 0
+    preflight.exit_code = 1 if declared_red else 0
     assert "reused" not in check(draft, data_dir)["check"]
     assert len(preflight.calls) == 3
 

@@ -637,6 +637,26 @@ class TestStatus:
         with Ledger(path, read_only=True) as ledger:
             assert ledger.schema_version == 12
 
+    def test_status_no_upgrade_on_v12(self, data_dir):
+        data_dir.mkdir()
+        path = data_dir / "helmraiser.db"
+        make_v12_ledger(path)
+
+        result = invoke("status", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output)["batches"] == {
+            "queued_count": 0,
+            "running_count": 0,
+            "paused_count": 0,
+            "active": [],
+            "recent": [],
+        }
+        with Ledger(path, read_only=True) as ledger:
+            assert ledger.schema_version == 12
+        assert list(data_dir.glob("*.bak")) == []
+        assert not (data_dir / "helmraiser.db.upgrade.lock").exists()
+
     def test_batch_job_human_status(self, ledger, data_dir, tmp_project, monkeypatch):
         monkeypatch.setenv("COLUMNS", "80")
         ledger.set_task_status(seed_task(ledger, tmp_project), "queued")

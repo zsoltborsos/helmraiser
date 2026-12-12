@@ -40,7 +40,13 @@ from helmraiser.isolation.process import (
     tracked_denial_warnings,
     tracked_denials,
 )
-from helmraiser.ledger.db import BATCH_TERMINAL, PARKED_RUN_STATUSES, TERMINAL_RUN_STATUSES, Ledger
+from helmraiser.ledger.db import (
+    BATCH_TERMINAL,
+    PARKED_RUN_STATUSES,
+    TERMINAL_RUN_STATUSES,
+    Ledger,
+    default_db_path,
+)
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import blinding, pairs
 from helmraiser.loop.batch import JOB_ID_PATTERN, batch_payload
@@ -553,7 +559,7 @@ def status(
 ) -> None:
     """Queue depth, running runs, approvals, failures and provider spend."""
     base = _data_dir(data_dir)
-    ledger = open_ledger(data_dir)
+    ledger = Ledger(default_db_path(base), upgrade=False)
     now = time.time()
     payload = build_status(ledger, now, load_config(), base)
     path = write_status_atomic(payload, status_path(base))

@@ -55,6 +55,7 @@ def land_run(
     head = str(row.get("head_commit") or "")
     local_status = "skipped"
     integrations = 0
+    current = "preflight"
 
     def record(name: str, status: str, detail: str) -> None:
         step = {"name": name, "status": status, "detail": detail}
@@ -93,7 +94,6 @@ def land_run(
         if on_integrated is not None:
             on_integrated(info)
 
-    current = "preflight"
     try:
         preflight(project, branch, base)
         record(current, "ok", f"origin/{base}")

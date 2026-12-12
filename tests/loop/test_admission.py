@@ -212,7 +212,10 @@ def test_work_requires_base_models_before_forking(
         {name: {"models": {"plan": {"model": f"a/plan-{name}"}}} for name in ("A", "B")},
         quota_brake=0.85,
     )
-    monkeypatch.setattr(experiments, "codex_weekly_fraction", lambda *args: 0.2)
+    monkeypatch.setattr(admission, "live_for", lambda *args: {})
+    monkeypatch.setattr(
+        admission, "usage", lambda *args, **kwargs: {"openai-codex": {"week": {"fraction": 0.2}}}
+    )
     monkeypatch.setattr(commands, "load_config", lambda: config)
     fake_pi.write_script(
         {
@@ -462,9 +465,6 @@ def test_decide_readings_given_does_not_fetch_usage(ledger, tmp_project, config,
     assert stop.call_args.args[0] == readings
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="experiment quota brake bypasses admission's cache"
-)
 def test_decide_shares_readings_with_experiment_brake(
     ledger, tmp_project, config, monkeypatch, fixed_clock
 ):
@@ -722,7 +722,7 @@ def test_batch_job_queue_order(
     records = [{"lever": "test"}]
     fork = Fork(1, {"A": RunArm("A"), "B": RunArm("B")}, paired=False)
     monkeypatch.setattr(admission, "_dispatch_task", lambda parsed, inputs: (parsed, records))
-    monkeypatch.setattr(experiments, "fork_decision", lambda *args: fork)
+    monkeypatch.setattr(experiments, "fork_decision", lambda *args, readings: fork)
 
     result = admission.decide(ledger, config, ProjectScope(), batches=True)
 

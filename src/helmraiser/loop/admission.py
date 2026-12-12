@@ -264,7 +264,8 @@ def decide(
     Survey walks one ordered queue and hold snapshot, even past a pause or selection.
     Experiment evaluation can end an expired experiment; use ``forks=False`` to omit it.
     Foreground work requires the queued task's models before routing or applying arms.
-    Supplied usage readings are reused for routing and caps instead of being fetched.
+    Routing, the experiment quota brake and caps share one set of usage readings.
+    Supplied readings are reused instead of being fetched.
     """
     paused = ledger.is_paused()
     if (paused is not None and not survey) or (max_skips is not None and max_skips <= 0):
@@ -310,7 +311,9 @@ def decide(
                 if forks:
                     from helmraiser.loop.experiments import fork_decision
 
-                    candidate_fork = fork_decision(effective, ledger, config, inputs.now)
+                    candidate_fork = fork_decision(
+                        effective, ledger, config, inputs.now, readings=inputs.readings
+                    )
                 skip = _check(
                     task_id, effective, inputs, gate=gate, no_caps=no_caps, fork=candidate_fork
                 )

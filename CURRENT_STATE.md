@@ -9,7 +9,7 @@ The ledger is at schema version 13: `experiments` and `pairs` tables for live ex
 
 The bar widget runs `drafts list --json` only on the first status with drafts, when the per-project draft counts change, or on a full refresh (timer, right click, `r`, panel open), not on every `status.json` write.
 
-`loop/admission.py` owns the per-task admission rules (`decide`, `check`, `dispatch_task`, `Skip` kinds) and reads provider holds and usage at most once per pass; `work`, the worker, `status` and `next` read the queue through `admission.decide()`; status.json runs no `lb` itself: a running worker surveys every queued task in its scope for Leeboard holds once per pass and publishes them (`worker.active.json` `leeboard_holds`), which status.json shows as `held` rows of kind `leeboard` while that worker runs. The experiment quota brake (`fork_decision`) still reads codex usage per task.
+`loop/admission.py` owns the per-task admission rules (`decide`, `check`, `dispatch_task`, `Skip` kinds) and reads provider holds and usage at most once per pass; `work`, the worker, `status` and `next` read the queue through `admission.decide()`; status.json runs no `lb` itself: a running worker surveys every queued task in its scope for Leeboard holds once per pass and publishes them (`worker.active.json` `leeboard_holds`), which status.json shows as `held` rows of kind `leeboard` while that worker runs. The experiment quota brake (`fork_decision`) uses the same cached usage reading as admission's routing and caps, read only when the brake needs it.
 
 `loop/intake.py` `prepare` and `queue` hold intake's logic (proposal, related-test augmentation, scope notes, acceptance check, save); the `intake` command parses options and prints. Check-only never opens the ledger.
 

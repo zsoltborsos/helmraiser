@@ -104,14 +104,6 @@ Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks
   and `architecture` (with an import-graph summary as scout input).
 - A scheduled package-health check outside the scout.
 
-## Deepening (architecture review 2026-12-10, queued in Helmraiser)
-
-The review found run settlement written by hand in four places, holds answered by
-several readers that disagree, and intake's acceptance check copied into scout. Each
-line is one queued task; delete it once its run merges.
-
-- `experiment-brake-shares-readings`: `fork_decision` takes admission's usage reading instead of reading codex usage per task (strict xfail `test_decide_shares_readings_with_experiment_brake` marks it).
-
 ## Ledger, config and widget fixes (agreed 2026-12-12, queued in order)
 
 Owner decisions: an unparseable config raises instead of being reset; pi tool output is

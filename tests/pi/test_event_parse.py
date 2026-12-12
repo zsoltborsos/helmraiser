@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from typing import Any
 
 import pytest
@@ -14,6 +15,7 @@ from helmraiser.pi.events import (
     classify,
     final_text,
     parse_line,
+    slim_payload,
     sum_usage,
 )
 from helmraiser.pi.protocol import PiEvent, Usage
@@ -139,6 +141,93 @@ class TestEventCollector:
             c.feed(_line({"type": "tool_execution_start", "toolCallId": str(n), "toolName": "b"}))
             c.feed(_line({"type": "tool_execution_end", "toolCallId": str(n), "toolName": "b"}))
         assert c.tool_calls == 3
+
+
+class TestSlimPayload:
+    @pytest.mark.parametrize(
+        ("event_type", "field"),
+        [("tool_execution_end", "result"), ("tool_execution_update", "partialResult")],
+    )
+    def test_slim_tool_execution_result(self, event_type, field):
+        metadata = {
+            "type": event_type,
+            "toolName": "read",
+            "toolCallId": "call-1",
+            "isError": False,
+            "extra": "keep me",
+        }
+        raw = {
+            **metadata,
+            field: {
+                "content": [
+                    {"type": "text", "text": "café"},
+                    {"type": "image", "data": "aW1hZ2U="},
+                    {"type": "text", "text": "two"},
+                ],
+                "details": "omit me too",
+            },
+        }
+        original = deepcopy(raw)
+
+        slimmed = slim_payload(event_type, raw)
+
+        assert slimmed == {**metadata, field: {"omitted": True, "text_chars": 7, "images": 1}}
+        assert raw == original
+        assert slim_payload(event_type, slimmed) == slimmed
+
+    def test_slim_tool_result_message(self):
+        metadata = {
+            "role": "toolResult",
+            "toolName": "read",
+            "toolCallId": "call-1",
+            "isError": True,
+        }
+        raw = {
+            "type": "message_end",
+            "extra": "keep me",
+            "message": {**metadata, "content": [{"type": "text", "text": "not found"}]},
+        }
+        original = deepcopy(raw)
+
+        slimmed = slim_payload("message_end", raw)
+
+        assert slimmed == {
+            "type": "message_end",
+            "extra": "keep me",
+            "message": {**metadata, "content": {"omitted": True, "text_chars": 9, "images": 0}},
+        }
+        assert raw == original
+        assert slim_payload("message_end", slimmed) == slimmed
+
+    def test_slim_keeps_already_omitted_result(self):
+        raw = {"result": {"omitted": True, "text_chars": 7, "images": 1, "extra": "keep me"}}
+        original = deepcopy(raw)
+        assert slim_payload("tool_execution_end", raw) == original
+        assert raw == original
+
+    @pytest.mark.parametrize("result", ["café", {"content": "not a list"}, None])
+    def test_slim_uses_json_length_for_other_results(self, result):
+        assert slim_payload("tool_execution_end", {"result": result}) == {
+            "result": {"omitted": True, "text_chars": len(json.dumps(result)), "images": 0}
+        }
+
+    @pytest.mark.parametrize(
+        "event",
+        [
+            _assistant_end(usage=_usage(10, 5, 0.01)),
+            _ev("message_end", message={"role": "user", "content": "hello"}),
+            _ev("tool_execution_start", args={"file": "foo"}),
+            _ev("tool_execution_end", toolName="read"),
+            _ev("tool_execution_update", toolName="read"),
+            _ev("message_end", message={"role": "toolResult"}),
+        ],
+    )
+    def test_slim_leaves_other_payloads_equal(self, event):
+        original = deepcopy(event.raw)
+        slimmed = slim_payload(event.type, event.raw)
+        assert slimmed == original
+        assert slimmed is not event.raw
+        assert event.raw == original
 
 
 class TestFinalText:

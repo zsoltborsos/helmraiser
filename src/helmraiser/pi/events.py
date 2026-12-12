@@ -147,6 +147,50 @@ class EventCollector:
         return sum(1 for e in self.events if e.type == "tool_execution_start")
 
 
+def _summarize_tool_result(value: Any, *, wrapped: bool) -> dict[str, Any]:
+    if isinstance(value, dict) and value.get("omitted") is True:
+        return value
+
+    blocks = value
+    if wrapped:
+        blocks = value.get("content") if isinstance(value, dict) else None
+    text_chars = images = 0
+    if isinstance(blocks, list):
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text":
+                text = block.get("text")
+                if isinstance(text, str):
+                    text_chars += len(text)
+            elif block.get("type") == "image":
+                images += 1
+    else:
+        text_chars = len(json.dumps(value))
+    return {"omitted": True, "text_chars": text_chars, "images": images}
+
+
+def slim_payload(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Copy a pi event payload, replacing tool result content with size counts."""
+    slimmed = payload.copy()
+    if event_type in ("tool_execution_end", "tool_execution_update"):
+        field = "result" if event_type == "tool_execution_end" else "partialResult"
+        if field in payload:
+            slimmed[field] = _summarize_tool_result(payload[field], wrapped=True)
+    elif event_type == "message_end":
+        message = payload.get("message")
+        if (
+            isinstance(message, dict)
+            and message.get("role") == "toolResult"
+            and "content" in message
+        ):
+            slimmed["message"] = {
+                **message,
+                "content": _summarize_tool_result(message["content"], wrapped=False),
+            }
+    return slimmed
+
+
 def ledger_payload(event: PiEvent) -> dict[str, Any] | None:
     """What the run ledger keeps of a forwarded record; ``None`` keeps nothing.
 

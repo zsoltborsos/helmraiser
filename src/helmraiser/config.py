@@ -6,9 +6,11 @@ Stores model profiles, budgets and pi settings in ~/.helmraiser/config.json.
 import copy
 import json
 import os
+import stat
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from helmraiser.task.model import TaskSpec
@@ -247,7 +249,25 @@ def load_config() -> dict[str, Any]:
 
 
 def save_config(config: dict[str, Any]) -> None:
-    """Save configuration to ~/.helmraiser/config.json."""
+    """Save configuration to ~/.helmraiser/config.json atomically."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(config, f, indent=2, default=str)
+    try:
+        existing_mode = stat.S_IMODE(CONFIG_FILE.stat().st_mode)
+    except FileNotFoundError:
+        existing_mode = None
+
+    tmp = CONFIG_DIR / f".config.json.{uuid4().hex}.tmp"
+    # Let the umask set the default mode for a new config; otherwise start private.
+    create_mode = 0o666 if existing_mode is None else 0o600
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, create_mode)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(config, f, indent=2, default=str)
+            f.flush()
+            if existing_mode is not None:
+                os.chmod(tmp, existing_mode)
+            os.fsync(f.fileno())
+        os.replace(tmp, CONFIG_FILE)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise

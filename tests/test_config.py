@@ -3,6 +3,7 @@
 import copy
 import importlib
 import json
+import stat
 from pathlib import Path
 
 import pytest
@@ -398,3 +399,53 @@ class TestSaveConfig:
         config_module.save_config({"test": True})
         assert config_module.CONFIG_FILE.exists()
         monkeypatch.undo()
+
+    def test_atomic_save_replaces_whole_file(self, isolated_config):
+        path = isolated_config.CONFIG_FILE
+        original = b'{"old": true}'
+        path.write_bytes(original)
+        updated = {"new": True}
+
+        with path.open("rb") as reader:
+            isolated_config.save_config(updated)
+            assert reader.read() == original
+
+        assert json.loads(path.read_text()) == updated
+        assert list(isolated_config.CONFIG_DIR.iterdir()) == [path]
+
+    def test_atomic_save_failure_keeps_old_file(self, isolated_config, monkeypatch):
+        path = isolated_config.CONFIG_FILE
+        original = b'{"old": true}'
+        path.write_bytes(original)
+
+        def fail_mid_dump(_config, f, **_kwargs):
+            f.write('{"new":')
+            f.flush()
+            raise RuntimeError("injected dump failure")
+
+        monkeypatch.setattr(isolated_config.json, "dump", fail_mid_dump)
+        with pytest.raises(RuntimeError, match="injected dump failure"):
+            isolated_config.save_config({"new": True})
+
+        assert path.read_bytes() == original
+        assert list(isolated_config.CONFIG_DIR.iterdir()) == [path]
+
+    @pytest.mark.parametrize("mode", [0o600, 0o640])
+    def test_atomic_save_keeps_mode(self, isolated_config, mode):
+        path = isolated_config.CONFIG_FILE
+        path.write_text("{}")
+        path.chmod(mode)
+
+        isolated_config.save_config({"new": True})
+
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+
+    def test_atomic_save_uses_default_mode_for_new_file(self, isolated_config):
+        reference = isolated_config.CONFIG_DIR / "reference.json"
+        reference.write_text("{}")
+        mode = stat.S_IMODE(reference.stat().st_mode)
+        reference.unlink()
+
+        isolated_config.save_config({"new": True})
+
+        assert stat.S_IMODE(isolated_config.CONFIG_FILE.stat().st_mode) == mode

@@ -8,7 +8,7 @@ import json
 import os
 from collections.abc import Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from helmraiser.task.model import TaskSpec
@@ -192,12 +192,12 @@ def validate_run_limit(value: object) -> int:
     return value
 
 
-def load_config() -> dict[str, Any]:
-    """Load configuration from ~/.helmraiser/config.json.
+class ConfigError(ValueError):
+    """The config file cannot be parsed as a JSON object."""
 
-    Returns the full config dict, creating it with defaults if it doesn't exist
-    or is corrupted.
-    """
+
+def load_config() -> dict[str, Any]:
+    """Load ~/.helmraiser/config.json, creating defaults only if it is missing."""
     if not CONFIG_FILE.exists():
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         save_config(DEFAULT_CONFIG)
@@ -205,11 +205,11 @@ def load_config() -> dict[str, Any]:
 
     try:
         with open(CONFIG_FILE) as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, ValueError):
-        # Recover from corrupted file
-        save_config(DEFAULT_CONFIG)
-        return copy.deepcopy(DEFAULT_CONFIG)
+            data: object = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object at the top level")
+    except ValueError as exc:
+        raise ConfigError(f"cannot parse {CONFIG_FILE}: {exc}; fix or remove the file") from exc
 
     # Fill in default values for missing keys
     for key, value in DEFAULT_CONFIG.items():
@@ -243,7 +243,7 @@ def load_config() -> dict[str, Any]:
         raise ValueError("cleanup.failed_after_days must be a positive integer or null")
 
     validate_run_limit(data["max_runs_per_project"])
-    return cast("dict[str, Any]", data)
+    return data
 
 
 def save_config(config: dict[str, Any]) -> None:

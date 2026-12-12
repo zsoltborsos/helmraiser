@@ -354,16 +354,24 @@ class TestLoadConfig:
         }
         assert isolated_config.CONFIG_FILE.read_text() == original
 
-    def test_recovers_from_corrupt_config_file(self, isolated_config):
-        """An empty or invalid config.json is replaced with the defaults."""
-        isolated_config.CONFIG_FILE.write_text("")
+    @pytest.mark.parametrize(
+        "original",
+        [b"", b"{", pytest.param(None, id="truncated-defaults"), b"[]", b"\xff"],
+    )
+    def test_unparseable_config_raises_and_is_kept(self, isolated_config, original):
+        if original is None:
+            serialized = json.dumps(isolated_config.DEFAULT_CONFIG).encode()
+            original = serialized[: len(serialized) // 2]
+        path = isolated_config.CONFIG_FILE
+        path.write_bytes(original)
 
-        config = isolated_config.load_config()
+        with pytest.raises(ValueError) as error:
+            isolated_config.load_config()
 
-        assert config["profiles"] == isolated_config.DEFAULT_PROFILES
-        content = json.loads(isolated_config.CONFIG_FILE.read_text())
-        assert "budget" in content
-        assert config["subscriptions"] == content["subscriptions"] == {}
+        assert isinstance(error.value, isolated_config.ConfigError)
+        assert str(error.value).startswith(f"cannot parse {path}:")
+        assert str(error.value).endswith("; fix or remove the file")
+        assert path.read_bytes() == original
 
 
 class TestSaveConfig:

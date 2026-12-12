@@ -11,8 +11,9 @@ import pytest
 from typer.testing import CliRunner
 
 from helmraiser.cli import app, commands
+from helmraiser.config import save_config
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop import experiments
+from helmraiser.loop import experiments, live_usage
 from helmraiser.storage.state import StateManager
 from tests.conftest import FakePi
 
@@ -54,12 +55,18 @@ def cli_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, configured_config: 
 
 
 @pytest.fixture
-def reading(monkeypatch: pytest.MonkeyPatch) -> dict[str, float | None]:
+def reading(monkeypatch: pytest.MonkeyPatch, cli_env: dict) -> dict[str, float | None]:
     """The codex weekly usage fraction, and X on arm B for every pair."""
     value: dict[str, float | None] = {"fraction": 0.2}
-    monkeypatch.setattr(
-        experiments, "codex_weekly_fraction", lambda ledger, config, now: value["fraction"]
-    )
+    cli_env["subscriptions"]["openai-codex"] = {"live": None, "stop_at": None, "warn_at": None}
+
+    def fake_live_usage(*args, **kwargs):
+        fraction = value["fraction"]
+        if fraction is None:
+            return {}
+        return {"openai-codex": {"week": {"fraction": fraction, "resets_at": None}}}
+
+    monkeypatch.setattr(live_usage, "live_usage", fake_live_usage)
     monkeypatch.setattr(experiments, "draw_labels", lambda: ("B", "A"))
     return value
 
@@ -252,6 +259,7 @@ def test_skip_checks_the_models_of_every_arm_that_would_run(
 
 
 def test_supervisor_skip_checks_both_arms(tmp_project, data_dir, pi, reading, cli_env):
+    save_config(cli_env)
     task_id = queue_task(tmp_project, data_dir)
     start_experiment(data_dir)
     with Ledger(data_dir / "helmraiser.db") as ledger:

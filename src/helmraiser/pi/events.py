@@ -196,13 +196,15 @@ def ledger_payload(event: PiEvent) -> dict[str, Any] | None:
 
     ``message_start`` and ``turn_end`` repeat what ``message_end`` and
     ``tool_execution_end`` hold, and ``agent_end`` drops its ``messages``
-    transcript: pi's session file keeps the full record.
+    transcript. The ledger keeps tool result sizes; the content stays only in
+    pi's session file.
     """
     if event.type in ("message_start", "turn_end"):
         return None
+    payload = event.raw
     if event.type == "agent_end":
-        return {k: v for k, v in event.raw.items() if k != "messages"}
-    return event.raw
+        payload = {k: v for k, v in payload.items() if k != "messages"}
+    return slim_payload(event.type, payload)
 
 
 def last_assistant_message(events: list[PiEvent]) -> dict[str, Any] | None:

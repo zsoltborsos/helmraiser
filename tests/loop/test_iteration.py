@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ import pytest
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop.prompts import NO_CHANGES_PROMPT
 from helmraiser.loop.runner import TaskLocked, conventional_history
+from helmraiser.pi.events import sum_usage
 from helmraiser.pi.protocol import PiEvent, PiSessionResult, Usage
 from helmraiser.storage.state import StateManager
 from tests.loop.conftest import assistant_message_end
@@ -545,6 +547,54 @@ async def test_ledger_skips_pi_records_that_repeat_other_events(
     lines = (data_dir / "runs" / run.run_id / "events.jsonl").read_text().splitlines()
     mirrored = {json.loads(line)["event_type"] for line in lines}
     assert not mirrored & {"message_start", "turn_end"}
+
+
+async def test_ledger_slims_tool_results(make_task, make_run, ledger, data_dir):
+    text_marker = "large-tool-output-"
+    large_text = text_marker * 8192
+    image_base64 = "dG9vbC1yZXN1bHQtaW1hZ2U="
+    blocks = [
+        {"type": "text", "text": large_text},
+        {"type": "image", "data": image_base64, "mimeType": "image/png"},
+    ]
+    end = {"type": "tool_execution_end", "toolName": "read", "toolCallId": "c-1", "isError": False}
+    message = {"role": "toolResult", "toolName": "read", "toolCallId": "c-1", "isError": False}
+    assistant = assistant_message_end(0.01)
+    settled = {"type": "agent_settled"}
+    events = [
+        PiEvent("tool_execution_end", {**end, "result": {"content": blocks}}),
+        PiEvent("message_end", {"type": "message_end", "message": {**message, "content": blocks}}),
+        assistant,
+        PiEvent("agent_settled", settled),
+    ]
+    summary = {"omitted": True, "text_chars": len(large_text), "images": 1}
+    expected = [
+        ("tool_execution_end", {**end, "result": summary}),
+        ("message_end", {"type": "message_end", "message": {**message, "content": summary}}),
+        ("message_end", deepcopy(assistant.raw)),
+        ("agent_settled", settled.copy()),
+    ]
+    adapter = ScriptedPiAdapter(
+        {"implement": PiScript(files=[("done.txt", "")], events=events, usage=sum_usage(events))}
+    )
+    run, _ = make_run(make_task(), adapter)
+
+    outcome = await run.run()
+
+    recorded = ledger.events(run.run_id)
+    mirrored_text = (data_dir / "runs" / run.run_id / "events.jsonl").read_text(encoding="utf-8")
+    mirrored = [json.loads(line) for line in mirrored_text.splitlines()]
+    for rows, type_key in [(recorded, "type"), (mirrored, "event_type")]:
+        assert [
+            (row[type_key], row["payload"])
+            for row in rows
+            if row["source"] == "pi" and row["stage"] == "implement"
+        ] == expected
+    for output in (json.dumps(recorded), mirrored_text):
+        assert text_marker not in output
+        assert image_base64 not in output
+    assert outcome.cost_usd == pytest.approx(0.01)
+    assert ledger.get_run(run.run_id)["cost_usd"] == pytest.approx(0.01)
 
 
 async def test_recording_failure_releases_the_claim(

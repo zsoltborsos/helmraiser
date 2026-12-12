@@ -83,9 +83,10 @@ Record each queued task in the repository's `TASKS.md` (one line under its next-
 section) in your own commit on the base branch, **before** `intake`, so the run starts
 from it. Remove the line yourself once the run has merged: after `land` for
 `delivery: pr` (`pick` and `approve` only open the PR), after `approve` or `pick` for
-merge delivery. Do not commit to the base branch while a `delivery: pr` run is in flight:
-`land` merges the moved base itself when the run's files do not overlap what moved and
-the merge is clean, and otherwise refuses until `rework <run> --rebase`. Keep `TASKS.md`
+merge delivery. Committing to the base branch while a `delivery: pr` run is in flight
+moves its base: `land` merges the moved base itself when the run's files do not overlap
+what moved and the merge is clean, and otherwise refuses until `rework <run> --rebase`
+(no `--note`; see §8). Keep `TASKS.md`
 and `CURRENT_STATE.md` out of the task's `paths` and its change list, or every sibling
 task overlaps: the run leaves plan and status files to you, and you update both in your
 commit after it lands.

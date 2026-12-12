@@ -17,7 +17,7 @@ Update them in the commit that lands a slice.
 | `cli/commands.py` | `add`, `intake`, `queue`, `work`, `approve`, `reject`, `retry`, `record-landed`, `rework`; shared merge approval |
 | `cli/monitor.py` | `doctor`, `status`, `wait`, `report`, `log`, `show`, `attach` |
 | `cli/clean_commands.py` | Manual `clean` command: dry-run, project filtering and JSON results |
-| `cli/land_commands.py`, `loop/landing.py` | `land`: Leeboard holds, shared PR approval, CI, non-force base push, best-effort local fast-forward and merge confirmation |
+| `cli/land_commands.py`, `loop/landing.py` | `land`: Leeboard holds, shared PR approval, integration of a moved base (`integrate`: disjoint-path, clean merge commit pushed to the PR branch), CI, non-force base push, best-effort local fast-forward and merge confirmation |
 | `cli/compare_commands.py` | Blind comparison CLI and one-shot judge session |
 | `cli/batch_commands.py` | Batch jobs: `batch submit\|run\|status\|pause\|resume\|cancel\|results` |
 | `cli/eval_commands.py`, `loop/eval_review.py` | `eval review\|report`: review replay of past runs under reviewer variants, blind judging and the report |
@@ -47,7 +47,7 @@ Update them in the commit that lands a slice.
 | `loop/hints.py` | Hints for known sandbox and environment failure signatures, for preflight and for failed verify / evidence steps |
 | `loop/services.py` | Project services (`[[services]]`): `docker run` on the host, readiness, cleanup by the `helmraiser.run` label |
 | `pi/` | `pi --mode json` adapter, event parsing, stage directives, stage skill flags |
-| `pipeline/worktree.py` | Run worktrees, `orphaned_metadata`, `finalize_local` (ff-only merge), and `fast_forward_base` (safe primary base checkout update) |
+| `pipeline/worktree.py` | Run worktrees, `orphaned_metadata`, `finalize_local` (ff-only merge), `fast_forward_base` (safe primary base checkout update), and `restore_pr` (reopen a published run, keeping a newer recorded base) |
 | `pipeline/run_identity.py` | Canonical UUID4 run IDs |
 | `runner/` | `ExecutionEngine` (subprocess plus leases), process control |
 | `storage/state.py` | Per-project `.helmraiser/state.db`: run rows, task locks, process leases, abort requests |

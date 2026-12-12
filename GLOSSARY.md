@@ -115,6 +115,12 @@ The final status of a run whose result was delivered, by merge or by pull reques
 recorded as merged outside Helmraiser (**Record landed**).
 _Avoid_: Succeeded, done, merged
 
+**Integrate**:
+The **Land** step that merges a moved base into a pull-request run's branch, when no
+file changed on both sides and the merge is clean, so CI can gate the merge without a
+**Rework**.
+_Avoid_: Rebase (it is a merge), auto-rebase
+
 **Awaiting approval**:
 The status of a run parked for the owner's decision on a plan approval, a scope request or a
 merge approval.

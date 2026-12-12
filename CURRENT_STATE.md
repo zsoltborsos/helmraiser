@@ -73,6 +73,7 @@ Independent review receives all approved/declined scope decisions, their paths a
 `approve` (including `--decline`), `reject`, `rework` and `record-landed` accept `--note -` to read a non-empty note from stdin, removing one trailing newline.
 `approve --decline` refuses (exit 2) when the re-read task file already lists a requested path, and names the `approve --paths` command that takes it instead.
 A `delivery: pr` run is Landed once its PR is opened, so `land` records each attempt on such a run as a `land` event (merged, or failed or blocked with the step and error), and `show` reports the last one since the latest rework as `last_land`; an attempt refused before approval records nothing. `show` reads only the ledger: a PR merged on GitHub outside `land` still shows the last attempt.
+When the fetched `origin/<base>` is not an ancestor of the PR head, `land` integrates it (`loop/landing.py` `integrate`): with no file changed on both sides since their merge base (submodule pointers included) and a clean `git merge-tree --write-tree`, it builds a merge commit with Git plumbing (first parent the PR head), non-force pushes it to the PR branch, updates the local branch, records an `integrate` step, sets the run's `head_commit` and `base_commit` and appends a `rebased` event (`by: land`); CI then runs on the merge and it lands with no new review. It integrates before the first CI wait and again if the base moves during CI, at most 3 times per `land`; overlap, a conflict or a checked-out PR branch fails at `integrate` with the `rework --rebase` hint. Reopening the PR for rework keeps a recorded base newer than the local base (`restore_pr` `recorded_base`).
 Both review prompts carry one severity rule (`REVIEW_SEVERITY_RULE`): severe means a stated requirement is missed or normal use reaches the defect; a case needing a hand-edited or corrupted local file, or deliberate misuse, is minor, and minor findings alone give `pass`. A parsed review gets a bounded in-run fix round (sending all its findings) only when a finding is severe, the verdict is `uncertain` or forced, or an evidence check is unmet; otherwise its minor findings are left for the approver. With declared paths, the reviewer is told plan/status files are the queueing session's. Review-driven fallback escalation remains severe-only.
 
 Rework resumes the same worktree with feedback and additional bounded allowances,
@@ -243,10 +244,16 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
 
 - **Local landing needs a suitable primary checkout.** Dirty, detached or
   wrong-branch checkouts block finalize. A moved base may require approval's
-  automatic rebase, or `rework --rebase` when conflicts need implementation work.
+  automatic rebase, or `rework --rebase` when `land` cannot integrate it (overlapping
+  files or a conflict).
   Shared PR approval first synchronizes the captured local base with its configured
   upstream, fast-forwarding safely or refusing before delivery if it cannot prove
   the base contains that upstream.
+
+- **A broken progress stream during `land` integration can leave the ledger behind.**
+  `land` prints the `integrate` step before it records the new head and base. If
+  stdout fails at that moment, the PR branch has the merge but the ledger keeps the
+  old head, and a rerun refuses because the local branch differs from it.
 
 - **pi usage is a hard contract.** Helmraiser records the installed pi version but
   has no supported version range. Unreadable assistant usage fails the run with

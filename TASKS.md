@@ -148,14 +148,9 @@ Known gap (found reviewing `batch-job-scheduling`, landed 2026-12-11): `Supervis
 Known gap found on the way: scout spend is stored on `scouts` rows but not counted in the
 caps spend totals (`loop/spend.py` reads runs and iterations only).
 
-## Land without rebase churn (owner decision 2026-12-12, queued)
-
-Mandy, week from 2026-12-07: 22 `rework --rebase` rounds for 33 tasks, because `land` refuses a PR whose head does not contain the moved base; in 19 of them no moved file was among the run's files. Owner decision: `land` merges a moved base itself when that is mechanically safe, and CI on the merge gates it with no new LLM review.
-
-- `land-integrates-moved-base`: `land` merges `origin/<base>` into the PR branch when the run's files do not overlap what moved and the merge is clean, waits for CI on the merge, then lands it (at most 3 integrations); otherwise it refuses with the `rework --rebase` hint as today.
-
 ## Next
 
+- **Measure `land` integration on Mandy** (landed 2026-12-12, `land-integrates-moved-base`). Compare `rework --rebase` rounds and approval-to-landed time with the week from 2026-12-07 (22 rounds for 33 tasks), then decide on batching several approved PRs into one CI run, skipping CI for docs-only base moves, or path leases at dispatch.
 - **Done 2026-11-30: review model decided.** Replay (`~/.helmraiser/eval/experiment-replay-1/NOTES.md`):
   on the 32 experiment runs `astra:xhigh` found 71% of 26 confirmed defects, `sol:xhigh`
   54%, at 3.6x the cost. Live review is now `gpt-6.2-astra:xhigh` (Sol implements).

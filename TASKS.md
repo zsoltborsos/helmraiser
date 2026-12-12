@@ -142,9 +142,11 @@ Owner decisions from the grilling session:
 - CLI: `batch submit|status|pause|resume|cancel|results`, all `--json`; `wait`, `status` and
   the widget cover batch jobs.
 - Tasks, in order: `batch-job-ledger`, `batch-job-pi-options`, `batch-job-submit`,
-  `batch-job-executor` (`batch run <job>`, runnable by hand), `batch-job-pacing` and
-  `batch-job-scheduling` (worker, admission, auto-resume; all landed 2026-12-11), then
-  `batch-job-status`.
+  `batch-job-executor` (`batch run <job>`, runnable by hand), `batch-job-pacing`,
+  `batch-job-scheduling` (worker, admission, auto-resume) and `batch-job-status`
+  (`status.json` `batches`, status lines, `wait <job>`): all landed by 2026-12-12.
+- Still open: the bar widget (`omarchy/zsolt.helmraiser/`) does not show `status.json`
+  `batches` yet.
 
 Bug (2026-12-11, caused a machine-wide I/O stall): the schema 12->13 upgrade backs up the whole ledger (3.25 GB) in every process that opens it while the upgrade is pending, before any process wins. About fifteen opens from the widget, the node server, `approve` and `retry` copied the ledger in parallel for about 17 minutes, and new opens kept starting more copies. Fix before the next schema bump: one upgrader under a lock taken before the backup, and openers that only read (`status`, `drafts list`) open at the old version without backing up. Also find out why the ledger is 3.25 GB.
 

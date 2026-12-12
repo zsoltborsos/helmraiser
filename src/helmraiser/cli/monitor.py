@@ -168,7 +168,7 @@ def doctor(
     phantom_runs: list[dict[str, Any]] = []
     if ledger_exists:
         try:
-            ledger = Ledger(db_path)
+            ledger = Ledger(db_path, upgrade=False)
             paused = ledger.is_paused()
             phantom_runs = [phantom.as_dict() for phantom in find_phantom_runs(ledger)]
             ledger_opens = True

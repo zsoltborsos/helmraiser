@@ -6,10 +6,12 @@ import io
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -287,6 +289,36 @@ def test_second_batch_resyncs(mirror, batch_request, tmp_project):
     assert (worktree / ".venv" / "marker").is_file()
 
 
+def test_resync_and_drop_with_relative_git_paths(mirror, batch_request, fake_docker):
+    root = mirror.parent.parent
+    git(mirror, "config", "worktree.useRelativePaths", "true")
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    admin = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+    backref = Path((admin / "gitdir").read_text().strip())
+    if backref.is_absolute():
+        pytest.skip("installed Git does not support worktree.useRelativePaths")
+    assert (admin / backref).resolve() == worktree / ".git"
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 0
+    assert not worktree.exists()
+
+
+@pytest.mark.parametrize("pattern", [".", "./"])
+def test_evidence_rejects_current_directory_before_execution(
+    mirror, host_srt, batch_request, pattern
+):
+    root = mirror.parent.parent
+    batch_request.update(kind="evidence", steps=[evidence_step(artifacts=[pattern])])
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 2
+    assert len(events) == 1 and events[0]["event"] == "result" and not events[0]["ok"]
+    assert events[0]["error"].startswith("bad_request: step.artifacts")
+    assert not host_srt.exists()
+    assert not (root / "worktrees").exists()
+
+
 def test_invalid_or_missing_commit(tmp_path, mirror, batch_request):
     fresh_root = tmp_path / "unused"
     for fields, error in [
@@ -392,6 +424,73 @@ def test_setup_key(mirror, host_srt, batch_request):
     assert len(setups) == 2
     assert setups[0]["settings"]["network"]["allowedDomains"] == ["example.invalid"]
     assert str(worktree / ".venv") in setups[0]["settings"]["filesystem"]["allowWrite"]
+
+
+def test_sandbox_writes_do_not_cover_host_state_beneath_tmp(mirror, host_srt, batch_request):
+    with tempfile.TemporaryDirectory(prefix="helmraiser-host-", dir="/tmp") as tmp:
+        root = Path(tmp).resolve()
+        shutil.copytree(mirror.parent.parent, root, dirs_exist_ok=True)
+        settings = json.loads((root / "config.json").read_text())
+        scratch = Path(settings["isolation"]["tmpdir"])
+        rundir = root / "runs" / RUN_ID
+        worktree = root / "worktrees" / PROJECT / RUN_ID
+        batch_request.update(
+            kind="evidence",
+            setup=setup_for("true"),
+            steps=[evidence_step(run='echo ok > "$HELMRAISER_EVIDENCE_DIR/report.txt"')],
+        )
+        events = []
+        assert host_exec.run_batch(batch_request, root, events.append) == 0
+        assert events[-1]["results"][0]["ok"]
+        setup, command = srt_calls(host_srt)
+        for call in (setup, command):
+            writes = {Path(p) for p in call["settings"]["filesystem"]["allowWrite"]}
+            assert scratch in writes and worktree in writes
+            for protected in (
+                root / "repos",
+                rundir / "logs",
+                rundir / "setup-key",
+                root / "config.json",
+            ):
+                assert not any(
+                    protected.is_relative_to(path) or path.is_relative_to(protected)
+                    for path in writes
+                )
+        assert str(rundir / "evidence") not in setup["settings"]["filesystem"]["allowWrite"]
+        assert str(rundir / "evidence") in command["settings"]["filesystem"]["allowWrite"]
+
+
+@pytest.mark.parametrize(
+    ("target", "error"),
+    [
+        ("repos", "overlaps protected host state"),
+        ("runs", "overlaps protected host state"),
+        ("**", "must be literal"),
+    ],
+)
+def test_setup_refuses_unsafe_write_grants(mirror, host_srt, batch_request, target, error):
+    root = mirror.parent.parent
+    batch_request["setup"] = setup_for("true", write=[str(root / target)])
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 1
+    assert error in events[-1]["error"]
+    assert not host_srt.exists()
+
+
+def test_setup_reuses_project_cache_after_run_is_dropped(mirror, batch_request, fake_docker):
+    root = mirror.parent.parent
+    batch_request["setup"] = setup_for(
+        'if test -f "$PIP_CACHE_DIR/marker"; then echo reused; else touch "$PIP_CACHE_DIR/marker"; echo created; fi'
+    )
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert events[-1]["setup"]["tail"] == "created"
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 0
+
+    batch_request["run_id"] = str(UUID(int=2))
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert events[-1]["setup"]["tail"] == "reused"
+    assert len(list((root / "setup-cache").iterdir())) == 1
 
 
 def test_host_setup(mirror, host_srt, batch_request):

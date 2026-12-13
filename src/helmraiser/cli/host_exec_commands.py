@@ -12,10 +12,6 @@ from typing import TextIO
 
 import typer
 
-from helmraiser.loop.host_exec import PROTOCOL, _Disconnected, run_batch
-from helmraiser.loop.host_exec import drop as drop_run
-from helmraiser.loop.host_exec import fetch as fetch_run
-
 host_exec_app = typer.Typer(help="Run a step batch or manage its files on a remote host.")
 
 
@@ -80,6 +76,8 @@ def run(root: Path = typer.Option(..., "--root", help="Absolute host state direc
             raise typer.Exit(130) from None
         raise typer.Exit(2) from None
 
+    from helmraiser.loop.host_exec import _Disconnected, run_batch
+
     fd = _fileno(stdin) if current_thread() is main_thread() else None
     watch: _StdinWatch | None = None
 
@@ -109,6 +107,8 @@ def fetch(
     run_id: str, root: Path = typer.Option(..., "--root", help="Absolute host state directory")
 ) -> None:
     """Stream the run's evidence and logs as a gzip tar archive."""
+    from helmraiser.loop.host_exec import fetch as fetch_run
+
     raise typer.Exit(fetch_run(run_id, root, typer.get_binary_stream("stdout")))
 
 
@@ -119,10 +119,14 @@ def drop(
     root: Path = typer.Option(..., "--root", help="Absolute host state directory"),
 ) -> None:
     """Remove an exact run's worktree, run directory and services."""
+    from helmraiser.loop.host_exec import drop as drop_run
+
     raise typer.Exit(drop_run(project, run_id, root))
 
 
 @host_exec_app.command()
 def version() -> None:
     """Print the supported batch protocol version."""
+    from helmraiser.loop.host_exec import PROTOCOL
+
     _emit_json({"protocol": PROTOCOL})

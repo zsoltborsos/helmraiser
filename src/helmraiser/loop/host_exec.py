@@ -14,7 +14,7 @@ import tarfile
 import time
 from collections.abc import Callable, Iterator, Set
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import current_thread, main_thread
 from types import FrameType
@@ -30,19 +30,18 @@ from helmraiser.isolation.setup import prepare_setup
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.evidence import run_evidence
 from helmraiser.loop.excerpt import FailureReport
-from helmraiser.loop.runner import (
-    DEFAULT_SETUP_TIMEOUT,
-    command_env,
-    command_wrap,
-    helmraiser_env,
-    start_services,
-    step_env,
-)
 from helmraiser.loop.services import RunningService, ServiceError, stop_services
 from helmraiser.loop.shell import run_shell, tail_lines
 from helmraiser.loop.verify import run_verify
 from helmraiser.task.model import EvidenceStep, VerifyStep
-from helmraiser.task.project import ENV_NAME, SERVICE_NAME, ServiceSpec, SetupConfig, _services
+from helmraiser.task.project import (
+    ENV_NAME,
+    SERVICE_NAME,
+    ServiceSpec,
+    SetupConfig,
+    _services,
+    setup_write_paths,
+)
 
 PROTOCOL = 1
 FETCH_MAX_BYTES = 200_000_000
@@ -211,8 +210,11 @@ def _parse_step(value: object, kind: Literal["verify", "evidence"]) -> VerifySte
     if kind == "verify":
         return VerifyStep(name, run, timeout, red_on_base=red_on_base, red_output=red_output)
     artifacts = _strings(step["artifacts"], "step.artifacts", nonempty=True)
-    if any(Path(pattern).is_absolute() or ".." in Path(pattern).parts for pattern in artifacts):
-        raise ValueError("step.artifacts must be relative globs without '..'")
+    for pattern in map(Path, artifacts):
+        if not pattern.parts or pattern.is_absolute() or ".." in pattern.parts:
+            raise ValueError(
+                "step.artifacts must be relative globs with a path component and no '..'"
+            )
     criteria = _text(step["criteria"], "step.criteria")
     return EvidenceStep(
         name, run, artifacts, criteria, timeout, red_on_base=red_on_base, red_output=red_output
@@ -377,6 +379,8 @@ def _execute_batch(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]
 
 
 def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -> dict[str, Any]:
+    from helmraiser.loop.runner import command_env, command_wrap, helmraiser_env, step_env
+
     timings: dict[str, float] = {}
     with _phase("sync", timings, emit):
         worktree = _sync_worktree(spec, root)
@@ -385,15 +389,16 @@ def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -
             _no_symlinks(root, path)
             path.mkdir(parents=True, exist_ok=True)
         config = _load_host_config(root)
-        isolation = ProcessIsolation(config, data_dir=root)
+        helmraiser = helmraiser_env(spec.run_id, worktree, rundir.evidence, spec.base)
+        env = command_env(helmraiser, spec.env)
+        home = worktree / Path(env.get("HOME") or Path.home())
+        isolation = _HostIsolation(config, root, home)
         isolation.allowed_domains = spec.allowed_domains
         isolation.set_project_deny_read(spec.deny_read, worktree)
         unavailable = isolation.check_available()
         if unavailable is not None:
             raise RuntimeError(unavailable)
 
-    helmraiser = helmraiser_env(spec.run_id, worktree, rundir.evidence, spec.base)
-    env = command_env(helmraiser, spec.env)
     with _phase("setup", timings, emit):
         setup = _run_setup(spec, root, config, isolation, worktree, rundir, env)
     with _phase("services", timings, emit):
@@ -453,6 +458,84 @@ def _phase(name: str, timings: dict[str, float], emit: Callable[[dict], None]) -
         emit({"event": "phase", "phase": name, "status": "end", "seconds": timings[name]})
 
 
+class _HostIsolation(ProcessIsolation):
+    """Keep host control paths out of both sandbox profiles' writable roots."""
+
+    def __init__(self, config: dict[str, Any], root: Path, home: Path):
+        super().__init__(config, data_dir=root)
+        self._root = root
+        self._state = tuple(
+            root / name for name in ("repos", "runs", "worktrees", "setup-cache", "config.json")
+        )
+        # srt adds these directory writes independently of the supplied allowWrite list.
+        for path in (
+            Path("/tmp/claude"),
+            Path("/private/tmp/claude"),
+            home / ".npm/_logs",
+            home / ".claude/debug",
+        ):
+            if self._overlaps_state(path.resolve()):
+                raise ValueError(f"host state overlaps an srt default write directory: {path}")
+
+    def _overlaps_state(self, path: Path) -> bool:
+        return any(
+            path.is_relative_to(state) or state.is_relative_to(path) for state in self._state
+        )
+
+    def _restrict_writes(self, settings: dict[str, Any], *writable: Path) -> dict[str, Any]:
+        for path in writable:
+            _no_symlinks(self._root, path)
+        fs = settings["filesystem"]
+        # When /tmp contains host state, retain only the configured scratch directory
+        # rather than making the parent writable. Reject other overlapping grants.
+        writes = [
+            p
+            for p in fs["allowWrite"]
+            if p != "/tmp" or not self._overlaps_state(Path(p).resolve())
+        ]
+        writes.append(str(self.tmpdir))
+        safe = []
+        for write in writes:
+            path = Path(write).resolve()
+            # srt treats a trailing /** as a grant to the parent, not a literal path.
+            if write.endswith("/**") or str(path).endswith("/**"):
+                raise ValueError(f"sandbox write path must be literal: {write}")
+            if self._overlaps_state(path) and not any(path.is_relative_to(p) for p in writable):
+                raise ValueError(f"sandbox write path overlaps protected host state: {path}")
+            safe.append(str(path))
+        fs["allowWrite"] = list(dict.fromkeys(safe))
+        return settings
+
+    def settings(
+        self,
+        worktree: Path,
+        run_dir: Path,
+        *,
+        command: bool = False,
+        service_ports: tuple[int, ...] = (),
+        extra_read: tuple[Path, ...] = (),
+    ) -> dict[str, Any]:
+        settings = super().settings(
+            worktree, run_dir, command=command, service_ports=service_ports, extra_read=extra_read
+        )
+        return self._restrict_writes(settings, worktree, run_dir / "evidence")
+
+    def setup_settings(
+        self,
+        worktree: Path,
+        run_dir: Path,
+        write: tuple[Path, ...],
+        allowed_domains: tuple[str, ...],
+        *,
+        setup_cache: Path | None = None,
+    ) -> dict[str, Any]:
+        settings = super().setup_settings(
+            worktree, run_dir, write, allowed_domains, setup_cache=setup_cache
+        )
+        writable = (worktree, setup_cache) if setup_cache is not None else (worktree,)
+        return self._restrict_writes(settings, *writable)
+
+
 def _run_setup(
     spec: _BatchRequest,
     root: Path,
@@ -473,13 +556,19 @@ def _run_setup(
             return None
     except FileNotFoundError:
         pass
+    from helmraiser.loop.runner import DEFAULT_SETUP_TIMEOUT
+
     timeout = _integer(config.get("setup_timeout", DEFAULT_SETUP_TIMEOUT), "setup_timeout", 1)
     if setup.config.sandbox == "host":
         # An identity wrap keeps the control stream out of even an unconfined setup's stdin.
         result = run_shell(setup.command, worktree, timeout, env, lambda argv: argv)
     else:
         _no_symlinks(root, rundir.path / SETUP_SETTINGS_FILENAME)
-        setup_env, write, cache = prepare_setup(worktree, root, setup.config, env)
+        # Cache identity is the project, but relative write allowances follow the worktree.
+        setup_env, cache_write, cache = prepare_setup(
+            worktree.parent, root, replace(setup.config, write=()), env
+        )
+        write = (*setup_write_paths(setup.config, worktree, setup_env), *cache_write)
 
         def wrap(argv: list[str]) -> list[str]:
             return isolation.wrap_setup(
@@ -503,6 +592,8 @@ def _run_setup(
 
 
 def _start_batch_services(spec: _BatchRequest, helmraiser: dict[str, str]) -> list[RunningService]:
+    from helmraiser.loop.runner import start_services
+
     error = _stop_batch_services(spec.run_id)
     if error is not None and spec.services:
         raise _BatchError(5, f"services_failed: {error}")
@@ -582,9 +673,9 @@ def _require_linked_worktree(mirror: Path, worktree: Path) -> None:
         admin = Path(_git(worktree, "rev-parse", "--absolute-git-dir").stdout.rstrip("\n"))
         if admin.parent == mirror / "worktrees":
             _no_symlinks(mirror, admin / "gitdir")
-            backref = (admin / "gitdir").read_text(encoding="utf-8").rstrip("\n")
+            backref = admin / (admin / "gitdir").read_text(encoding="utf-8").rstrip("\n")
             common = _git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir")
-            if backref == str(worktree / ".git") and common.stdout.rstrip("\n") == str(mirror):
+            if backref.resolve() == worktree / ".git" and common.stdout.rstrip("\n") == str(mirror):
                 return
     raise ValueError(f"not a linked worktree of {mirror}: {worktree}")
 

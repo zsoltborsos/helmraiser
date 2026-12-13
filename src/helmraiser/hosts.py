@@ -209,6 +209,34 @@ def code_commit() -> tuple[str, Path]:
     return commit, repo
 
 
+_CODE_LOCK = """\
+import fcntl
+import os
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+root.mkdir(parents=True, exist_ok=True)
+# Keep the same inode across calls and across SSH clients. The descriptor follows
+# the command through exec so the lock lasts until the remote work actually exits.
+with (root / 'code.lock').open('a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    os.set_inheritable(lock.fileno(), True)
+    os.execvp(sys.argv[2], sys.argv[2:])
+"""
+_INIT_STORE = """\
+set -e
+store=$1
+expected=$2
+if [ -f "$store/HEAD" ]; then
+    actual=$(git --git-dir "$store" rev-parse --show-object-format)
+    if [ "$actual" != "$expected" ]; then
+        printf '%s uses %s; expected %s\\n' "$store" "$actual" "$expected" >&2
+        exit 1
+    fi
+fi
+git init --bare -q --object-format="$expected" "$store"
+"""
 _BUILD_ARCHIVE = """\
 set -e
 store=$1
@@ -260,6 +288,23 @@ others = [p for p in Path(base).iterdir()
 for old in sorted(others, key=by_ready, reverse=True)[3:]:
     shutil.rmtree(old)
 """
+_UPDATE_CACHE = """\
+build=$1
+prune=$2
+store=$3
+base=$4
+commit=$5
+# Run the build in its own shell so its set -e and early cache-hit exit stay local.
+sh -c "$build" helmraiser-build "$store" "$base/$commit" "$commit" || exit 10
+python3 -c "$prune" "$base" "$commit" || exit 11
+"""
+
+
+def _locked_code_command(
+    host: Host, argv: list[str], *, timeout: float
+) -> subprocess.CompletedProcess[str]:
+    command = shlex.join(["python3", "-c", _CODE_LOCK, str(host.root), *argv])
+    return run_remote(host, command, timeout=timeout)
 
 
 def _require_success(step: str, result: subprocess.CompletedProcess[str]) -> None:
@@ -276,8 +321,16 @@ def ensure_code(host: Host, commit: str, repo: Path, *, timeout: float = 900) ->
     base = host.root / "code"
     dest = base / commit
 
-    init = shlex.join(["git", "init", "--bare", "-q", str(store)])
-    _require_success("init", run_remote(host, init, timeout=timeout))
+    source_format = _run_text(
+        ["git", "rev-parse", "--show-object-format"], cwd=repo, timeout=timeout
+    )
+    _require_success("source object format", source_format)
+    object_format = source_format.stdout.strip()
+    if object_format not in ("sha1", "sha256"):
+        raise RuntimeError(f"unsupported source Git object format: {object_format!r}")
+
+    init = ["sh", "-c", _INIT_STORE, "helmraiser-init", str(store), object_format]
+    _require_success("init", _locked_code_command(host, init, timeout=timeout))
 
     user, address = host.ssh.split("@", 1)
     if ":" in address and not address.startswith("["):
@@ -293,21 +346,20 @@ def ensure_code(host: Host, commit: str, repo: Path, *, timeout: float = 900) ->
     )
     _require_success("push", push)
 
-    build = shlex.join(
-        [
-            "sh",
-            "-c",
-            _BUILD_ARCHIVE + BUILD_VENV + _BUILD_READY,
-            "helmraiser-build",
-            str(store),
-            str(dest),
-            commit,
-        ]
-    )
-    _require_success("build", run_remote(host, build, timeout=timeout))
-
-    prune = shlex.join(["python3", "-c", _PRUNE_CODE, str(base), commit])
-    _require_success("prune", run_remote(host, prune, timeout=timeout))
+    update = [
+        "sh",
+        "-c",
+        _UPDATE_CACHE,
+        "helmraiser-cache",
+        _BUILD_ARCHIVE + BUILD_VENV + _BUILD_READY,
+        _PRUNE_CODE,
+        str(store),
+        str(base),
+        commit,
+    ]
+    result = _locked_code_command(host, update, timeout=timeout)
+    step = {10: "build", 11: "prune"}.get(result.returncode, "build/prune")
+    _require_success(step, result)
     return dest / ".venv/bin/helmraiser"
 
 

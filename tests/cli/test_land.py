@@ -13,6 +13,7 @@ from helmraiser.cli import app
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import landing
+from helmraiser.pipeline.worktree import WorktreeManager
 from helmraiser.storage.state import StateManager
 from helmraiser.task.project import worktree_manager
 from tests.cli.test_approve_reject import REVIEW_PASS, cli_env, invoke, queue_and_run  # noqa: F401
@@ -24,19 +25,20 @@ STEP_NAMES = ["preflight", "leeboard", "approve", "ci", "sync", "push", "local",
 
 GH = r"""#!/bin/sh
 printf '%s\n' "$*" >> "$LAND_GH_LOG"
+pr_map=${LAND_PR_MAP:-"$LAND_GH_LOG.prs"}
 case "$1 $2" in
   "pr view"|"pr checks")
     number=${3##*/}
     case "$number" in ''|*[!0-9]*) exit 64 ;; esac
-    branch=$(sed -n "${number}p" "$LAND_PR_MAP")
+    branch=$(sed -n "${number}p" "$pr_map")
     if [ -z "$branch" ]; then echo "unknown fake PR: $3" >&2; exit 64; fi ;;
 esac
 case "$1 $2" in
   "pr create")
     while [ "$#" -gt 1 ] && [ "$1" != --head ]; do shift; done
     if [ "$1" != --head ] || [ -z "$2" ]; then exit 64; fi
-    printf '%s\n' "$2" >> "$LAND_PR_MAP"
-    echo "https://example.test/pr/$(wc -l < "$LAND_PR_MAP")" ;;
+    printf '%s\n' "$2" >> "$pr_map" || exit 64
+    echo "https://example.test/pr/$(wc -l < "$pr_map")" ;;
   "pr checks")
     checks="$LAND_CHECKS"
     head=$(cat "$LAND_VISIBLE_HEAD" 2>/dev/null || git --git-dir="$LAND_ORIGIN" rev-parse "refs/heads/$branch")
@@ -809,8 +811,6 @@ def test_racing_push_rejected(env, monkeypatch):
     ],
 )
 def test_local_warnings_do_not_fail(env, tmp_path, monkeypatch, condition, reason):
-    from helmraiser.pipeline.worktree import WorktreeManager
-
     out = env.new()
     before = git(env.project, "rev-parse", "main")
     if condition in ("branch", "worktree"):
@@ -1261,6 +1261,69 @@ def test_land_series_overlap_keeps_pending(env, cli_env):  # noqa: F811
     assert lines[-1] == f"Landed: {a}; stopped: {b}; remaining: {c}"
 
 
+def test_land_series_checks_base_fetched_during_approval(
+    env,
+    cli_env,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    cli_env["max_runs_per_project"] = 2
+    middle = "context\n" * 12
+    shared = env.project / "shared.txt"
+    shared.write_text(f"top\n{middle}bottom\n")
+    git(env.project, "add", "shared.txt")
+    git(env.project, "commit", "-m", "Add shared file")
+    git(env.project, "push", "-u", "origin", "main")
+    first = env.new(task_id="first", marker="first.txt", paths=("first.txt",))
+    content = f"run edit\n{middle}bottom\n"
+    second = env.new(task_id="second", marker="shared.txt", content=content, paths=("shared.txt",))
+    a, b = first["run_id"], second["run_id"]
+    pending = env.ledger.pending_approval(b)
+    branch = f"refs/heads/{second['branch_name']}"
+    head = git(env.project, "rev-parse", branch)
+    worktree = Path(second["worktree_path"])
+    writer = tmp_path / "writer"
+    git(tmp_path, "clone", "--branch", "main", str(env.origin), str(writer))
+    git(writer, "config", "user.name", "Test")
+    git(writer, "config", "user.email", "test@example.com")
+    require_current_base = WorktreeManager.require_current_base
+
+    def sync(manager, base):
+        if env.ledger.get_run(a)["status"] == "landed":
+            # The initial overlap guard has already fetched the first run's head.
+            git(writer, "pull", "--ff-only")
+            (writer / "shared.txt").write_text(f"top\n{middle}upstream edit\n")
+            git(writer, "commit", "-am", "Change the same file upstream")
+            git(writer, "push", "origin", "main")
+        return require_current_base(manager, base)
+
+    monkeypatch.setattr(WorktreeManager, "require_current_base", sync)
+    result = env.land_refs([a, b])
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    first_result, stopped = payload["runs"]
+    assert first_result["run_id"] == a and first_result["landed"]
+    assert not payload["landed"] and payload["remaining"] == []
+    assert stopped["run_id"] == b and stopped["steps"][-1]["name"] == "approve"
+    assert "overlapping paths: shared.txt" in stopped["error"]
+    assert f"helmraiser rework {b} --rebase" in stopped["error"]
+    advanced = git(writer, "rev-parse", "HEAD")
+    assert git(writer, "rev-parse", "HEAD^") == first_result["head"]
+    assert git(env.project, "rev-parse", "main") == git(env.origin, "rev-parse", "main") == advanced
+    assert git(env.project, "merge-tree", "--write-tree", advanced, head)
+    assert env.ledger.pending_approval(b) == pending
+    assert (
+        env.ledger.get_run(b)["status"] == "awaiting_approval"
+        and not env.ledger.get_run(b)["pr_url"]
+    )
+    assert git(env.project, "rev-parse", branch) == head
+    assert (worktree / "shared.txt").read_text() == content
+    assert git(env.origin, "for-each-ref", branch) == ""
+    assert env.ledger.events(b, types=("land", "delivered")) == []
+    assert sum(call.startswith("pr create ") for call in env.calls()) == 1
+
+
 def test_land_series_first_ci_failure(env, series):
     first, second = series
     a, b = first["run_id"], second["run_id"]
@@ -1344,6 +1407,55 @@ def test_land_series_refreshes_eligibility(env, series, monkeypatch):
     assert all(second["branch_name"] not in call and "/pr/2" not in call for call in env.calls())
     assert git(env.project, "rev-parse", branch) == second_head
     assert git(env.origin, "for-each-ref", branch) == ""
+
+
+@pytest.mark.parametrize("upfront", [True, False])
+def test_land_series_reports_malformed_project_config(env, series, monkeypatch, upfront):
+    ids = [run["run_id"] for run in series]
+    approvals = [env.ledger.approvals(run_id) for run_id in ids]
+    config = env.project / ".helmraiser" / "project.toml"
+    original = git(env.origin, "rev-parse", "main")
+    if upfront:
+        config.write_text("[defaults\n")
+    else:
+        real_wait = landing.wait_for_checks
+
+        def wait(*args, **kwargs):
+            config.write_text("[defaults\n")
+            return real_wait(*args, **kwargs)
+
+        monkeypatch.setattr(landing, "wait_for_checks", wait)
+
+    result = env.land_refs(ids)
+
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.stdout)
+    assert not payload["landed"] and str(config) in payload["error"]
+    if upfront:
+        assert payload["runs"] == [] and payload["remaining"] == ids
+        assert git(env.origin, "rev-parse", "main") == original
+        human = env.land_refs(ids, json_output=False)
+        assert human.exit_code == 2 and f"Error: {payload['error']}" in human.stdout
+        assert human.stdout.splitlines()[-1] == (
+            f"Landed: none; stopped: none; remaining: {', '.join(ids)}"
+        )
+        single = env.land_refs(ids[:1])
+        assert isinstance(single.exception, ValueError) and str(config) in str(single.exception)
+        assert env.calls() == []
+    else:
+        first, stopped = payload["runs"]
+        assert first["run_id"] == ids[0] and first["landed"]
+        assert git(env.origin, "rev-parse", "main") == first["head"]
+        assert stopped == {
+            "run_id": ids[1],
+            "landed": False,
+            "error": payload["error"],
+            "steps": [],
+        }
+        assert payload["remaining"] == []
+        assert sum(call.startswith("pr create ") for call in env.calls()) == 1
+    assert env.ledger.approvals(ids[1]) == approvals[1]
+    assert env.ledger.events(ids[1], types=("land",)) == []
 
 
 def test_land_series_resumes_after_stop(env, series):

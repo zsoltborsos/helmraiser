@@ -1955,8 +1955,8 @@ but existing checks still must pass. A failed or timed-out landing leaves the ap
 run `landed` with its PR; re-running is safe and skips approval. Each attempt on a run
 whose PR is delivered is recorded, and `helmraiser show <run>` reports the last as
 `last_land`: its `result` (or `land`'s exit code 0), not the run's status, says whether
-the PR merged. An attempt refused before approval records nothing. An already merged PR
-returns without refreshing the local base. Local checkout warnings do not fail a
+the PR merged. An attempt refused before approval records no `land` event. An already
+merged PR returns without refreshing the local base. Local checkout warnings do not fail a
 successful remote merge; follow the printed manual command in a clean base checkout.
 PR dependencies remain held until the local base contains the recorded head.
 
@@ -1967,16 +1967,18 @@ base branch. It then attempts them in the supplied order, rechecking eligibility
 before each one. `--timeout`, `--interval`, and `--no-ci` apply to each run.
 
 Before merge approval in a series, `land` checks the local run branch against the
-fetched origin base. If any file changed on both sides since their merge base,
-it stops with the approval still pending, even if Git could merge the edits
-cleanly. The error names the overlapping files and points to
-`helmraiser rework <run> --rebase` for the coordinator to run explicitly.
+fetched origin base. For a new PR, it also checks the exact local base commit
+that approval will rebase onto after syncing the upstream. If any file changed
+on both sides since their merge base, it stops with the approval still pending,
+even if Git could merge the edits cleanly. The error names the overlapping files
+and points to `helmraiser rework <run> --rebase` for the coordinator to run explicitly.
 
 The first run that does not land stops the series; later runs are untouched. You
 can rerun the same command after resolving the problem: PRs that are already
-merged count as successes and skip CI. Exit code `0` means all PRs are merged,
-`2` means the series was refused up front, and a stopped attempt returns that
-run's normal exit code (including `3` for a hold).
+merged count as successes and skip CI. Exit code `0` means all PRs are merged.
+An upfront refusal returns `2`. A stopped attempt returns that run's normal
+exit code: for example, `3` for a hold or `2` if revalidation fails, even when
+earlier PRs merged.
 
 Human output labels each attempt with its full run ID and ends with
 `Landed: <ids or none>; stopped: <id or none>; remaining: <ids or none>`.

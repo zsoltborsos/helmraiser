@@ -139,6 +139,8 @@ def _land_one(
 ) -> landing.LandingResult:
     run_id = str(row["run_id"])
     manager = commands.worktree_manager(task.project)
+    if guard_approval_overlap:
+        manager = landing.GuardedApprovalWorktree(manager.codebase_dir, manager.worktree_dir)
     manager.command_timeout = landing.COMMAND_TIMEOUT
 
     def approve() -> tuple[str | None, str]:
@@ -239,7 +241,10 @@ def _land_series(
 
     def eligible(row: dict[str, Any]) -> tuple[dict[str, Any], TaskSpec, dict[str, Any] | None]:
         nonlocal target
-        row, task, pending = _eligible_run(ledger, row, config, as_json=as_json, failure=fail)
+        try:
+            row, task, pending = _eligible_run(ledger, row, config, as_json=as_json, failure=fail)
+        except ValueError as exc:
+            fail(f"run {row['run_id']}: {exc}")
         base = row["base_branch"]
         if target is None:
             target = (task.project, base)

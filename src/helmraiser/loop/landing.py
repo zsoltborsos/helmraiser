@@ -333,11 +333,14 @@ def sync_head(project: Path, branch: str, base: str, run_id: str) -> str:
     return head
 
 
-def _disjoint_base(project: Path, base: str, head: str, run_id: str) -> tuple[str, str, int]:
-    """Return the fetched base, merge base and changed path count, or refuse overlap."""
-    base_commit = _checked(
-        ["git", "rev-parse", "--verify", f"refs/remotes/origin/{base}^{{commit}}"], project
-    )
+def _disjoint_base(
+    project: Path, base: str, head: str, run_id: str, *, base_commit: str | None = None
+) -> tuple[str, str, int]:
+    """Return the base, merge base and changed path count, or refuse overlap."""
+    if base_commit is None:
+        base_commit = _checked(
+            ["git", "rev-parse", "--verify", f"refs/remotes/origin/{base}^{{commit}}"], project
+        )
     merge_base = _checked(["git", "merge-base", head, base_commit], project)
 
     def paths(tip: str) -> set[str]:
@@ -366,6 +369,42 @@ def _disjoint_base(project: Path, base: str, head: str, run_id: str) -> tuple[st
         names = ", ".join(sorted(overlap)[:5])
         raise RuntimeError(f"overlapping paths: {names}; {_rework_hint(base, run_id)}")
     return base_commit, merge_base, len(moved)
+
+
+class GuardedApprovalWorktree(WorktreeManager):
+    """Check the exact base commit used by a series' merge approval rebase."""
+
+    def finalize_remote(
+        self,
+        topic_id: str,
+        run_id: str,
+        *,
+        remote: str = "origin",
+        rebase: bool = False,
+        deliver: Callable[[str, str], str] | None = None,
+        push: Callable[[Path, str, str], None] | None = None,
+    ) -> dict[str, str]:
+        def guarded_push(worktree: Path, branch: str, remote: str) -> None:
+            if rebase:
+                base = str(self.metadata(run_id)["base_branch"])
+                base_head = _local_head(self.codebase_dir, base)
+                head = self._git(
+                    "rev-parse", "--verify", "HEAD^{commit}", cwd=worktree
+                ).stdout.strip()
+                _disjoint_base(self.codebase_dir, base, head, run_id, base_commit=base_head)
+                result = self._git("rebase", base_head, cwd=worktree, check=False)
+                if result.returncode:
+                    self._git("rebase", "--abort", cwd=worktree, check=False)
+                    detail = result.stderr.strip() or result.stdout.strip()
+                    raise RuntimeError(f"rebase onto moved HEAD failed: {detail}")
+                self.adopt_base(run_id, base_head)
+            (push or push_branch)(worktree, branch, remote)
+
+        # Use the push seam to run after upstream sync and worktree validation, under
+        # the finalization lock. Pass the checked SHA to rebase, not the moving ref.
+        return super().finalize_remote(
+            topic_id, run_id, remote=remote, rebase=False, deliver=deliver, push=guarded_push
+        )
 
 
 def integrate(project: Path, branch: str, base: str, head: str, run_id: str) -> dict[str, Any]:

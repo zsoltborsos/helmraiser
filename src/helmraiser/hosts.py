@@ -173,7 +173,7 @@ def run_remote(
 
 
 def _is_commit_id(value: str) -> bool:
-    return re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", value) is not None
+    return re.fullmatch(r"[0-9a-fA-F]{40}", value) is not None
 
 
 def _failure_detail(result: subprocess.CompletedProcess[str]) -> str:
@@ -184,17 +184,13 @@ def _failure_detail(result: subprocess.CompletedProcess[str]) -> str:
 def code_commit() -> tuple[str, Path]:
     """Find the source repository and commit of the loaded Helmraiser code."""
     snapshot = os.environ.get(code_snapshot.SNAPSHOT_ENV)
-    if snapshot is not None and not _is_commit_id(snapshot):
+    if snapshot and not _is_commit_id(snapshot):
         raise RuntimeError(f"invalid Helmraiser code snapshot commit: {snapshot!r}")
-    repo = code_snapshot.source_repo() if snapshot is not None else code_snapshot.source_repo({})
+    repo = code_snapshot.source_repo() if snapshot else code_snapshot.source_repo({})
     if repo is None:
         raise RuntimeError("cannot find the source repository of the loaded Helmraiser code")
-    try:
-        repo = repo.resolve()
-    except OSError as exc:
-        raise RuntimeError(f"cannot resolve Helmraiser source repository {repo}: {exc}") from exc
 
-    revision = snapshot.lower() if snapshot is not None else "HEAD"
+    revision = snapshot.lower() if snapshot else "HEAD"
     result = _run_text(
         ["git", "rev-parse", "--verify", f"{revision}^{{commit}}"], cwd=repo, timeout=10
     )
@@ -204,39 +200,12 @@ def code_commit() -> tuple[str, Path]:
             f"{_failure_detail(result)}"
         )
     commit = result.stdout.strip()
-    if not _is_commit_id(commit) or (snapshot is not None and commit != revision):
+    if not _is_commit_id(commit):
         raise RuntimeError(f"invalid Helmraiser code commit {revision} in {repo}")
     return commit, repo
 
 
-_CODE_LOCK = """\
-import fcntl
-import os
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-root.mkdir(parents=True, exist_ok=True)
-# Keep the same inode across calls and across SSH clients. The descriptor follows
-# the command through exec so the lock lasts until the remote work actually exits.
-with (root / 'code.lock').open('a') as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    os.set_inheritable(lock.fileno(), True)
-    os.execvp(sys.argv[2], sys.argv[2:])
-"""
-_INIT_STORE = """\
-set -e
-store=$1
-expected=$2
-if [ -f "$store/HEAD" ]; then
-    actual=$(git --git-dir "$store" rev-parse --show-object-format)
-    if [ "$actual" != "$expected" ]; then
-        printf '%s uses %s; expected %s\\n' "$store" "$actual" "$expected" >&2
-        exit 1
-    fi
-fi
-git init --bare -q --object-format="$expected" "$store"
-"""
+_INIT_STORE = 'if [ ! -e "$1" ]; then git init --bare -q "$1"; fi'
 _BUILD_ARCHIVE = """\
 set -e
 store=$1
@@ -257,10 +226,7 @@ if [ ! -s "$status" ]; then
     exit 1
 fi
 """
-BUILD_VENV = """\
-python3 -m venv "$dest/.venv"
-"$dest/.venv/bin/pip" install -q "$dest"
-"""
+BUILD_VENV = "python3 -m venv {dest}/.venv && {dest}/.venv/bin/pip install -q {dest}\n"
 _BUILD_READY = """\
 if [ ! -f "$entrypoint" ] || [ ! -x "$entrypoint" ]; then
     echo "missing executable $entrypoint" >&2
@@ -268,43 +234,41 @@ if [ ! -f "$entrypoint" ] || [ ! -x "$entrypoint" ]; then
 fi
 touch "$dest/.ready"
 """
+KEEP_CODE = 3
 _PRUNE_CODE = """\
-import shutil
-import sys
-from pathlib import Path
+set -e
+cd "$1"
+keep=$3
+set -- "./$2"
 
+prunable() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    candidate=$1
+    shift
+    for kept do
+        [ "$candidate" != "$kept" ] || return 1
+    done
+}
 
-def by_ready(path):
-    try:
-        mtime = (path / '.ready').lstat().st_mtime_ns
-    except FileNotFoundError:
-        mtime = float('-inf')
-    return mtime, path.name
-
-
-base, current = sys.argv[1:]
-others = [p for p in Path(base).iterdir()
-          if p.name != current and not p.is_symlink() and p.is_dir()]
-for old in sorted(others, key=by_ready, reverse=True)[3:]:
-    shutil.rmtree(old)
+# Select the newest remaining peer each time. A missing .ready sorts last.
+# Shell globs preserve paths as individual arguments, including whitespace.
+while [ "$keep" -gt 0 ]; do
+    newest=
+    for dir in ./* ./.[!.]* ./..?*; do
+        prunable "$dir" "$@" || continue
+        if [ -z "$newest" ] || [ "$dir/.ready" -nt "$newest/.ready" ]; then
+            newest=$dir
+        fi
+    done
+    [ -n "$newest" ] || break
+    set -- "$@" "$newest"
+    keep=$((keep - 1))
+done
+for dir in ./* ./.[!.]* ./..?*; do
+    prunable "$dir" "$@" || continue
+    rm -rf -- "$dir"
+done
 """
-_UPDATE_CACHE = """\
-build=$1
-prune=$2
-store=$3
-base=$4
-commit=$5
-# Run the build in its own shell so its set -e and early cache-hit exit stay local.
-sh -c "$build" helmraiser-build "$store" "$base/$commit" "$commit" || exit 10
-python3 -c "$prune" "$base" "$commit" || exit 11
-"""
-
-
-def _locked_code_command(
-    host: Host, argv: list[str], *, timeout: float
-) -> subprocess.CompletedProcess[str]:
-    command = shlex.join(["python3", "-c", _CODE_LOCK, str(host.root), *argv])
-    return run_remote(host, command, timeout=timeout)
 
 
 def _require_success(step: str, result: subprocess.CompletedProcess[str]) -> None:
@@ -321,51 +285,40 @@ def ensure_code(host: Host, commit: str, repo: Path, *, timeout: float = 900) ->
     base = host.root / "code"
     dest = base / commit
 
-    source_format = _run_text(
-        ["git", "rev-parse", "--show-object-format"], cwd=repo, timeout=timeout
-    )
-    _require_success("source object format", source_format)
-    object_format = source_format.stdout.strip()
-    if object_format not in ("sha1", "sha256"):
-        raise RuntimeError(f"unsupported source Git object format: {object_format!r}")
+    locked = ["flock", str(host.root / "code.lock"), "sh", "-c"]
+    mkdir = shlex.join(["mkdir", "-p", "--", str(host.root)])
+    init = shlex.join([*locked, _INIT_STORE, "helmraiser-init", str(store)])
+    _require_success("init", run_remote(host, f"{mkdir} && {init}", timeout=timeout))
 
-    init = ["sh", "-c", _INIT_STORE, "helmraiser-init", str(store), object_format]
-    _require_success("init", _locked_code_command(host, init, timeout=timeout))
-
-    user, address = host.ssh.split("@", 1)
-    if ":" in address and not address.startswith("["):
-        address = f"[{address}]"
-    url = (
-        f"ssh://{quote(user, safe='')}@{quote(address, safe='[]:')}:{host.port}{quote(str(store))}"
-    )
     ref = f"refs/helmraiser/code/{commit}"
-    push = _run_text(
-        ["git", "push", "--quiet", "--no-verify", url, f"{commit}:{ref}"],
-        cwd=repo,
-        env={**os.environ, "GIT_SSH_COMMAND": git_ssh_command(host)},
-        timeout=timeout,
-    )
-    if push.returncode:
-        # Another receiver may have created the ref after Git advertised it as absent.
-        lookup = shlex.join(["git", "--git-dir", str(store), "show-ref", "--verify", "--hash", ref])
-        published = run_remote(host, lookup, timeout=timeout)
-        if published.returncode or published.stdout.strip() != commit:
-            _require_success("push", push)
+    lookup = shlex.join(["git", "--git-dir", str(store), "rev-parse", "--verify", "--quiet", ref])
 
-    update = [
-        "sh",
-        "-c",
-        _UPDATE_CACHE,
-        "helmraiser-cache",
-        _BUILD_ARCHIVE + BUILD_VENV + _BUILD_READY,
-        _PRUNE_CODE,
-        str(store),
-        str(base),
-        commit,
-    ]
-    result = _locked_code_command(host, update, timeout=timeout)
-    step = {10: "build", 11: "prune"}.get(result.returncode, "build/prune")
-    _require_success(step, result)
+    def published() -> bool:
+        result = run_remote(host, lookup, timeout=timeout)
+        return result.returncode == 0 and result.stdout.strip() == commit
+
+    if not published():
+        user, address = host.ssh.split("@", 1)
+        if ":" in address and not address.startswith("["):
+            address = f"[{address}]"
+        url = f"ssh://{quote(user, safe='')}@{quote(address, safe='[]:')}:{host.port}{quote(str(store))}"
+        argv = ["git", "push", "--quiet", "--no-verify", url, f"{commit}:{ref}"]
+        env = {**os.environ, "GIT_SSH_COMMAND": git_ssh_command(host)}
+        push = _run_text(argv, cwd=repo, env=env, timeout=timeout)
+        if push.returncode and published():
+            # A racing receiver may have published the ref. Require Git itself to
+            # confirm the retry succeeds rather than trusting the ref alone.
+            push = _run_text(argv, cwd=repo, env=env, timeout=timeout)
+        _require_success("push", push)
+
+    script = _BUILD_ARCHIVE + BUILD_VENV.format(dest=shlex.quote(str(dest))) + _BUILD_READY
+    build = shlex.join([*locked, script, "helmraiser-build", str(store), str(dest), commit])
+    _require_success("build", run_remote(host, build, timeout=timeout))
+
+    prune = shlex.join(
+        [*locked, _PRUNE_CODE, "helmraiser-prune", str(base), commit, str(KEEP_CODE)]
+    )
+    _require_success("prune", run_remote(host, prune, timeout=timeout))
     return dest / ".venv/bin/helmraiser"
 
 

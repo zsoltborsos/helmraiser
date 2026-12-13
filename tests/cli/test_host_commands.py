@@ -128,6 +128,7 @@ def test_host_project_errors(isolated_config, tmp_project, tmp_path):
     bare = tmp_path / "bare.git"
     linked = tmp_path / "linked"
     _git(tmp_path, "clone", "--bare", str(tmp_project), str(bare))
+    assert "no primary checkout" in invoke("enable", "lab", bare, exit_code=1)["error"]
     _git(bare, "worktree", "add", "--detach", str(linked))
     assert "no primary checkout" in invoke("enable", "lab", linked, exit_code=1)["error"]
     assert isolated_config.read_text() == original
@@ -158,7 +159,8 @@ def check_target(isolated_config, tmp_path, tmp_project, monkeypatch, fake_ssh):
     monkeypatch.setattr(
         hosts,
         "BUILD_VENV",
-        'mkdir -p "$dest/.venv/bin"\ntouch "$entrypoint"\nchmod +x "$entrypoint"\n',
+        "mkdir -p {dest}/.venv/bin\ntouch {dest}/.venv/bin/helmraiser\n"
+        "chmod +x {dest}/.venv/bin/helmraiser\n",
     )
     return commit, root / "code" / commit / ".venv/bin/helmraiser"
 
@@ -170,6 +172,7 @@ def probe_path(tmp_path, monkeypatch):
     for command in (
         "awk",
         "chmod",
+        "flock",
         "git",
         "git-receive-pack",
         "mkdir",

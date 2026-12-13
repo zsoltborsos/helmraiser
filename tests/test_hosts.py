@@ -1,15 +1,12 @@
 """Remote host registry, transport, and readiness tests."""
 
-import fcntl
 import json
 import os
 import shlex
 import subprocess
-import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
 from pathlib import Path
-from threading import Event
 
 import pytest
 
@@ -185,7 +182,10 @@ def _git(repo, *args):
     ).stdout.strip()
 
 
-def test_code_commit_from_checkout(tmp_project, tmp_path, monkeypatch):
+@pytest.mark.parametrize("snapshot", [None, ""])
+def test_code_commit_from_checkout(tmp_project, tmp_path, monkeypatch, snapshot):
+    if snapshot is not None:
+        monkeypatch.setenv(code_snapshot.SNAPSHOT_ENV, snapshot)
     package = tmp_project / "src/helmraiser"
     package.mkdir(parents=True)
     monkeypatch.setattr(code_snapshot, "package_dir", lambda: package.resolve())
@@ -230,10 +230,11 @@ def package_commit(tmp_project):
 
 
 def test_build_venv_command():
-    assert hosts.BUILD_VENV.splitlines() == [
-        'python3 -m venv "$dest/.venv"',
-        '"$dest/.venv/bin/pip" install -q "$dest"',
-    ]
+    dest = shlex.quote("/srv/code cache/commit")
+    assert hosts.BUILD_VENV.format(dest=dest) == (
+        "python3 -m venv '/srv/code cache/commit'/.venv && "
+        "'/srv/code cache/commit'/.venv/bin/pip install -q '/srv/code cache/commit'\n"
+    )
 
 
 def test_ensure_code(lab, fake_ssh, package_commit, tmp_project, tmp_path, monkeypatch):
@@ -241,7 +242,6 @@ def test_ensure_code(lab, fake_ssh, package_commit, tmp_project, tmp_path, monke
     current = base / package_commit
     current.mkdir(parents=True)
     (current / "partial").touch()
-    (current / ".ready").touch()  # A marker without its executable must not be reused.
     for index, name in enumerate(("oldest", "old", "recent-1", "recent-2", "recent-3")):
         other = base / name
         other.mkdir()
@@ -256,9 +256,9 @@ def test_ensure_code(lab, fake_ssh, package_commit, tmp_project, tmp_path, monke
     monkeypatch.setattr(
         hosts,
         "BUILD_VENV",
-        'mkdir -p "$dest/.venv/bin"\n'
-        'printf "#!/bin/sh\\nexit 0\\n" > "$entrypoint"\n'
-        'chmod +x "$entrypoint"\n'
+        "mkdir -p {dest}/.venv/bin\n"
+        'printf "#!/bin/sh\\nexit 0\\n" > {dest}/.venv/bin/helmraiser\n'
+        "chmod +x {dest}/.venv/bin/helmraiser\n"
         f"echo built >> {shlex.quote(str(builds))}\n",
     )
     entrypoint = hosts.ensure_code(lab, package_commit, tmp_project)
@@ -282,10 +282,10 @@ def test_ensure_code(lab, fake_ssh, package_commit, tmp_project, tmp_path, monke
     }
     assert link.is_symlink() and (tmp_project / "sample.py").is_file()
     calls = [json.loads(line) for line in fake_ssh.read_text().splitlines()]
-    assert sum(call[-1].startswith("git-receive-pack ") for call in calls) == 2
+    assert sum(call[-1].startswith("git-receive-pack ") for call in calls) == 1
 
 
-def test_overlapping_first_pushes(lab, fake_ssh, package_commit, tmp_project, monkeypatch):
+def test_concurrent_code_syncs(lab, fake_ssh, package_commit, tmp_project, tmp_path, monkeypatch):
     store = lab.root / "code.git"
     _git(tmp_project, "init", "--bare", str(store))
     # Both receivers must see a missing ref. Hold the first in pre-receive
@@ -299,144 +299,52 @@ if mkdir first-receiver 2>/dev/null; then
 fi
 """)
     hook.chmod(0o755)
+    builds = tmp_path / "builds"
+    lock = shlex.quote(str(lab.root / "code.lock"))
     monkeypatch.setattr(
         hosts,
         "BUILD_VENV",
-        'mkdir -p "$dest/.venv/bin"\ntouch "$entrypoint"\nchmod +x "$entrypoint"\n',
+        f"if flock -n {lock} true; then echo 'build lacks cache lock' >&2; exit 1; fi\n"
+        "mkdir -p {dest}/.venv/bin\n"
+        "touch {dest}/.venv/bin/helmraiser\n"
+        "chmod +x {dest}/.venv/bin/helmraiser\n"
+        f"echo built >> {shlex.quote(str(builds))}\n",
     )
     with ThreadPoolExecutor(max_workers=2) as pool:
-        calls = [pool.submit(hosts.ensure_code, lab, package_commit, tmp_project) for _ in range(2)]
-        paths = [call.result() for call in calls]
+        futures = [
+            pool.submit(hosts.ensure_code, lab, package_commit, tmp_project, timeout=30)
+            for _ in range(2)
+        ]
+        paths = [future.result() for future in futures]
     assert (store / "old-refs").read_text().splitlines() == ["0" * len(package_commit)] * 2
     assert paths[0] == paths[1] and paths[0].is_file()
-    ref = f"refs/helmraiser/code/{package_commit}"
-    assert _git(store, "show-ref", "--hash", "--verify", ref) == package_commit
+    assert (lab.root / "code" / package_commit / ".ready").is_file()
+    assert builds.read_text().splitlines() == ["built"]
+    calls = [json.loads(line) for line in fake_ssh.read_text().splitlines()]
+    assert sum(call[-1].startswith("git-receive-pack ") for call in calls) == 3
 
 
-@pytest.mark.parametrize("existing_ref", [False, True])
-def test_rejected_push_needs_matching_ref(lab, fake_ssh, package_commit, tmp_project, existing_ref):
-    store = lab.root / "code.git"
-    _git(tmp_project, "init", "--bare", str(store))
-    if existing_ref:
-        # The ref exists, but it points to a different commit.
-        _git(tmp_project, "push", str(store), f"HEAD^:refs/helmraiser/code/{package_commit}")
-    hook = store / "hooks/pre-receive"
-    hook.write_text("#!/bin/sh\nexit 1\n")
-    hook.chmod(0o755)
-    with pytest.raises(RuntimeError, match="code sync push failed: .*pre-receive hook declined"):
+def test_code_sync_reports_retry_failure(lab, fake_ssh, package_commit, tmp_project, monkeypatch):
+    run = hosts._run_text
+    push_attempts = []
+
+    def fail_push(argv, **kwargs):
+        if argv[:2] != ["git", "push"]:
+            return run(argv, **kwargs)
+        push_attempts.append(argv)
+        if len(push_attempts) == 1:
+            # Publish the ref but report a failure, as a client would see after losing
+            # the race. The remote ref then matches, which must only permit a retry.
+            assert run(argv, **kwargs).returncode == 0
+            return subprocess.CompletedProcess(argv, 1, "", "ref already created")
+        return subprocess.CompletedProcess(argv, 1, "", "retry transport failed")
+
+    monkeypatch.setattr(hosts, "_run_text", fail_push)
+    monkeypatch.setattr(hosts, "BUILD_VENV", "echo 'build should not run' >&2\nexit 1\n")
+    with pytest.raises(RuntimeError, match="code sync push failed: retry transport failed"):
         hosts.ensure_code(lab, package_commit, tmp_project)
+    assert len(push_attempts) == 2 and push_attempts[0] == push_attempts[1]
     assert not (lab.root / "code" / package_commit).exists()
-
-
-@pytest.mark.parametrize("same_commit", [True, False])
-def test_concurrent_code_syncs(
-    lab, fake_ssh, package_commit, tmp_project, tmp_path, monkeypatch, same_commit
-):
-    other = package_commit
-    if not same_commit:
-        _git(tmp_project, "commit", "--allow-empty", "-m", "Another code commit")
-        other = _git(tmp_project, "rev-parse", "HEAD")
-    paused, resume, builds = (tmp_path / name for name in ("paused", "resume", "builds"))
-    monkeypatch.setattr(
-        hosts,
-        "BUILD_VENV",
-        f'if [ "$commit" = {package_commit} ]; then\n'
-        f"    touch {shlex.quote(str(paused))}\n"
-        f"    while [ ! -f {shlex.quote(str(resume))} ]; do sleep 0.01; done\n"
-        "fi\n"
-        'mkdir -p "$dest/.venv/bin"\n'
-        'touch "$entrypoint"\n'
-        'chmod +x "$entrypoint"\n'
-        f'echo "$commit" >> {shlex.quote(str(builds))}\n',
-    )
-    # Pruning runs after the build shell exits. Probe the lock from the prune
-    # process too, then run the real pruning code.
-    check_prune_lock = """\
-import fcntl
-import sys
-from pathlib import Path
-
-with (Path(sys.argv[1]).parent / 'code.lock').open('a') as contender:
-    try:
-        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        pass
-    else:
-        raise RuntimeError('pruning without the code cache lock')
-"""
-    monkeypatch.setattr(hosts, "_PRUNE_CODE", check_prune_lock + hosts._PRUNE_CODE)
-    second_started = Event()
-
-    def sync_second():
-        second_started.set()
-        return hosts.ensure_code(lab, other, tmp_project, timeout=20)
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(hosts.ensure_code, lab, package_commit, tmp_project, timeout=20)
-        try:
-            deadline = time.monotonic() + 10
-            while not paused.exists() and not first.done() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            if first.done():
-                first.result()
-            assert paused.is_file(), "first caller never reached its cold build"
-            # Observe the remote shell's lock from a separate descriptor while its build
-            # is paused, rather than guessing whether another process had time to race.
-            with (lab.root / "code.lock").open("a") as contender:
-                with pytest.raises(BlockingIOError):
-                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            second = pool.submit(sync_second)
-            assert second_started.wait(10)
-        finally:
-            resume.touch()
-        for future, commit in ((first, package_commit), (second, other)):
-            entrypoint = future.result()
-            dest = lab.root / "code" / commit
-            assert entrypoint == dest / ".venv/bin/helmraiser"
-            assert entrypoint.is_file() and (dest / ".ready").is_file()
-    assert builds.read_text().splitlines() == (
-        [package_commit] if same_commit else [package_commit, other]
-    )
-
-
-@pytest.mark.parametrize(
-    ("source_format", "existing_format"),
-    [("sha256", None), ("sha1", None), ("sha256", "sha1"), ("sha1", "sha256")],
-)
-def test_code_sync_store_format(
-    lab, fake_ssh, tmp_path, monkeypatch, source_format, existing_format
-):
-    repo = tmp_path / "source"
-    repo.mkdir()
-    _git(repo, "init", f"--object-format={source_format}")
-    (repo / "sample.py").write_text("# Committed source\n")
-    _git(repo, "add", "sample.py")
-    _git(
-        repo, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "Source"
-    )
-    commit = _git(repo, "rev-parse", "HEAD")
-    # The remote Git default differs from the source repository's actual format.
-    monkeypatch.setenv("GIT_DEFAULT_HASH", "sha1" if source_format == "sha256" else "sha256")
-    monkeypatch.setattr(
-        hosts,
-        "BUILD_VENV",
-        'mkdir -p "$dest/.venv/bin"\ntouch "$entrypoint"\nchmod +x "$entrypoint"\n',
-    )
-    store = lab.root / "code.git"
-    if existing_format:
-        _git(tmp_path, "init", "--bare", f"--object-format={existing_format}", str(store))
-        with pytest.raises(
-            RuntimeError,
-            match=rf"code sync init failed: .* uses {existing_format}; expected {source_format}",
-        ):
-            hosts.ensure_code(lab, commit, repo)
-        assert _git(store, "rev-parse", "--show-object-format") == existing_format
-        assert not any("git-receive-pack " in line for line in fake_ssh.read_text().splitlines())
-    else:
-        entrypoint = hosts.ensure_code(lab, commit, repo)
-        assert entrypoint.is_file()
-        assert _git(store, "rev-parse", "--show-object-format") == source_format
-        assert _git(store, "rev-parse", f"refs/helmraiser/code/{commit}") == commit
 
 
 def test_ensure_code_build_failure(lab, fake_ssh, package_commit, tmp_project, monkeypatch):
@@ -447,9 +355,10 @@ def test_ensure_code_build_failure(lab, fake_ssh, package_commit, tmp_project, m
     assert not list((lab.root / "code").glob("*.archive.*"))
 
 
-def test_ensure_code_rejects_invalid_commit(lab, fake_ssh, tmp_project):
+@pytest.mark.parametrize("commit", ["../code.git", "a" * 64])
+def test_ensure_code_rejects_invalid_commit(lab, fake_ssh, tmp_project, commit):
     with pytest.raises(RuntimeError, match="invalid code sync commit"):
-        hosts.ensure_code(lab, "../code.git", tmp_project)
+        hosts.ensure_code(lab, commit, tmp_project)
     assert not fake_ssh.exists()
 
 

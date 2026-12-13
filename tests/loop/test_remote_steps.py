@@ -19,7 +19,9 @@ import pytest
 from helmraiser import hosts
 from helmraiser.loop import host_exec, remote_steps
 from helmraiser.loop.evidence import EvidenceResult
+from helmraiser.loop.runner import run_record
 from helmraiser.loop.verify import VerifyResult
+from helmraiser.pipeline.run_identity import resolve_run_id
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ServiceSpec, SetupConfig
 from tests.loop.test_host_exec import FAKE_SRT
@@ -820,3 +822,61 @@ def test_drop_remote_run_continues_after_failure(remote_host):
         "--root",
         str(remote.host.root),
     ]
+
+
+def test_prune_remote_runs_drops_finished_and_unknown_runs(remote_host, make_task, ledger):
+    remote = remote_host
+    assert remote.run(), remote.events  # Sets up a real mirror and an unknown linked worktree.
+    remote.events.clear()
+    remote.config.pop("remote_projects")
+    runs = remote.host.root / "runs"
+    worktrees = remote.worktree.parent
+    unknown_dir = runs / resolve_run_id()
+    unknown_dir.mkdir()
+    invalid_dir = runs / "not-a-run"
+    invalid_dir.mkdir()
+    symlink = runs / resolve_run_id()
+    symlink.symlink_to(invalid_dir, target_is_directory=True)
+
+    paths = {}
+    for status in ("landed", "awaiting_approval", "running", "verifying", "reviewing", "resuming"):
+        run_id = resolve_run_id()
+        task = make_task(task_id=status.replace("_", "-"))
+        ledger.create_run(run_record(task, run_id, pi_version="0.87.1", started_at=1000.0))
+        ledger.update_run(run_id, status=status)
+        run_dir, worktree = runs / run_id, worktrees / run_id
+        run_dir.mkdir()
+        _git(remote.mirror, "worktree", "add", "--detach", str(worktree), remote.batch.head)
+        paths[status] = (run_dir, worktree)
+
+    remote_steps.prune_remote_runs(remote.config, ledger, ["lab", "lab"], remote.on_event)
+
+    assert not remote.events
+    assert all(not path.exists() for path in paths.pop("landed"))
+    assert all(path.is_dir() for pair in paths.values() for path in pair)
+    assert not remote.worktree.exists() and not (runs / remote.batch.run_id).exists()
+    assert not unknown_dir.exists()
+    assert invalid_dir.is_dir() and symlink.is_symlink()
+    assert remote.mirror.is_dir()
+
+
+def test_prune_remote_runs_continues_after_listing_failure(remote_host, ledger, monkeypatch):
+    remote = remote_host
+    assert remote.run(), remote.events
+    remote.events.clear()
+    remote.config["hosts"]["broken"] = {"ssh": "dev@broken", "root": str(remote.host.root)}
+    run_remote = hosts.run_remote
+
+    def unable_to_list(host, command, **kwargs):
+        if host.name == "broken":
+            return subprocess.CompletedProcess([], 255, "", "Connection refused")
+        return run_remote(host, command, **kwargs)
+
+    monkeypatch.setattr(hosts, "run_remote", unable_to_list)
+    remote_steps.prune_remote_runs(remote.config, ledger, ["broken", "lab"], remote.on_event)
+
+    ((event, payload),) = remote.events
+    assert event == "host_drop_failed" and payload["host"] == "broken"
+    assert "list runs:" in payload["reason"] and "Connection refused" in payload["reason"]
+    assert not remote.worktree.exists()
+    assert not (remote.host.root / "runs" / remote.batch.run_id).exists()

@@ -11,6 +11,7 @@ import re
 import selectors
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import tarfile
 import tempfile
@@ -23,9 +24,11 @@ from string import Template
 from typing import Any, BinaryIO, Literal, TypedDict
 
 from helmraiser import hosts
+from helmraiser.ledger.db import IDLE_RUN_STATUSES, LIVE_RUN_STATUSES, Ledger
 from helmraiser.loop import host_exec
 from helmraiser.loop.evidence import EvidenceResult
 from helmraiser.loop.verify import VerifyResult
+from helmraiser.pipeline.run_identity import resolve_run_id
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ServiceSpec
 
@@ -519,6 +522,14 @@ def run_remote_batch(
     return results
 
 
+def _drop_on_host(host: hosts.Host, key: str, run_id: str) -> None:
+    executable, _ = _host_executable(host)
+    command = _host_exec_command(host, executable, "drop", key, run_id)
+    result = hosts.run_remote(host, command, timeout=120)
+    if result.returncode:
+        raise RuntimeError(_failure_reason(result.returncode, result.stderr))
+
+
 def drop_remote_run(
     config: Mapping[str, Any],
     project: Path,
@@ -548,11 +559,93 @@ def drop_remote_run(
             failed(name, "unknown host")
             continue
         try:
-            executable, _ = _host_executable(host)
-            command = _host_exec_command(host, executable, "drop", key, run_id)
-            result = hosts.run_remote(host, command, timeout=120)
+            _drop_on_host(host, key, run_id)
         except _HOST_ERRORS as exc:
             failed(name, _short_reason(exc))
+
+
+def _list_directories(host: hosts.Host, pattern: str, *, parents: bool = False) -> list[str]:
+    """List basenames from a shell-quoted glob, optionally taking each match's parent."""
+    parent = "entry=${entry%/*}; " if parents else ""
+    result = hosts.run_remote(
+        host,
+        f'for entry in {pattern}; do [ -d "$entry" ] && [ ! -L "$entry" ] || continue; '
+        + parent
+        + r"""printf '%s\000' "${entry##*/}"; done""",
+        timeout=30,
+    )
+    if result.returncode:
+        raise RuntimeError(_failure_reason(result.returncode, result.stderr))
+    return result.stdout.split("\0")[:-1]
+
+
+def prune_remote_runs(
+    config: Mapping[str, Any],
+    ledger: Ledger,
+    host_names: Iterable[str],
+    on_event: _EVENT,
+) -> None:
+    """Best-effort cleanup of finished and unknown runs on the named hosts."""
+    names = dict.fromkeys(host_names)
+    if not names:
+        return
+
+    def failed(name: str, reason: str) -> None:
+        on_event("host_drop_failed", {"host": name, "reason": reason})
+
+    try:
+        registry = hosts.load_hosts(config)
+    except _HOST_ERRORS as exc:
+        for name in names:
+            failed(name, f"load hosts: {_short_reason(exc)}")
+        return
+
+    keep = LIVE_RUN_STATUSES | IDLE_RUN_STATUSES | {"queued"}
+    for name in names:
+        host = registry.get(name)
+        if host is None:
+            failed(name, "unknown host")
             continue
-        if result.returncode:
-            failed(name, _failure_reason(result.returncode, result.stderr))
+        root = shlex.quote(str(host.root))
+        try:
+            entries = _list_directories(host, f"{root}/runs/*")
+        except _HOST_ERRORS as exc:
+            failed(name, f"list runs: {_short_reason(exc)}")
+            continue
+        for entry in entries:
+            try:
+                run_id = resolve_run_id(entry)
+            except ValueError:
+                continue
+            try:
+                row = ledger.get_run(run_id)
+            except sqlite3.Error as exc:
+                failed(name, f"look up run {run_id}: {_short_reason(exc)}")
+                continue
+            if row is not None:
+                if row["status"] in keep:
+                    continue
+                try:
+                    keys = [project_key(Path(row["project"]))]
+                except _HOST_ERRORS as exc:
+                    failed(name, f"resolve project for {run_id}: {_short_reason(exc)}")
+                    continue
+            else:
+                try:
+                    keys = [
+                        key
+                        for key in _list_directories(
+                            host, f"{root}/worktrees/*/{run_id}", parents=True
+                        )
+                        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*-[0-9a-f]{10}", key)
+                    ]
+                except _HOST_ERRORS as exc:
+                    failed(name, f"list worktrees for {run_id}: {_short_reason(exc)}")
+                    continue
+                # With no worktree, a key that no project can generate drops just the run dir.
+                keys = keys or ["orphan"]
+            for key in keys:
+                try:
+                    _drop_on_host(host, key, run_id)
+                except _HOST_ERRORS as exc:
+                    failed(name, f"drop run {run_id}: {_short_reason(exc)}")

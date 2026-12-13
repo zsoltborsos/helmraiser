@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shlex
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -103,3 +106,63 @@ def hosts_for_project(config: Mapping[str, object], project: Path) -> list[Host]
     hosts = load_hosts(config)
     names = load_remote_projects(config).get(str(project.expanduser().resolve()), [])
     return [hosts[name] for name in names if name in hosts]
+
+
+def ssh_bin() -> str:
+    return os.environ.get("HELMRAISER_SSH", "ssh")
+
+
+def _ssh_options(host: Host) -> list[str]:
+    argv = [ssh_bin(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-p", str(host.port)]
+    if host.identity is not None:
+        argv.extend(["-i", str(host.identity), "-o", "IdentitiesOnly=yes"])
+    return argv
+
+
+def ssh_argv(host: Host, remote_command: str) -> list[str]:
+    return [*_ssh_options(host), host.ssh, remote_command]
+
+
+def git_ssh_command(host: Host) -> str:
+    return shlex.join(_ssh_options(host))
+
+
+def _timeout_text(value: bytes | str | None) -> str:
+    return value.decode(errors="replace") if isinstance(value, bytes) else value or ""
+
+
+def _run_text(
+    argv: list[str],
+    *,
+    timeout: float,
+    input: str | None = None,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            argv,
+            input=input,
+            stdin=subprocess.DEVNULL if input is None else None,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            cwd=cwd,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        partial = _timeout_text(exc.stderr).rstrip()
+        stderr = f"{partial}\n" if partial else ""
+        return subprocess.CompletedProcess(
+            argv, 124, _timeout_text(exc.stdout), f"{stderr}timed out after {timeout:g} seconds"
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(argv, 127, "", str(exc))
+
+
+def run_remote(
+    host: Host, remote_command: str, *, input: str | None = None, timeout: float
+) -> subprocess.CompletedProcess[str]:
+    return _run_text(ssh_argv(host, remote_command), input=input, timeout=timeout)

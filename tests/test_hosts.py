@@ -1,5 +1,8 @@
 """Remote host registry, transport, and readiness tests."""
 
+import json
+import shlex
+import subprocess
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
@@ -106,3 +109,65 @@ def test_hosts_for_project(tmp_path):
 def test_invalid_remote_projects(projects):
     with pytest.raises(ValueError, match="remote_projects"):
         hosts.load_remote_projects({"remote_projects": projects})
+
+
+@pytest.fixture
+def lab(tmp_path):
+    return hosts.Host("lab", "dev@lab", 2222, 1, tmp_path / "host", None)
+
+
+@pytest.fixture
+def fake_ssh(monkeypatch, tmp_path):
+    script = Path(__file__).resolve().parent / "mocks" / "fake_ssh.py"
+    log = tmp_path / "ssh.jsonl"
+    monkeypatch.setenv("HELMRAISER_SSH", str(script))
+    monkeypatch.setenv("FAKE_SSH_LOG", str(log))
+    monkeypatch.delenv("FAKE_SSH_UNREACHABLE", raising=False)
+    return log
+
+
+@pytest.mark.parametrize("with_key", [False, True])
+def test_ssh_argv(monkeypatch, tmp_path, with_key):
+    binary = str(tmp_path / "my ssh")
+    identity = tmp_path / "a 'key'" if with_key else None
+    host = hosts.Host("lab", "dev@lab", 2222, 2, Path("/srv/cache"), identity)
+    monkeypatch.delenv("HELMRAISER_SSH", raising=False)
+    assert hosts.ssh_bin() == "ssh"
+    monkeypatch.setenv("HELMRAISER_SSH", binary)
+    expected = [binary, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-p", "2222"]
+    if identity:
+        expected.extend(["-i", str(identity), "-o", "IdentitiesOnly=yes"])
+    command = "printf '%s\\n' 'a b'"
+    assert hosts.ssh_argv(host, command) == [*expected, "dev@lab", command]
+    assert shlex.split(hosts.git_ssh_command(host)) == expected
+
+
+@pytest.mark.parametrize("input", [None, "", "message\n"])
+def test_run_remote(lab, fake_ssh, input):
+    command = "cat; echo problem >&2; exit 7"
+    result = hosts.run_remote(lab, command, input=input, timeout=5)
+    assert result.returncode == 7
+    assert result.stdout == (input or "")
+    assert result.stderr == "problem\n"
+    assert json.loads(fake_ssh.read_text()) == hosts.ssh_argv(lab, command)[1:]
+
+
+def test_run_remote_timeout(lab, monkeypatch):
+    def timed_out(argv, **kwargs):
+        assert kwargs["timeout"] == 0.5
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        raise subprocess.TimeoutExpired(argv, 0.5, output=b"partial", stderr=b"warning: \xff")
+
+    monkeypatch.setattr(hosts.subprocess, "run", timed_out)
+    result = hosts.run_remote(lab, "true", timeout=0.5)
+    assert result.returncode == 124
+    assert result.stdout == "partial"
+    assert "warning:" in result.stderr
+    assert "timed out after 0.5 seconds" in result.stderr
+
+
+def test_run_remote_missing_binary(lab, monkeypatch, tmp_path):
+    monkeypatch.setenv("HELMRAISER_SSH", str(tmp_path / "no-ssh"))
+    result = hosts.run_remote(lab, "true", timeout=5)
+    assert result.returncode != 0
+    assert "no-ssh" in result.stderr

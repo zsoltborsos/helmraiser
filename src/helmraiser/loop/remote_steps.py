@@ -567,13 +567,13 @@ def drop_remote_run(
 def _list_directories(host: hosts.Host, pattern: str, *, parents: bool = False) -> list[str]:
     """List basenames from a shell-quoted glob, optionally taking each match's parent."""
     parent = "entry=${entry%/*}; " if parents else ""
-    result = hosts.run_remote(
-        host,
+    script = (
         f'for entry in {pattern}; do [ -d "$entry" ] && [ ! -L "$entry" ] || continue; '
         + parent
-        + r"""printf '%s\000' "${entry##*/}"; done""",
-        timeout=30,
+        + r"""printf '%s\000' "${entry##*/}"; done"""
     )
+    # POSIX sh leaves an unmatched glob literal instead of failing the listing (zsh NOMATCH).
+    result = hosts.run_remote(host, shlex.join(["sh", "-c", script]), timeout=30)
     if result.returncode:
         raise RuntimeError(_failure_reason(result.returncode, result.stderr))
     return result.stdout.split("\0")[:-1]

@@ -2756,7 +2756,8 @@ class GovernedRun:
 
     def _close(self, status: str, reason: str | None) -> RunOutcome:
         self._stop_services()
-        minutes = (self.clock() - self.started_at) / 60.0
+        active_minutes = max(0.0, self.clock() - self.started_at) / 60.0
+        cumulative_minutes = self.guard.prior_minutes + active_minutes
         used_hosts: dict[str, None] = {}
         for event in self.ledger.events(self.run_id, types=("host_batch",)):
             host = event["payload"].get("host")
@@ -2779,10 +2780,8 @@ class GovernedRun:
             data_dir=self.data_dir,
             lock_topic=self.lock_topic if self.locked else None,
             pending_approval=pending_approval,
-            active_minutes=minutes,
+            active_minutes=active_minutes,
         )
-        if used_hosts:
-            prune_remote_runs(self.config, self.ledger, used_hosts, self._event)
         outcome = RunOutcome(
             run_id=self.run_id,
             status=status,
@@ -2792,7 +2791,7 @@ class GovernedRun:
             escalated=self.escalated,
             review_rounds=self.review_rounds,
             cost_usd=round(self.usage.cost_usd, 6),
-            minutes=round(self.guard.minutes, 2),
+            minutes=round(cumulative_minutes, 2),
             branch_name=self.branch_name,
             worktree_path=str(self.worktree) if self.worktree else None,
             base_commit=self.base_commit,
@@ -2809,6 +2808,9 @@ class GovernedRun:
             scope_request=self.scope_request if status == "awaiting_approval" else None,
         )
         self._write_summary(outcome)
+        # An owner can settle a parked run while this SSH cleanup is in progress.
+        if used_hosts:
+            prune_remote_runs(self.config, self.ledger, used_hosts, self._event)
         return outcome
 
     def _write_summary(self, outcome: RunOutcome) -> None:

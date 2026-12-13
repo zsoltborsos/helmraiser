@@ -7,8 +7,11 @@ from pathlib import Path
 import pytest
 
 from helmraiser.isolation.process import ProcessIsolation
+from helmraiser.loop import runner
+from helmraiser.loop.budget import BudgetGuard
 from helmraiser.loop.remote_steps import project_key
 from helmraiser.loop.transitions import settle_run
+from tests.loop.conftest import FakeClock
 from tests.loop.test_remote_steps import _fake_ssh_fixture, batch, ssh_log  # noqa: F401
 from tests.loop.test_remote_steps import remote_host as remote_host
 from tests.loop.test_services_run import REVIEW_PASS
@@ -176,6 +179,53 @@ async def test_next_remote_close_prunes_a_finished_run_but_keeps_its_own(runner_
     assert not worktree.exists() and not run_dir.exists()
     assert _host_worktree(remote_host, second).is_dir()
     assert _host_run_dir(remote_host, second).is_dir()
+
+
+async def test_rejection_during_prune_is_not_overwritten_in_summary(runner_host, monkeypatch):
+    run = runner_host()
+
+    def reject_during_prune(config, ledger, host_names, on_event):
+        assert ledger.get_run(run.run_id)["status"] == "awaiting_approval"
+        settle_run(ledger, run.run_id, "failed", "rejected", state=run.state, data_dir=run.data_dir)
+
+    monkeypatch.setattr(runner, "prune_remote_runs", reject_during_prune)
+    await run.run()
+
+    assert run.ledger.get_run(run.run_id)["failure_reason"] == "rejected"
+    assert run.rundir.summary_md.read_text().splitlines()[0] == f"## {run.task.title} — failed"
+
+
+def test_close_snapshots_minutes_before_remote_cleanup(runner_host, monkeypatch):
+    run = runner_host()
+    clock = FakeClock()
+    run.clock = clock
+    run.started_at = clock() - 120
+    run.guard = BudgetGuard(run.task.budget, run.started_at, clock, prior_minutes=3)
+    run.ledger.create_run(
+        runner.run_record(
+            run.task, run.run_id, pi_version=run.pi_version, started_at=run.started_at
+        )
+    )
+    run._event("host_batch", {"host": "lab", "kind": "verify"})
+    cleanup = []
+
+    def slow_drop(*args):
+        cleanup.append("drop")
+        clock.advance(600)
+
+    def slow_prune(*args):
+        cleanup.append("prune")
+        clock.advance(600)
+
+    monkeypatch.setattr(runner, "drop_remote_run", slow_drop)
+    monkeypatch.setattr(runner, "prune_remote_runs", slow_prune)
+    outcome = run._close("failed", "verify_failed: marker")
+
+    (closed,) = run.ledger.events(run.run_id, types=("run_end",))
+    assert cleanup == ["drop", "prune"]
+    assert closed["payload"]["active_minutes"] == 2
+    assert outcome.minutes == 5
+    assert ", 5.0 min\n" in run.rundir.summary_md.read_text()
 
 
 async def test_path_scope_failure_skips_remote_verify(runner_host, remote_host):

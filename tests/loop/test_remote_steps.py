@@ -860,6 +860,28 @@ def test_prune_remote_runs_drops_finished_and_unknown_runs(remote_host, make_tas
     assert remote.mirror.is_dir()
 
 
+@pytest.mark.parametrize("orphan", [False, True], ids=["empty-runs", "no-worktree"])
+def test_prune_handles_unmatched_globs_under_a_strict_login_shell(
+    remote_host, ledger, monkeypatch, orphan
+):
+    remote = remote_host
+    run_dir = remote.host.root / "runs" / remote.batch.run_id
+    run_dir.parent.mkdir()
+    if orphan:
+        run_dir.mkdir()
+    run_remote = hosts.run_remote
+
+    def strict_login_shell(host, command, **kwargs):
+        # Bash's failglob reproduces zsh's NOMATCH without requiring zsh in the suite.
+        return run_remote(host, shlex.join(["bash", "-O", "failglob", "-c", command]), **kwargs)
+
+    monkeypatch.setattr(hosts, "run_remote", strict_login_shell)
+    remote_steps.prune_remote_runs(remote.config, ledger, ["lab"], remote.on_event)
+
+    assert not remote.events
+    assert list(run_dir.parent.iterdir()) == []
+
+
 def test_prune_remote_runs_continues_after_listing_failure(remote_host, ledger, monkeypatch):
     remote = remote_host
     assert remote.run(), remote.events

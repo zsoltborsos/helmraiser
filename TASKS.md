@@ -193,6 +193,8 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
 
 - **Queued 2026-12-13: `intake-missing-file-after-cd`.** Intake accepts a missing task-created test file after `cd <dir>` and with a pytest node id.
 - **Queued 2026-12-13: `land-several-runs`.** `helmraiser land A B C` lands runs in order and stops at the first problem, including files also changed on the base; it never reworks by itself (owner, 2026-12-13).
+- **Queued 2026-12-13: `remote-refs-sync`.** Copy the release branches and tags a project names to the host mirror. Mandy's governed checks are off the remote host until this lands and its compliance-citations step passes there; then re-enable it with `host enable` (owner, 2026-12-13).
+- **Let more projects use remote hosts** (owner, 2026-12-13). For each project: run its full checks on the host, compare with a local run, then `host enable`.
 - **Follow-up, after the two tasks above: show a running intake check.** Status publishes `preflight_check` (project, start time), but the bar widget does not read it, so a long check looks idle. Show "checking a task before queueing" in the widget, and ask the FunkyOctopus project for the same (owner, 2026-12-13).
 - **Measure `land` integration on Mandy** (landed 2026-12-12, `land-integrates-moved-base`). Compare `rework --rebase` rounds and approval-to-landed time with the week from 2026-12-07 (22 rounds for 33 tasks), then decide on batching several approved PRs into one CI run, skipping CI for docs-only base moves, or path leases at dispatch.
 - **Done 2026-11-30: review model decided.** Replay (`~/.helmraiser/eval/experiment-replay-1/NOTES.md`):
@@ -296,6 +298,9 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
 - **A flaky shell retry timing test.** `tests/loop/test_shell.py::test_retry_uses_remaining_timeout`
   asserts a timed-out retry finishes within 1.5 s; it failed once in a 40-minute full suite
   on a loaded machine (2026-11-30, replays and scouts running) and passes alone.
+- **An unnamed full-suite failure in an intake check** (2026-12-13, `ca951f0`). The suite failed once
+  and passed twice on that commit. The task sent pytest's output to its evidence file, which an
+  intake check deletes, so the failing test is unknown. Such a step should print its failures.
 - **A flaky Leeboard timeout test.** `test_leeboard_supervisor_unavailable_warn_streak[timeout]`
   (`tests/cli/test_leeboard_hold_skip.py`) gives a fake `lb` a 0.2 s timeout against a 1 s
   sleep and expects one warning. In run a07bc610's 22-minute full suite it saw none; it

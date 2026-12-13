@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from helmraiser.isolation.process import ProcessIsolation, tracked_denial_warnings, tracked_denials
@@ -34,6 +34,52 @@ from helmraiser.task.project import ProjectDefaults, load_project_defaults, work
 
 # Kept whole so the hints see every line; the report shows only the tail.
 FULL_OUTPUT_LINES = 1_000_000
+
+
+# Keep raw words so an escaped or partly quoted directory cannot look literal.
+_SHELL_TOKENS = re.compile(
+    r""";;[&]? | ;&
+        | (?P<boundary>[\n;(]|&&)
+        | (?P<skip>[ \t]+|\#[^\n]*)
+        | [|&<>)]
+        | (?P<word>(?:[^ \t\n;|&<>()'"`\\]+ | '[^']*' | "(?:[^"\\]|\\[\s\S])*"
+                    | `(?:[^`\\]|\\[\s\S])*` | \\[\s\S])+)
+    """,
+    re.VERBOSE,
+)
+
+
+def _literal_cd_directories(command: str) -> set[PurePosixPath]:
+    """Collect literal cd arguments without tracking the shell's working directory."""
+    directories: set[PurePosixPath] = set()
+    at_start, after_cd = True, False
+    pos = 0
+    while pos < len(command):
+        token = _SHELL_TOKENS.match(command, pos)
+        if token is None:  # Unterminated quote or escape; don't infer a directory.
+            return set()
+        pos = token.end()
+        if token.lastgroup == "skip":
+            continue
+        word = token.group("word")
+        directory = word if after_cd else None
+        after_cd = at_start and word == "cd"
+        at_start = token.lastgroup == "boundary"
+        if directory is None:
+            continue
+        if directory[0] in "'\"":
+            quote = directory[0]
+            if not directory.endswith(quote) or quote in directory[1:-1]:
+                continue
+            directory = directory[1:-1]
+        elif "'" in directory or '"' in directory:
+            continue
+        if not directory or directory.startswith("-") or any(c in directory for c in "$`~*?[]{}\\"):
+            continue
+        path = PurePosixPath(directory)
+        if not path.is_absolute() and ".." not in path.parts:
+            directories.add(path)
+    return directories
 
 
 def _is_missing_target_diagnostic(line: str, path: str) -> bool:
@@ -85,11 +131,22 @@ def classify_preflight_step(
             if isinstance(marker, str) and marker and marker in str(result.get("output") or "")
             else "fail"
         )
+    command = result.get("command")
+    directories = _literal_cd_directories(command) if isinstance(command, str) else set()
+    spellings: dict[str, set[str]] = {}
+    for path in candidate_files:
+        candidate = PurePosixPath(path)
+        spellings[path] = {path} | {
+            candidate.relative_to(directory).as_posix()
+            for directory in directories
+            if candidate != directory and candidate.is_relative_to(directory)
+        }
     output = str(result.get("output") or "")
     for line in output.splitlines():
-        for path in candidate_files:
-            if _is_missing_target_diagnostic(line, path) and not _path_exists_at_head(repo, path):
-                return "expected red"
+        for path, names in spellings.items():
+            if any(_is_missing_target_diagnostic(line, name) for name in names):
+                if not _path_exists_at_head(repo, path):
+                    return "expected red"
     return "fail"
 
 

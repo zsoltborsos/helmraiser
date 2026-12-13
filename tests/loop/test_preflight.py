@@ -47,6 +47,8 @@ from helmraiser.utils.process import process_start_token
 from tests.conftest import FakeDocker
 from tests.isolation.test_process_settings import REAL_SRT, needs_real_srt
 
+_PYTEST_MISSING = "ERROR: file or directory not found: "
+
 # Stands in for srt: logs argv, cwd, the settings and REDIS_URL; a step behind the relay
 # bootstrap is only recorded (exit 0); anything else runs.
 FAKE_SRT = """import json, os, sys
@@ -503,39 +505,141 @@ class TestIntakeAcceptanceCheck:
         ]
 
     @pytest.mark.parametrize(
-        ("command", "output", "expected"),
+        ("command", "output", "expected", "tracked"),
         [
-            (None, "ERROR: file or directory not found: backend/tests/test_new.py", "expected red"),
+            (None, _PYTEST_MISSING + "backend/tests/test_new.py", "expected red", False),
             (
                 "pytest backend/tests/test_new.py::test_a",
-                "ERROR: file or directory not found: backend/tests/test_new.py::test_a",
+                _PYTEST_MISSING + "backend/tests/test_new.py::test_a",
                 "expected red",
+                False,
             ),
             (
                 'pytest "backend/tests/test_new.py::test_a"',
-                'ERROR: file or directory not found: "backend/tests/test_new.py::test_a"',
+                _PYTEST_MISSING + '"backend/tests/test_new.py::test_a"',
                 "expected red",
+                False,
             ),
             (
                 "pytest backend/tests/test_new.py.bak::test_a",
-                "ERROR: file or directory not found: backend/tests/test_new.py.bak::test_a",
+                _PYTEST_MISSING + "backend/tests/test_new.py.bak::test_a",
                 "fail",
+                False,
             ),
             (
                 "node backend/tests/test_new.py::test_a",
                 "Error: Cannot find module 'backend/tests/test_new.py::test_a'",
                 "fail",
+                False,
+            ),
+            (
+                "cd backend && pytest tests/test_new.py",
+                _PYTEST_MISSING + "tests/test_new.py",
+                "expected red",
+                False,
+            ),
+            (
+                "set -e\ncd backend && pytest tests/test_new.py",
+                _PYTEST_MISSING + "tests/test_new.py",
+                "expected red",
+                False,
+            ),
+            (
+                "(cd backend && pytest tests/test_new.py)",
+                _PYTEST_MISSING + "tests/test_new.py",
+                "expected red",
+                False,
+            ),
+            (
+                'cd "backend" && pytest tests/test_new.py',
+                _PYTEST_MISSING + "tests/test_new.py",
+                "expected red",
+                False,
+            ),
+            (
+                "set -e; cd 'backend' && pytest tests/test_new.py",
+                _PYTEST_MISSING + "tests/test_new.py",
+                "expected red",
+                False,
+            ),
+            (
+                "true && cd backend && pytest tests/test_new.py",
+                _PYTEST_MISSING + "tests/test_new.py",
+                "expected red",
+                False,
+            ),
+            (
+                "# setup\ncd backend && pytest tests/test_new.py::test_a",
+                _PYTEST_MISSING + "tests/test_new.py::test_a",
+                "expected red",
+                False,
+            ),
+            (
+                "cd backend && pytest backend/tests/test_new.py",
+                _PYTEST_MISSING + "backend/tests/test_new.py",
+                "expected red",
+                False,
+            ),
+            ("pytest tests/test_new.py", _PYTEST_MISSING + "tests/test_new.py", "fail", False),
+            (42, _PYTEST_MISSING + "tests/test_new.py", "fail", False),
+            *[
+                (
+                    f"cd {directory} && pytest tests/test_new.py",
+                    _PYTEST_MISSING + "tests/test_new.py",
+                    "fail",
+                    False,
+                )
+                for directory in (
+                    "other",
+                    "../backend",
+                    '"$DIR"',
+                    "/backend",
+                    "~/backend",
+                    "back*",
+                    'back"end"',
+                )
+            ],
+            (
+                "cd back && pytest end/tests/test_new.py",
+                _PYTEST_MISSING + "end/tests/test_new.py",
+                "fail",
+                False,
+            ),
+            *[
+                (command, _PYTEST_MISSING + "tests/test_new.py", "fail", False)
+                for command in (
+                    "echo 'setup; cd backend && true'; pytest tests/test_new.py",
+                    r"echo \; cd backend && pytest tests/test_new.py",
+                    "# setup; cd backend\npytest tests/test_new.py",
+                    "echo setup | cd backend && pytest tests/test_new.py",
+                )
+            ],
+            (
+                "cd backend && pytest tests/test_new.py",
+                "AssertionError: " + _PYTEST_MISSING + "tests/test_new.py",
+                "fail",
+                False,
+            ),
+            (
+                "cd backend && pytest tests/test_new.py",
+                _PYTEST_MISSING + "tests/test_new.py",
+                "fail",
+                True,
             ),
         ],
     )
-    def test_missing_target(self, tmp_project, command, output, expected):
+    def test_missing_target(self, tmp_project, command, output, expected, tracked):
+        candidate = "backend/tests/test_new.py"
+        if tracked:
+            path = tmp_project / candidate
+            path.parent.mkdir(parents=True)
+            path.write_text("")
+            git(tmp_project, "add", candidate)
+            git(tmp_project, "commit", "-m", "Add test at HEAD")
         result = {"exit_code": 4, "output": output}
         if command is not None:
             result["command"] = command
-        assert (
-            preflight.classify_preflight_step(tmp_project, result, ("backend/tests/test_new.py",))
-            == expected
-        )
+        assert preflight.classify_preflight_step(tmp_project, result, (candidate,)) == expected
 
     def test_preflight_error(self, tmp_project, tmp_path, monkeypatch):
         def unavailable(*args, **kwargs):

@@ -550,6 +550,65 @@ def test_verify_with_and_without_project_refs(remote_host, configured):
     assert len(pushes) == (2 if configured else 1)
 
 
+def test_project_refs_prune_preserves_other_run_refs(remote_host):
+    batch = replace(remote_host.batch, remote_refs=("refs/remotes/origin/release/*",))
+    release_ref = "refs/remotes/origin/release/v1"
+    run_ref = f"refs/helmraiser/runs/{batch.run_id}"
+    _git(batch.project, "update-ref", release_ref, batch.head)
+
+    results = remote_host.run(batch)
+    assert results is not None and results[0].passed, remote_host.events
+    assert _git(remote_host.mirror, "rev-parse", release_ref) == batch.head
+    assert _git(
+        remote_host.mirror, "rev-parse", f"{run_ref}/head", f"{run_ref}/base"
+    ).splitlines() == [
+        batch.head,
+        batch.base,
+    ]
+
+    _git(batch.project, "update-ref", "-d", release_ref)
+    results = remote_host.run(replace(batch, run_id=resolve_run_id()))
+
+    assert results is not None and results[0].passed, remote_host.events
+    assert not _git(remote_host.mirror, "for-each-ref", "--format=%(refname)", release_ref)
+    assert _git(
+        remote_host.mirror, "rev-parse", f"{run_ref}/head", f"{run_ref}/base"
+    ).splitlines() == [
+        batch.head,
+        batch.base,
+    ]
+
+
+def test_project_refs_allow_no_matches(remote_host):
+    batch = replace(remote_host.batch, remote_refs=("refs/tags/missing/*",))
+
+    results = remote_host.run(batch)
+
+    assert results is not None and results[0].passed, remote_host.events
+    assert [event for event, _ in remote_host.events] == ["host_batch"]
+
+
+def test_project_refs_push_failure_falls_back(remote_host):
+    batch = replace(remote_host.batch, remote_refs=("refs/remotes/origin/release/*",))
+    _git(batch.project, "init", "--bare", str(remote_host.mirror))
+    _git(remote_host.mirror, "config", "receive.hideRefs", "refs/remotes/origin/release/")
+    _git(batch.project, "update-ref", "refs/remotes/origin/release/v1", batch.head)
+
+    assert remote_host.run(batch) is None
+
+    run_ref = f"refs/helmraiser/runs/{batch.run_id}"
+    assert _git(
+        remote_host.mirror, "rev-parse", f"{run_ref}/head", f"{run_ref}/base"
+    ).splitlines() == [
+        batch.head,
+        batch.base,
+    ]
+    assert not (remote_host.host.root / "runs" / batch.run_id).exists()
+    ((event, payload),) = remote_host.events
+    assert (event, payload["host"], payload["kind"]) == ("host_fallback", "lab", "verify")
+    assert payload["reason"].startswith("mirror refs push:")
+
+
 def _evidence_batch(batch):
     step = EvidenceStep(
         "collect",

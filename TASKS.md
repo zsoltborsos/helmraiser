@@ -185,7 +185,8 @@ there, and its evidence fell back to local when the batch's SSH connection was d
 purpose. The host-only stall of `test_concurrent_code_syncs` was the test hook's `mkdir`
 claim, which uutils coreutils does not make atomic; the hook now claims with `set -C`.
 Mandy is opted in (2026-12-13; Python 3.12 and Poetry 2.5.1 under the host's `helmraiser`
-user via uv). Remaining: its first real task running verify and evidence there.
+user via uv). Accepted on Mandy the same day: `ci-runner-per-runner-settings` and
+`ci-runner-ubuntu-setup` ran verify and evidence on the host (Poetry setup 13 s, services 3 s).
 
 ## Next
 

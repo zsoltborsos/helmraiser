@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
+from helmraiser import config as global_config
 from helmraiser import leeboard
-from helmraiser.cli import app
+from helmraiser.cli import app, commands
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import landing
@@ -1261,11 +1262,14 @@ def test_land_series_overlap_keeps_pending(env, cli_env):  # noqa: F811
     assert lines[-1] == f"Landed: {a}; stopped: {b}; remaining: {c}"
 
 
+@pytest.mark.parametrize("reworked", [False, True], ids=["new-pr", "open-pr"])
 def test_land_series_checks_base_fetched_during_approval(
     env,
     cli_env,  # noqa: F811
     tmp_path,
     monkeypatch,
+    fake_pi,
+    reworked,
 ):
     cli_env["max_runs_per_project"] = 2
     middle = "context\n" * 12
@@ -1278,9 +1282,31 @@ def test_land_series_checks_base_fetched_during_approval(
     content = f"run edit\n{middle}bottom\n"
     second = env.new(task_id="second", marker="shared.txt", content=content, paths=("shared.txt",))
     a, b = first["run_id"], second["run_id"]
+    if reworked:
+        result = invoke("approve", b, "--json", data_dir=env.data)
+        assert result.exit_code == 0, result.output
+        url = json.loads(result.stdout)["pr_url"]
+        result = invoke("rework", b, "--note", "revise the edit", "--json", data_dir=env.data)
+        assert result.exit_code == 0, result.output
+        content = f"reworked edit\n{middle}bottom\n"
+        fake_pi.write_script(
+            {
+                "sessions": {
+                    "*-implement": {"text": "Revised", "files": [["shared.txt", content]]},
+                    "*-review*": {"text": REVIEW_PASS},
+                }
+            }
+        )
+        result = invoke("work", "--once", "--json", data_dir=env.data)
+        assert result.exit_code == 0, result.output
     pending = env.ledger.pending_approval(b)
+    assert pending and pending["kind"] == "merge"
+    events = env.ledger.events(b, types=("land", "delivered"))
     branch = f"refs/heads/{second['branch_name']}"
     head = git(env.project, "rev-parse", branch)
+    if reworked:
+        published_head = git(env.origin, "rev-parse", branch)
+        assert head != published_head
     worktree = Path(second["worktree_path"])
     writer = tmp_path / "writer"
     git(tmp_path, "clone", "--branch", "main", str(env.origin), str(writer))
@@ -1313,15 +1339,19 @@ def test_land_series_checks_base_fetched_during_approval(
     assert git(env.project, "rev-parse", "main") == git(env.origin, "rev-parse", "main") == advanced
     assert git(env.project, "merge-tree", "--write-tree", advanced, head)
     assert env.ledger.pending_approval(b) == pending
-    assert (
-        env.ledger.get_run(b)["status"] == "awaiting_approval"
-        and not env.ledger.get_run(b)["pr_url"]
-    )
+    row = env.ledger.get_run(b)
+    assert row["status"] == "awaiting_approval"
     assert git(env.project, "rev-parse", branch) == head
     assert (worktree / "shared.txt").read_text() == content
-    assert git(env.origin, "for-each-ref", branch) == ""
-    assert env.ledger.events(b, types=("land", "delivered")) == []
-    assert sum(call.startswith("pr create ") for call in env.calls()) == 1
+    if reworked:
+        assert row["pr_url"] == url
+        assert git(env.origin, "rev-parse", branch) == published_head
+    else:
+        assert not row["pr_url"]
+        assert git(env.origin, "for-each-ref", branch) == ""
+        assert events == []
+    assert env.ledger.events(b, types=("land", "delivered")) == events
+    assert sum(call.startswith("pr create ") for call in env.calls()) == (2 if reworked else 1)
 
 
 def test_land_series_first_ci_failure(env, series):
@@ -1409,13 +1439,18 @@ def test_land_series_refreshes_eligibility(env, series, monkeypatch):
     assert git(env.origin, "for-each-ref", branch) == ""
 
 
-@pytest.mark.parametrize("upfront", [True, False])
-def test_land_series_reports_malformed_project_config(env, series, monkeypatch, upfront):
+@pytest.mark.parametrize("case", ["project", "late-project", "global"])
+def test_land_series_reports_malformed_config(env, series, monkeypatch, case):
     ids = [run["run_id"] for run in series]
     approvals = [env.ledger.approvals(run_id) for run_id in ids]
     config = env.project / ".helmraiser" / "project.toml"
     original = git(env.origin, "rev-parse", "main")
-    if upfront:
+    if case == "global":
+        config = global_config.CONFIG_FILE
+        config.parent.mkdir(exist_ok=True)
+        config.write_text("{")
+        monkeypatch.setattr(commands, "load_config", global_config.load_config)
+    elif case == "project":
         config.write_text("[defaults\n")
     else:
         real_wait = landing.wait_for_checks
@@ -1426,12 +1461,12 @@ def test_land_series_reports_malformed_project_config(env, series, monkeypatch, 
 
         monkeypatch.setattr(landing, "wait_for_checks", wait)
 
-    result = env.land_refs(ids)
+    result = env.land_refs([run_id[:12] for run_id in ids])
 
     assert result.exit_code == 2, result.output
     payload = json.loads(result.stdout)
     assert not payload["landed"] and str(config) in payload["error"]
-    if upfront:
+    if case != "late-project":
         assert payload["runs"] == [] and payload["remaining"] == ids
         assert git(env.origin, "rev-parse", "main") == original
         human = env.land_refs(ids, json_output=False)

@@ -225,7 +225,6 @@ def _land_series(
     def fail(message: str, *, as_json: bool = as_json, code: int = 2) -> NoReturn:
         raise _SeriesRefusal(message, code)
 
-    config = commands.load_config()
     ledger = commands._ledger(data_dir)
     resolved = []
     lookup_error = None
@@ -262,13 +261,14 @@ def _land_series(
     try:
         if error := _duration_error(timeout, interval) or lookup_error:
             fail(error)
+        config = commands.load_config()
         seen: set[str] = set()
         for run_id, row in zip(ids, resolved, strict=True):
             if run_id in seen:
                 fail(f"duplicate run: {run_id}")
             seen.add(run_id)
             eligible(row)
-    except _SeriesRefusal as exc:
+    except (_SeriesRefusal, ValueError) as exc:
         _finish_series([], ids, as_json=as_json, error=str(exc))
         return 2
 

@@ -1967,8 +1967,9 @@ base branch. It then attempts them in the supplied order, rechecking eligibility
 before each one. `--timeout`, `--interval`, and `--no-ci` apply to each run.
 
 Before merge approval in a series, `land` checks the local run branch against the
-fetched origin base. For a new PR, it also checks the exact local base commit
-that approval will rebase onto after syncing the upstream. If any file changed
+fetched origin base. If approval fetches a newer origin commit, `land` checks it
+before pushing even when the run already has an open PR. For a new PR, it also
+checks the exact local base commit that approval will rebase onto. If any file changed
 on both sides since their merge base, it stops with the approval still pending,
 even if Git could merge the edits cleanly. The error names the overlapping files
 and points to `helmraiser rework <run> --rebase` for the coordinator to run explicitly.

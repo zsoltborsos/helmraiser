@@ -372,7 +372,15 @@ def _disjoint_base(
 
 
 class GuardedApprovalWorktree(WorktreeManager):
-    """Check the exact base commit used by a series' merge approval rebase."""
+    """Guard series approval against the fetched upstream and any local rebase target."""
+
+    _upstream_commit: str | None = None
+
+    def require_current_base(self, base: str) -> dict[str, Any]:
+        sync = super().require_current_base(base)
+        # Approval fetches to a temporary ref, not necessarily to origin/<base>.
+        self._upstream_commit = sync["upstream_commit"]
+        return sync
 
     def finalize_remote(
         self,
@@ -385,13 +393,16 @@ class GuardedApprovalWorktree(WorktreeManager):
         push: Callable[[Path, str, str], None] | None = None,
     ) -> dict[str, str]:
         def guarded_push(worktree: Path, branch: str, remote: str) -> None:
+            base = str(self.metadata(run_id)["base_branch"])
+            head = _local_head(self.codebase_dir, branch)
+            if self._upstream_commit is not None:
+                _disjoint_base(
+                    self.codebase_dir, base, head, run_id, base_commit=self._upstream_commit
+                )
             if rebase:
-                base = str(self.metadata(run_id)["base_branch"])
                 base_head = _local_head(self.codebase_dir, base)
-                head = self._git(
-                    "rev-parse", "--verify", "HEAD^{commit}", cwd=worktree
-                ).stdout.strip()
-                _disjoint_base(self.codebase_dir, base, head, run_id, base_commit=base_head)
+                if base_head != self._upstream_commit:
+                    _disjoint_base(self.codebase_dir, base, head, run_id, base_commit=base_head)
                 result = self._git("rebase", base_head, cwd=worktree, check=False)
                 if result.returncode:
                     self._git("rebase", "--abort", cwd=worktree, check=False)

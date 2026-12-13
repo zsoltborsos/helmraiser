@@ -518,6 +518,28 @@ def test_ordered_operation(operation):
     assert calls == ["preflight", "approve", "push_base", "local", "confirm_merged"]
 
 
+def test_operation_guards_approval_using_local_head(operation, monkeypatch):
+    row, calls, run = operation
+    row["head_commit"] = "recorded"
+    checked = []
+    monkeypatch.setattr(landing, "_local_head", lambda project, branch: "current")
+
+    def refuse_overlap(project, base, head, run_id):
+        checked.append((base, head, run_id))
+        raise RuntimeError("overlapping paths: shared.txt; helmraiser rework id --rebase")
+
+    monkeypatch.setattr(landing, "_disjoint_base", refuse_overlap)
+    result = run(guard_approval_overlap=True)
+    assert checked == [("main", "current", "id")]
+    assert result.exit_code == 1
+    assert result.payload["steps"][-1] == {
+        "name": "approve",
+        "status": "failed",
+        "detail": "overlapping paths: shared.txt; helmraiser rework id --rebase",
+    }
+    assert calls == ["preflight"]
+
+
 @pytest.mark.parametrize(
     "name,step",
     [

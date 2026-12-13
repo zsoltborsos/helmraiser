@@ -45,6 +45,7 @@ def land_run(
     no_ci: bool = False,
     progress: Callable[[dict[str, str]], None] | None = None,
     on_integrated: Callable[[dict[str, Any]], None] | None = None,
+    guard_approval_overlap: bool = False,
 ) -> LandingResult:
     """Land an eligible PR run, stopping at the first failure without rolling back approval."""
     steps: list[dict[str, str]] = []
@@ -127,6 +128,9 @@ def land_run(
                     record(name, "skipped", "pull request already MERGED")
                 return success()
         else:
+            if guard_approval_overlap:
+                _fetch_base(project, base)
+                _disjoint_base(project, base, _local_head(project, branch), run_id)
             url, head = approve()
             if not url:
                 raise RuntimeError("approval returned no pull request URL")
@@ -329,8 +333,8 @@ def sync_head(project: Path, branch: str, base: str, run_id: str) -> str:
     return head
 
 
-def integrate(project: Path, branch: str, base: str, head: str, run_id: str) -> dict[str, Any]:
-    """Merge a fetched, moved base into the PR branch without a worktree."""
+def _disjoint_base(project: Path, base: str, head: str, run_id: str) -> tuple[str, str, int]:
+    """Return the fetched base, merge base and changed path count, or refuse overlap."""
     base_commit = _checked(
         ["git", "rev-parse", "--verify", f"refs/remotes/origin/{base}^{{commit}}"], project
     )
@@ -361,7 +365,12 @@ def integrate(project: Path, branch: str, base: str, head: str, run_id: str) -> 
     if overlap:
         names = ", ".join(sorted(overlap)[:5])
         raise RuntimeError(f"overlapping paths: {names}; {_rework_hint(base, run_id)}")
+    return base_commit, merge_base, len(moved)
 
+
+def integrate(project: Path, branch: str, base: str, head: str, run_id: str) -> dict[str, Any]:
+    """Merge a fetched, moved base into the PR branch without a worktree."""
+    base_commit, merge_base, moved_paths = _disjoint_base(project, base, head, run_id)
     argv = ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", head, base_commit]
     result = _run(argv, project)
     if result.returncode == 1:
@@ -399,7 +408,7 @@ def integrate(project: Path, branch: str, base: str, head: str, run_id: str) -> 
         "previous_head": head,
         "base_commit": base_commit,
         "previous_base": merge_base,
-        "moved_paths": len(moved),
+        "moved_paths": moved_paths,
     }
 
 

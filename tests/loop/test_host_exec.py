@@ -573,3 +573,39 @@ def test_combined_archive_cap(mirror, monkeypatch, capsys):
     assert "evidence and logs exceed 7 bytes" in capsys.readouterr().err
     monkeypatch.setattr(host_exec, "FETCH_MAX_BYTES", 8)
     assert host_exec.fetch(RUN_ID, root, out) == 0
+
+
+def test_drop_is_idempotent(mirror, batch_request, fake_docker):
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    rundir = root / "runs" / RUN_ID
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    (worktree / ".venv").mkdir()
+    (worktree / ".venv" / "marker").touch()
+    other_run = root / "runs" / "dd85ef24-f65c-448f-9aec-c7b50d4cff62"
+    other_run.mkdir()
+    other_container = fake_docker.add_container(
+        "other-service", {services.RUN_LABEL: other_run.name}
+    )
+    fake_docker.add_container("own-service", {services.RUN_LABEL: RUN_ID})
+    assert f"worktree {worktree}" in git(mirror, "worktree", "list", "--porcelain")
+    assert host_exec.drop(PROJECT, UUID(RUN_ID).hex.upper(), root) == 0
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 0
+    assert not worktree.exists() and not rundir.exists()
+    assert mirror.is_dir() and other_run.is_dir()
+    assert f"worktree {worktree}" not in git(mirror, "worktree", "list", "--porcelain")
+    assert set(fake_docker.containers()) == {other_container}
+
+
+def test_drop_does_not_delete_an_unregistered_worktree(mirror, fake_docker, capsys):
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    worktree.mkdir(parents=True)
+    marker = worktree / "keep"
+    marker.touch()
+    fake_docker.add_container("leftover", {services.RUN_LABEL: RUN_ID})
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 1
+    assert marker.is_file()
+    assert not fake_docker.containers()
+    assert "not a linked worktree" in capsys.readouterr().err

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -495,10 +496,11 @@ def _load_host_config(root: Path) -> dict[str, Any]:
 
 def _no_symlinks(root: Path, path: Path) -> None:
     """Do not cross symlinks under the selected root when accessing host state."""
-    while path != root:
-        if path.is_symlink():
-            raise ValueError(f"symlink in host layout: {path}")
-        path = path.parent
+    current = root
+    for component in path.relative_to(root).parts:
+        current /= component
+        if current.is_symlink():
+            raise ValueError(f"symlink in host layout: {current}")
 
 
 def _paths(root: Path, project: str, run_id: str) -> tuple[Path, Path]:
@@ -526,24 +528,29 @@ def _require_linked_worktree(mirror: Path, worktree: Path) -> None:
         admin = Path(_git(worktree, "rev-parse", "--absolute-git-dir").stdout.rstrip("\n"))
         if admin.parent == mirror / "worktrees":
             _no_symlinks(mirror, admin / "gitdir")
-            if (admin / "gitdir").read_text(encoding="utf-8").rstrip("\n") == str(
-                worktree / ".git"
-            ):
+            backref = (admin / "gitdir").read_text(encoding="utf-8").rstrip("\n")
+            common = _git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            if backref == str(worktree / ".git") and common.stdout.rstrip("\n") == str(mirror):
                 return
     raise ValueError(f"not a linked worktree of {mirror}: {worktree}")
+
+
+def _mirror_format(mirror: Path) -> str:
+    info = _git(
+        mirror, "rev-parse", "--is-bare-repository", "--show-object-format", "--absolute-git-dir"
+    )
+    bare, object_format, git_dir = info.stdout.rstrip("\n").split("\n", 2)
+    if bare != "true" or git_dir != str(mirror):
+        raise ValueError(f"not a bare repository: {mirror}")
+    return object_format
 
 
 def _sync_worktree(spec: _BatchRequest, root: Path) -> Path:
     mirror, worktree = _paths(root, spec.project, spec.run_id)
     if not mirror.is_dir():
         raise _BatchError(3, "missing_commit")
-    bare, object_format = _git(
-        mirror, "rev-parse", "--is-bare-repository", "--show-object-format"
-    ).stdout.splitlines()
-    if bare != "true":
-        raise ValueError(f"not a bare repository: {mirror}")
     if (
-        len(spec.head) != {"sha1": 40, "sha256": 64}.get(object_format)
+        len(spec.head) != {"sha1": 40, "sha256": 64}.get(_mirror_format(mirror))
         or _git(mirror, "cat-file", "-t", spec.head, check=False).stdout.strip() != "commit"
     ):
         raise _BatchError(3, "missing_commit")
@@ -606,3 +613,38 @@ def fetch(run_id: str, root: Path, out: BinaryIO) -> int:
         print(f"host-exec fetch: {exc}", file=sys.stderr)
         return 1
     return 0
+
+
+def drop(project: str, run_id: str, root: Path) -> int:
+    """Remove this run's host state without removing its project mirror."""
+    try:
+        project = _project_name(project)
+        run_id = _run_id(run_id)
+        root = _root_path(root)
+    except ValueError as exc:
+        print(f"host-exec drop: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError) as exc:
+        print(f"host-exec drop: {exc}", file=sys.stderr)
+        return 1
+
+    code = 0
+    try:
+        mirror, worktree = _paths(root, project, run_id)
+        rundir = RunDir(run_id, data_dir=root)
+        _no_symlinks(root, rundir.path)
+        if mirror.exists() or worktree.exists():
+            _mirror_format(mirror)
+            if worktree.exists():
+                _require_linked_worktree(mirror, worktree)
+                _git(mirror, "worktree", "remove", "--force", str(worktree))
+            _git(mirror, "worktree", "prune", "--expire", "now")
+        if rundir.path.exists():
+            shutil.rmtree(rundir.path)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"host-exec drop: {exc}", file=sys.stderr)
+        code = 1
+    finally:
+        if _stop_batch_services(run_id) is not None:
+            code = 1
+    return code

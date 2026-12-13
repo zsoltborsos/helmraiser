@@ -98,6 +98,7 @@ def land(
             deliver_pr=lambda base, branch, body: landing.open_pull_request(
                 task.project, base=base, head=branch, title=task.title, body=body
             ),
+            allow_stale_pr=True,
         )
 
     def progress(step: dict[str, str]) -> None:

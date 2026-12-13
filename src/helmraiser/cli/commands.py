@@ -1923,6 +1923,7 @@ def _approve_merge(
     manager: WorktreeManager | None = None,
     push: Callable[[Path, str, str], None] | None = None,
     deliver_pr: Callable[[str, str, str], str] | None = None,
+    allow_stale_pr: bool = False,
 ) -> tuple[str | None, str]:
     """Deliver and settle a merge approval without rendering command output."""
     run_id = str(row["run_id"])
@@ -1938,7 +1939,7 @@ def _approve_merge(
             base_sync = manager.require_current_base(str(row["base_branch"]))
             if base_sync["status"] == "synced":
                 ledger.append_event(run_id, "helmraiser", "base_sync", base_sync)
-            if existing_pr:
+            if existing_pr and not allow_stale_pr:
                 contains = manager._git(
                     "merge-base",
                     "--is-ancestor",

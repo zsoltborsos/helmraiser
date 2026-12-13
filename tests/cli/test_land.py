@@ -331,6 +331,36 @@ def _advance_origin(env, tmp_path, *, path="upstream.txt"):
     return git(writer, "rev-parse", "HEAD")
 
 
+def _reworked_pr_with_moved_base(env, fake_pi, tmp_path, *, path="upstream.txt"):
+    out = env.new()
+    run_id = out["run_id"]
+    result = invoke("approve", run_id, "--json", data_dir=env.data)
+    assert result.exit_code == 0, result.output
+    url = json.loads(result.output)["pr_url"]
+    old_head = env.ledger.get_run(run_id)["head_commit"]
+    result = invoke("rework", run_id, "--note", "fix CI", "--json", data_dir=env.data)
+    assert result.exit_code == 0, result.output
+    fake_pi.write_script(
+        {
+            "sessions": {
+                "*-implement": {"text": "Fixed", "files": [["done.txt", "fixed\n"]]},
+                "*-review*": {"text": REVIEW_PASS},
+            }
+        }
+    )
+    result = invoke("work", "--once", "--json", data_dir=env.data)
+    assert result.exit_code == 0, result.output
+    assert env.ledger.get_run(run_id)["status"] == "awaiting_approval"
+    assert env.ledger.pending_approval(run_id)["kind"] == "merge"
+    reworked_head = git(env.project, "rev-parse", out["branch_name"])
+    assert reworked_head != old_head
+
+    advanced = _advance_origin(env, tmp_path, path=path)
+    git(env.project, "pull", "--ff-only", "origin", "main")
+    assert git(env.project, "rev-parse", "main") == advanced
+    return out, url, reworked_head, advanced
+
+
 @pytest.fixture
 def approved(env):
     out = env.new()
@@ -375,6 +405,29 @@ def test_land_integrates_moved_base(env, approved, tmp_path):
         "by": "land",
     }
     assert _show(env, out)["last_land"]["result"] == "merged"
+
+
+def test_land_integrates_reworked_stale_pr(env, fake_pi, tmp_path):
+    out, url, reworked_head, advanced = _reworked_pr_with_moved_base(env, fake_pi, tmp_path)
+    (env.checks_by_head / reworked_head).write_text("1|reworked head failed\n")
+
+    result = env.land(out)
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["landed"] and payload["pr_url"] == url
+    assert [(s["name"], s["status"]) for s in payload["steps"][2:5]] == [
+        ("approve", "ok"),
+        ("integrate", "ok"),
+        ("ci", "ok"),
+    ]
+    merged = payload["head"]
+    assert git(env.origin, "rev-parse", "main") == merged
+    assert git(env.origin, "show", "-s", "--format=%P", merged).split() == [reworked_head, advanced]
+    assert env.visible_head.read_text().strip() == merged
+    assert sum(c.startswith("pr create") for c in env.calls()) == 1
+    (event,) = env.ledger.events(out["run_id"], types=("rebased",))
+    assert event["payload"]["by"] == "land"
 
 
 def test_land_integrates_when_base_moves_during_ci(env, approved, tmp_path, monkeypatch):

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -15,6 +16,8 @@ from collections.abc import Callable, Iterator, Set
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from threading import current_thread, main_thread
+from types import FrameType
 from typing import Any, BinaryIO, Literal
 from uuid import UUID
 
@@ -294,34 +297,77 @@ class _BatchError(Exception):
         self.fields = {"error": error, **fields}
 
 
+class _Disconnected(BaseException):
+    """Unwind a running command through its process-group cleanup."""
+
+
 def run_batch(request: dict, root: Path, emit: Callable[[dict], None]) -> int:
     """Run one validated batch; step failures are results, not protocol errors."""
     try:
         spec = _parse_request(request)
         root = _root_path(root)
     except _ProtocolMismatch as exc:
-        emit({"event": "result", "ok": False, "error": str(exc)})
-        return 2
+        error, code = str(exc), 2
     except ValueError as exc:
-        emit({"event": "result", "ok": False, "error": f"bad_request: {exc}"})
-        return 2
+        error, code = f"bad_request: {exc}", 2
     except (OSError, RuntimeError) as exc:
-        emit({"event": "result", "ok": False, "error": f"host_error: {exc}"})
-        return 1
-
+        error, code = f"host_error: {exc}", 1
+    else:
+        return _execute_batch(spec, root, emit)
     try:
-        result = {"ok": True, **_run_phases(spec, root, emit)}
-        code = 0
-    except _BatchError as exc:
-        result = {"ok": False, **exc.fields}
-        code = exc.code
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        result = {"ok": False, "error": f"host_error: {exc}"}
-        code = 1
-    finally:
-        _stop_batch_services(spec.run_id)
-    emit({"event": "result", **result})
+        emit({"event": "result", "ok": False, "error": error})
+    except BrokenPipeError:
+        return 130
     return code
+
+
+def _execute_batch(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -> int:
+    disconnected = False
+    executing = False
+
+    def disconnect(_signum: int, _frame: FrameType | None) -> None:
+        nonlocal disconnected
+        if not disconnected:
+            disconnected = True
+            if executing:
+                raise _Disconnected
+
+    # Only the CLI's main thread manages the process-wide signal handler.
+    previous = signal.getsignal(signal.SIGTERM) if current_thread() is main_thread() else None
+    try:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, disconnect)
+        try:
+            try:
+                executing = True
+                if disconnected:
+                    raise _Disconnected
+                result = {"ok": True, **_run_phases(spec, root, emit)}
+                code = 0
+            except _BatchError as exc:
+                result = {"ok": False, **exc.fields}
+                code = exc.code
+            except BrokenPipeError:
+                raise
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                result = {"ok": False, "error": f"host_error: {exc}"}
+                code = 1
+            finally:
+                executing = False
+                _stop_batch_services(spec.run_id)
+            if not disconnected:
+                emit({"event": "result", **result})
+                return code
+        except (_Disconnected, BrokenPipeError):
+            pass
+        try:
+            emit({"event": "result", "ok": False, "error": "disconnected"})
+        except BrokenPipeError:
+            pass  # The SSH channel may already be gone.
+        return 130
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
 
 
 def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -> dict[str, Any]:

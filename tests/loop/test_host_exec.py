@@ -9,6 +9,9 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from uuid import UUID
@@ -20,6 +23,7 @@ from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.loop import host_exec, services
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ServiceSpec
+from helmraiser.utils.process import process_start_token
 
 RUN_ID = "9a672ccf-6fe4-4a3c-8d5c-61a779d5290a"
 PROJECT = "example"
@@ -609,3 +613,110 @@ def test_drop_does_not_delete_an_unregistered_worktree(mirror, fake_docker, caps
     assert marker.is_file()
     assert not fake_docker.containers()
     assert "not a linked worktree" in capsys.readouterr().err
+
+
+@contextmanager
+def batch_process(root: Path, tmp_path: Path) -> Iterator[subprocess.Popen[str]]:
+    # Stub only the host capabilities; the CLI's shell launcher and process-group
+    # controller stay real and manage only the child spawned by this batch.
+    (tmp_path / "sitecustomize.py").write_text("""import sys
+if sys.orig_argv[1:3] == ["-m", "helmraiser"]:
+    from helmraiser.isolation import process
+    from helmraiser.loop import services
+    process.ProcessIsolation.check_available = lambda self: None
+    process.relay_argv = lambda argv, ports: argv
+    services.port_ready = lambda port: True
+""")
+    src = Path(host_exec.__file__).resolve().parents[2]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(tmp_path), str(src)))}
+    with subprocess.Popen(
+        [sys.executable, "-m", "helmraiser", "host-exec", "run", "--root", str(root)],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            yield proc
+        finally:
+            if proc.stdin is not None:
+                proc.stdin.close()
+                proc.stdin = None
+            if proc.poll() is None:
+                try:
+                    # If cancellation regressed, let the step's own timeout reap it first.
+                    proc.wait(timeout=25)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+
+def send_request(proc, request):
+    proc.stdin.write(json.dumps(request) + "\n")
+    proc.stdin.flush()
+
+
+def test_stdin_eof_stops_step_and_services(mirror, batch_request, tmp_path, fake_docker):
+    root = mirror.parent.parent
+    pid_path = root / "worktrees" / PROJECT / RUN_ID / "step-pid"
+    batch_request.update(
+        services=[service_for()],
+        steps=[verify_step(run='echo "$$" > step-pid; exec sleep 60', timeout=20)],
+    )
+    with batch_process(root, tmp_path) as proc:
+        send_request(proc, batch_request)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and proc.poll() is None:
+            try:
+                pid = int(pid_path.read_text())
+                argv = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+                if argv[:2] == [b"sleep", b"60"]:
+                    start_token = process_start_token(pid)
+                    break
+            except (ValueError, FileNotFoundError, ProcessLookupError):
+                pass
+            time.sleep(0.02)
+        else:
+            pytest.fail("the remote step did not reach sleep")
+        assert [c["labels"][services.RUN_LABEL] for c in fake_docker.containers().values()] == [
+            RUN_ID
+        ]
+
+        proc.stdin.close()  # stdout is still open for the terminal JSON line.
+        proc.stdin = None
+        stdout, stderr = proc.communicate(timeout=15)
+        assert proc.returncode == 130, (stdout, stderr)
+
+    events = [json.loads(line) for line in stdout.splitlines()]
+    assert [e for e in events if e["event"] == "result"] == [
+        {"event": "result", "ok": False, "error": "disconnected"}
+    ]
+    assert events[-1]["event"] == "result"
+    try:
+        still_same_process = process_start_token(pid) == start_token
+    except (FileNotFoundError, ProcessLookupError):
+        still_same_process = False
+    assert not still_same_process
+    assert not fake_docker.containers()
+
+
+def test_batch_exits_with_control_stream_open(mirror, batch_request, tmp_path, fake_docker):
+    root = mirror.parent.parent
+    batch_request["steps"] = [verify_step(run="printf 'complete\\n'")]
+    with batch_process(root, tmp_path) as proc:
+        send_request(proc, batch_request)
+        assert proc.wait(timeout=15) == 0, proc.stderr.read()
+        events = [json.loads(line) for line in proc.stdout]
+    assert events[-1]["ok"] and events[-1]["results"][0]["tail"] == "complete"
+
+
+def test_broken_stdout_does_not_mask_disconnect_exit(mirror, batch_request, tmp_path, fake_docker):
+    root = mirror.parent.parent
+    fake_docker.add_container("leftover", {services.RUN_LABEL: RUN_ID})
+    with batch_process(root, tmp_path) as proc:
+        proc.stdout.close()
+        send_request(proc, batch_request)
+        assert proc.wait(timeout=15) == 130, proc.stderr.read()
+        assert proc.stderr.read() == ""
+    assert not fake_docker.containers()

@@ -63,6 +63,7 @@ SHOW_KEYS = {
     "pr_url",
     "worktree_path",
     "worktree_exists",
+    "hosts",
     "started_at",
     "ended_at",
     "pending_approval",
@@ -200,6 +201,7 @@ def test_a_fresh_failed_run_reports_its_state_and_limits(
         "pr_url": "https://example.test/pr/1",
         "worktree_path": str(worktree),
         "worktree_exists": True,
+        "hosts": [],
         "started_at": "2027-01-15T06:00:00+00:00",
         "ended_at": "2027-01-15T07:00:00+00:00",
         "pending_approval": None,
@@ -245,7 +247,96 @@ def test_text_output_is_short_labelled_lines(ledger: Ledger, data_dir: Path, tmp
     assert not any(
         line.startswith(("pr:", "pr_url", "stage", "pending_approval")) for line in lines
     )
+    assert not any(line.startswith("hosts:") for line in lines)
     assert all(len(line) < 200 for line in lines)
+
+
+def test_show_reports_host_events_in_order(ledger: Ledger, data_dir: Path, tmp_path: Path):
+    seed(ledger, data_dir, tmp_path / "project")
+    timings = {"steps": 32.45, "services": 0, "setup": 20.78, "sync": 0.29}
+    event(
+        ledger,
+        RUN_ID,
+        NOW - 3700,
+        "host_batch",
+        {
+            "host": "builder",
+            "kind": "verify",
+            "log_prefix": "verify-3",
+            "seconds": 54.18,
+            "timings": timings,
+            "code_commit": "a" * 40,
+        },
+    )
+    event(
+        ledger, RUN_ID, NOW - 3680, "host_fallback", {"kind": "evidence", "reason": "no free slot"}
+    )
+    event(
+        ledger,
+        RUN_ID,
+        NOW - 3640,
+        "host_setup_failed",
+        {"host": "builder", "setup": {"tail": "setup exit 1"}},
+    )
+    event(
+        ledger,
+        RUN_ID,
+        NOW - 3600,
+        "host_drop_failed",
+        {"host": "builder", "reason": "Connection refused"},
+    )
+
+    result = show(RUN_ID, data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    assert [line for line in result.output.splitlines() if line.startswith("hosts:")] == [
+        "hosts: verify-3 on builder 54.2s (sync 0.3s, setup 20.8s, services 0.0s, steps 32.5s)",
+        "hosts: evidence ran locally: no free slot",
+        "hosts: setup failed on builder, ran locally",
+    ]
+
+    result = show(RUN_ID, "--json", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["hosts"] == [
+        {
+            "type": "host_batch",
+            "host": "builder",
+            "kind": "verify",
+            "seconds": 54.18,
+            "timings": timings,
+            "reason": None,
+        },
+        {
+            "type": "host_fallback",
+            "host": None,
+            "kind": "evidence",
+            "seconds": None,
+            "timings": None,
+            "reason": "no free slot",
+        },
+        {
+            "type": "host_setup_failed",
+            "host": "builder",
+            "kind": None,
+            "seconds": None,
+            "timings": None,
+            "reason": None,
+        },
+    ]
+
+
+def test_show_uses_kind_for_older_host_batches(ledger: Ledger, data_dir: Path, tmp_path: Path):
+    seed(ledger, data_dir, tmp_path / "project")
+    event(
+        ledger,
+        RUN_ID,
+        NOW - 3700,
+        "host_batch",
+        {"host": "builder", "kind": "verify", "timings": {"steps": 4}},
+    )
+
+    result = show(RUN_ID, data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    assert "hosts: verify on builder (steps 4.0s)" in result.output.splitlines()
 
 
 def test_pr_link_is_first_in_human_output(ledger: Ledger, data_dir: Path, tmp_path: Path):

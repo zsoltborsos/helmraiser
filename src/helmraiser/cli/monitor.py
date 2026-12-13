@@ -1249,8 +1249,58 @@ def _snapshot_budget(
         return None, f"task snapshot unreadable: {exc}"
 
 
+def _format_host_event(kind: str, payload: dict[str, Any]) -> str:
+    if kind == "host_fallback":
+        return f"{payload.get('kind')} ran locally: {payload.get('reason')}"
+    if kind == "host_setup_failed":
+        return f"setup failed on {payload.get('host')}, ran locally"
+    label = payload.get("log_prefix") or payload.get("kind")
+    line = f"{label} on {payload.get('host')}"
+    seconds = payload.get("seconds")
+    if isinstance(seconds, (int, float)):
+        line += f" {seconds:.1f}s"
+    timings = payload.get("timings")
+    if isinstance(timings, dict):
+        phases = [
+            f"{phase} {duration:.1f}s"
+            for phase in ("sync", "setup", "services", "steps")
+            if isinstance(duration := timings.get(phase), (int, float))
+        ]
+        if phases:
+            line += f" ({', '.join(phases)})"
+    return line
+
+
+def _show_hosts(
+    ledger: Ledger, run_id: str, blind: Blind | None, *, host_text: bool
+) -> list[dict[str, Any] | str]:
+    result: list[dict[str, Any] | str] = []
+    for event in ledger.events(run_id, types=("host_batch", "host_fallback", "host_setup_failed")):
+        if blind is not None:
+            event = blind.event(event)
+        kind, payload = event["type"], event["payload"]
+        result.append(
+            _format_host_event(kind, payload)
+            if host_text
+            else {
+                "type": kind,
+                **{
+                    key: payload.get(key)
+                    for key in ("host", "kind", "seconds", "timings", "reason")
+                },
+            }
+        )
+    return result
+
+
 def build_show(
-    ledger: Ledger, row: dict[str, Any], data_dir: Path, now: float, blind: Blind | None = None
+    ledger: Ledger,
+    row: dict[str, Any],
+    data_dir: Path,
+    now: float,
+    blind: Blind | None = None,
+    *,
+    host_text: bool = False,
 ) -> dict[str, Any]:
     """One run's state, setup and limits, read only. The limits are what the runner
     enforces: ``loop/budget.py`` decides the iteration limit, and the cost and time
@@ -1310,6 +1360,7 @@ def build_show(
         "pr_url": row["pr_url"],
         "worktree_path": worktree,
         "worktree_exists": bool(worktree) and Path(str(worktree)).is_dir(),
+        "hosts": _show_hosts(ledger, run_id, blind, host_text=host_text),
         "started_at": _iso(row["started_at"]),
         "ended_at": _iso(row["ended_at"]),
         "pending_approval": pending["kind"] if pending else None,
@@ -1393,6 +1444,8 @@ def _print_show(data: dict[str, Any]) -> None:
     if data["worktree_path"]:
         state = "exists" if data["worktree_exists"] else "missing"
         typer.echo(f"worktree_path: {data['worktree_path']} ({state})")
+    for line in data["hosts"]:
+        typer.echo(f"hosts: {line}")
     if data["rework_rounds"]:
         typer.echo(f"rework_rounds: {data['rework_rounds']}")
     if data["landed_outside"]:
@@ -1584,7 +1637,9 @@ def show(
             build_pair_show(ledger, pair, base, now, reveal=reveal) if pair is not None else None
         )
         if side_by_side is None:
-            data = build_show(ledger, row, base, now, _blind(ledger, row, reveal=reveal))
+            data = build_show(
+                ledger, row, base, now, _blind(ledger, row, reveal=reveal), host_text=not as_json
+            )
     if as_json:
         typer.echo(json.dumps(side_by_side if side_by_side is not None else data))
     elif side_by_side is not None:

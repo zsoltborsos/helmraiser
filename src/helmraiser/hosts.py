@@ -131,6 +131,15 @@ def git_ssh_command(host: Host) -> str:
     return shlex.join(_ssh_options(host))
 
 
+def ssh_url(host: Host, path: Path) -> str:
+    user, address = host.ssh.split("@", 1)
+    if ":" in address and not address.startswith("["):
+        address = f"[{address}]"
+    return (
+        f"ssh://{quote(user, safe='')}@{quote(address, safe='[]:')}:{host.port}{quote(str(path))}"
+    )
+
+
 def _timeout_text(value: bytes | str | None) -> str:
     return value.decode(errors="replace") if isinstance(value, bytes) else value or ""
 
@@ -308,11 +317,7 @@ def ensure_code(host: Host, commit: str, repo: Path, *, timeout: float = 900) ->
         return result.returncode == 0 and result.stdout.strip() == commit
 
     if not published():
-        user, address = host.ssh.split("@", 1)
-        if ":" in address and not address.startswith("["):
-            address = f"[{address}]"
-        url = f"ssh://{quote(user, safe='')}@{quote(address, safe='[]:')}:{host.port}{quote(str(store))}"
-        argv = ["git", "push", "--quiet", "--no-verify", url, f"{commit}:{ref}"]
+        argv = ["git", "push", "--quiet", "--no-verify", ssh_url(host, store), f"{commit}:{ref}"]
         env = {**os.environ, "GIT_SSH_COMMAND": git_ssh_command(host)}
         push = _run_text(argv, cwd=repo, env=env, timeout=timeout)
         if push.returncode and published():

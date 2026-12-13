@@ -145,6 +145,14 @@ def test_ssh_argv(monkeypatch, tmp_path, with_key):
     assert shlex.split(hosts.git_ssh_command(host)) == expected
 
 
+def test_ssh_url():
+    path = Path("/srv/lab's cache/code.git")
+    ordinary = hosts.Host("lab", "dev%ops@lab", 22, 1, path.parent, None)
+    ipv6 = hosts.Host("ipv6", "dev@2001:db8::1", 2222, 1, path.parent, None)
+    assert hosts.ssh_url(ordinary, path) == "ssh://dev%25ops@lab:22/srv/lab%27s%20cache/code.git"
+    assert hosts.ssh_url(ipv6, path) == "ssh://dev@[2001:db8::1]:2222/srv/lab%27s%20cache/code.git"
+
+
 @pytest.mark.parametrize("input", [None, "", "message\n"])
 def test_run_remote(lab, fake_ssh, input):
     command = "cat; echo problem >&2; exit 7"

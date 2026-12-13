@@ -148,7 +148,7 @@ Known gap (found reviewing `batch-job-scheduling`, landed 2026-12-11): `Supervis
 Known gap found on the way: scout spend is stored on `scouts` rows but not counted in the
 caps spend totals (`loop/spend.py` reads runs and iterations only).
 
-## Remote hosts (agreed 2026-12-13, building)
+## Remote hosts (agreed 2026-12-13, landed and accepted on Helmraiser)
 
 A **host** (GLOSSARY.md, task 3) is a machine that runs steps for Helmraiser; "worker"
 stays the queue process. Owner decisions from the grilling session:
@@ -179,9 +179,11 @@ All four tasks landed 2026-12-13 (`hosts-registry-and-check`, `host-exec-runs-st
 2026-12-13, not yet confirmed: a run does not bind to one host and the ledger gains no
 `runs.host`. Each batch takes the first opted-in host with a free slot (lock files under
 `<data dir>/hosts/<name>/`), and its `host_batch` event names the host.
-Acceptance tasks queued: `share-remote-host-resolution`, `show-host-log-prefix-json`.
-Remaining: live acceptance on Helmraiser (a real task's verify and evidence on the
-another machine, plus a mid-run fallback), then Mandy (Python 3.12 and Poetry on the host).
+Accepted 2026-12-13 on Helmraiser: `share-remote-host-resolution` ran verify and evidence on the
+another machine (full suite 6.5 min there, 9.7 min locally); `show-host-log-prefix-json` ran verify
+there, and its evidence fell back to local when the batch's SSH connection was dropped on
+purpose. Remaining: find why `test_concurrent_code_syncs` stalls on the host (CURRENT_STATE
+known gaps), then opt Mandy in (Python 3.12 and Poetry on the host).
 
 ## Next
 

@@ -4,20 +4,26 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
 import selectors
 import shlex
+import shutil
 import subprocess
+import tarfile
+import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from string import Template
 from typing import Any, BinaryIO, Literal, TypedDict
 
 from helmraiser import hosts
 from helmraiser.loop import host_exec
+from helmraiser.loop.evidence import EvidenceResult
+from helmraiser.loop.verify import VerifyResult
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ServiceSpec
 
@@ -259,3 +265,69 @@ def _failure_reason(status: int, stderr: str) -> str:
     if status == 255:
         return f"unreachable: {detail or 'SSH exit 255'}"[:240]
     return (detail or f"exit {status}")[:240]
+
+
+def _decode_results(
+    batch: StepBatch, payload: dict[str, Any]
+) -> list[VerifyResult | EvidenceResult]:
+    if payload.get("kind") != batch.kind:
+        raise ValueError("host result kind does not match batch")
+    records = payload.get("results")
+    if not isinstance(records, list):
+        raise ValueError("host results must be an array")
+
+    result_type = VerifyResult if batch.kind == "verify" else EvidenceResult
+    results: list[VerifyResult | EvidenceResult] = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("host step result must be an object")
+        try:
+            result = result_type.from_dict(record)
+        except TypeError as exc:
+            raise ValueError("host step result is missing required fields") from exc
+        if result.log is not None:
+            if not isinstance(result.log, str) or Path(result.log).name in ("", ".."):
+                raise ValueError("host step result has an invalid log path")
+            result = replace(result, log=str(batch.logs_dir / Path(result.log).name))
+        results.append(result)
+    return results
+
+
+def _copy_outputs(source: Path, destination: Path) -> None:
+    if source.is_symlink() or not source.is_dir():
+        return
+    if destination.is_symlink():
+        destination.unlink()
+    destination.mkdir(parents=True, exist_ok=True)
+    for entry in source.iterdir():
+        if entry.is_symlink():
+            continue
+        target = destination / entry.name
+        if entry.is_dir():
+            _copy_outputs(entry, target)
+        elif entry.is_file():
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            with entry.open("rb") as src, target.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+
+
+def _fetch_outputs(host: hosts.Host, executable: Path, batch: StepBatch) -> None:
+    result = subprocess.run(
+        _host_exec_argv(host, executable, "fetch", batch.run_id),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=300,
+        check=False,
+    )
+    if result.returncode:
+        detail = _failure_reason(result.returncode, result.stderr.decode(errors="replace"))
+        raise RuntimeError(f"fetch: {detail}")
+
+    with tempfile.TemporaryDirectory() as staging:
+        with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:gz") as archive:
+            archive.errorlevel = 2  # Treat extraction warnings as failures too.
+            archive.extractall(staging, filter="data")
+        root = Path(staging)
+        _copy_outputs(root / "evidence", batch.evidence_dir)
+        _copy_outputs(root / "logs", batch.logs_dir)

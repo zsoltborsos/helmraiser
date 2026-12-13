@@ -10,7 +10,7 @@ with hints for known environment signatures in it.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,12 @@ class EvidenceResult:
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> EvidenceResult:
+        """From ``as_dict`` output (unknown keys ignored)."""
+        names = {f.name for f in fields(cls)}
+        return cls(**{key: value for key, value in data.items() if key in names})
 
 
 def expand_artifacts(patterns: tuple[str, ...], evidence_dir: Path) -> tuple[list[str], list[str]]:

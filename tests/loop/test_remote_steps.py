@@ -1,9 +1,12 @@
 """Local remote-step client tests, without live SSH or services."""
 
+import base64
 import hashlib
+import io
 import shlex
 import subprocess
 import sys
+import tarfile
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -13,6 +16,8 @@ import pytest
 
 from helmraiser import hosts
 from helmraiser.loop import host_exec, remote_steps
+from helmraiser.loop.evidence import EvidenceResult
+from helmraiser.loop.verify import VerifyResult
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ServiceSpec, SetupConfig
 from tests.test_hosts import fake_ssh as _fake_ssh_fixture  # noqa: F401
@@ -285,3 +290,109 @@ def test_batch_command_collects_unreachable_status(tmp_path, ssh_log, monkeypatc
     )
     assert result is None and status == 255
     assert remote_steps._failure_reason(status, stderr).startswith("unreachable: ssh:")
+
+
+@pytest.mark.parametrize(
+    ("kind", "result"),
+    [
+        ("verify", VerifyResult("lint", False, 1, 2.3, "tail", log="/host/logs/lint.log")),
+        (
+            "evidence",
+            EvidenceResult("collect", True, 0, 2.3, ["a.txt"], [], "tail", "criteria"),
+        ),
+    ],
+)
+def test_decode_results_rebases_log(batch, kind, result):
+    batch = replace(batch, kind=kind)
+    payload = {"kind": kind, "results": [{**result.as_dict(), "other_field": 42}]}
+    expected = (
+        replace(result, log=str(batch.logs_dir / Path(result.log).name)) if result.log else result
+    )
+    assert remote_steps._decode_results(batch, payload) == [expected]
+    assert remote_steps._decode_results(batch, {"kind": kind, "results": []}) == []
+
+
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        ({"kind": "evidence", "results": []}, "kind does not match"),
+        ({"kind": "verify", "results": {}}, "must be an array"),
+        ({"kind": "verify", "results": ["invalid"]}, "must be an object"),
+        ({"kind": "verify", "results": [{}]}, "missing required fields"),
+    ],
+)
+def test_decode_results_rejects_invalid_payload(batch, payload, error):
+    with pytest.raises(ValueError, match=error):
+        remote_steps._decode_results(batch, payload)
+
+
+def _fetch_executable(path, files, *, links=None, status=0):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz") as archive:
+        for name, contents in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(contents)
+            archive.addfile(info, io.BytesIO(contents))
+        for name, link in (links or {}).items():
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = link
+            archive.addfile(info)
+    encoded = base64.b64encode(data.getvalue())
+    return _executable(
+        path,
+        f"""
+        import base64, sys
+        assert sys.argv[1:5] == ["host-exec", "fetch", {RUN_ID!r}, "--root"], sys.argv
+        assert sys.stdin.read() == ""
+        sys.stdout.buffer.write(base64.b64decode({encoded!r}))
+        sys.exit({status})
+        """,
+    )
+
+
+def test_fetch_overlays_output(batch, tmp_path, ssh_log):
+    host = hosts.Host("lab", "dev@lab", 22, 1, tmp_path, None)
+    executable = _fetch_executable(
+        tmp_path / "fetch",
+        {
+            "evidence/sub/result.txt": b"artifact",
+            "evidence/replaced.txt": b"new artifact",
+            "logs/lint.log": b"new log",
+            "elsewhere.txt": b"ignored",
+        },
+        links={"evidence/archive-link": "replaced.txt"},
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    protected = outside / "safe.txt"
+    protected.write_text("do not overwrite")
+    batch.evidence_dir.mkdir(parents=True)
+    batch.logs_dir.mkdir()
+    (batch.evidence_dir / "replaced.txt").symlink_to(protected)
+    (batch.evidence_dir / "sub").symlink_to(outside, target_is_directory=True)
+    (batch.logs_dir / "lint.log").write_text("old log")
+    (batch.logs_dir / "keep.log").write_text("existing log")
+
+    remote_steps._fetch_outputs(host, executable, batch)
+
+    assert (batch.evidence_dir / "sub/result.txt").read_text() == "artifact"
+    replaced = batch.evidence_dir / "replaced.txt"
+    assert not replaced.is_symlink() and replaced.read_text() == "new artifact"
+    assert not (batch.evidence_dir / "archive-link").is_symlink()
+    assert (batch.logs_dir / "lint.log").read_text() == "new log"
+    assert (batch.logs_dir / "keep.log").read_text() == "existing log"
+    assert protected.read_text() == "do not overwrite"
+    assert not (outside / "result.txt").exists()
+    assert not (batch.evidence_dir.parent / "elsewhere.txt").exists()
+
+
+def test_fetch_rejects_escaping_archive(batch, tmp_path, ssh_log):
+    host = hosts.Host("lab", "dev@lab", 22, 1, tmp_path, None)
+    executable = _fetch_executable(
+        tmp_path / "fetch", {"evidence/result.txt": b"not published", "../escape": b"bad"}
+    )
+    with pytest.raises(tarfile.FilterError):
+        remote_steps._fetch_outputs(host, executable, batch)
+    assert not batch.evidence_dir.exists()
+    assert not batch.logs_dir.exists()

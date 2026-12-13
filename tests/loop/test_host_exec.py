@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+import shlex
+import subprocess
+import sys
 from dataclasses import asdict
+from pathlib import Path
 from uuid import UUID
 
 import pytest
 
+from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.loop import host_exec
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ServiceSpec
@@ -142,3 +147,193 @@ def test_serialized_step_and_service_fields(kind, step):
     assert parsed.services == (service,)
     assert getattr(parsed, f"{kind}_steps") == (step,)
     assert parsed.setup is not None and parsed.setup.config.allowed_domains == ()
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+@pytest.fixture
+def mirror(tmp_path, tmp_project):
+    root = tmp_path / "host"
+    repo = root / "repos" / f"{PROJECT}.git"
+    repo.parent.mkdir(parents=True)
+    git(repo.parent, "init", "--bare", str(repo))
+    (tmp_project / ".gitignore").write_text(".venv/\n")
+    git(tmp_project, "add", ".gitignore")
+    git(tmp_project, "commit", "-m", "Ignore setup output")
+    git(tmp_project, "push", str(repo), "HEAD:refs/heads/main")
+    return repo
+
+
+FAKE_SRT = """import json, os, sys
+argv = sys.argv[1:]
+assert argv[0] == "--settings" and argv[2] == "--", argv
+with open(argv[1]) as fh:
+    settings = json.load(fh)
+with open(os.environ["FAKE_SRT_LOG"], "a") as log:
+    log.write(json.dumps({"settings": settings, "file": argv[1]}) + "\\n")
+os.execvp(argv[3], argv[3:])
+"""
+
+
+@pytest.fixture
+def host_srt(tmp_path, mirror, monkeypatch):
+    root = mirror.parent.parent
+    source = tmp_path / "fake_srt.py"
+    source.write_text(FAKE_SRT)
+    log = tmp_path / "srt.log"
+    wrapper = tmp_path / "srt"
+    wrapper.write_text(
+        f"#!/bin/sh\nFAKE_SRT_LOG={shlex.quote(str(log))}"
+        f' exec {shlex.quote(sys.executable)} {shlex.quote(str(source))} "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    (root / "config.json").write_text(
+        json.dumps(
+            {
+                "isolation": {"srt": str(wrapper), "tmpdir": str(tmp_path / "srt-tmp")},
+            }
+        )
+    )
+    monkeypatch.setattr(ProcessIsolation, "check_available", lambda self: None)
+    return log
+
+
+def srt_calls(log):
+    return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+@pytest.fixture
+def batch_request(mirror, host_srt):
+    return request_for(git(mirror, "rev-parse", "main"))
+
+
+def test_verify_batch(mirror, host_srt, batch_request):
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    rundir = root / "runs" / RUN_ID
+    batch_request.update(
+        steps=[
+            verify_step(
+                run='printf "%s\\n" "$HOST_PATHS" "$HELMRAISER_BASE_SHA" "$HELMRAISER_RUN_ID"'
+            ),
+            verify_step(name="failed", run="echo failure; exit 7"),
+        ],
+        env={"HOST_PATHS": "${HELMRAISER_WORKTREE}:${HELMRAISER_EVIDENCE_DIR}"},
+        deny_read=["README.md"],
+        base="b" * 40,
+    )
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert git(worktree, "rev-parse", "HEAD") == batch_request["head"]
+    assert git(worktree, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert not (root / "helmraiser.db").exists()
+    assert [(e["phase"], e["status"]) for e in events[:-1]] == [
+        (phase, status)
+        for phase in ("sync", "setup", "services", "steps")
+        for status in ("start", "end")
+    ]
+    result = events[-1]
+    assert result["event"] == "result" and result["ok"] and result["kind"] == "verify"
+    assert result["setup"] is None
+    assert result["timings"] == {
+        e["phase"]: e["seconds"] for e in events if e.get("status") == "end"
+    }
+    first, second = result["results"]
+    assert first["passed"] and first["exit_code"] == 0
+    assert first["tail"].splitlines() == [f"{worktree}:{rundir / 'evidence'}", "b" * 40, RUN_ID]
+    assert not second["passed"] and second["exit_code"] == 7
+    assert first["sandbox"] == second["sandbox"] == "srt"
+    log = rundir / "logs" / "verify-3-2-failed.log"
+    assert Path(second["log"]) == log
+    assert log.read_text() == "failure\n"
+    calls = srt_calls(host_srt)
+    assert len(calls) == 2
+    for call in calls:
+        assert Path(call["file"]) == rundir / "srt-settings-verify.json"
+        assert call["settings"]["network"]["allowedDomains"] == []
+        assert str(worktree / "README.md") in call["settings"]["filesystem"]["denyRead"]
+
+
+def test_second_batch_resyncs(mirror, batch_request, tmp_project):
+    root = mirror.parent.parent
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    (worktree / "README.md").write_text("dirty worktree")
+    (worktree / "dirt").write_text("untracked")
+    (worktree / ".venv").mkdir()
+    (worktree / ".venv" / "marker").touch()
+    (tmp_project / "README.md").write_text("second commit")
+    git(tmp_project, "commit", "-am", "Second commit")
+    git(tmp_project, "push", str(mirror), "HEAD:refs/heads/main")
+    batch_request["head"] = git(tmp_project, "rev-parse", "HEAD")
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert git(worktree, "rev-parse", "HEAD") == batch_request["head"]
+    assert (worktree / "README.md").read_text() == "second commit"
+    assert not (worktree / "dirt").exists()
+    assert (worktree / ".venv" / "marker").is_file()
+
+
+def test_invalid_or_missing_commit(tmp_path, mirror, batch_request):
+    fresh_root = tmp_path / "unused"
+    for fields, error in [
+        ({"protocol": 99}, "protocol: host speaks 1, request 99"),
+        ({"project": "../repo"}, "bad_request: invalid project"),
+        ({"steps": [verify_step(sandbox="host")]}, "bad_request: step.sandbox"),
+    ]:
+        events = []
+        assert host_exec.run_batch({**batch_request, **fields}, fresh_root, events.append) == 2
+        assert len(events) == 1
+        assert events[0]["event"] == "result" and not events[0]["ok"]
+        assert events[0]["error"].startswith(error)
+        assert not fresh_root.exists()
+
+    events = []
+    assert host_exec.run_batch(batch_request, Path("relative"), events.append) == 2
+    assert events == [
+        {"event": "result", "ok": False, "error": "bad_request: root must be absolute"}
+    ]
+    root = mirror.parent.parent
+    non_commit = git(mirror, "rev-parse", "main:README.md")
+    for head in ("b" * 40, non_commit):
+        events = []
+        assert host_exec.run_batch({**batch_request, "head": head}, root, events.append) == 3
+        assert events[-1] == {"event": "result", "ok": False, "error": "missing_commit"}
+        assert [event.get("status") for event in events] == ["start", "end", None]
+    assert not (root / "worktrees").exists()
+    assert not (root / "runs").exists()
+
+
+def test_sync_refuses_foreign_or_symlinked_worktree(mirror, batch_request, tmp_project):
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    worktree.parent.mkdir(parents=True)
+    worktree.symlink_to(tmp_project, target_is_directory=True)
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 1
+    assert "symlink in host layout" in events[-1]["error"]
+    worktree.unlink()
+    worktree.mkdir()
+    sentinel = worktree / "keep"
+    sentinel.touch()
+    assert host_exec.run_batch(batch_request, root, events.append) == 1
+    assert "not a linked worktree" in events[-1]["error"]
+    assert sentinel.exists()
+
+
+def test_sandbox_unavailable_fails_closed(mirror, batch_request, monkeypatch):
+    monkeypatch.setattr(ProcessIsolation, "check_available", lambda self: "sandbox unavailable")
+    root = mirror.parent.parent
+    events = []
+    batch_request["steps"] = [verify_step(run="touch escaped")]
+    assert host_exec.run_batch(batch_request, root, events.append) == 1
+    assert events[-1] == {
+        "event": "result",
+        "ok": False,
+        "error": "host_error: sandbox unavailable",
+    }
+    assert not (root / "worktrees" / PROJECT / RUN_ID / "escaped").exists()

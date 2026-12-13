@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
-from collections.abc import Set
+import subprocess
+import time
+from collections.abc import Callable, Iterator, Set
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
+from helmraiser.isolation.process import COMMAND_SETTINGS_FILENAME, ProcessIsolation
+from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop.excerpt import FailureReport
+from helmraiser.loop.runner import command_env, command_wrap, helmraiser_env, step_env
+from helmraiser.loop.verify import run_verify
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ENV_NAME, SERVICE_NAME, ServiceSpec, SetupConfig, _services
 
@@ -255,3 +265,183 @@ def _parse_request(value: object) -> _BatchRequest:
         excerpt_lines=_integer(raw["excerpt_lines"], "excerpt_lines", 0),
         excerpt_chars=_integer(raw["excerpt_chars"], "excerpt_chars", 0),
     )
+
+
+class _BatchError(Exception):
+    def __init__(self, code: int, error: str, **fields: Any):
+        super().__init__(error)
+        self.code = code
+        self.fields = {"error": error, **fields}
+
+
+def run_batch(request: dict, root: Path, emit: Callable[[dict], None]) -> int:
+    """Run one validated batch; step failures are results, not protocol errors."""
+    try:
+        spec = _parse_request(request)
+        root = _root_path(root)
+    except _ProtocolMismatch as exc:
+        emit({"event": "result", "ok": False, "error": str(exc)})
+        return 2
+    except ValueError as exc:
+        emit({"event": "result", "ok": False, "error": f"bad_request: {exc}"})
+        return 2
+    except (OSError, RuntimeError) as exc:
+        emit({"event": "result", "ok": False, "error": f"host_error: {exc}"})
+        return 1
+
+    try:
+        result = _run_phases(spec, root, emit)
+    except _BatchError as exc:
+        emit({"event": "result", "ok": False, **exc.fields})
+        return exc.code
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        emit({"event": "result", "ok": False, "error": f"host_error: {exc}"})
+        return 1
+    emit({"event": "result", "ok": True, **result})
+    return 0
+
+
+def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -> dict[str, Any]:
+    timings: dict[str, float] = {}
+    with _phase("sync", timings, emit):
+        worktree = _sync_worktree(spec, root)
+        rundir = RunDir(spec.run_id, data_dir=root)
+        for path in (rundir.evidence, rundir.logs):
+            _no_symlinks(root, path)
+            path.mkdir(parents=True, exist_ok=True)
+        config = _load_host_config(root)
+        isolation = ProcessIsolation(config, data_dir=root)
+        isolation.allowed_domains = spec.allowed_domains
+        isolation.set_project_deny_read(spec.deny_read, worktree)
+        unavailable = isolation.check_available()
+        if unavailable is not None:
+            raise RuntimeError(unavailable)
+
+    helmraiser = helmraiser_env(spec.run_id, worktree, rundir.evidence, spec.base)
+    env = command_env(helmraiser, spec.env)
+    with _phase("setup", timings, emit):
+        setup = None
+    with _phase("services", timings, emit):
+        running = []
+    with _phase("steps", timings, emit):
+        _no_symlinks(root, rundir.path / COMMAND_SETTINGS_FILENAME.format(kind=spec.kind))
+        failure = FailureReport(
+            spec.excerpt_lines, spec.excerpt_chars, rundir.logs, spec.log_prefix
+        )
+        for index, step in enumerate(spec.verify_steps, 1):
+            log = failure.log_path(index, step.name)
+            if log is not None:
+                _no_symlinks(root, log)
+        results = run_verify(
+            spec.verify_steps,
+            worktree,
+            spec.run_id,
+            tail=spec.tail_lines,
+            env=step_env(env, running),
+            wrap=command_wrap(isolation, worktree, rundir.path, spec.kind, running),
+            failure=failure,
+        )
+    return {
+        "kind": spec.kind,
+        "setup": setup,
+        "results": [r.as_dict() for r in results],
+        "timings": timings,
+    }
+
+
+@contextmanager
+def _phase(name: str, timings: dict[str, float], emit: Callable[[dict], None]) -> Iterator[None]:
+    started = time.monotonic()
+    emit({"event": "phase", "phase": name, "status": "start", "seconds": 0.0})
+    try:
+        yield
+    finally:
+        timings[name] = time.monotonic() - started
+        emit({"event": "phase", "phase": name, "status": "end", "seconds": timings[name]})
+
+
+def _load_host_config(root: Path) -> dict[str, Any]:
+    path = root / "config.json"
+    _no_symlinks(root, path)
+    try:
+        config = _object(json.loads(path.read_text(encoding="utf-8")), "host config")
+    except FileNotFoundError:
+        config = {}
+    isolation = config.get("isolation")
+    isolation = {} if isolation is None else _object(isolation, "isolation")
+    config["isolation"] = isolation
+    for field in ("srt", "tmpdir"):
+        if field in isolation and not (field == "srt" and isolation[field] is None):
+            _text(isolation[field], f"isolation.{field}", nonempty=True)
+    for field in ("projects_root", "deny_read", "allowed_domains"):
+        value = isolation.get(field)
+        if field == "projects_root" and value is None:
+            isolation[field] = [str(root / "worktrees")]
+        elif field == "projects_root" and isinstance(value, str):
+            _text(value, "isolation.projects_root", nonempty=True)
+        elif value is not None:
+            _strings(value, f"isolation.{field}", nonempty=True)
+    return config
+
+
+def _no_symlinks(root: Path, path: Path) -> None:
+    """Do not cross symlinks under the selected root when accessing host state."""
+    while path != root:
+        if path.is_symlink():
+            raise ValueError(f"symlink in host layout: {path}")
+        path = path.parent
+
+
+def _paths(root: Path, project: str, run_id: str) -> tuple[Path, Path]:
+    mirror = root / "repos" / f"{project}.git"
+    worktree = root / "worktrees" / project / run_id
+    for path in (mirror, worktree):
+        _no_symlinks(root, path)
+    return mirror, worktree
+
+
+def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(repo), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+        check=check,
+    )
+
+
+def _require_linked_worktree(mirror: Path, worktree: Path) -> None:
+    if not (worktree / ".git").is_symlink() and (worktree / ".git").is_file():
+        admin = Path(_git(worktree, "rev-parse", "--absolute-git-dir").stdout.rstrip("\n"))
+        if admin.parent == mirror / "worktrees":
+            _no_symlinks(mirror, admin / "gitdir")
+            if (admin / "gitdir").read_text(encoding="utf-8").rstrip("\n") == str(
+                worktree / ".git"
+            ):
+                return
+    raise ValueError(f"not a linked worktree of {mirror}: {worktree}")
+
+
+def _sync_worktree(spec: _BatchRequest, root: Path) -> Path:
+    mirror, worktree = _paths(root, spec.project, spec.run_id)
+    if not mirror.is_dir():
+        raise _BatchError(3, "missing_commit")
+    bare, object_format = _git(
+        mirror, "rev-parse", "--is-bare-repository", "--show-object-format"
+    ).stdout.splitlines()
+    if bare != "true":
+        raise ValueError(f"not a bare repository: {mirror}")
+    if (
+        len(spec.head) != {"sha1": 40, "sha256": 64}.get(object_format)
+        or _git(mirror, "cat-file", "-t", spec.head, check=False).stdout.strip() != "commit"
+    ):
+        raise _BatchError(3, "missing_commit")
+    if worktree.exists():
+        _require_linked_worktree(mirror, worktree)
+        _git(worktree, "checkout", "--force", "--detach", spec.head)
+        _git(worktree, "clean", "-fd")
+    else:
+        _git(mirror, "worktree", "add", "--detach", str(worktree), spec.head)
+    return worktree

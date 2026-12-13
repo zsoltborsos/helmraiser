@@ -2339,9 +2339,9 @@ hosts: evidence ran locally: no free slot
 hosts: setup failed on builder, ran locally
 ```
 
-`show --json` has a `hosts` array with `type`, `host`, `kind`, `seconds`, `timings`
-and `reason` per event. Absent fields are null; without events the array is empty
-and the human output has no `hosts:` lines.
+`show --json` has a `hosts` array with `type`, `host`, `kind`, `log_prefix`,
+`seconds`, `timings` and `reason` per event. Absent fields are null; without events
+the array is empty and the human output has no `hosts:` lines.
 
 On close, Helmraiser tries to drop the run's worktree and run directory from each host
 where it recorded a completed batch, unless the run is awaiting approval. Closing a

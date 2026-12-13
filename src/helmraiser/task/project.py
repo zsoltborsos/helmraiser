@@ -39,6 +39,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import subprocess
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -104,6 +105,7 @@ class ProjectDefaults:
     scout_exclude: tuple[str, ...] = ()
     max_runs_per_project: int | None = None
     models: dict[str, str] = field(default_factory=dict)
+    remote_refs: tuple[str, ...] = ()
 
 
 def _string_table(value: object, where: str) -> dict[str, str]:
@@ -220,6 +222,37 @@ def _check_keys(table: dict[str, Any], known: set[str], where: str) -> None:
         raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}")
 
 
+def _remote_refs(raw: object, path: Path) -> tuple[str, ...]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: [remote] must be a table")
+    _check_keys(raw, {"refs"}, f"{path}: remote")
+    refs = raw.get("refs", [])
+    if not isinstance(refs, list) or not all(isinstance(item, str) for item in refs):
+        raise ValueError(f"{path}: remote.refs must be a list of strings")
+    for index, pattern in enumerate(refs):
+        valid_shape = (
+            pattern.startswith(("refs/remotes/", "refs/tags/"))
+            and pattern.endswith("/*")
+            and pattern.count("*") == 1
+            and "\0" not in pattern
+        )
+        if (
+            not valid_shape
+            or subprocess.run(
+                ["git", "check-ref-format", "--refspec-pattern", pattern],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+        ):
+            raise ValueError(
+                f"{path}: remote.refs[{index}] must be a valid Git ref pattern under "
+                f"refs/remotes/ or refs/tags/ ending in /* with one '*': {pattern!r}"
+            )
+    return tuple(refs)
+
+
 def load_project_defaults(project: Path) -> ProjectDefaults:
     path = project / PROJECT_FILE
     if not path.is_file():
@@ -236,6 +269,7 @@ def load_project_defaults(project: Path) -> ProjectDefaults:
         "setup",
         "services",
         "models",
+        "remote",
     }
     defaults_keys = {"setup", "worktree_dir", "delivery", "base", "env", "require_approval"}
     unknown = sorted(set(data) - top_keys)
@@ -331,6 +365,7 @@ def load_project_defaults(project: Path) -> ProjectDefaults:
         scout_exclude=tuple(scout_exclude),
         max_runs_per_project=run_limit,
         models=models,
+        remote_refs=_remote_refs(data.get("remote", {}), path),
     )
 
 

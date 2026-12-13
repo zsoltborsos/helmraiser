@@ -564,6 +564,38 @@ def test_land_integration_overlap_refuses(env, approved, tmp_path):
     assert env.ledger.get_run(out["run_id"])["head_commit"] == delivered["head_commit"]
 
 
+def test_land_reworked_stale_overlap_refuses(env, fake_pi, tmp_path):
+    out, url, reworked_head, advanced = _reworked_pr_with_moved_base(
+        env, fake_pi, tmp_path, path="done.txt"
+    )
+    run_id = out["run_id"]
+
+    result = env.land(out)
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.output)
+    steps = payload["steps"]
+    assert [(s["name"], s["status"]) for s in steps[2:]] == [
+        ("approve", "ok"),
+        ("integrate", "failed"),
+    ]
+    assert "overlapping paths: done.txt" in payload["error"]
+    assert f"helmraiser rework {run_id} --rebase" in payload["error"]
+    assert git(env.origin, "rev-parse", "main") == advanced
+    row = env.ledger.get_run(run_id)
+    assert row["status"] == "landed"
+    assert env.ledger.pending_approval(run_id) is None
+    assert row["pr_url"] == url
+    assert row["head_commit"] == git(env.origin, "rev-parse", out["branch_name"]) == reworked_head
+
+    result = invoke("rework", run_id, "--rebase", "--json", data_dir=env.data)
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["rebase"] is True
+    assert payload["status"] == "resuming"
+
+
 def test_land_integration_records_head_before_ci_failure(env, approved, tmp_path):
     out, delivered = approved
     run_id = out["run_id"]

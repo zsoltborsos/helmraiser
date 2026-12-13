@@ -555,6 +555,12 @@ def drop_remote_run(
 
     try:
         registry = hosts.load_hosts(config)
+    except _HOST_ERRORS as exc:
+        for name in names:
+            failed(name, f"load hosts: {_short_reason(exc)}")
+        return
+
+    try:
         key = project_key(project)
     except _HOST_ERRORS as exc:
         for name in names:

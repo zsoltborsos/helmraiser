@@ -827,6 +827,22 @@ def test_drop_remote_run_continues_after_failure(remote_host):
     ]
 
 
+def test_drop_remote_run_reports_registry_load_error(tmp_path):
+    events = []
+    remote_steps.drop_remote_run(
+        {"hosts": "invalid"},
+        tmp_path,
+        RUN_ID,
+        iter(("beta", "alpha", "beta")),
+        lambda event, payload: events.append((event, payload)),
+    )
+
+    assert events == [
+        ("host_drop_failed", {"host": "beta", "reason": "load hosts: hosts must be an object"}),
+        ("host_drop_failed", {"host": "alpha", "reason": "load hosts: hosts must be an object"}),
+    ]
+
+
 def test_prune_remote_runs_drops_finished_and_unknown_runs(remote_host, make_task, ledger):
     remote = remote_host
     assert remote.run(), remote.events  # Sets up a real mirror and an unknown linked worktree.

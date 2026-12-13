@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import shlex
 import subprocess
 import sys
+import tarfile
 from dataclasses import asdict
 from pathlib import Path
 from uuid import UUID
@@ -508,3 +511,65 @@ def test_sync_failure_still_cleans_services(mirror, batch_request, fake_docker):
     events = []
     assert host_exec.run_batch(batch_request, mirror.parent.parent, events.append) == 3
     assert not fake_docker.containers()
+
+
+def test_evidence_and_fetch(mirror, host_srt, batch_request, tmp_path):
+    root = mirror.parent.parent
+    rundir = root / "runs" / RUN_ID
+    events = []
+    batch_request.update(
+        kind="evidence",
+        log_prefix="evidence-3",
+        steps=[
+            evidence_step(
+                run='mkdir -p "$HELMRAISER_EVIDENCE_DIR/nested"; echo report > "$HELMRAISER_EVIDENCE_DIR/nested/report.txt"',
+                artifacts=["nested/*.txt"],
+            ),
+            evidence_step(name="missing", run="echo no report"),
+        ],
+    )
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    result = events[-1]
+    assert result["event"] == "result" and result["ok"] and result["kind"] == "evidence"
+    collected, missing = result["results"]
+    assert collected["ok"] and collected["sandbox"] == "srt"
+    assert collected["artifacts"] == ["nested/report.txt"]
+    assert collected["criteria"] == "a report exists"
+    assert not missing["ok"] and missing["exit_code"] == 0 and missing["missing"] == ["report.txt"]
+    assert len(srt_calls(host_srt)) == 2
+    assert Path(missing["log"]) == rundir / "logs" / "evidence-3-2-missing.log"
+
+    outside = tmp_path / "other"
+    outside.write_text("not evidence")
+    (rundir / "evidence" / "outside").symlink_to(outside)
+    (rundir / "evidence" / "cycle").symlink_to(rundir, target_is_directory=True)
+    os.mkfifo(rundir / "logs" / "fifo")
+    (rundir / "setup-key").write_text("not evidence either")
+    out = io.BytesIO()
+    assert host_exec.fetch(UUID(RUN_ID).hex.upper(), root, out) == 0
+    with tarfile.open(fileobj=io.BytesIO(out.getvalue()), mode="r:gz") as archive:
+        assert set(archive.getnames()) == {
+            "evidence",
+            "evidence/nested",
+            "evidence/nested/report.txt",
+            "logs",
+            "logs/evidence-3-2-missing.log",
+        }
+        assert archive.extractfile("evidence/nested/report.txt").read() == b"report\n"
+        assert archive.extractfile("logs/evidence-3-2-missing.log").read() == b"no report\n"
+
+
+def test_combined_archive_cap(mirror, monkeypatch, capsys):
+    root = mirror.parent.parent
+    rundir = root / "runs" / RUN_ID
+    for name in ("evidence", "logs"):
+        folder = rundir / name
+        folder.mkdir(parents=True)
+        (folder / "file").write_bytes(b"1234")
+    monkeypatch.setattr(host_exec, "FETCH_MAX_BYTES", 7)
+    out = io.BytesIO()
+    assert host_exec.fetch(RUN_ID, root, out) == 6
+    assert out.getvalue() == b""
+    assert "evidence and logs exceed 7 bytes" in capsys.readouterr().err
+    monkeypatch.setattr(host_exec, "FETCH_MAX_BYTES", 8)
+    assert host_exec.fetch(RUN_ID, root, out) == 0

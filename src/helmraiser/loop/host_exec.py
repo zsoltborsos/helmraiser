@@ -5,14 +5,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tarfile
 import time
 from collections.abc import Callable, Iterator, Set
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 from uuid import UUID
 
 from helmraiser.isolation.process import (
@@ -22,6 +24,7 @@ from helmraiser.isolation.process import (
 )
 from helmraiser.isolation.setup import prepare_setup
 from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop.evidence import run_evidence
 from helmraiser.loop.excerpt import FailureReport
 from helmraiser.loop.runner import (
     DEFAULT_SETUP_TIMEOUT,
@@ -38,6 +41,7 @@ from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ENV_NAME, SERVICE_NAME, ServiceSpec, SetupConfig, _services
 
 PROTOCOL = 1
+FETCH_MAX_BYTES = 200_000_000
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _SHA = re.compile(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?")
@@ -350,25 +354,37 @@ def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -
             spec.log_prefix,
             tuple(service.host_port for service in running),
         )
-        for index, step in enumerate(spec.verify_steps, 1):
+        steps = spec.verify_steps if spec.kind == "verify" else spec.evidence_steps
+        for index, step in enumerate(steps, 1):
             log = failure.log_path(index, step.name)
             if log is not None:
                 _no_symlinks(root, log)
-        results = run_verify(
-            spec.verify_steps,
-            worktree,
-            spec.run_id,
-            tail=spec.tail_lines,
-            env=step_env(env, running),
-            wrap=command_wrap(isolation, worktree, rundir.path, spec.kind, running),
-            failure=failure,
-        )
-    return {
-        "kind": spec.kind,
-        "setup": setup,
-        "results": [r.as_dict() for r in results],
-        "timings": timings,
-    }
+        wrap = command_wrap(isolation, worktree, rundir.path, spec.kind, running)
+        step_environment = step_env(env, running)
+        if spec.kind == "verify":
+            verified = run_verify(
+                spec.verify_steps,
+                worktree,
+                spec.run_id,
+                spec.tail_lines,
+                step_environment,
+                wrap,
+                failure,
+            )
+            results = [result.as_dict() for result in verified]
+        else:
+            evidence = run_evidence(
+                spec.evidence_steps,
+                worktree,
+                spec.run_id,
+                rundir.evidence,
+                spec.tail_lines,
+                step_environment,
+                wrap,
+                failure,
+            )
+            results = [result.as_dict() for result in evidence]
+    return {"kind": spec.kind, "setup": setup, "results": results, "timings": timings}
 
 
 @contextmanager
@@ -538,3 +554,55 @@ def _sync_worktree(spec: _BatchRequest, root: Path) -> Path:
     else:
         _git(mirror, "worktree", "add", "--detach", str(worktree), spec.head)
     return worktree
+
+
+class _ArchiveTooLarge(Exception):
+    pass
+
+
+def _archive_entries(rundir: RunDir) -> list[Path]:
+    entries: list[Path] = []
+    pending = [rundir.logs, rundir.evidence]
+    total = 0
+    while pending:
+        path = pending.pop()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            entries.append(path)
+            pending.extend(sorted(path.iterdir(), reverse=True))
+        elif path.parent != rundir.path and stat.S_ISREG(info.st_mode):
+            total += info.st_size
+            if total > FETCH_MAX_BYTES:
+                raise _ArchiveTooLarge
+            entries.append(path)
+    return entries
+
+
+def fetch(run_id: str, root: Path, out: BinaryIO) -> int:
+    """Stream only the run's evidence and logs, after checking the combined size."""
+    try:
+        root = _root_path(root)
+        run_id = _run_id(run_id)
+    except ValueError as exc:
+        print(f"host-exec fetch: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError) as exc:
+        print(f"host-exec fetch: {exc}", file=sys.stderr)
+        return 1
+    rundir = RunDir(run_id, data_dir=root)
+    try:
+        _no_symlinks(root, rundir.path)
+        entries = _archive_entries(rundir)
+        with tarfile.open(fileobj=out, mode="w|gz") as archive:
+            for path in entries:
+                archive.add(path, arcname=path.relative_to(rundir.path), recursive=False)
+    except _ArchiveTooLarge:
+        print(f"host-exec fetch: evidence and logs exceed {FETCH_MAX_BYTES} bytes", file=sys.stderr)
+        return 6
+    except (OSError, ValueError, tarfile.TarError) as exc:
+        print(f"host-exec fetch: {exc}", file=sys.stderr)
+        return 1
+    return 0

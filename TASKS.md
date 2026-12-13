@@ -179,6 +179,7 @@ All four tasks landed 2026-12-13 (`hosts-registry-and-check`, `host-exec-runs-st
 2026-12-13, not yet confirmed: a run does not bind to one host and the ledger gains no
 `runs.host`. Each batch takes the first opted-in host with a free slot (lock files under
 `<data dir>/hosts/<name>/`), and its `host_batch` event names the host.
+Acceptance tasks queued: `share-remote-host-resolution`, `show-host-log-prefix-json`.
 Remaining: live acceptance on Helmraiser (a real task's verify and evidence on the
 another machine, plus a mid-run fallback), then Mandy (Python 3.12 and Poetry on the host).
 

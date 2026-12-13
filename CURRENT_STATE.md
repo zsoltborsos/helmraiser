@@ -254,10 +254,9 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
 - **Pytest subsets need `--no-cov`.** Otherwise the full-suite coverage floor can
   fail a valid subset.
 
-- **A remote host has only the run's head and base commits.** Batches push those to the host's
-  mirror, not release branches or tags, so a check that looks up other refs fails there and
-  passes locally. Mandy run 10c43b29 (2026-12-13) ended `verify_exhausted` this way: its
-  compliance-citations step needs `refs/remotes/origin/release/*`.
+- **A remote host has only the refs it is given.** Batches push the run's head and base, plus the
+  local refs matching `[remote] refs` in `project.toml` (under `refs/remotes/` or `refs/tags/`),
+  pruned when they go. A check that needs any other ref fails there and passes locally.
 - **Local landing needs a suitable primary checkout.** Dirty, detached or
   wrong-branch checkouts block finalize. A moved base may require approval's
   automatic rebase, or `rework --rebase` when `land` cannot integrate it (overlapping

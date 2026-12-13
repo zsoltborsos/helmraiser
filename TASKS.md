@@ -192,7 +192,6 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
 ## Next
 
 - **Queued 2026-12-13: `intake-missing-file-after-cd`.** Intake accepts a missing task-created test file after `cd <dir>` and with a pytest node id.
-- **Queued 2026-12-13: `remote-refs-sync`.** Copy the release branches and tags a project names to the host mirror. Mandy's governed checks are off the remote host until this lands and its compliance-citations step passes there; then re-enable it with `host enable` (owner, 2026-12-13).
 - **Queued 2026-12-13: `remote-allow-path`.** A project whose environment extends `$PATH` can use a host. Leeboard, RAG Source Studio and Kosmosenti do, so they stay local until it lands.
 - **Let more projects use remote hosts** (owner, 2026-12-13). For each project: run its full checks on the host, compare with a local run, then `host enable`.
 - **Follow-up, after the tasks above: show a running intake check.** Status publishes `preflight_check` (project, start time), but the bar widget does not read it, so a long check looks idle. Show "checking a task before queueing" in the widget, and ask the FunkyOctopus project for the same (owner, 2026-12-13).

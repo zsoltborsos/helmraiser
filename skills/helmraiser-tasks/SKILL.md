@@ -129,7 +129,8 @@ A project can also run its verify and evidence batches on another machine
 (`helmraiser host list` shows which). `intake --check` and `preflight` always run locally,
 so a green check does not prove the step passes there. Keep steps portable: no paths that
 exist only on this machine, no reliance on files in the real home directory, and no refs
-other than the run's head and base. If a step fails only in a run, look at the `hosts:`
+other than the run's head and base unless `[remote] refs` in `project.toml` names them (such
+as `refs/remotes/origin/release/*`). If a step fails only in a run, look at the `hosts:`
 lines of `helmraiser show <run>` before reworking it; when the change is not at fault, fix
 the host or `helmraiser host disable <name> <project-dir>`, then retry. Run a project's full
 checks on a host before enabling it there.

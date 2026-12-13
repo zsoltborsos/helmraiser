@@ -1950,7 +1950,8 @@ def _approve_merge(
                 if contains.returncode != 0:
                     raise RuntimeError(
                         "published branch does not contain the current base; "
-                        f"helmraiser rework {run_id} --rebase"
+                        f"helmraiser land {run_id} merges it when the files do not overlap, "
+                        f"or helmraiser rework {run_id} --rebase"
                     )
             iterations = ledger.iterations(run_id)
             verify_results: list[Any] = next(

@@ -355,6 +355,33 @@ def test_second_approval_refusal_keeps_worktree_and_pending_approval(env, fake_p
     assert sum(c.startswith("pr create") for c in env.calls()) == 1
 
 
+def test_approve_reworked_stale_pr_names_land(env, fake_pi):
+    out = delivered(env)
+    run_id, branch = out["run_id"], out["branch_name"]
+    result = invoke("rework", run_id, "--note", "fix", "--json", data_dir=env.data)
+    assert result.exit_code == 0, result.output
+    resume(env, out, fake_pi)
+    (env.project / "upstream.txt").write_text("new base\n")
+    git(env.project, "add", "upstream.txt")
+    git(env.project, "commit", "-m", "move base after rework")
+    git(env.project, "push", "origin", "main")
+    pending = env.ledger.pending_approval(run_id)
+    assert pending["kind"] == "merge"
+    remote_before = git(env.origin, "rev-parse", branch)
+
+    result = invoke("approve", run_id, "--json", data_dir=env.data)
+
+    assert result.exit_code == 1, result.output
+    assert (
+        "published branch does not contain the current base; "
+        f"helmraiser land {run_id} merges it when the files do not overlap, "
+        f"or helmraiser rework {run_id} --rebase"
+    ) in json.loads(result.output)["error"]
+    assert env.ledger.get_run(run_id)["status"] == "awaiting_approval"
+    assert env.ledger.pending_approval(run_id) == pending
+    assert git(env.origin, "rev-parse", branch) == remote_before
+
+
 def test_dependents_held_until_the_new_delivered_head_is_in_base(env, fake_pi):
     out = delivered(env)
     run_id = out["run_id"]

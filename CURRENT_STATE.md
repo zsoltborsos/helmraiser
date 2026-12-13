@@ -92,6 +92,12 @@ Preflight checks (`intake --check`, `preflight`, scout preparation) run one at a
 Intake adds an advisory note (`notes` in `--json`) when `budget.max_cost_usd` is at least $20, suggesting smaller tasks linked with `depends_on`.
 New `intake --yes` queueing adds detected related tests to `paths:` (all up to 20, none above); check-only previews them, and recorded additions are marked as permitted test scope.
 
+**Remote hosts** (landed 2026-12-13; see `docs/reference.md` "Remote hosts"): a project opted in
+with `helmraiser host enable` sends each non-mechanical verify batch and the evidence batch of a
+governed run to the first registered host with a free slot, over SSH (`helmraiser host-exec` on
+the host, same Helmraiser commit). Results, evidence and logs come back; any host problem runs the
+batch locally with a `host_fallback` event; `show` lists where each batch ran.
+
 Without `lb` on PATH, Leeboard is treated as not in use: runs and landing proceed silently, directives and reports omit its context, and doctor labels it optional.
 
 ## Public-release documentation
@@ -110,6 +116,10 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
 
 ## Known gaps
 
+- **Remote hosts.**
+  - Not yet accepted on a real run (in progress 2026-12-13).
+  - Per-run lock files under `<data dir>/hosts/<name>/` are never removed.
+  - Pruning drops host run state the ledger does not know: use one host root per ledger.
 - **Experiment pairs.**
   - Blinding covers what the commands print. Not hidden: the subscription `usage` fractions of `status` and `caps` (sums over all runs, which gate caps and routing), and a run's own files (`events.jsonl`, the pi sessions, its worktree and branch).
   - `report` lists an arm of an unpicked pair as any awaiting run, with `approve` and `rework` hints that are refused for it.

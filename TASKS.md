@@ -174,11 +174,13 @@ stays the queue process. Owner decisions from the grilling session:
 - The host account has no sudo. Rollout: Helmraiser first,
   then Mandy; done when a real task's batches ran remotely and a mid-run fallback was shown.
 
-Tasks: `hosts-registry-and-check` and `host-exec-runs-step-batches` landed 2026-12-13;
-`remote-step-batches-client` (3a, the local client) landed 2026-12-13;
-`remote-steps-in-runner` (3b) wires it into the runner, `show` and the docs. Proposed deviation (2026-12-13, owner told, not yet confirmed): slots are lock files under
-`<data dir>/hosts/<name>/` and the host of each batch is in its `host_batch` event, so the
-ledger schema does not change.
+All four tasks landed 2026-12-13 (`hosts-registry-and-check`, `host-exec-runs-step-batches`,
+`remote-step-batches-client`, `remote-steps-in-runner`). Deviation proposed to the owner
+2026-12-13, not yet confirmed: a run does not bind to one host and the ledger gains no
+`runs.host`. Each batch takes the first opted-in host with a free slot (lock files under
+`<data dir>/hosts/<name>/`), and its `host_batch` event names the host.
+Remaining: live acceptance on Helmraiser (a real task's verify and evidence on the
+another machine, plus a mid-run fallback), then Mandy (Python 3.12 and Poetry on the host).
 
 ## Next
 

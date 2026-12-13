@@ -550,6 +550,29 @@ def test_verify_with_and_without_project_refs(remote_host, configured):
     assert len(pushes) == (2 if configured else 1)
 
 
+@pytest.mark.parametrize("configured", [True, False], ids=["configured", "unconfigured"])
+def test_project_refs_do_not_follow_unrequested_tags(remote_host, configured):
+    batch = remote_host.batch
+    project = batch.project
+    release_ref = "refs/remotes/origin/release/v1"
+    release_tip = _git(
+        project, "commit-tree", f"{batch.base}^{{tree}}", "-p", batch.base, "-m", "v1"
+    )
+    _git(project, "update-ref", release_ref, release_tip)
+    _git(project, "config", "push.followTags", "true")
+    _git(project, "tag", "--no-sign", "-a", "-m", "Run tag", "run-tag", batch.head)
+    _git(project, "tag", "--no-sign", "-a", "-m", "Release tag", "release-tag", release_tip)
+
+    patterns = ("refs/remotes/origin/release/*",) if configured else ()
+    results = remote_host.run(replace(batch, remote_refs=patterns))
+
+    assert results is not None and results[0].passed, remote_host.events
+    copied_refs = _git(
+        remote_host.mirror, "for-each-ref", "--format=%(refname)", "refs/remotes/", "refs/tags/"
+    ).splitlines()
+    assert copied_refs == ([release_ref] if configured else ["refs/tags/run-tag"])
+
+
 def test_project_refs_prune_preserves_other_run_refs(remote_host):
     batch = replace(remote_host.batch, remote_refs=("refs/remotes/origin/release/*",))
     release_ref = "refs/remotes/origin/release/v1"

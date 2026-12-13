@@ -413,7 +413,10 @@ def _push_mirror(host: hosts.Host, batch: StepBatch) -> None:
     }
 
     def push(refspecs: Sequence[str], *, prune: bool = False) -> None:
-        options = ["--prune"] if prune else []
+        # When syncing project refs, neither push should copy tags outside its refspecs.
+        options = ["--no-follow-tags"] if batch.remote_refs else []
+        if prune:
+            options.append("--prune")
         result = subprocess.run(
             ["git", "push", "--quiet", "--no-verify", "--force", *options, url, *refspecs],
             cwd=batch.project,

@@ -2362,11 +2362,12 @@ For each eligible batch, Helmraiser takes the first free slot among the project'
 hosts in opt-in order. Slots are local lock files at
 `<data dir>/hosts/<name>/slot-*.lock`, held for one batch. A run is not pinned to a
 host. Helmraiser first pushes the batch's head and base to the project's bare mirror
-on the host. With a nonempty `[remote] refs` list, a second push copies matching refs
-from the local repository under their original names, without fetching. It prunes refs
-that are missing locally only within those patterns, never the run refs. Other project
-refs aren't copied and are absent on a fresh mirror. A verify or evidence step that
-needs a missing ref may fail remotely even when it passes locally.
+on the host. With a nonempty `[remote] refs` list, Helmraiser disables automatic tag
+following on both pushes. The second push copies matching refs from the local repository
+under their original names, without fetching. It prunes refs that are missing locally
+only within those patterns, never the run refs. Other project refs aren't copied and
+are absent on a fresh mirror. A verify or evidence step that needs a missing ref may
+fail remotely even when it passes locally.
 
 Helmraiser then invokes `host-exec` at the requested head. Evidence and logs are
 fetched back into the local run directory; `diff.patch` is written locally. Changes

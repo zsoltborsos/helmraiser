@@ -72,6 +72,8 @@ class TestLoadConfig:
         for value in (config, written):
             assert not any(p.get("model") for p in value["profiles"].values())
             assert value["routing"]["scout"]["model"] is None
+            assert value["hosts"] == {}
+            assert value["remote_projects"] == {}
         assert config["budget"] == isolated_config.DEFAULT_BUDGET
         assert config["intake"] == {"avoid_models": []}
         config["intake"]["avoid_models"].append("p/m")
@@ -137,11 +139,14 @@ class TestLoadConfig:
     def test_fills_missing_keys_with_defaults(self, isolated_config):
         """load_config should add missing keys and missing profiles/budget entries."""
         isolated_config.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        with open(isolated_config.CONFIG_FILE, "w") as f:
-            json.dump({"budget": {"max_cost_usd": 1.0}}, f)
+        original = '{"budget": {"max_cost_usd": 1.0}}'
+        isolated_config.CONFIG_FILE.write_text(original)
 
         config = isolated_config.load_config()
         assert config["subscriptions"] == {}
+        assert config["hosts"] == {}
+        assert config["remote_projects"] == {}
+        assert isolated_config.CONFIG_FILE.read_text() == original
         assert config["budget"]["max_cost_usd"] == 1.0
         assert (
             config["budget"]["max_iterations"] == isolated_config.DEFAULT_BUDGET["max_iterations"]

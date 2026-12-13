@@ -155,8 +155,8 @@ def test_serialized_step_and_service_fields(kind, step):
     assert parsed.run_id == RUN_ID
     assert parsed.head == "a" * 40
     assert parsed.services == (service,)
-    assert getattr(parsed, f"{kind}_steps") == (step,)
-    assert parsed.setup is not None and parsed.setup.config.allowed_domains == ()
+    assert parsed.kind == kind and parsed.steps == (step,)
+    assert parsed.setup is not None and parsed.setup[2].allowed_domains == ()
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -413,7 +413,10 @@ def test_setup_key(mirror, host_srt, batch_request):
     assert str(worktree / ".venv") in setups[0]["settings"]["filesystem"]["allowWrite"]
 
 
-def test_setup_reuses_project_cache_after_run_is_dropped(mirror, batch_request, fake_docker):
+def test_setup_reuses_project_cache_after_run_is_dropped(
+    mirror, batch_request, fake_docker, monkeypatch
+):
+    monkeypatch.delenv("PIP_CACHE_DIR", raising=False)
     root = mirror.parent.parent
     batch_request["setup"] = setup_for(
         'if test -f "$PIP_CACHE_DIR/marker"; then echo reused; else touch "$PIP_CACHE_DIR/marker"; echo created; fi'
@@ -426,7 +429,8 @@ def test_setup_reuses_project_cache_after_run_is_dropped(mirror, batch_request, 
     batch_request["run_id"] = str(UUID(int=2))
     assert host_exec.run_batch(batch_request, root, events.append) == 0
     assert events[-1]["setup"]["tail"] == "reused"
-    assert len(list((root / "setup-cache").iterdir())) == 1
+    (cache,) = (root / "setup-cache").iterdir()
+    assert (cache / "pip" / "marker").is_file()
 
 
 def test_host_setup(mirror, host_srt, batch_request):
@@ -461,6 +465,28 @@ def test_failed_setup(mirror, host_srt, batch_request):
     assert not (root / "worktrees" / PROJECT / RUN_ID / "step-ran").exists()
     assert {e["phase"] for e in events[:-1]} == {"sync", "setup"}
     assert len(srt_calls(host_srt)) == 1
+
+
+def test_failed_replacement_invalidates_previous_setup_key(mirror, batch_request):
+    root = mirror.parent.parent
+    key = root / "runs" / RUN_ID / "setup-key"
+    marker = root / "worktrees" / PROJECT / RUN_ID / ".venv" / "marker"
+    setup_a = setup_for("mkdir -p .venv && echo A > .venv/marker", key="A")
+    setup_b = setup_for("echo B > .venv/marker; exit 7", key="B")
+    batch_request.update(setup=setup_a, steps=[verify_step(run="grep -Fx A .venv/marker")])
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert key.read_text() == "A" and events[-1]["results"][0]["passed"]
+
+    batch_request["setup"] = setup_b
+    assert host_exec.run_batch(batch_request, root, events.append) == 4
+    assert events[-1]["setup"]["exit_code"] == 7
+    assert marker.read_text() == "B\n" and not key.exists()
+
+    batch_request["setup"] = setup_a
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert events[-1]["setup"]["exit_code"] == 0
+    assert key.read_text() == "A" and events[-1]["results"][0]["passed"]
 
 
 def test_setup_uses_host_timeout(mirror, batch_request):
@@ -721,19 +747,37 @@ def test_drop_does_not_delete_an_unregistered_worktree(mirror, fake_docker, caps
 
 
 @contextmanager
-def batch_process(root: Path, tmp_path: Path) -> Iterator[subprocess.Popen[str]]:
+def batch_process(
+    root: Path, tmp_path: Path, *, disconnect_seen: Path | None = None
+) -> Iterator[subprocess.Popen[str]]:
     # Stub only the host capabilities; the CLI's shell launcher and process-group
     # controller stay real and manage only the child spawned by this batch.
-    (tmp_path / "sitecustomize.py").write_text("""import sys
+    (tmp_path / "sitecustomize.py").write_text("""import os, signal, sys
+from pathlib import Path
 if sys.orig_argv[1:3] == ["-m", "helmraiser"]:
     from helmraiser.isolation import process
     from helmraiser.loop import services
     process.ProcessIsolation.check_available = lambda self: None
     process.relay_argv = lambda argv, ports: argv
     services.port_ready = lambda port: True
+    if marker := os.environ.get("HOST_EXEC_TEST_DISCONNECT_SEEN"):
+        install = signal.signal
+
+        def observe_install(signum, handler):
+            if signum == signal.SIGTERM and callable(handler):
+                def observed(signum, frame):
+                    handler(signum, frame)
+                    Path(marker).touch()
+                return install(signum, observed)
+            return install(signum, handler)
+
+        signal.signal = observe_install
 """)
     src = Path(host_exec.__file__).resolve().parents[2]
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(tmp_path), str(src)))}
+    env.pop("HOST_EXEC_TEST_DISCONNECT_SEEN", None)
+    if disconnect_seen is not None:
+        env["HOST_EXEC_TEST_DISCONNECT_SEEN"] = str(disconnect_seen)
     with subprocess.Popen(
         [sys.executable, "-m", "helmraiser", "host-exec", "run", "--root", str(root)],
         env=env,
@@ -760,6 +804,72 @@ if sys.orig_argv[1:3] == ["-m", "helmraiser"]:
 def send_request(proc, request):
     proc.stdin.write(json.dumps(request) + "\n")
     proc.stdin.flush()
+
+
+def test_stdin_eof_during_first_checkout_allows_retry_and_drop(
+    mirror, batch_request, tmp_project, tmp_path, fake_docker
+):
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    ready, release, seen = (tmp_path / name for name in ("checkout-ready", "release", "seen"))
+    smudge = tmp_path / "pause_checkout.py"
+    smudge.write_text("""import sys, time
+from pathlib import Path
+ready, release = map(Path, sys.argv[1:])
+contents = sys.stdin.buffer.read()
+ready.touch()
+deadline = time.monotonic() + 25
+while not release.exists():
+    if time.monotonic() >= deadline:
+        sys.exit('test checkout timed out')
+    time.sleep(0.02)
+sys.stdout.buffer.write(contents)
+""")
+    git(
+        mirror,
+        "config",
+        "filter.pause.smudge",
+        shlex.join(map(str, (sys.executable, smudge, ready, release))),
+    )
+    git(mirror, "config", "filter.pause.clean", "cat")
+    git(mirror, "config", "filter.pause.required", "true")
+    (tmp_project / ".gitattributes").write_text("README.md filter=pause\n")
+    git(tmp_project, "add", ".gitattributes")
+    git(tmp_project, "commit", "-m", "Pause the test checkout")
+    git(tmp_project, "push", str(mirror), "HEAD:refs/heads/main")
+    batch_request.update(
+        head=git(mirror, "rev-parse", "main"), steps=[verify_step(run="test -s README.md")]
+    )
+
+    def wait_for_marker(path, proc):
+        deadline = time.monotonic() + 10
+        while not path.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert path.is_file(), f"did not reach {path.name} during initial checkout"
+
+    with batch_process(root, tmp_path, disconnect_seen=seen) as proc:
+        try:
+            send_request(proc, batch_request)
+            wait_for_marker(ready, proc)
+            assert list((mirror / "worktrees").glob("*/locked"))
+            proc.stdin.close()
+            proc.stdin = None
+            wait_for_marker(seen, proc)  # SIGTERM was handled before checkout could finish.
+            assert proc.poll() is None
+        finally:
+            release.touch()
+        stdout, stderr = proc.communicate(timeout=15)
+        assert proc.returncode == 130, (stdout, stderr)
+    events = [json.loads(line) for line in stdout.splitlines()]
+    assert events[-1] == {"event": "result", "ok": False, "error": "disconnected"}
+    assert {e["phase"] for e in events[:-1]} == {"sync"}
+    assert not list((mirror / "worktrees").glob("*/locked"))
+    assert (worktree / "README.md").is_file()
+
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert events[-1]["results"][0]["passed"]
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 0
+    assert not worktree.exists()
 
 
 def test_stdin_eof_stops_step_and_services(mirror, batch_request, tmp_path, fake_docker):

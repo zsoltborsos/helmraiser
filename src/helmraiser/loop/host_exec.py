@@ -19,7 +19,7 @@ from pathlib import Path
 from subprocess import SubprocessError
 from threading import current_thread, main_thread
 from types import FrameType
-from typing import Any, BinaryIO, Literal
+from typing import Any, BinaryIO, Literal, cast
 from uuid import UUID
 
 from helmraiser.isolation.process import ProcessIsolation
@@ -44,11 +44,7 @@ _HOST_ENV = set(
 _HOST_ERRORS = (OSError, ValueError, TypeError, RuntimeError, OverflowError, SubprocessError)
 
 
-@dataclass(frozen=True)
-class _Setup:
-    command: str
-    key: str
-    config: SetupConfig
+type _Setup = tuple[str, str, SetupConfig]  # command, key, config
 
 
 @dataclass(frozen=True)
@@ -58,17 +54,14 @@ class _BatchRequest:
     head: str
     base: str
     kind: Literal["verify", "evidence"]
-    log_prefix: str
-    verify_steps: tuple[VerifyStep, ...]
-    evidence_steps: tuple[EvidenceStep, ...]
+    failure: FailureReport
+    steps: tuple[VerifyStep | EvidenceStep, ...]
     env: dict[str, str]
     setup: _Setup | None
     services: tuple[ServiceSpec, ...]
     allowed_domains: tuple[str, ...]
     deny_read: tuple[str, ...]
     tail_lines: int
-    excerpt_lines: int
-    excerpt_chars: int
 
 
 def _object(value: object, field: str, required: str = "") -> dict[str, Any]:
@@ -106,10 +99,9 @@ def _integer(value: object, field: str, minimum: int | None = None) -> int:
 
 
 def _matching(value: object, field: str, pattern: re.Pattern[str] = _NAME) -> str:
-    text = _text(value, field)
-    if not pattern.fullmatch(text):
+    if not isinstance(value, str) or not pattern.fullmatch(value):
         raise ValueError(f"invalid {field}")
-    return text
+    return value
 
 
 def _run_id(value: object) -> str:
@@ -143,12 +135,10 @@ def _parse_step(value: object, kind: str) -> VerifyStep | EvidenceStep:
         raise ValueError("step.sandbox must be null (remote steps cannot run on the host)")
     name, run = (_text(step[k], f"step.{k}", nonempty=True) for k in ("name", "run"))
     timeout = _integer(step["timeout"], "step.timeout", 1)
-    red = step.get("red_on_base", False)
+    red, output = step.get("red_on_base", False), step.get("red_output")
     if not isinstance(red, bool):
         raise ValueError("step.red_on_base must be a boolean")
-    output = step.get("red_output")
-    if output is not None:
-        output = _text(output, "step.red_output")
+    output = None if output is None else _text(output, "step.red_output")
     if kind == "verify":
         return VerifyStep(name, run, timeout, red_on_base=red, red_output=output)
     artifacts = _strings(step["artifacts"], "step.artifacts", nonempty=True)
@@ -162,25 +152,20 @@ def _parse_setup(value: object) -> _Setup | None:
     if value is None:
         return None
     setup = _object(value, "setup", "command key sandbox write allowed_domains")
-    if setup["sandbox"] not in (None, "host"):
+    sandbox = setup["sandbox"]
+    if sandbox not in (None, "host"):
         raise ValueError('setup.sandbox must be null or "host"')
-    return _Setup(
-        _text(setup["command"], "setup.command", nonempty=True),
-        _text(setup["key"], "setup.key", nonempty=True),
-        SetupConfig(
-            _strings(setup["write"], "setup.write", nonempty=True),
-            _strings(setup["allowed_domains"], "setup.allowed_domains", nonempty=True),
-            setup["sandbox"],
-        ),
-    )
+    command, key = (_text(setup[k], f"setup.{k}", nonempty=True) for k in ("command", "key"))
+    write = _strings(setup["write"], "setup.write", nonempty=True)
+    domains = _strings(setup["allowed_domains"], "setup.allowed_domains", nonempty=True)
+    return command, key, SetupConfig(write, domains, sandbox)
 
 
 def _parse_services(value: object) -> tuple[ServiceSpec, ...]:
     services = []
     for raw in _array(value, "services"):
-        service = {
-            k: v for k, v in _object(raw, "service").items() if k in project_config.SERVICE_KEYS
-        }
+        fields = _object(raw, "service")
+        service = {key: fields[key] for key in fields.keys() & project_config.SERVICE_KEYS}
         _matching(service.get("name"), "service.name", project_config.SERVICE_NAME)
         if _text(service.get("image"), "service.image").strip().startswith("-"):
             raise ValueError("service.image must not start with '-'")
@@ -215,24 +200,26 @@ def _parse_request(value: object) -> _BatchRequest:
     kind = raw["kind"]
     if kind not in ("verify", "evidence"):
         raise ValueError('kind must be "verify" or "evidence"')
-    steps = [_parse_step(step, kind) for step in _array(raw["steps"], "steps")]
+    steps = tuple(_parse_step(step, kind) for step in _array(raw["steps"], "steps"))
+    failure = FailureReport(
+        _integer(raw["excerpt_lines"], "excerpt_lines", 0),
+        _integer(raw["excerpt_chars"], "excerpt_chars", 0),
+        log_prefix=_matching(raw["log_prefix"], "log_prefix"),
+    )
     return _BatchRequest(
         _run_id(raw["run_id"]),
         _matching(raw["project"], "project"),
         _matching(raw["head"], "head SHA-1", _SHA).lower(),
         _matching(raw["base"], "base SHA-1", _SHA).lower(),
         kind,
-        _matching(raw["log_prefix"], "log_prefix"),
-        tuple(step for step in steps if isinstance(step, VerifyStep)),
-        tuple(step for step in steps if isinstance(step, EvidenceStep)),
+        failure,
+        steps,
         _env(raw["env"], "env"),
         _parse_setup(raw["setup"]),
         _parse_services(raw["services"]),
         _strings(raw["allowed_domains"], "allowed_domains", nonempty=True),
         _strings(raw["deny_read"], "deny_read", nonempty=True),
         _integer(raw["tail_lines"], "tail_lines", 0),
-        _integer(raw["excerpt_lines"], "excerpt_lines", 0),
-        _integer(raw["excerpt_chars"], "excerpt_chars", 0),
     )
 
 
@@ -252,6 +239,13 @@ def run_batch(request: dict, root: Path, emit: Callable[[dict], None]) -> int:
             if executing:
                 raise _Disconnected
 
+    def sync_complete() -> None:
+        # Do not kill Git midway through creating or updating a linked worktree.
+        nonlocal executing
+        executing = True
+        if disconnected:
+            raise _Disconnected
+
     try:
         with suppress(_Disconnected, BrokenPipeError):
             try:
@@ -264,10 +258,8 @@ def run_batch(request: dict, root: Path, emit: Callable[[dict], None]) -> int:
                 if current_thread() is main_thread():
                     previous = signal.signal(signal.SIGTERM, disconnect)
                 try:
-                    executing = True
-                    if disconnected:
-                        raise _Disconnected
-                    result, code = {"ok": True, **_run_phases(spec, root, emit)}, 0
+                    payload = _run_phases(spec, root, emit, sync_complete)
+                    result, code = {"ok": True, **payload}, 0
                 finally:
                     executing = False
                     _stop_batch_services(spec.run_id)
@@ -299,12 +291,15 @@ def _phase(name: str, timings: dict[str, float], emit: Callable[[dict], None]) -
         emit({"event": "phase", "phase": name, "status": "end", "seconds": timings[name]})
 
 
-def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -> dict[str, Any]:
+def _run_phases(
+    spec: _BatchRequest, root: Path, emit: Callable[[dict], None], sync_complete: Callable[[], None]
+) -> dict[str, Any]:
     from helmraiser.loop import runner
 
     timings: dict[str, float] = {}
     with _phase("sync", timings, emit):
         worktree = _sync_worktree(spec, root)
+        sync_complete()
         rundir = RunDir(spec.run_id, data_dir=root)
         for path in (rundir.evidence, rundir.logs):
             path.mkdir(parents=True, exist_ok=True)
@@ -329,17 +324,17 @@ def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -
     with _phase("steps", timings, emit):
         wrap = runner.command_wrap(isolation, worktree, rundir.path, spec.kind, running)
         ports = tuple(service.host_port for service in running)
-        failure = FailureReport(
-            spec.excerpt_lines, spec.excerpt_chars, rundir.logs, spec.log_prefix, ports
-        )
+        failure = replace(spec.failure, log_dir=rundir.logs, provided_ports=ports)
         options = (spec.tail_lines, runner.step_env(env, running), wrap, failure)
         results: Sequence[VerifyResult | EvidenceResult]
+        # The parser builds every step with the validated batch kind.
         if spec.kind == "verify":
-            results = run_verify(spec.verify_steps, worktree, spec.run_id, *options)
-        else:
-            results = run_evidence(
-                spec.evidence_steps, worktree, spec.run_id, rundir.evidence, *options
+            results = run_verify(
+                cast(tuple[VerifyStep, ...], spec.steps), worktree, spec.run_id, *options
             )
+        else:
+            steps = cast(tuple[EvidenceStep, ...], spec.steps)
+            results = run_evidence(steps, worktree, spec.run_id, rundir.evidence, *options)
     serialized = [result.as_dict() for result in results]
     return {"kind": spec.kind, "setup": setup, "results": serialized, "timings": timings}
 
@@ -355,29 +350,30 @@ def _run_setup(
 ) -> dict[str, Any] | None:
     from helmraiser.loop.runner import DEFAULT_SETUP_TIMEOUT
 
-    if (setup := spec.setup) is None:
+    if spec.setup is None:
         return None
-    key_path, key = rundir.path / "setup-key", setup.key.encode("utf-8")
+    command, setup_key, setup = spec.setup
+    key_path, key = rundir.path / "setup-key", setup_key.encode("utf-8")
     if key_path.exists() and key_path.read_bytes() == key:
         return None
     timeout = _integer(config.get("setup_timeout", DEFAULT_SETUP_TIMEOUT), "setup_timeout", 1)
-    if setup.config.sandbox == "host":
+    key_path.unlink(missing_ok=True)  # A failed replacement may have changed the environment.
+    if setup.sandbox == "host":
         # The identity wrap makes run_shell give setup DEVNULL stdin.
-        result = run_shell(setup.command, worktree, timeout, env, lambda argv: argv)
+        result = run_shell(command, worktree, timeout, env, lambda argv: argv)
     else:
         # Cache identity is the project; relative write allowances follow the worktree.
         env, cache_write, cache = prepare_setup(
-            worktree.parent, root, replace(setup.config, write=()), env
+            worktree.parent, root, replace(setup, write=()), env
         )
-        write = (*project_config.setup_write_paths(setup.config, worktree, env), *cache_write)
-        domains = setup.config.allowed_domains
+        write = (*project_config.setup_write_paths(setup, worktree, env), *cache_write)
 
         def wrap(argv: list[str]) -> list[str]:
             return isolation.wrap_setup(
-                argv, worktree, rundir.path, write, domains, setup_cache=cache
+                argv, worktree, rundir.path, write, setup.allowed_domains, setup_cache=cache
             )
 
-        result = run_shell(setup.command, worktree, timeout, env, wrap)
+        result = run_shell(command, worktree, timeout, env, wrap)
     note = f"\n[helmraiser] setup timed out after {timeout}s" if result.timed_out else ""
     tail = tail_lines(result.output + note, spec.tail_lines)
     summary = {"exit_code": result.exit_code, "seconds": result.seconds, "tail": tail}
@@ -398,10 +394,9 @@ def _stop_batch_services(run_id: str) -> None:
 
 def _load_host_config(root: Path) -> dict[str, Any]:
     config = {}
+    path = root / "config.json"
     with suppress(FileNotFoundError):
-        config = _object(
-            json.loads((root / "config.json").read_text(encoding="utf-8")), "host config"
-        )
+        config = _object(json.loads(path.read_text(encoding="utf-8")), "host config")
     isolation = _object(config.get("isolation") or {}, "isolation")
     if isolation.get("projects_root") is None:
         isolation["projects_root"] = [str(root / "worktrees")]

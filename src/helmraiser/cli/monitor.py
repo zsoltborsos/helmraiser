@@ -1286,7 +1286,7 @@ def _show_hosts(
                 "type": kind,
                 **{
                     key: payload.get(key)
-                    for key in ("host", "kind", "seconds", "timings", "reason")
+                    for key in ("host", "kind", "log_prefix", "seconds", "timings", "reason")
                 },
             }
         )

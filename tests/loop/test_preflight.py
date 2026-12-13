@@ -627,6 +627,20 @@ class TestIntakeAcceptanceCheck:
                     ("tests/test_new.py.bak", "fail"),
                 )
             ],
+            (
+                "cd backend && python -c \"import os; os.link('tests/test_new.py', 'copy.py')\"",
+                "FileNotFoundError: [Errno 2] No such file or directory: "
+                "'tests/test_new.py' -> 'copy.py'",
+                "expected red",
+                False,
+            ),
+            (
+                "cd backend && python -c \"import os; os.link('copy.py', 'tests/test_new.py')\"",
+                "FileNotFoundError: [Errno 2] No such file or directory: "
+                "'copy.py' -> 'tests/test_new.py'",
+                "fail",
+                False,
+            ),
             (42, _PYTEST_MISSING + "tests/test_new.py", "fail", False),
             *[
                 (

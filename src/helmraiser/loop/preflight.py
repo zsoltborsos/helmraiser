@@ -102,7 +102,7 @@ def _is_missing_target_diagnostic(line: str, path: str, *, exact_target: bool) -
         errno = r"(?:\[Errno \d+\]\s+)?"
         python_patterns = (
             rf"{python_open}\s+(['\"]){escaped}\1:\s*{errno}No such file or directory\s*$",
-            rf"{python_os_error}\s*{errno}No such file or directory:\s*(['\"]){escaped}\1\s*$",
+            rf"{python_os_error}\s*{errno}No such file or directory:\s*(['\"]){escaped}\1(?:\s|$)",
         )
     else:
         # Keep the existing match for repo-relative names in absolute Python diagnostics.

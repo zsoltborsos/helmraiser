@@ -9,6 +9,7 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 from urllib.parse import quote
 
 from helmraiser import code_snapshot
@@ -308,3 +309,93 @@ def ensure_code(host: Host, commit: str, repo: Path, *, timeout: float = 900) ->
     prune = shlex.join(["python3", "-c", _PRUNE_CODE, str(base), commit])
     _require_success("prune", run_remote(host, prune, timeout=timeout))
     return dest / ".venv/bin/helmraiser"
+
+
+_TOOLS = ("srt", "bwrap", "socat", "rg", "python3")
+_PROBE = """\
+report() {
+    key=$1
+    shift
+    if value=$("$@" 2>/dev/null) && [ -n "$value" ]; then
+        printf '%s=%s\\n' "$key" "$value"
+    fi
+}
+report arch uname -m
+report cores nproc
+report memory_bytes awk '/^MemTotal:/ {printf "%.0f\\n", $2 * 1024; exit}' /proc/meminfo
+report git git --version
+report docker docker version --format '{{.Server.Version}}'
+for tool do
+    report "$tool" command -v "$tool"
+done
+"""
+
+
+class HostCheck(TypedDict):
+    name: str
+    reachable: bool
+    arch: str | None
+    cores: int | None
+    memory_bytes: int | None
+    git: str | None
+    docker: str | None
+    tools: dict[str, str | None]
+    code_commit: str
+    helmraiser: str | None
+    ok: bool
+    problems: list[str]
+
+
+def _int_or_none(value: str) -> int | None:
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def check_host(host: Host, *, commit: str, repo: Path, timeout: float = 60) -> HostCheck:
+    """Probe host readiness and try syncing the requested Helmraiser code."""
+    report: HostCheck = {
+        "name": host.name,
+        "reachable": False,
+        "arch": None,
+        "cores": None,
+        "memory_bytes": None,
+        "git": None,
+        "docker": None,
+        "tools": dict.fromkeys(_TOOLS),
+        "code_commit": commit,
+        "helmraiser": None,
+        "ok": False,
+        "problems": [],
+    }
+    probe = shlex.join(["sh", "-c", _PROBE, "helmraiser-probe", *_TOOLS])
+    result = run_remote(host, probe, timeout=timeout)
+    problems = report["problems"]
+    if result.returncode:
+        problems.append(f"SSH probe failed: {_failure_detail(result)}")
+        return report
+
+    fields = {}
+    for line in result.stdout.splitlines():
+        name, sep, value = line.partition("=")
+        if sep and value:
+            fields[name] = value
+    report["reachable"] = True
+    report["arch"] = fields.get("arch")
+    report["cores"] = _int_or_none(fields.get("cores", ""))
+    report["memory_bytes"] = _int_or_none(fields.get("memory_bytes", ""))
+    report["git"] = fields.get("git")
+    report["docker"] = fields.get("docker")
+    if report["docker"] is None:
+        problems.append("Docker server version unavailable")
+    for tool in _TOOLS:
+        report["tools"][tool] = fields.get(tool)
+        if report["tools"][tool] is None:
+            problems.append(f"missing tool: {tool}")
+    try:
+        report["helmraiser"] = str(ensure_code(host, commit, repo))
+    except RuntimeError as exc:
+        problems.append(str(exc))
+    report["ok"] = not problems
+    return report

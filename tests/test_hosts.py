@@ -293,3 +293,55 @@ def test_ensure_code_rejects_invalid_commit(lab, fake_ssh, tmp_project):
     with pytest.raises(RuntimeError, match="invalid code sync commit"):
         hosts.ensure_code(lab, "../code.git", tmp_project)
     assert not fake_ssh.exists()
+
+
+@pytest.mark.parametrize("sync_failure", [False, True])
+def test_check_host(lab, tmp_project, monkeypatch, sync_failure):
+    commit = "a" * 40
+    tools = {tool: f"/usr/bin/{tool}" for tool in ("srt", "bwrap", "socat", "rg", "python3")}
+    fields = {
+        "arch": "aarch64",
+        "cores": "8",
+        "memory_bytes": str(16 * 1024**3),
+        "git": "git version 2.50.0",
+        "docker": "28.0.0",
+        **tools,
+    }
+    probe_calls = []
+
+    def probe(host, command, *, timeout):
+        assert host == lab
+        assert timeout == 42
+        assert shlex.split(command)[:2] == ["sh", "-c"]
+        probe_calls.append(command)
+        stdout = "\n".join(f"{key}={value}" for key, value in fields.items())
+        return subprocess.CompletedProcess([], 0, stdout, "")
+
+    entrypoint = lab.root / "code" / commit / ".venv/bin/helmraiser"
+    sync_calls = []
+
+    def sync(host, commit, repo):
+        sync_calls.append((host, commit, repo))
+        if sync_failure:
+            raise RuntimeError("code sync build failed: pip failed")
+        return entrypoint
+
+    monkeypatch.setattr(hosts, "run_remote", probe)
+    monkeypatch.setattr(hosts, "ensure_code", sync)
+    report = hosts.check_host(lab, commit=commit, repo=tmp_project, timeout=42)
+    assert len(probe_calls) == 1
+    assert sync_calls == [(lab, commit, tmp_project)]
+    assert report == {
+        "name": "lab",
+        "reachable": True,
+        "arch": "aarch64",
+        "cores": 8,
+        "memory_bytes": 16 * 1024**3,
+        "git": "git version 2.50.0",
+        "docker": "28.0.0",
+        "tools": tools,
+        "code_commit": commit,
+        "helmraiser": None if sync_failure else str(entrypoint),
+        "ok": not sync_failure,
+        "problems": ["code sync build failed: pip failed"] if sync_failure else [],
+    }

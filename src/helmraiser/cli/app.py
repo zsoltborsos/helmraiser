@@ -5,11 +5,13 @@ from pathlib import Path
 import typer
 
 from helmraiser.cli.commands import register_commands
+from helmraiser.cli.host_exec_commands import host_exec_app
 from helmraiser.cli.monitor import doctor
 
 app = typer.Typer(help="Helmraiser - governed, unattended task runner for pi")
 
 register_commands(app)
+app.add_typer(host_exec_app, name="host-exec")
 app.command("doctor")(doctor)
 
 

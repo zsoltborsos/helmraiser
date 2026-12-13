@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from collections.abc import Callable, Iterator, Set
 from contextlib import contextmanager
@@ -21,6 +22,7 @@ from types import FrameType
 from typing import Any, BinaryIO, Literal
 from uuid import UUID
 
+from helmraiser.isolation.environment import command_environment
 from helmraiser.isolation.process import (
     COMMAND_SETTINGS_FILENAME,
     SETUP_SETTINGS_FILENAME,
@@ -31,7 +33,7 @@ from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.evidence import run_evidence
 from helmraiser.loop.excerpt import FailureReport
 from helmraiser.loop.services import RunningService, ServiceError, stop_services
-from helmraiser.loop.shell import run_shell, tail_lines
+from helmraiser.loop.shell import Wrap, run_shell, tail_lines
 from helmraiser.loop.verify import run_verify
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import (
@@ -391,8 +393,7 @@ def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -
         config = _load_host_config(root)
         helmraiser = helmraiser_env(spec.run_id, worktree, rundir.evidence, spec.base)
         env = command_env(helmraiser, spec.env)
-        home = worktree / Path(env.get("HOME") or Path.home())
-        isolation = _HostIsolation(config, root, home)
+        isolation = _HostIsolation(config, root, worktree / Path.home())
         isolation.allowed_domains = spec.allowed_domains
         isolation.set_project_deny_read(spec.deny_read, worktree)
         unavailable = isolation.check_available()
@@ -419,32 +420,58 @@ def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -
             log = failure.log_path(index, step.name)
             if log is not None:
                 _no_symlinks(root, log)
-        wrap = command_wrap(isolation, worktree, rundir.path, spec.kind, running)
-        step_environment = step_env(env, running)
-        if spec.kind == "verify":
-            verified = run_verify(
-                spec.verify_steps,
-                worktree,
-                spec.run_id,
-                spec.tail_lines,
-                step_environment,
-                wrap,
-                failure,
-            )
-            results = [result.as_dict() for result in verified]
-        else:
-            evidence = run_evidence(
-                spec.evidence_steps,
-                worktree,
-                spec.run_id,
-                rundir.evidence,
-                spec.tail_lines,
-                step_environment,
-                wrap,
-                failure,
-            )
-            results = [result.as_dict() for result in evidence]
+        sandbox = command_wrap(isolation, worktree, rundir.path, spec.kind, running)
+        overrides = step_env({name: env[name] for name in spec.env}, running)
+        with _payload_wrap(sandbox, overrides, rundir.path) as wrap:
+            if spec.kind == "verify":
+                verified = run_verify(
+                    spec.verify_steps,
+                    worktree,
+                    spec.run_id,
+                    spec.tail_lines,
+                    helmraiser,
+                    wrap,
+                    failure,
+                )
+                results = [result.as_dict() for result in verified]
+            else:
+                evidence = run_evidence(
+                    spec.evidence_steps,
+                    worktree,
+                    spec.run_id,
+                    rundir.evidence,
+                    spec.tail_lines,
+                    helmraiser,
+                    wrap,
+                    failure,
+                )
+                results = [result.as_dict() for result in evidence]
     return {"kind": spec.kind, "setup": setup, "results": results, "timings": timings}
+
+
+@contextmanager
+def _payload_wrap(sandbox: Wrap | None, overrides: dict[str, str], run_dir: Path) -> Iterator[Wrap]:
+    """Apply project variables after srt (and its relay) have started, never to the launcher."""
+    if sandbox is None:
+        raise RuntimeError("remote commands require process isolation")
+    if not overrides:
+        yield sandbox
+        return
+
+    # Keep values out of the srt argv and out of the evidence/logs sent back by fetch.
+    # A NUL separates assignments so even multiline values are data, not shell source.
+    with tempfile.NamedTemporaryFile(dir=run_dir, prefix=".payload-env-") as env_file:
+        for key, value in overrides.items():
+            env_file.write(os.fsencode(f"{key}={value}\0"))
+        env_file.flush()
+        prefix = [
+            "/bin/bash",
+            "-c",
+            'mapfile -d "" -t vars < "$1" || exit 125; shift; exec /usr/bin/env -- "${vars[@]}" "$@"',
+            "helmraiser-env",
+            env_file.name,
+        ]
+        yield lambda argv: sandbox([*prefix, *argv])
 
 
 @contextmanager
@@ -467,7 +494,8 @@ class _HostIsolation(ProcessIsolation):
         self._state = tuple(
             root / name for name in ("repos", "runs", "worktrees", "setup-cache", "config.json")
         )
-        # srt adds these directory writes independently of the supplied allowWrite list.
+        # srt adds these writes under its own (host) HOME. A payload-only HOME
+        # under the worktree does not change the launcher's filesystem grants.
         for path in (
             Path("/tmp/claude"),
             Path("/private/tmp/claude"),
@@ -575,7 +603,10 @@ def _run_setup(
                 argv, worktree, rundir.path, write, setup.config.allowed_domains, setup_cache=cache
             )
 
-        result = run_shell(setup.command, worktree, timeout, setup_env, wrap)
+        keys = _HOST_ENV | spec.env.keys() | (setup_env.keys() - env.keys())
+        overrides = {name: setup_env[name] for name in keys}
+        with _payload_wrap(wrap, overrides, rundir.path) as wrapped:
+            result = run_shell(setup.command, worktree, timeout, command_environment({}), wrapped)
     output = result.output
     if result.timed_out:
         output += f"\n[helmraiser] setup timed out after {timeout}s"

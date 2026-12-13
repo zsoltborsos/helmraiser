@@ -185,7 +185,8 @@ assert argv[0] == "--settings" and argv[2] == "--", argv
 with open(argv[1]) as fh:
     settings = json.load(fh)
 with open(os.environ["FAKE_SRT_LOG"], "a") as log:
-    log.write(json.dumps({"settings": settings, "file": argv[1]}) + "\\n")
+    observed = {key: os.environ.get(key) for key in ("HOME", "TASK_VALUE", "SERVICE_VALUE")}
+    log.write(json.dumps({"settings": settings, "file": argv[1], "env": observed}) + "\\n")
 os.execvp(argv[3], argv[3:])
 """
 
@@ -556,6 +557,48 @@ def service_stubs(fake_docker, monkeypatch):
     monkeypatch.setattr(services, "port_ready", lambda port: True)
     monkeypatch.setattr(process, "relay_argv", lambda argv, ports: argv)
     return fake_docker
+
+
+@pytest.mark.parametrize("kind", ["verify", "evidence"])
+def test_only_payload_receives_batch_environment(
+    mirror, host_srt, batch_request, service_stubs, monkeypatch, kind
+):
+    root = mirror.parent.parent
+    monkeypatch.delenv("TASK_VALUE", raising=False)
+    monkeypatch.delenv("SERVICE_VALUE", raising=False)
+    task_value = "two words; 'quote' $literal"
+    command = 'printf "%s\\n" "$TASK_VALUE" "$SERVICE_VALUE"'
+    step = verify_step if kind == "verify" else evidence_step
+    batch_request.update(
+        kind=kind,
+        env={"TASK_VALUE": task_value},
+        services=[service_for(provides={"SERVICE_VALUE": "{host}:{port}"})],
+        setup=setup_for(command),
+        steps=[step(run=command + '; touch "$HELMRAISER_EVIDENCE_DIR/report.txt"')],
+    )
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert events[-1]["setup"]["tail"] == task_value
+    assert events[-1]["results"][0]["tail"].splitlines() == [task_value, "127.0.0.1:16379"]
+    setup, step_call = srt_calls(host_srt)
+    for call in (setup, step_call):
+        assert call["env"]["TASK_VALUE"] is None
+        assert call["env"]["SERVICE_VALUE"] is None
+
+
+def test_batch_home_can_be_inside_worktree(mirror, host_srt, batch_request):
+    root = mirror.parent.parent
+    home = root / "worktrees" / PROJECT / RUN_ID / ".home"
+    batch_request.update(
+        env={"HOME": "$HELMRAISER_WORKTREE/.home"},
+        setup=setup_for('mkdir -p "$HOME" && echo "$HOME"', write=["~"]),
+        steps=[verify_step(run='test -d "$HOME" && echo "$HOME"')],
+    )
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert events[-1]["setup"]["tail"] == str(home)
+    assert events[-1]["results"][0]["tail"] == str(home)
+    assert all(call["env"]["HOME"] == os.environ.get("HOME") for call in srt_calls(host_srt))
 
 
 @pytest.mark.parametrize("exit_code", [0, 9])

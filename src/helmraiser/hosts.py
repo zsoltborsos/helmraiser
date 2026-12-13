@@ -338,13 +338,19 @@ def ensure_code(host: Host, commit: str, repo: Path, *, timeout: float = 900) ->
     url = (
         f"ssh://{quote(user, safe='')}@{quote(address, safe='[]:')}:{host.port}{quote(str(store))}"
     )
+    ref = f"refs/helmraiser/code/{commit}"
     push = _run_text(
-        ["git", "push", "--quiet", "--no-verify", url, f"{commit}:refs/helmraiser/code/{commit}"],
+        ["git", "push", "--quiet", "--no-verify", url, f"{commit}:{ref}"],
         cwd=repo,
         env={**os.environ, "GIT_SSH_COMMAND": git_ssh_command(host)},
         timeout=timeout,
     )
-    _require_success("push", push)
+    if push.returncode:
+        # Another receiver may have created the ref after Git advertised it as absent.
+        lookup = shlex.join(["git", "--git-dir", str(store), "show-ref", "--verify", "--hash", ref])
+        published = run_remote(host, lookup, timeout=timeout)
+        if published.returncode or published.stdout.strip() != commit:
+            _require_success("push", push)
 
     update = [
         "sh",

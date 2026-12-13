@@ -285,6 +285,49 @@ def test_ensure_code(lab, fake_ssh, package_commit, tmp_project, tmp_path, monke
     assert sum(call[-1].startswith("git-receive-pack ") for call in calls) == 2
 
 
+def test_overlapping_first_pushes(lab, fake_ssh, package_commit, tmp_project, monkeypatch):
+    store = lab.root / "code.git"
+    _git(tmp_project, "init", "--bare", str(store))
+    # Both receivers must see a missing ref. Hold the first in pre-receive
+    # (before its ref transaction) until the second has published that ref.
+    hook = store / "hooks/pre-receive"
+    hook.write_text("""#!/bin/sh
+read -r old new ref || exit 1
+echo "$old" >> old-refs
+if mkdir first-receiver 2>/dev/null; then
+    timeout 15 sh -c 'until git show-ref --verify --quiet "$1"; do sleep 0.02; done' sh "$ref"
+fi
+""")
+    hook.chmod(0o755)
+    monkeypatch.setattr(
+        hosts,
+        "BUILD_VENV",
+        'mkdir -p "$dest/.venv/bin"\ntouch "$entrypoint"\nchmod +x "$entrypoint"\n',
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(hosts.ensure_code, lab, package_commit, tmp_project) for _ in range(2)]
+        paths = [call.result() for call in calls]
+    assert (store / "old-refs").read_text().splitlines() == ["0" * len(package_commit)] * 2
+    assert paths[0] == paths[1] and paths[0].is_file()
+    ref = f"refs/helmraiser/code/{package_commit}"
+    assert _git(store, "show-ref", "--hash", "--verify", ref) == package_commit
+
+
+@pytest.mark.parametrize("existing_ref", [False, True])
+def test_rejected_push_needs_matching_ref(lab, fake_ssh, package_commit, tmp_project, existing_ref):
+    store = lab.root / "code.git"
+    _git(tmp_project, "init", "--bare", str(store))
+    if existing_ref:
+        # The ref exists, but it points to a different commit.
+        _git(tmp_project, "push", str(store), f"HEAD^:refs/helmraiser/code/{package_commit}")
+    hook = store / "hooks/pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    with pytest.raises(RuntimeError, match="code sync push failed: .*pre-receive hook declined"):
+        hosts.ensure_code(lab, package_commit, tmp_project)
+    assert not (lab.root / "code" / package_commit).exists()
+
+
 @pytest.mark.parametrize("same_commit", [True, False])
 def test_concurrent_code_syncs(
     lab, fake_ssh, package_commit, tmp_project, tmp_path, monkeypatch, same_commit

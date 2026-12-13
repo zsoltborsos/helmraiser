@@ -538,6 +538,37 @@ def _drop_on_host(host: hosts.Host, key: str, run_id: str) -> None:
         raise RuntimeError(_failure_reason(result.returncode, result.stderr))
 
 
+def _named_hosts(
+    config: Mapping[str, Any],
+    host_names: Iterable[str],
+    failed: Callable[[str, str], None],
+    *,
+    before_lookup: Callable[[], None] | None = None,
+) -> Iterable[hosts.Host]:
+    """Resolve hosts lazily so unknown-host failures stay in cleanup order."""
+    names = dict.fromkeys(host_names)
+    if not names:
+        return
+
+    prefix = "load hosts: "
+    try:
+        registry = hosts.load_hosts(config)
+        prefix = ""
+        if before_lookup is not None:
+            before_lookup()
+    except _HOST_ERRORS as exc:
+        for name in names:
+            failed(name, f"{prefix}{_short_reason(exc)}")
+        return
+
+    for name in names:
+        host = registry.get(name)
+        if host is None:
+            failed(name, "unknown host")
+        else:
+            yield host
+
+
 def drop_remote_run(
     config: Mapping[str, Any],
     project: Path,
@@ -546,36 +577,21 @@ def drop_remote_run(
     on_event: _EVENT,
 ) -> None:
     """Best-effort cleanup on the named hosts, even if the project opted out."""
-    names = dict.fromkeys(host_names)
-    if not names:
-        return
 
     def failed(name: str, reason: str) -> None:
         on_event("host_drop_failed", {"host": name, "reason": reason})
 
-    try:
-        registry = hosts.load_hosts(config)
-    except _HOST_ERRORS as exc:
-        for name in names:
-            failed(name, f"load hosts: {_short_reason(exc)}")
-        return
+    key: str
 
-    try:
+    def prepare_project_key() -> None:
+        nonlocal key
         key = project_key(project)
-    except _HOST_ERRORS as exc:
-        for name in names:
-            failed(name, _short_reason(exc))
-        return
 
-    for name in names:
-        host = registry.get(name)
-        if host is None:
-            failed(name, "unknown host")
-            continue
+    for host in _named_hosts(config, host_names, failed, before_lookup=prepare_project_key):
         try:
             _drop_on_host(host, key, run_id)
         except _HOST_ERRORS as exc:
-            failed(name, _short_reason(exc))
+            failed(host.name, _short_reason(exc))
 
 
 def _list_directories(host: hosts.Host, pattern: str, *, parents: bool = False) -> list[str]:
@@ -618,25 +634,12 @@ def prune_remote_runs(
     on_event: _EVENT,
 ) -> None:
     """Best-effort cleanup of finished and unknown runs on the named hosts."""
-    names = dict.fromkeys(host_names)
-    if not names:
-        return
 
     def failed(name: str, reason: str) -> None:
         on_event("host_drop_failed", {"host": name, "reason": reason})
 
-    try:
-        registry = hosts.load_hosts(config)
-    except _HOST_ERRORS as exc:
-        for name in names:
-            failed(name, f"load hosts: {_short_reason(exc)}")
-        return
-
-    for name in names:
-        host = registry.get(name)
-        if host is None:
-            failed(name, "unknown host")
-            continue
+    for host in _named_hosts(config, host_names, failed):
+        name = host.name
         root = shlex.quote(str(host.root))
         try:
             entries = _list_directories(host, f"{root}/runs/*")

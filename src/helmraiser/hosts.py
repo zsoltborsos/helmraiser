@@ -10,6 +10,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from helmraiser import code_snapshot
+
 
 @dataclass(frozen=True)
 class Host:
@@ -166,3 +168,40 @@ def run_remote(
     host: Host, remote_command: str, *, input: str | None = None, timeout: float
 ) -> subprocess.CompletedProcess[str]:
     return _run_text(ssh_argv(host, remote_command), input=input, timeout=timeout)
+
+
+def _is_commit_id(value: str) -> bool:
+    return re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", value) is not None
+
+
+def _failure_detail(result: subprocess.CompletedProcess[str]) -> str:
+    lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+    return "; ".join(lines[-3:]) or f"exit {result.returncode}"
+
+
+def code_commit() -> tuple[str, Path]:
+    """Find the source repository and commit of the loaded Helmraiser code."""
+    snapshot = os.environ.get(code_snapshot.SNAPSHOT_ENV)
+    if snapshot is not None and not _is_commit_id(snapshot):
+        raise RuntimeError(f"invalid Helmraiser code snapshot commit: {snapshot!r}")
+    repo = code_snapshot.source_repo() if snapshot is not None else code_snapshot.source_repo({})
+    if repo is None:
+        raise RuntimeError("cannot find the source repository of the loaded Helmraiser code")
+    try:
+        repo = repo.resolve()
+    except OSError as exc:
+        raise RuntimeError(f"cannot resolve Helmraiser source repository {repo}: {exc}") from exc
+
+    revision = snapshot.lower() if snapshot is not None else "HEAD"
+    result = _run_text(
+        ["git", "rev-parse", "--verify", f"{revision}^{{commit}}"], cwd=repo, timeout=10
+    )
+    if result.returncode:
+        raise RuntimeError(
+            f"cannot resolve Helmraiser code commit {revision} in {repo}: "
+            f"{_failure_detail(result)}"
+        )
+    commit = result.stdout.strip()
+    if not _is_commit_id(commit) or (snapshot is not None and commit != revision):
+        raise RuntimeError(f"invalid Helmraiser code commit {revision} in {repo}")
+    return commit, repo

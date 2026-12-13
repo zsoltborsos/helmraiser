@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from helmraiser import hosts
+from helmraiser import code_snapshot, hosts
 
 
 def test_load_hosts(monkeypatch, tmp_path):
@@ -171,3 +171,40 @@ def test_run_remote_missing_binary(lab, monkeypatch, tmp_path):
     result = hosts.run_remote(lab, "true", timeout=5)
     assert result.returncode != 0
     assert "no-ssh" in result.stderr
+
+
+def _git(repo, *args):
+    return subprocess.run(
+        ["git", *args], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def test_code_commit_from_checkout(tmp_project, tmp_path, monkeypatch):
+    package = tmp_project / "src/helmraiser"
+    package.mkdir(parents=True)
+    monkeypatch.setattr(code_snapshot, "package_dir", lambda: package.resolve())
+    monkeypatch.setenv(code_snapshot.SOURCE_REPO_ENV, str(tmp_path / "not-the-repo"))
+    assert hosts.code_commit() == (_git(tmp_project, "rev-parse", "HEAD"), tmp_project.resolve())
+
+
+def test_code_commit_from_snapshot(tmp_project, tmp_path, monkeypatch):
+    commit = _git(tmp_project, "rev-parse", "HEAD")
+    _git(tmp_project, "commit", "--allow-empty", "-m", "HEAD has moved")
+    assert commit != _git(tmp_project, "rev-parse", "HEAD")
+    monkeypatch.setattr(code_snapshot, "package_dir", lambda: tmp_path / "exported/src/helmraiser")
+    monkeypatch.setenv(code_snapshot.SNAPSHOT_ENV, commit)
+    monkeypatch.setenv(code_snapshot.SOURCE_REPO_ENV, str(tmp_project))
+    assert hosts.code_commit() == (commit, tmp_project.resolve())
+
+
+def test_code_commit_unresolved(tmp_project, tmp_path, monkeypatch):
+    monkeypatch.setattr(code_snapshot, "package_dir", lambda: tmp_path)
+    with pytest.raises(RuntimeError, match="cannot find the source repository"):
+        hosts.code_commit()
+    monkeypatch.setenv(code_snapshot.SOURCE_REPO_ENV, str(tmp_project))
+    monkeypatch.setenv(code_snapshot.SNAPSHOT_ENV, "0" * 40)
+    with pytest.raises(RuntimeError, match="cannot resolve Helmraiser code commit"):
+        hosts.code_commit()
+    monkeypatch.setenv(code_snapshot.SNAPSHOT_ENV, "HEAD")
+    with pytest.raises(RuntimeError, match="invalid Helmraiser code snapshot commit"):
+        hosts.code_commit()

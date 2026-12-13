@@ -298,11 +298,13 @@ def test_concurrent_code_syncs(lab, fake_ssh, package_commit, tmp_project, tmp_p
     _git(tmp_project, "init", "--bare", str(store))
     # Both receivers must see a missing ref. Hold the first in pre-receive
     # (before its ref transaction) until the second has published that ref.
+    # The claim uses the shell's exclusive create: uutils mkdir (Ubuntu 26.04)
+    # can report success to both of two racing calls.
     hook = store / "hooks/pre-receive"
     hook.write_text("""#!/bin/sh
 read -r old new ref || exit 1
 echo "$old" >> old-refs
-if mkdir first-receiver 2>/dev/null; then
+if (set -C; : > first-receiver) 2>/dev/null; then
     timeout 15 sh -c 'until git show-ref --verify --quiet "$1"; do sleep 0.02; done' sh "$ref"
 fi
 """)

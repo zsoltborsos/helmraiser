@@ -176,14 +176,16 @@ stays the queue process. Owner decisions from the grilling session:
 
 All four tasks landed 2026-12-13 (`hosts-registry-and-check`, `host-exec-runs-step-batches`,
 `remote-step-batches-client`, `remote-steps-in-runner`). Deviation proposed to the owner
-2026-12-13, not yet confirmed: a run does not bind to one host and the ledger gains no
+2026-12-13, confirmed by the owner the same day: a run does not bind to one host and the ledger gains no
 `runs.host`. Each batch takes the first opted-in host with a free slot (lock files under
 `<data dir>/hosts/<name>/`), and its `host_batch` event names the host.
 Accepted 2026-12-13 on Helmraiser: `share-remote-host-resolution` ran verify and evidence on the
 another machine (full suite 6.5 min there, 9.7 min locally); `show-host-log-prefix-json` ran verify
 there, and its evidence fell back to local when the batch's SSH connection was dropped on
-purpose. Remaining: find why `test_concurrent_code_syncs` stalls on the host (CURRENT_STATE
-known gaps), then opt Mandy in (Python 3.12 and Poetry on the host).
+purpose. The host-only stall of `test_concurrent_code_syncs` was the test hook's `mkdir`
+claim, which uutils coreutils does not make atomic; the hook now claims with `set -C`.
+Mandy is opted in (2026-12-13; Python 3.12 and Poetry 2.5.1 under the host's `helmraiser`
+user via uv). Remaining: its first real task running verify and evidence there.
 
 ## Next
 

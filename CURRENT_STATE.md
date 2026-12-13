@@ -119,9 +119,8 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
 - **Remote hosts.**
   - Per-run lock files under `<data dir>/hosts/<name>/` are never removed.
   - Pruning drops host run state the ledger does not know: use one host root per ledger.
-  - `tests/test_hosts.py::test_concurrent_code_syncs` stalls on another machine in about half of its runs: both test receivers enter the hook's first-receiver wait together, it times out after 15 s, and the run then fails its receive-count assertion. It passes locally. The cause is not known; it makes Helmraiser's full suite flaky as host evidence. The push retry added in `48d4458` for this failure is unproven: the original host failure was most likely the same stall.
   - A connection dropped mid-batch is reported as `unreachable: SSH exit 255`, the same as a host that cannot be reached.
-  - A host's tools can differ from the local machine's: another Git version, for example. Steps whose results depend on tool versions can pass locally and fail on the host.
+  - A host's tools can differ from the local machine's: another Git version, or uutils coreutils, whose `mkdir` can report success to both of two racing calls (so `mkdir` is no lock there). Steps whose results depend on tool versions can pass locally and fail on the host.
 - **Experiment pairs.**
   - Blinding covers what the commands print. Not hidden: the subscription `usage` fractions of `status` and `caps` (sums over all runs, which gate caps and routing), and a run's own files (`events.jsonl`, the pi sessions, its worktree and branch).
   - `report` lists an arm of an unpicked pair as any awaiting run, with `approve` and `rework` hints that are refused for it.

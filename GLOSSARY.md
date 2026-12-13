@@ -182,8 +182,14 @@ _Avoid_: Backlog, inbox
 
 **Worker**:
 The long-running process that takes tasks and batch jobs from the queue and runs them,
-several at once up to its limits; a batch job takes one slot.
+several at once up to its limits; a batch job takes one slot. A worker is a queue process,
+not a **Host**.
 _Avoid_: Daemon, runner, agent
+
+**Host**:
+A machine that runs a governed run's setup, services, verify and evidence steps for
+Helmraiser: the local machine or a remote host reached over SSH.
+_Avoid_: remote worker
 
 **Batch job**:
 A queued list of one-shot prompts, each run as its own no-tools pi call on one exact model,

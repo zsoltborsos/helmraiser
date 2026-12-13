@@ -11,7 +11,7 @@ See also the [execution model](architecture/execution-model.md).
 - [Requirements](#requirements), [model setup](#models-setup), [workflow commands](#quick-start)
 - [Scout drafts](#scout-drafts), [batch jobs](#batch-jobs), [task files](#task-files), [project notes](#project-notes)
 - [Project configuration](#projecttoml), [models and budgets](#model-profiles-and-budgets), [stage skills](#stage-skill-folders)
-- [Policies and delivery](#policies), [isolation](#isolation), [services](#services-for-verify)
+- [Policies and delivery](#policies), [isolation](#isolation), [services](#services-for-verify), [remote hosts](#remote-hosts)
 - [Sandbox preflight](#trying-commands-in-the-sandbox), [monitoring](#monitoring), [status contract](#status-contract)
 - [Unattended operation](#running-unattended), [retries](#retrying-a-failed-run), [rework](#reworking-a-run-awaiting-merge-approval)
 - [Experiments](#experiments), [Leeboard](#leeboard-optional), [troubleshooting](#troubleshooting)
@@ -2266,6 +2266,90 @@ SIGTERM included; nothing is written to the ledger. Exit codes: 0 when every com
 passed, 1 otherwise, 2 without a command, 130 when interrupted. `--timeout` (600 s) applies
 per command.
 
+## Remote hosts
+
+An opted-in project can run a governed run's verify and evidence batches on a remote
+host over SSH. The host runs setup for that batch's worktree, reusing a successful
+setup for the same run and command on that host. It starts and stops project services
+for each batch. The local run still does its own setup and service lifecycle. Pi
+sessions (including plan and review), the ledger, the primary checkout, path-scope
+checks, approvals and delivery stay local, as do mechanical-rebase verify, `preflight`,
+`intake --check`, scouts and batch jobs.
+
+### Register and enable a host
+
+Use a dedicated Linux account without sudo, in the `docker` group with access to the
+Docker daemon. Docker group membership is privileged; use a host you trust to run the
+project's code. The account's default SSH `PATH` needs `srt`, `bwrap`, `socat`, `rg`,
+`git`, `python3` with `venv`, Docker and the usual Linux utilities (including `flock`
+and `tar`). Authorize a dedicated SSH key for that account and set `identity` to the
+private key's path on the local machine. The host's `root` must be writable by the
+account. Use a dedicated root per controlling ledger: cleanup prunes unknown run IDs.
+
+```bash
+helmraiser host add builder --ssh helmraiser@builder --port 22 --slots 2 \
+  --root /home/helmraiser/helmraiser-host --identity ~/.ssh/helmraiser_host
+helmraiser host check builder
+helmraiser host enable builder ~/code/myrepo
+```
+
+These commands use local `~/.helmraiser/config.json`. `hosts` maps each name to `ssh`
+(`user@address`), `port` (default 22), `slots` (default 1), an absolute remote `root`
+(`host add` defaults to `/home/<user>/helmraiser-host`), and optional local `identity`.
+`remote_projects` maps the resolved primary checkout path to an ordered list of host
+names. Projects are local by default. `host list` shows hosts and their opt-ins;
+`host disable <name> <project-dir>` removes that pairing; `host remove <name>` removes
+the registration and its opt-ins, not files on the host. All six commands accept
+`--json`. `host check <name>` probes SSH, tools and Docker, and syncs the Helmraiser
+commit the local process is running. Dispatch syncs the same commit if needed too:
+Helmraiser pushes it to the host's code store, builds a venv under `code/<commit>` in
+the host root, and reuses that venv when the commit is already ready.
+
+### Batch placement and results
+
+A batch is eligible only with `isolation: process`, no `sandbox: host` steps in the
+batch, and no `.gitmodules` at the requested head. Task and service environment
+values and the setup command, key, write paths and allowed domains may refer only to
+`HELMRAISER_*` variables in template references. This check does not scan the verify
+or evidence shell bodies.
+
+For each eligible batch, Helmraiser takes the first free slot among the project's
+hosts in opt-in order. Slots are local lock files at
+`<data dir>/hosts/<name>/slot-*.lock`, held for one batch. A run is not pinned to a
+host. Helmraiser pushes the batch's head and base to the project's bare mirror on the
+host, then invokes `host-exec` at the requested head. Evidence and logs are fetched
+back into the local run directory; `diff.patch` is written locally. Changes in the
+host worktree are not copied back. The host resets and cleans the worktree for a
+later batch, keeping ignored files such as setup dependencies until cleanup.
+
+Without an opt-in the batch runs locally without a host event. An ineligible batch,
+no free slot, or a host operation failure (for example an SSH or output transfer
+failure) runs locally and records `host_fallback` with the reason. A failed remote
+setup runs the batch locally and records `host_setup_failed`. A completed remote
+batch records `host_batch`; a failed step in that batch counts as a normal step
+failure and does not trigger a local rerun.
+
+`helmraiser show <run>` prints one `hosts:` line per batch or fallback event, in
+ledger order. For example:
+
+```text
+hosts: verify-3 on builder 54.2s (sync 0.3s, setup 20.8s, services 0.0s, steps 32.5s)
+hosts: evidence ran locally: no free slot
+hosts: setup failed on builder, ran locally
+```
+
+`show --json` has a `hosts` array with `type`, `host`, `kind`, `seconds`, `timings`
+and `reason` per event. Absent fields are null; without events the array is empty
+and the human output has no `hosts:` lines.
+
+On close, Helmraiser tries to drop the run's worktree and run directory from each host
+where it recorded a completed batch, unless the run is awaiting approval. Closing a
+run also prunes finished and unknown run directories and their worktrees on those
+hosts, retaining queued, live, resuming and awaiting-approval runs.
+Runs finished by CLI approval or rejection can therefore be pruned on a later close
+that uses the same host. Cleanup leaves mirrors and local outputs in place and records
+failures as `host_drop_failed` events.
+
 ## Monitoring
 
 | Command | What it shows |
@@ -2460,6 +2544,7 @@ latest rework: `{result, step, error, at}`, with `result` `merged`, `failed` or 
 `review` is the run's last `review_verdict` event as `{verdict, findings}` (findings as the
 reviewer recorded them, `[]` when none), or null before a review; it is JSON only.
 `warnings` lists why a limit is unknown: an unreadable snapshot leaves each `limit` null.
+`hosts` reports [remote batches and local fallbacks](#batch-placement-and-results).
 
 | `limits` key | `used` | `limit` |
 |--------------|--------|---------|

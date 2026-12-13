@@ -25,8 +25,11 @@ Update them in the commit that lands a slice.
 | `cli/caps_commands.py`, `loop/spend.py`, `loop/live_usage.py`, `loop/routing.py` | `caps on\|off\|reset`; ledger-derived subscription usage, live Omarchy / OpenCode Go readings, headroom and model routing |
 | `cli/experiment_commands.py`, `cli/pick_commands.py`, `loop/{experiments,pairs,blinding,packet,experiment_report}.py` | Live experiments: `experiment start\|stop\|status\|report`, arms on runs, forking at claim, `pick` and `pick-packet`, blinding of unpicked pairs |
 | `cli/base_sync.py` | Host-side base refresh for PR tasks held by delivered-head ancestry |
+| `cli/host_commands.py` | `host add\|remove\|list\|enable\|disable\|check`: remote host management and readiness checks |
+| `cli/host_exec_commands.py` | `host-exec`: host-side CLI for batches, fetch and drop |
 | `cli/worker_commands.py`, `cli/supervisor.py` | `worker start\|stop\|status`; the long-running `work` loop (`--watch`, `--max-parallel`): one `work --once` child process per run, up to `max_parallel_runs` globally and `max_runs_per_project` per project (default 1; siblings require disjoint declared paths) |
 | `config.py` | `~/.helmraiser/config.json`: defaults, subscription templates, load and save |
+| `hosts.py` | Remote host registry, project opt-in, SSH and code sync |
 | `project_notes.py` | Owner-maintained project notes: loading and rendering |
 | `leeboard.py` | Read-only Leeboard CLI hold checks and per-scheduling-pass caching |
 | `code_snapshot.py` | The background worker's snapshots of committed code (`<data_dir>/code/<commit>`): export, `PYTHONPATH` and markers, the import check, re-exec, pruning |
@@ -46,6 +49,8 @@ Update them in the commit that lands a slice.
 | `loop/abort.py` | `AbortCoordinator`, `AbortResult`, and `abort_run`: exact-run abort through the project's lease |
 | `loop/hints.py` | Hints for known sandbox and environment failure signatures, for preflight and for failed verify / evidence steps |
 | `loop/services.py` | Project services (`[[services]]`): `docker run` on the host, readiness, cleanup by the `helmraiser.run` label |
+| `loop/host_exec.py` | Host-side step batches, output collection and cleanup |
+| `loop/remote_steps.py` | Remote batch dispatch, local fallback and host pruning |
 | `pi/` | `pi --mode json` adapter, event parsing, stage directives, stage skill flags |
 | `pipeline/worktree.py` | Run worktrees, `orphaned_metadata`, `finalize_local` (ff-only merge), `fast_forward_base` (safe primary base checkout update), and `restore_pr` (reopen a published run, keeping a newer recorded base) |
 | `pipeline/run_identity.py` | Canonical UUID4 run IDs |

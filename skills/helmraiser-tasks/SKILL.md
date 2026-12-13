@@ -155,7 +155,8 @@ Count assertions per test file across that diff (some repos ship a script for th
 such as `scripts/assertion-counts.sh BASE HEAD` in Helmraiser or `scripts/removed-assertions.sh`
 in Leeboard), and treat any drop the rework note did not
 ask for as a defect.
-Use `helmraiser land <run>` for governed PR landing. A PR run reads `landed` once its PR
+Use `helmraiser land <run>` for governed PR landing, or `helmraiser land A B C` to
+land in that order and stop at the first failure. A PR run reads `landed` once its PR
 opens; whether it merged is `land`'s exit code 0 or `last_land.result == "merged"` in
 `helmraiser show <run> --json`, never the status.
 See [Policies](../../docs/reference.md#policies) and

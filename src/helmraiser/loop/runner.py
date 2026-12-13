@@ -479,6 +479,7 @@ class GovernedRun:
         )
         self.task_env = effective_env(task, defaults)
         self.service_specs = defaults.services
+        self.remote_refs = defaults.remote_refs
         self.services: list[RunningService] = []
         self._services_started = False
 
@@ -1682,6 +1683,7 @@ class GovernedRun:
             isolation_level=self.isolation.level,
             evidence_dir=self.rundir.evidence,
             logs_dir=self.rundir.logs,
+            remote_refs=self.remote_refs,
         )
 
     def _run_verify(

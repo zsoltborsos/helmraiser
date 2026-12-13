@@ -112,6 +112,32 @@ async def test_opted_in_verify_and_evidence_run_on_host(runner_host, remote_host
     assert remote_host.ssh_log.read_text() == calls
 
 
+async def test_runner_passes_project_refs_to_batches(runner_host, remote_host, monkeypatch):
+    path = remote_host.batch.project / ".helmraiser" / "project.toml"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(
+        '[remote]\nrefs = ["refs/remotes/origin/release/*", "refs/tags/*"]\n', encoding="utf-8"
+    )
+    batches = []
+    run_remote_batch = runner.run_remote_batch
+
+    def record_batch(batch, *args, **kwargs):
+        batches.append((batch.kind, batch.remote_refs))
+        return run_remote_batch(batch, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "run_remote_batch", record_batch)
+    run = runner_host()
+    outcome = await run.run()
+
+    assert outcome.status == "awaiting_approval", outcome
+    assert [(e["type"], e["payload"]["kind"]) for e in _host_events(run)] == [
+        ("host_batch", "verify"),
+        ("host_batch", "evidence"),
+    ]
+    patterns = ("refs/remotes/origin/release/*", "refs/tags/*")
+    assert batches == [("verify", patterns), ("evidence", patterns)]
+
+
 async def test_non_opted_in_run_is_local(runner_host, remote_host):
     run = runner_host(opted_in=False)
     outcome = await run.run()

@@ -581,6 +581,52 @@ class TestIntakeAcceptanceCheck:
                 False,
             ),
             ("pytest tests/test_new.py", _PYTEST_MISSING + "tests/test_new.py", "fail", False),
+            (
+                'cd backend && pytest "tests/test_new.py backup"',
+                _PYTEST_MISSING + "tests/test_new.py backup",
+                "fail",
+                False,
+            ),
+            *[
+                (
+                    f"cd backend && python {target}",
+                    f"python: can't open file '{target}': [Errno 2] No such file or directory",
+                    expected,
+                    False,
+                )
+                for target, expected in (
+                    ("tests/test_new.py", "expected red"),
+                    ("old/tests/test_new.py", "fail"),
+                    ("tests/test_new.py.bak", "fail"),
+                )
+            ],
+            (
+                "cd backend && python old/tests/test_new.py",
+                "python: can't open file '/checkout/backend/old/tests/test_new.py': "
+                "[Errno 2] No such file or directory",
+                "fail",
+                False,
+            ),
+            (
+                "python backend/tests/test_new.py",
+                "python: can't open file '/checkout/backend/tests/test_new.py': "
+                "[Errno 2] No such file or directory",
+                "expected red",
+                False,
+            ),
+            *[
+                (
+                    f"cd backend && python -c \"open('{target}')\"",
+                    f"FileNotFoundError: [Errno 2] No such file or directory: '{target}'",
+                    expected,
+                    False,
+                )
+                for target, expected in (
+                    ("tests/test_new.py", "expected red"),
+                    ("old/tests/test_new.py", "fail"),
+                    ("tests/test_new.py.bak", "fail"),
+                )
+            ],
             (42, _PYTEST_MISSING + "tests/test_new.py", "fail", False),
             *[
                 (

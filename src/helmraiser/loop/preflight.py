@@ -82,7 +82,7 @@ def _literal_cd_directories(command: str) -> set[PurePosixPath]:
     return directories
 
 
-def _is_missing_target_diagnostic(line: str, path: str) -> bool:
+def _is_missing_target_diagnostic(line: str, path: str, *, exact_target: bool) -> bool:
     """Whether ``line`` is a known diagnostic whose missing target is ``path``.
 
     Anchoring diagnostics avoids treating prose and assertion messages that quote a
@@ -90,14 +90,29 @@ def _is_missing_target_diagnostic(line: str, path: str) -> bool:
     evidence that the task-created file itself is missing.
     """
     escaped = re.escape(path)
+    pytest_end = r"\s*$" if exact_target else r"(?:\s|$)"
     diagnostic_patterns = (
         rf"^\s*(?:Error:\s*)?Could not find\s+(['\"]){escaped}\1(?:\s|$)",
-        rf"^\s*ERROR:\s+file or directory not found:\s*(['\"]?){escaped}(?:::\S.*?)?\1(?:\s|$)",
+        rf"^\s*ERROR:\s+file or directory not found:\s*(['\"]?){escaped}(?:::\S.*?)?\1{pytest_end}",
         rf"^\s*(?:Error:\s*)?Cannot find module\s+(['\"]){escaped}\1(?:\s|$)",
-        rf"^\s*\S*python\S*:\s+can't open file[^\n]*{escaped}" rf"[^\n]*No such file or directory",
-        rf"^\s*(?:FileNotFoundError|OSError):[^\n]*No such file or directory" rf"[^\n]*{escaped}",
     )
-    return any(re.search(pattern, line) is not None for pattern in diagnostic_patterns)
+    python_open = r"^\s*\S*python\S*:\s+can't open file"
+    python_os_error = r"^\s*(?:FileNotFoundError|OSError):"
+    if exact_target:
+        errno = r"(?:\[Errno \d+\]\s+)?"
+        python_patterns = (
+            rf"{python_open}\s+(['\"]){escaped}\1:\s*{errno}No such file or directory\s*$",
+            rf"{python_os_error}\s*{errno}No such file or directory:\s*(['\"]){escaped}\1\s*$",
+        )
+    else:
+        # Keep the existing match for repo-relative names in absolute Python diagnostics.
+        python_patterns = (
+            rf"{python_open}[^\n]*{escaped}[^\n]*No such file or directory",
+            rf"{python_os_error}[^\n]*No such file or directory[^\n]*{escaped}",
+        )
+    return any(
+        re.search(pattern, line) is not None for pattern in diagnostic_patterns + python_patterns
+    )
 
 
 def _path_exists_at_head(repo: Path, path: str) -> bool:
@@ -144,7 +159,10 @@ def classify_preflight_step(
     output = str(result.get("output") or "")
     for line in output.splitlines():
         for path, names in spellings.items():
-            if any(_is_missing_target_diagnostic(line, name) for name in names):
+            if any(
+                _is_missing_target_diagnostic(line, name, exact_target=(name != path))
+                for name in names
+            ):
                 if not _path_exists_at_head(repo, path):
                     return "expected red"
     return "fail"

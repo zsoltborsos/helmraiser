@@ -1,0 +1,187 @@
+"""Manage the remote host registry and project opt-ins."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, NoReturn
+
+import typer
+
+from helmraiser import config, hosts
+
+host_app = typer.Typer(help="Manage and check remote hosts")
+
+
+def _emit(as_json: bool, payload: Mapping[str, object], text: str) -> None:
+    typer.echo(json.dumps(dict(payload)) if as_json else text)
+
+
+def _error(as_json: bool, message: str) -> NoReturn:
+    if as_json:
+        typer.echo(json.dumps({"error": message}))
+    else:
+        typer.echo(f"Error: {message}", err=True)
+    raise typer.Exit(1)
+
+
+def _load_registry(
+    as_json: bool,
+) -> tuple[dict[str, Any], dict[str, hosts.Host], dict[str, list[str]]]:
+    try:
+        data = config.load_config()
+        return data, hosts.load_hosts(data), hosts.load_remote_projects(data)
+    except (OSError, ValueError) as exc:
+        _error(as_json, str(exc))
+
+
+def _save(as_json: bool, data: dict[str, Any]) -> None:
+    try:
+        config.save_config(data)
+    except OSError as exc:
+        _error(as_json, str(exc))
+
+
+def _find_host(as_json: bool, registry: dict[str, hosts.Host], name: str) -> hosts.Host:
+    if name not in registry:
+        _error(as_json, f"unknown host {name!r}")
+    return registry[name]
+
+
+def _project_git(path: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=path,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if result.returncode:
+        raise ValueError(f"{path}: {result.stderr.strip() or f'git exit {result.returncode}'}")
+    return result.stdout
+
+
+def _project_root(project_dir: Path) -> Path:
+    path = project_dir.expanduser().resolve()
+    top = Path(_project_git(path, "rev-parse", "--show-toplevel").removesuffix("\n"))
+    # The first record is the primary checkout, even when invoked from a linked worktree.
+    first = _project_git(top, "worktree", "list", "--porcelain", "-z").split("\0\0", 1)[0]
+    worktree, *fields = first.split("\0")
+    if not worktree.startswith("worktree ") or "bare" in fields:
+        raise ValueError(f"{path}: repository has no primary checkout")
+    return Path(worktree.removeprefix("worktree ")).resolve()
+
+
+@host_app.command("add")
+def host_add(
+    name: str,
+    ssh: str = typer.Option(..., metavar="USER@ADDRESS"),
+    port: int = typer.Option(22),
+    slots: int = typer.Option(1),
+    root: str | None = typer.Option(
+        None, help="Remote directory (default: /home/<user>/helmraiser-host)"
+    ),
+    identity: str | None = typer.Option(None, help="Local SSH private-key path"),
+    replace: bool = typer.Option(False, "--replace"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Register a remote host."""
+    data, registry, _ = _load_registry(as_json)
+    if name in registry and not replace:
+        _error(as_json, f"host {name!r} already exists; use --replace to update it")
+    entry = {
+        "ssh": ssh,
+        "port": port,
+        "slots": slots,
+        "root": f"/home/{ssh.split('@', 1)[0]}/helmraiser-host" if root is None else root,
+        "identity": identity,
+    }
+    data["hosts"][name] = entry
+    try:
+        host = hosts.load_hosts(data)[name]
+    except ValueError as exc:
+        _error(as_json, str(exc))
+    fields = host.as_dict()
+    del fields["name"]
+    data["hosts"][name] = fields
+    _save(as_json, data)
+    _emit(as_json, {"host": host.as_dict()}, f"Registered host {name} ({host.ssh}).")
+
+
+@host_app.command("remove")
+def host_remove(name: str, as_json: bool = typer.Option(False, "--json")) -> None:
+    """Remove a host and its project opt-ins."""
+    data, registry, projects = _load_registry(as_json)
+    _find_host(as_json, registry, name)
+    del data["hosts"][name]
+    data["remote_projects"] = {
+        project: remaining
+        for project, names in projects.items()
+        if (remaining := [host for host in names if host != name])
+    }
+    _save(as_json, data)
+    _emit(as_json, {"name": name, "removed": True}, f"Removed host {name}.")
+
+
+@host_app.command("list")
+def host_list(as_json: bool = typer.Option(False, "--json")) -> None:
+    """List hosts and the projects that use them."""
+    _, registry, projects = _load_registry(as_json)
+    entries = []
+    lines = []
+    for name, host in registry.items():
+        opted_in = [project for project, names in projects.items() if name in names]
+        entries.append({**host.as_dict(), "projects": opted_in})
+        lines.append(f"{name}: {host.ssh} (port {host.port}, slots {host.slots})")
+        lines.append(f"  root: {host.root}")
+        lines.append(f"  identity: {host.identity or '(default)'}")
+        lines.append(f"  projects: {', '.join(opted_in) or '(none)'}")
+    _emit(as_json, {"hosts": entries}, "\n".join(lines) or "No remote hosts configured.")
+
+
+def _set_enabled(name: str, project_dir: Path, *, enabled: bool, as_json: bool) -> None:
+    data, registry, projects = _load_registry(as_json)
+    _find_host(as_json, registry, name)
+    try:
+        project = str(_project_root(project_dir))
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        _error(as_json, str(exc))
+
+    names = projects.get(project, [])
+    if enabled:
+        if name not in names:
+            projects[project] = [*names, name]
+    else:
+        remaining = [host for host in names if host != name]
+        if remaining:
+            projects[project] = remaining
+        else:
+            projects.pop(project, None)
+    data["remote_projects"] = projects
+    _save(as_json, data)
+    verb = "Enabled" if enabled else "Disabled"
+    _emit(
+        as_json,
+        {"name": name, "project": project, "enabled": enabled},
+        f"{verb} host {name} for {project}.",
+    )
+
+
+@host_app.command("enable")
+def host_enable(
+    name: str, project_dir: Path, as_json: bool = typer.Option(False, "--json")
+) -> None:
+    """Opt a project in to using a remote host."""
+    _set_enabled(name, project_dir, enabled=True, as_json=as_json)
+
+
+@host_app.command("disable")
+def host_disable(
+    name: str, project_dir: Path, as_json: bool = typer.Option(False, "--json")
+) -> None:
+    """Opt a project out of using a remote host."""
+    _set_enabled(name, project_dir, enabled=False, as_json=as_json)

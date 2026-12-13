@@ -136,6 +136,8 @@ def test_disabled_auto_maintenance_preserves_loose_refs(repo):
 def test_run_maintenance_packs_loose_refs(repo):
     manager = WorktreeManager(repo)
     manager.disable_auto_maintenance()
+    # With its default strategy Git 2.53 leaves these refs loose; geometric packs them.
+    git(repo, "config", "maintenance.strategy", "geometric")
     for i in range(300):
         git(repo, "branch", f"feature/t{i}/run{i}")
     manager.run_maintenance()

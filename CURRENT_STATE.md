@@ -120,6 +120,7 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
   - Not yet accepted on a real run (in progress 2026-12-13).
   - Per-run lock files under `<data dir>/hosts/<name>/` are never removed.
   - Pruning drops host run state the ledger does not know: use one host root per ledger.
+  - A host's tools can differ from the local machine's: another Git version, for example. Steps whose results depend on tool versions can pass locally and fail on the host.
 - **Experiment pairs.**
   - Blinding covers what the commands print. Not hidden: the subscription `usage` fractions of `status` and `caps` (sums over all runs, which gate caps and routing), and a run's own files (`events.jsonl`, the pi sessions, its worktree and branch).
   - `report` lists an arm of an unpicked pair as any awaiting run, with `approve` and `rework` hints that are refused for it.

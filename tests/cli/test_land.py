@@ -25,10 +25,21 @@ STEP_NAMES = ["preflight", "leeboard", "approve", "ci", "sync", "push", "local",
 GH = r"""#!/bin/sh
 printf '%s\n' "$*" >> "$LAND_GH_LOG"
 case "$1 $2" in
-  "pr create") echo 'https://example.test/pr/1' ;;
+  "pr view"|"pr checks")
+    number=${3##*/}
+    case "$number" in ''|*[!0-9]*) exit 64 ;; esac
+    branch=$(sed -n "${number}p" "$LAND_PR_MAP")
+    if [ -z "$branch" ]; then echo "unknown fake PR: $3" >&2; exit 64; fi ;;
+esac
+case "$1 $2" in
+  "pr create")
+    while [ "$#" -gt 1 ] && [ "$1" != --head ]; do shift; done
+    if [ "$1" != --head ] || [ -z "$2" ]; then exit 64; fi
+    printf '%s\n' "$2" >> "$LAND_PR_MAP"
+    echo "https://example.test/pr/$(wc -l < "$LAND_PR_MAP")" ;;
   "pr checks")
     checks="$LAND_CHECKS"
-    head=$(cat "$LAND_VISIBLE_HEAD" 2>/dev/null || git --git-dir="$LAND_ORIGIN" rev-parse "refs/heads/$LAND_BRANCH")
+    head=$(cat "$LAND_VISIBLE_HEAD" 2>/dev/null || git --git-dir="$LAND_ORIGIN" rev-parse "refs/heads/$branch")
     if [ -f "$LAND_CHECKS_BY_HEAD/$head" ]; then checks="$LAND_CHECKS_BY_HEAD/$head"; fi
     IFS='|' read -r code text < "$checks"
     if [ "$(wc -l < "$checks")" -gt 1 ]; then
@@ -46,7 +57,7 @@ case "$1 $2" in
           mv "$LAND_HEADS.next" "$LAND_HEADS"
         fi
       else
-        head=$(git --git-dir="$LAND_ORIGIN" rev-parse "refs/heads/$LAND_BRANCH")
+        head=$(git --git-dir="$LAND_ORIGIN" rev-parse "refs/heads/$branch")
       fi
       printf '%s\n' "$head" > "$LAND_VISIBLE_HEAD"
       printf '{"headRefOid":"%s"}\n' "$head"
@@ -54,7 +65,7 @@ case "$1 $2" in
     fi
     state=$(cat "$LAND_STATE")
     if [ "$state" = auto ]; then
-      if git --git-dir="$LAND_ORIGIN" merge-base --is-ancestor "refs/heads/$LAND_BRANCH" refs/heads/main; then
+      if git --git-dir="$LAND_ORIGIN" merge-base --is-ancestor "refs/heads/$branch" refs/heads/main; then
         state=MERGED
       else
         state=OPEN
@@ -89,6 +100,7 @@ def env(tmp_project, tmp_path, fake_pi, monkeypatch, clock, cli_env):  # noqa: F
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     for key, value in {
         "LAND_GH_LOG": log,
+        "LAND_PR_MAP": tmp_path / "pr-map",
         "LAND_CHECKS": checks,
         "LAND_STATE": state,
         "LAND_ORIGIN": origin,
@@ -101,16 +113,14 @@ def env(tmp_project, tmp_path, fake_pi, monkeypatch, clock, cli_env):  # noqa: F
     ledger = Ledger(data / "helmraiser.db")
 
     def new(**kwargs):
-        outcome = queue_and_run(tmp_project, data, fake_pi, delivery="pr", **kwargs)
-        monkeypatch.setenv("LAND_BRANCH", outcome["branch_name"])
-        return outcome
+        return queue_and_run(tmp_project, data, fake_pi, delivery="pr", **kwargs)
 
-    def land(outcome, *args, json_output=True):
+    def land_refs(refs, *args, json_output=True):
         return runner.invoke(
             app,
             [
                 "land",
-                outcome["run_id"],
+                *refs,
                 "--interval",
                 "0",
                 "--timeout",
@@ -122,6 +132,9 @@ def env(tmp_project, tmp_path, fake_pi, monkeypatch, clock, cli_env):  # noqa: F
             ],
         )
 
+    def land(outcome, *args, json_output=True):
+        return land_refs([outcome["run_id"]], *args, json_output=json_output)
+
     return SimpleNamespace(
         project=tmp_project,
         origin=origin,
@@ -129,6 +142,7 @@ def env(tmp_project, tmp_path, fake_pi, monkeypatch, clock, cli_env):  # noqa: F
         ledger=ledger,
         new=new,
         land=land,
+        land_refs=land_refs,
         checks=checks,
         state=state,
         heads=heads,

@@ -329,7 +329,7 @@ fi
     assert (lab.root / "code" / package_commit / ".ready").is_file()
     assert builds.read_text().splitlines() == ["built"]
     calls = [json.loads(line) for line in fake_ssh.read_text().splitlines()]
-    assert sum(call[-1].startswith("git-receive-pack ") for call in calls) == 3
+    assert sum(call[-1].startswith("git-receive-pack ") for call in calls) == 2
 
 
 def test_code_sync_rebuilds_if_evicted_before_prune(
@@ -373,7 +373,40 @@ def test_code_sync_rebuilds_if_evicted_before_prune(
     assert entrypoint.is_file() and os.access(entrypoint, os.X_OK)
 
 
-def test_code_sync_reports_retry_failure(lab, fake_ssh, package_commit, tmp_project, monkeypatch):
+def test_code_sync_accepts_ref_published_by_racing_sync(
+    lab, fake_ssh, package_commit, tmp_project, monkeypatch
+):
+    run = hosts._run_text
+    push_attempts = []
+    racer = []
+
+    def lose_race(argv, **kwargs):
+        if argv[:2] != ["git", "push"]:
+            return run(argv, **kwargs)
+        push_attempts.append(argv)
+        racer.append(lambda: run(argv, **kwargs))
+        return subprocess.CompletedProcess(argv, 1, "", "failed to lock ref")
+
+    def finish_racer(seconds):
+        assert seconds == hosts.PUSH_RETRY_SECONDS
+        while racer:
+            assert racer.pop()().returncode == 0
+
+    monkeypatch.setattr(hosts, "_run_text", lose_race)
+    monkeypatch.setattr(hosts.time, "sleep", finish_racer)
+    monkeypatch.setattr(
+        hosts,
+        "BUILD_VENV",
+        "mkdir -p {dest}/.venv/bin\ntouch {dest}/.venv/bin/helmraiser\n"
+        "chmod +x {dest}/.venv/bin/helmraiser\n",
+    )
+    path = hosts.ensure_code(lab, package_commit, tmp_project)
+    assert len(push_attempts) == 1
+    assert path == lab.root / "code" / package_commit / ".venv/bin/helmraiser"
+    assert (lab.root / "code" / package_commit / ".ready").is_file()
+
+
+def test_code_sync_reports_push_failure(lab, fake_ssh, package_commit, tmp_project, monkeypatch):
     run = hosts._run_text
     push_attempts = []
 
@@ -381,18 +414,14 @@ def test_code_sync_reports_retry_failure(lab, fake_ssh, package_commit, tmp_proj
         if argv[:2] != ["git", "push"]:
             return run(argv, **kwargs)
         push_attempts.append(argv)
-        if len(push_attempts) == 1:
-            # Publish the ref but report a failure, as a client would see after losing
-            # the race. The remote ref then matches, which must only permit a retry.
-            assert run(argv, **kwargs).returncode == 0
-            return subprocess.CompletedProcess(argv, 1, "", "ref already created")
-        return subprocess.CompletedProcess(argv, 1, "", "retry transport failed")
+        return subprocess.CompletedProcess(argv, 1, "", f"transport failed {len(push_attempts)}")
 
     monkeypatch.setattr(hosts, "_run_text", fail_push)
+    monkeypatch.setattr(hosts.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(hosts, "BUILD_VENV", "echo 'build should not run' >&2\nexit 1\n")
-    with pytest.raises(RuntimeError, match="code sync push failed: retry transport failed"):
+    with pytest.raises(RuntimeError, match="code sync push failed: transport failed 3"):
         hosts.ensure_code(lab, package_commit, tmp_project)
-    assert len(push_attempts) == 2 and push_attempts[0] == push_attempts[1]
+    assert len(push_attempts) == hosts.PUSH_ATTEMPTS and push_attempts[0] == push_attempts[-1]
     assert not (lab.root / "code" / package_commit).exists()
 
 

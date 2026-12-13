@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -290,6 +291,10 @@ done
 """
 
 
+PUSH_ATTEMPTS = 3
+PUSH_RETRY_SECONDS = 1.0
+
+
 def _require_success(step: str, result: subprocess.CompletedProcess[str]) -> None:
     if result.returncode:
         raise RuntimeError(f"code sync {step} failed: {_failure_detail(result)}")
@@ -316,14 +321,19 @@ def ensure_code(host: Host, commit: str, repo: Path, *, timeout: float = 900) ->
         result = run_remote(host, lookup, timeout=timeout)
         return result.returncode == 0 and result.stdout.strip() == commit
 
-    if not published():
-        argv = ["git", "push", "--quiet", "--no-verify", ssh_url(host, store), f"{commit}:{ref}"]
-        env = {**os.environ, "GIT_SSH_COMMAND": git_ssh_command(host)}
+    argv = ["git", "push", "--quiet", "--no-verify", ssh_url(host, store), f"{commit}:{ref}"]
+    env = {**os.environ, "GIT_SSH_COMMAND": git_ssh_command(host)}
+    # A concurrent sync of the same commit can reject this push while its own
+    # receiver still holds the ref; the ref then appears moments later.
+    for attempt in range(PUSH_ATTEMPTS):
+        if attempt:
+            time.sleep(PUSH_RETRY_SECONDS)
+        if published():
+            break
         push = _run_text(argv, cwd=repo, env=env, timeout=timeout)
-        if push.returncode and published():
-            # A racing receiver may have published the ref. Require Git itself to
-            # confirm the retry succeeds rather than trusting the ref alone.
-            push = _run_text(argv, cwd=repo, env=env, timeout=timeout)
+        if push.returncode == 0:
+            break
+    else:
         _require_success("push", push)
 
     script = (

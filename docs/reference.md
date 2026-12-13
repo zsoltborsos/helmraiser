@@ -2375,10 +2375,10 @@ a later batch, keeping ignored files such as setup dependencies until cleanup.
 
 Without an opt-in the batch runs locally without a host event. An ineligible batch,
 no free slot, or a host operation failure (for example a mirror push or output
-transfer failure) runs locally and records `host_fallback` with the reason. A failed remote
-setup runs the batch locally and records `host_setup_failed`. A completed remote
-batch records `host_batch`; a failed step in that batch counts as a normal step
-failure and does not trigger a local rerun.
+transfer failure) runs locally and records `host_fallback` with the reason. A failed
+remote setup runs the batch locally and records `host_setup_failed`. A completed
+remote batch records `host_batch`; a failed step in that batch counts as a normal
+step failure and does not trigger a local rerun.
 
 `helmraiser show <run>` prints one `hosts:` line per batch or fallback event, in
 ledger order. For example:

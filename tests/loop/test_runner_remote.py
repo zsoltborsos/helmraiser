@@ -121,9 +121,9 @@ async def test_runner_passes_project_refs_to_batches(runner_host, remote_host, m
     batches = []
     run_remote_batch = runner.run_remote_batch
 
-    def record_batch(batch, *args, **kwargs):
-        batches.append((batch.kind, batch.remote_refs))
-        return run_remote_batch(batch, *args, **kwargs)
+    def record_batch(step_batch, *args, **kwargs):
+        batches.append((step_batch.kind, step_batch.remote_refs))
+        return run_remote_batch(step_batch, *args, **kwargs)
 
     monkeypatch.setattr(runner, "run_remote_batch", record_batch)
     run = runner_host()

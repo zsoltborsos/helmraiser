@@ -171,27 +171,25 @@ stays the queue process. Owner decisions from the grilling session:
   host. Files steps write into the host worktree are not brought back.
 - A missing or dropped host never fails a run: the batch reruns locally and a
   `host_fallback` event says why. A real step failure on the host is a normal failure.
-- The host account has no sudo. Rollout: Helmraiser first,
-  then Mandy; done when a real task's batches ran remotely and a mid-run fallback was shown.
+- The host account has no sudo. Rollout: Helmraiser first, then Mandy; done when a real task's batches ran remotely and a mid-run fallback was shown.
 
 All four tasks landed 2026-12-13 (`hosts-registry-and-check`, `host-exec-runs-step-batches`,
 `remote-step-batches-client`, `remote-steps-in-runner`). Deviation proposed to the owner
 2026-12-13, confirmed by the owner the same day: a run does not bind to one host and the ledger gains no
 `runs.host`. Each batch takes the first opted-in host with a free slot (lock files under
 `<data dir>/hosts/<name>/`), and its `host_batch` event names the host.
-Accepted 2026-12-13 on Helmraiser: `share-remote-host-resolution` ran verify and evidence on the
+Accepted 2026-12-13 on Helmraiser: `share-remote-host-resolution` ran verify and evidence on
 another machine (full suite 6.5 min there, 9.7 min locally); `show-host-log-prefix-json` ran verify
 there, and its evidence fell back to local when the batch's SSH connection was dropped on
 purpose. The host-only stall of `test_concurrent_code_syncs` was the test hook's `mkdir`
 claim, which uutils coreutils does not make atomic; the hook now claims with `set -C`.
-Mandy is opted in (2026-12-13; Python 3.12 and Poetry 2.5.1 under the host's `helmraiser`
-user via uv). Accepted on Mandy the same day: `ci-runner-per-runner-settings` and
+Accepted on Mandy the same day: `ci-runner-per-runner-settings` and
 `ci-runner-ubuntu-setup` ran verify and evidence on the host (Poetry setup 13 s, services 3 s).
 Remaining: on 2026-12-20 review that machine's load log, then keep or change its 4 slots.
 
 ## Next
 
-- **Decide the remote host's slot count** with the load review on 20 December. Three heavy batches at once made timing-sensitive tests fail (`test_retry_uses_remaining_timeout`, and one in FunkyOctopus, fixed).
+- **Decide the second machine's slot count** with the load review on 20 December. Three heavy batches at once made timing-sensitive tests fail there (such as `test_retry_uses_remaining_timeout`).
 - **Measure `land` integration on Mandy** (landed 2026-12-12, `land-integrates-moved-base`). Compare `rework --rebase` rounds and approval-to-landed time with the week from 2026-12-07 (22 rounds for 33 tasks), then decide on batching several approved PRs into one CI run, skipping CI for docs-only base moves, or path leases at dispatch.
 - **Done 2026-11-30: review model decided.** Replay (`~/.helmraiser/eval/experiment-replay-1/NOTES.md`):
   on the 32 experiment runs `astra:xhigh` found 71% of 26 confirmed defects, `sol:xhigh`

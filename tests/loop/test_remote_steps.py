@@ -3,12 +3,14 @@
 import base64
 import hashlib
 import io
+import json
+import os
 import shlex
 import subprocess
 import sys
 import tarfile
 import time
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from textwrap import dedent
 
@@ -20,6 +22,7 @@ from helmraiser.loop.evidence import EvidenceResult
 from helmraiser.loop.verify import VerifyResult
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ServiceSpec, SetupConfig
+from tests.loop.test_host_exec import FAKE_SRT
 from tests.test_hosts import fake_ssh as _fake_ssh_fixture  # noqa: F401
 
 RUN_ID = "155ed06e-b2ee-437f-8aec-77b4367bea19"
@@ -396,3 +399,283 @@ def test_fetch_rejects_escaping_archive(batch, tmp_path, ssh_log):
         remote_steps._fetch_outputs(host, executable, batch)
     assert not batch.evidence_dir.exists()
     assert not batch.logs_dir.exists()
+
+
+@dataclass
+class RemoteRun:
+    batch: remote_steps.StepBatch
+    config: dict
+    host: hosts.Host
+    data_dir: Path
+    ssh_log: Path
+    events: list[tuple[str, dict]] = field(default_factory=list)
+
+    @property
+    def worktree(self):
+        key = remote_steps.project_key(self.batch.project)
+        return self.host.root / "worktrees" / key / self.batch.run_id
+
+    @property
+    def mirror(self):
+        return self.host.root / "repos" / f"{remote_steps.project_key(self.batch.project)}.git"
+
+    def on_event(self, kind, payload):
+        self.events.append((kind, payload))
+
+    def run(self, batch=None):
+        return remote_steps.run_remote_batch(
+            batch or self.batch, self.config, self.data_dir, self.on_event
+        )
+
+
+@pytest.fixture
+def remote_host(batch, tmp_path, ssh_log, fake_docker, monkeypatch):
+    ssh_log.touch()
+    (batch.project / ".gitignore").write_text(".venv/\n")
+    _git(batch.project, "add", ".gitignore")
+    _git(batch.project, "commit", "-m", "Ignore the setup marker")
+    batch = replace(batch, head=_git(batch.project, "rev-parse", "HEAD"))
+    monkeypatch.setattr(hosts, "code_commit", lambda: (batch.head, batch.project))
+    monkeypatch.setattr(remote_steps, "_EXECUTABLES", {})
+    entrypoint = f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m helmraiser "$@"\n'
+    monkeypatch.setattr(
+        hosts,
+        "BUILD_VENV",
+        "mkdir -p {dest}/.venv/bin\n"
+        f"printf %s {shlex.quote(entrypoint)} > {{dest}}/.venv/bin/helmraiser\n"
+        "chmod +x {dest}/.venv/bin/helmraiser\n",
+    )
+
+    (tmp_path / "sitecustomize.py").write_text(dedent("""\
+        import os, sys
+        if sys.orig_argv[1:3] == ["-m", "helmraiser"]:
+            from helmraiser.isolation.process import ProcessIsolation
+            ProcessIsolation.check_available = lambda self: None
+            if os.environ.get("HOST_EXEC_TEST_FETCH_LIMIT"):
+                from helmraiser.loop import host_exec
+                host_exec.FETCH_MAX_BYTES = 0
+        """))
+    src = Path(host_exec.__file__).resolve().parents[2]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(map(str, (tmp_path, src))))
+    monkeypatch.delenv("HOST_EXEC_TEST_FETCH_LIMIT", raising=False)
+    log = tmp_path / "srt.log"
+    srt = _executable(
+        tmp_path / "srt", f"import os\nos.environ['FAKE_SRT_LOG'] = {str(log)!r}\n" + FAKE_SRT
+    )
+    root = tmp_path / "lab's host root"
+    root.mkdir()
+    (root / "config.json").write_text(
+        json.dumps({"isolation": {"srt": str(srt), "tmpdir": str(tmp_path / "srt-tmp")}})
+    )
+    config = {
+        "hosts": {"lab": {"ssh": "dev@lab", "root": str(root), "port": 2222}},
+        "remote_projects": {str(batch.project.resolve()): ["lab"]},
+    }
+    return RemoteRun(batch, config, hosts.load_hosts(config)["lab"], tmp_path / "local", ssh_log)
+
+
+def test_verify_runs_on_remote_host(remote_host):
+    remote = remote_host
+    (remote.batch.project / "not-committed.txt").touch()
+    results = remote.run()
+    assert results is not None and len(results) == 1, remote.events
+    (result,) = results
+    assert isinstance(result, VerifyResult) and result.passed
+    assert result.tail == str(remote.worktree)
+    assert result.sandbox == "srt"
+    assert not (remote.worktree / "not-committed.txt").exists()
+    ref = f"refs/helmraiser/runs/{remote.batch.run_id}"
+    assert remote.batch.head != remote.batch.base
+    assert _git(remote.mirror, "rev-parse", f"{ref}/head", f"{ref}/base").splitlines() == [
+        remote.batch.head,
+        remote.batch.base,
+    ]
+    assert _git(remote.mirror, "for-each-ref", "--format=%(refname)").splitlines() == [
+        f"{ref}/base",
+        f"{ref}/head",
+    ]
+    ((event, payload),) = remote.events
+    assert event == "host_batch"
+    assert payload["host"] == "lab" and payload["kind"] == "verify"
+    assert payload["code_commit"] == remote.batch.head
+    assert set(payload["timings"]) == {"sync", "setup", "services", "steps"}
+    assert payload["seconds"] >= max(payload["timings"].values())
+
+
+def _evidence_batch(batch):
+    step = EvidenceStep(
+        "collect",
+        'cd "$HELMRAISER_EVIDENCE_DIR"; mkdir -p nested; echo artifact > nested/data.txt; '
+        "printf 'line %s\\n' {1..120}; exit 7",
+        ("nested/*.txt",),
+        "report",
+    )
+    return replace(batch, kind="evidence", log_prefix="evidence", steps=(step,))
+
+
+def test_evidence_fetches_artifacts_and_failed_step_log(remote_host):
+    batch = _evidence_batch(remote_host.batch)
+    results = remote_host.run(batch)
+    assert results is not None and len(results) == 1, remote_host.events
+    (result,) = results
+    assert isinstance(result, EvidenceResult) and not result.ok and result.exit_code == 7
+    assert result.artifacts == ["nested/data.txt"] and not result.missing
+    assert (batch.evidence_dir / "nested/data.txt").read_text() == "artifact\n"
+    log = batch.logs_dir / "evidence-1-collect.log"
+    assert result.log == str(log)
+    assert log.read_text() == "".join(f"line {n}\n" for n in range(1, 121))
+    assert len(result.tail) < len(log.read_text())
+    assert [name for name, _ in remote_host.events] == ["host_batch"]
+
+
+def test_same_run_reuses_setup_and_synced_executable(remote_host, monkeypatch):
+    calls = []
+    ensure_code = hosts.ensure_code
+
+    def record_sync(*args):
+        calls.append(args)
+        return ensure_code(*args)
+
+    monkeypatch.setattr(hosts, "ensure_code", record_sync)
+    batch = replace(
+        remote_host.batch,
+        setup={
+            "command": "mkdir -p .venv; echo setup >> .venv/marker",
+            "key": "unchanged",
+            "sandbox": None,
+            "write": (),
+            "allowed_domains": (),
+        },
+    )
+    assert remote_host.run(batch), remote_host.events
+    assert remote_host.run(batch), remote_host.events
+    assert (remote_host.worktree / ".venv/marker").read_text() == "setup\n"
+    assert calls == [(remote_host.host, batch.head, batch.project)]
+
+
+def test_no_opt_in_is_silent(remote_host):
+    remote_host.config.pop("remote_projects")
+    assert remote_host.run() is None
+    assert not remote_host.events
+    assert remote_host.ssh_log.read_text() == ""
+    assert not (remote_host.data_dir / "hosts").exists()
+
+
+@pytest.mark.parametrize("reason", ["GH_TOKEN", "sandbox: host", ".gitmodules"])
+def test_ineligible_batch_falls_back_without_ssh(remote_host, reason):
+    batch = remote_host.batch
+    if reason == "GH_TOKEN":
+        batch = replace(batch, env={"TOKEN": "$GH_TOKEN"})
+    elif reason == "sandbox: host":
+        batch = replace(batch, steps=(replace(batch.steps[0], sandbox="host"),))
+    else:
+        (batch.project / ".gitmodules").touch()
+        _git(batch.project, "add", ".gitmodules")
+        _git(batch.project, "commit", "-m", "Add .gitmodules")
+        batch = replace(batch, head=_git(batch.project, "rev-parse", "HEAD"))
+    assert remote_host.run(batch) is None
+    ((event, payload),) = remote_host.events
+    assert (event, payload["host"], payload["kind"]) == ("host_fallback", None, "verify")
+    assert payload["reason"].startswith("ineligible: ") and reason in payload["reason"]
+    assert remote_host.ssh_log.read_text() == ""
+
+
+def test_no_free_slot_falls_back_without_ssh(remote_host):
+    remote = remote_host
+    with remote_steps.acquire_slot(remote.host, remote.data_dir):
+        assert remote.run() is None
+    assert remote.events == [
+        ("host_fallback", {"host": None, "kind": "verify", "reason": "no free slot"})
+    ]
+    assert remote.ssh_log.read_text() == ""
+
+
+def _add_second_host(remote):
+    remote.config["hosts"]["second"] = {"ssh": "dev@second", "root": str(remote.host.root)}
+    remote.config["remote_projects"][str(remote.batch.project.resolve())].append("second")
+
+
+def test_first_free_opted_in_host_is_selected(remote_host):
+    remote = remote_host
+    _add_second_host(remote)
+    with remote_steps.acquire_slot(remote.host, remote.data_dir):
+        assert remote.run(), remote.events
+    ((event, payload),) = remote.events
+    assert event == "host_batch" and payload["host"] == "second"
+    ssh_calls = [json.loads(line) for line in remote.ssh_log.read_text().splitlines()]
+    assert ssh_calls and all("dev@second" in call for call in ssh_calls)
+
+
+def test_unreachable_host_falls_back_and_releases_slot(remote_host, monkeypatch):
+    remote = remote_host
+    _add_second_host(remote)
+    monkeypatch.setenv("FAKE_SSH_UNREACHABLE", "1")
+    assert remote.run() is None
+    ((event, payload),) = remote.events
+    assert (event, payload["host"], payload["kind"]) == ("host_fallback", "lab", "verify")
+    assert "Connection refused" in payload["reason"]
+    assert "dev@second" not in remote.ssh_log.read_text()
+    slot = remote_steps.acquire_slot(remote.host, remote.data_dir)
+    assert slot is not None
+    slot.close()
+    assert not remote_steps._EXECUTABLES
+
+
+def test_setup_failure_event_is_not_generic_fallback(remote_host):
+    batch = replace(
+        remote_host.batch,
+        setup={
+            "command": "echo bad setup; exit 13",
+            "key": "first",
+            "sandbox": None,
+            "write": (),
+            "allowed_domains": (),
+        },
+    )
+    assert remote_host.run(batch) is None
+    ((event, payload),) = remote_host.events
+    assert event == "host_setup_failed" and payload["host"] == "lab"
+    assert payload["setup"]["exit_code"] == 13 and payload["setup"]["tail"] == "bad setup"
+    assert not batch.logs_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("output", "status", "reason"),
+    [
+        ("nonsense", 0, "malformed host JSON"),
+        (None, 0, "missing host result"),
+        (json.dumps({"event": "result", "ok": True}), 9, "exit 9"),
+        (
+            json.dumps({"event": "result", "ok": False, "error": "missing_commit"}),
+            3,
+            "missing_commit",
+        ),
+    ],
+)
+def test_batch_protocol_failures_fall_back(
+    remote_host, tmp_path, monkeypatch, output, status, reason
+):
+    executable = _executable(
+        tmp_path / "bad host",
+        f"import sys\nsys.stdin.readline()\nif {output is not None}: print({output!r})\nsys.exit({status})",
+    )
+    monkeypatch.setattr(hosts, "ensure_code", lambda *args: executable)
+    assert remote_host.run() is None
+    ((event, payload),) = remote_host.events
+    assert event == "host_fallback" and payload["host"] == "lab"
+    assert reason in payload["reason"]
+
+
+def test_failed_fetch_does_not_publish_success(remote_host, monkeypatch):
+    monkeypatch.setenv("HOST_EXEC_TEST_FETCH_LIMIT", "1")
+    batch = _evidence_batch(remote_host.batch)
+    assert remote_host.run(batch) is None
+    ((event, payload),) = remote_host.events
+    assert event == "host_fallback" and payload["kind"] == "evidence"
+    assert "fetch" in payload["reason"] and "exceed" in payload["reason"]
+    assert not batch.evidence_dir.exists() and not batch.logs_dir.exists()
+
+
+def test_completed_empty_batch_is_not_fallback(remote_host):
+    assert remote_host.run(replace(remote_host.batch, steps=())) == []
+    assert [name for name, _ in remote_host.events] == ["host_batch"]

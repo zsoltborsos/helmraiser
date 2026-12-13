@@ -15,6 +15,8 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import zlib
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from string import Template
@@ -26,6 +28,17 @@ from helmraiser.loop.evidence import EvidenceResult
 from helmraiser.loop.verify import VerifyResult
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ServiceSpec
+
+_EVENT = Callable[[str, dict[str, Any]], None]
+_HOST_ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    RuntimeError,
+    OverflowError,
+    subprocess.SubprocessError,
+)
+_EXECUTABLES: dict[tuple[str, str], Path] = {}
 
 
 class StepSetup(TypedDict):
@@ -331,3 +344,145 @@ def _fetch_outputs(host: hosts.Host, executable: Path, batch: StepBatch) -> None
         root = Path(staging)
         _copy_outputs(root / "evidence", batch.evidence_dir)
         _copy_outputs(root / "logs", batch.logs_dir)
+
+
+def _host_executable(host: hosts.Host) -> tuple[Path, str]:
+    commit, repo = hosts.code_commit()
+    key = (host.name, commit)
+    if key not in _EXECUTABLES:
+        _EXECUTABLES[key] = hosts.ensure_code(host, commit, repo)
+    return _EXECUTABLES[key], commit
+
+
+def _push_mirror(host: hosts.Host, batch: StepBatch) -> None:
+    repos = host.root / "repos"
+    mirror = repos / f"{project_key(batch.project)}.git"
+    mkdir = shlex.join(["mkdir", "-p", "--", str(repos)])
+    exists = shlex.join(["test", "-d", str(mirror)])
+    init = shlex.join(["git", "init", "--bare", "-q", str(mirror)])
+    remote = hosts.run_remote(host, f"{mkdir} && ({exists} || {init})", timeout=30)
+    if remote.returncode:
+        raise RuntimeError(f"mirror init: {_failure_reason(remote.returncode, remote.stderr)}")
+
+    ref = f"refs/helmraiser/runs/{batch.run_id}"
+    push = subprocess.run(
+        [
+            "git",
+            "push",
+            "--quiet",
+            "--no-verify",
+            "--force",
+            hosts.ssh_url(host, mirror),
+            f"{batch.head}:{ref}/head",
+            f"{batch.base}:{ref}/base",
+        ],
+        cwd=batch.project,
+        env={
+            **os.environ,
+            "GIT_SSH_COMMAND": hosts.git_ssh_command(host),
+            "GIT_TERMINAL_PROMPT": "0",
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=300,
+        check=False,
+    )
+    if push.returncode:
+        raise RuntimeError(f"mirror push: {_failure_reason(push.returncode, push.stderr)}")
+
+
+def _short_reason(error: Exception) -> str:
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"host command timed out after {error.timeout:g} seconds"
+    message = str(error).strip()
+    return message.splitlines()[0][:240] if message else "host operation failed"
+
+
+def run_remote_batch(
+    batch: StepBatch,
+    config: Mapping[str, Any],
+    data_dir: Path,
+    on_event: _EVENT,
+) -> list[VerifyResult | EvidenceResult] | None:
+    """Run on the first available opted-in host, or return None to run locally."""
+    from helmraiser.loop.runner import DEFAULT_SETUP_TIMEOUT
+
+    def fallback(host_name: str | None, reason: str) -> None:
+        on_event("host_fallback", {"host": host_name, "kind": batch.kind, "reason": reason})
+
+    try:
+        candidates = hosts.hosts_for_project(config, batch.project)
+        if not candidates:
+            return None
+        reason = ineligible_reason(batch)
+    except _HOST_ERRORS as exc:
+        fallback(None, _short_reason(exc))
+        return None
+    if reason is not None:
+        fallback(None, f"ineligible: {reason}")
+        return None
+
+    for host in candidates:
+        try:
+            slot = acquire_slot(host, data_dir)
+        except OSError as exc:
+            fallback(host.name, _short_reason(exc))
+            return None
+        if slot is not None:
+            break
+    else:
+        fallback(None, "no free slot")
+        return None
+
+    results: list[VerifyResult | EvidenceResult] | None = None
+    event: tuple[str, dict[str, Any]]
+    try:
+        with slot:
+            started = time.monotonic()
+            executable, commit = _host_executable(host)
+            _push_mirror(host, batch)
+            time_budget = (
+                sum(step.timeout for step in batch.steps)
+                + int(config.get("setup_timeout", DEFAULT_SETUP_TIMEOUT))
+                + 300
+            )
+            payload, status, stderr = _run_batch_command(
+                host, executable, batch.request(), time.monotonic() + time_budget
+            )
+            error = payload.get("error") if payload is not None else None
+            if payload is not None and isinstance(error, str) and error.startswith("setup_failed"):
+                if not isinstance(payload.get("setup"), dict):
+                    raise ValueError("missing host setup failure details")
+                event = ("host_setup_failed", {"host": host.name, "setup": payload["setup"]})
+            else:
+                if isinstance(error, str) and error.strip():
+                    raise RuntimeError(error)
+                if status:
+                    raise RuntimeError(_failure_reason(status, stderr))
+                if payload is None:
+                    raise ValueError("missing host result")
+                if payload.get("ok") is not True:
+                    raise ValueError("host batch did not report success")
+                timings = payload.get("timings")
+                if not isinstance(timings, dict):
+                    raise ValueError("host timings must be an object")
+                results = _decode_results(batch, payload)
+                _fetch_outputs(host, executable, batch)
+                event = (
+                    "host_batch",
+                    {
+                        "host": host.name,
+                        "kind": batch.kind,
+                        "timings": timings,
+                        "seconds": time.monotonic() - started,
+                        "code_commit": commit,
+                    },
+                )
+    except (*_HOST_ERRORS, tarfile.TarError, EOFError, zlib.error) as exc:
+        fallback(host.name, _short_reason(exc))
+        return None
+
+    on_event(*event)
+    return results

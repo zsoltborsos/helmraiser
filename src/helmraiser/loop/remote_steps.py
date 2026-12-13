@@ -505,6 +505,7 @@ def run_remote_batch(
                     {
                         "host": host.name,
                         "kind": batch.kind,
+                        "log_prefix": batch.log_prefix,
                         "timings": timings,
                         "seconds": time.monotonic() - started,
                         "code_commit": commit,

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import math
 import os
 import re
@@ -31,7 +32,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn, cast
 
 from helmraiser.code_snapshot import without_snapshot
 from helmraiser.isolation import Isolation, ProcessIsolation, for_level
@@ -79,6 +80,7 @@ from helmraiser.loop.prompts import (
     scope_approved_prompt,
     scope_declined_prompt,
 )
+from helmraiser.loop.remote_steps import StepBatch, StepSetup, run_remote_batch
 from helmraiser.loop.report import (
     APPROVAL_SUBJECTS,
     render_path_scope_failures,
@@ -1642,6 +1644,40 @@ class GovernedRun:
             name="task-paths", passed=False, exit_code=1, seconds=0.0, tail=diagnostic
         )
 
+    def _step_batch(self, kind: Literal["verify", "evidence"], log_prefix: str) -> StepBatch:
+        assert self.worktree is not None and self.base_commit is not None
+        setup: StepSetup | None = None
+        if self.setup:
+            digest = hashlib.sha1(self.setup.encode()).hexdigest()[:12]
+            setup = StepSetup(
+                command=self.setup,
+                key=f"{self.run_id}:{digest}",
+                sandbox=self.setup_config.sandbox,
+                write=self.setup_config.write,
+                allowed_domains=self.setup_config.allowed_domains,
+            )
+        process = self.isolation if isinstance(self.isolation, ProcessIsolation) else None
+        return StepBatch(
+            run_id=self.run_id,
+            project=self.task.project,
+            head=self._git("rev-parse", "HEAD").stdout.strip(),
+            base=self.base_commit,
+            kind=kind,
+            log_prefix=log_prefix,
+            steps=self.task.verify if kind == "verify" else self.task.evidence,
+            env=self.task_env,
+            setup=setup,
+            services=self.service_specs,
+            allowed_domains=process.allowed_domains if process is not None else (),
+            deny_read=process.configured_deny_read() if process is not None else (),
+            tail_lines=self.tail_lines,
+            excerpt_lines=self.excerpt_lines,
+            excerpt_chars=self.excerpt_chars,
+            isolation_level=self.isolation.level,
+            evidence_dir=self.rundir.evidence,
+            logs_dir=self.rundir.logs,
+        )
+
     def _run_verify(
         self, session_id: str, n: int, *, stage: str = "implement", mechanical: bool = False
     ) -> list[VerifyResult]:
@@ -1674,6 +1710,18 @@ class GovernedRun:
                     name="worktree-clean", passed=False, exit_code=1, seconds=0, tail=detail
                 )
             ]
+        if not mechanical:
+            remote = run_remote_batch(
+                self._step_batch("verify", f"verify-{n}"),
+                self.config,
+                self.rundir.path.parent.parent,
+                lambda kind, payload: self._event(
+                    kind, payload, stage=stage, session_id=session_id
+                ),
+            )
+            if remote is not None:
+                # The remote client decodes results according to the batch kind.
+                return cast(list[VerifyResult], remote)
         results = run_verify(
             self.task.verify,
             self.worktree,

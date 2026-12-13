@@ -308,7 +308,7 @@ def _decode_results(
 def _copy_outputs(source: Path, destination: Path) -> None:
     if source.is_symlink() or not source.is_dir():
         return
-    if destination.is_symlink():
+    if destination.is_symlink() or destination.is_file():
         destination.unlink()
     destination.mkdir(parents=True, exist_ok=True)
     for entry in source.iterdir():
@@ -324,9 +324,15 @@ def _copy_outputs(source: Path, destination: Path) -> None:
                 shutil.copyfileobj(src, dst)
 
 
-def _check_artifacts(staged: Path, results: Sequence[VerifyResult | EvidenceResult]) -> None:
-    # The host's glob can match through symlinks, but the overlay skips them.
+def _check_reported_outputs(staged: Path, results: Sequence[VerifyResult | EvidenceResult]) -> None:
+    def require_file(path: Path, label: str) -> None:
+        # The overlay skips symlinks, including symlinked parent directories.
+        if path.resolve() != path or not path.is_file():
+            raise ValueError(f"fetch: a reported {label} could not be published")
+
     for result in results:
+        if result.log is not None:
+            require_file(staged / "logs" / Path(result.log).name, "log")
         if not isinstance(result, EvidenceResult):
             continue
         if not isinstance(result.artifacts, list):
@@ -337,9 +343,7 @@ def _check_artifacts(staged: Path, results: Sequence[VerifyResult | EvidenceResu
             relative = Path(name)
             if not relative.parts or relative.is_absolute() or ".." in relative.parts:
                 raise ValueError("fetch: invalid reported artifact path")
-            path = staged / relative
-            if path.resolve() != path or not path.is_file():
-                raise ValueError("fetch: a reported evidence artifact could not be published")
+            require_file(staged / "evidence" / relative, "evidence artifact")
 
 
 def _fetch_outputs(
@@ -367,7 +371,7 @@ def _fetch_outputs(
             except KeyError as exc:
                 raise tarfile.ExtractError("fetch: archive link target is missing") from exc
         root = Path(staging).resolve()
-        _check_artifacts(root / "evidence", results)
+        _check_reported_outputs(root, results)
         _copy_outputs(root / "evidence", batch.evidence_dir)
         _copy_outputs(root / "logs", batch.logs_dir)
 

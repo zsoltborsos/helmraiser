@@ -529,6 +529,50 @@ def test_evidence_fetches_artifacts_and_failed_step_log(remote_host):
     assert [name for name, _ in remote_host.events] == ["host_batch"]
 
 
+def test_second_batch_can_replace_artifact_file_with_directory(remote_host):
+    for command, artifact, expected in (
+        ("echo first > report", "report", "first\n"),
+        (
+            "rm report && mkdir report && echo second > report/index.txt",
+            "report/index.txt",
+            "second\n",
+        ),
+    ):
+        step = EvidenceStep(
+            "collect", f'cd "$HELMRAISER_EVIDENCE_DIR" && {command}', (artifact,), "report"
+        )
+        batch = replace(remote_host.batch, kind="evidence", steps=(step,))
+        results = remote_host.run(batch)
+        assert results is not None and len(results) == 1, remote_host.events
+        assert results[0].ok and results[0].artifacts == [artifact]
+        assert (batch.evidence_dir / artifact).read_text() == expected
+    assert [event for event, _ in remote_host.events] == ["host_batch", "host_batch"]
+
+
+@pytest.mark.parametrize("kind", ["verify", "evidence"])
+def test_missing_reported_log_falls_back_before_publishing(remote_host, monkeypatch, kind):
+    if kind == "verify":
+        batch = replace(remote_host.batch, steps=(VerifyStep("check", "exit 1"),))
+    else:
+        batch = _evidence_batch(remote_host.batch)
+    batch.logs_dir.mkdir(parents=True)
+    stale_log = batch.logs_dir / f"{batch.log_prefix}-1-{batch.steps[0].name}.log"
+    stale_log.write_text("previous batch")
+    fetch = remote_steps._fetch_outputs
+
+    def fetch_without_reported_log(host, executable, batch, results):
+        (host.root / "runs" / batch.run_id / "logs" / stale_log.name).unlink()
+        fetch(host, executable, batch, results)
+
+    monkeypatch.setattr(remote_steps, "_fetch_outputs", fetch_without_reported_log)
+    assert remote_host.run(batch) is None
+    ((event, payload),) = remote_host.events
+    assert (event, payload["host"], payload["kind"]) == ("host_fallback", "lab", kind)
+    assert "log" in payload["reason"]
+    assert stale_log.read_text() == "previous batch"
+    assert not batch.evidence_dir.exists()
+
+
 def test_reported_symlink_artifact_falls_back_even_if_a_stale_file_exists(remote_host):
     step = EvidenceStep(
         "collect",

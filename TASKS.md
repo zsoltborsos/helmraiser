@@ -175,8 +175,8 @@ stays the queue process. Owner decisions from the grilling session:
   then Mandy; done when a real task's batches ran remotely and a mid-run fallback was shown.
 
 Tasks: `hosts-registry-and-check` and `host-exec-runs-step-batches` landed 2026-12-13;
-`remote-step-batches-client` (3a, the local client) is queued; 3b wires it into the
-runner, `show` and the docs. Proposed deviation (2026-12-13, owner told, not yet confirmed): slots are lock files under
+`remote-step-batches-client` (3a, the local client) landed 2026-12-13;
+`remote-steps-in-runner` (3b) wires it into the runner, `show` and the docs. Proposed deviation (2026-12-13, owner told, not yet confirmed): slots are lock files under
 `<data dir>/hosts/<name>/` and the host of each batch is in its `host_batch` event, so the
 ledger schema does not change.
 

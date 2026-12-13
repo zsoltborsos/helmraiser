@@ -92,9 +92,11 @@ def test_request_matches_host_protocol(batch, kind, step):
         env={"DIR": "${HELMRAISER_WORKTREE}/tmp"},
         setup=setup,
         services=(service,),
+        remote_refs=("refs/tags/*",),
     )
     request = batch.request()
     assert request["protocol"] == host_exec.PROTOCOL
+    assert "remote_refs" not in request
     assert {"isolation_level", "evidence_dir", "logs_dir"}.isdisjoint(request)
     parsed = host_exec._parse_request(request)
     assert (parsed.kind, parsed.run_id, parsed.project) == (
@@ -506,6 +508,46 @@ def test_verify_runs_on_remote_host(remote_host):
     assert payload["code_commit"] == remote.batch.head
     assert set(payload["timings"]) == {"sync", "setup", "services", "steps"}
     assert payload["seconds"] >= max(payload["timings"].values())
+
+
+@pytest.mark.parametrize("configured", [True, False], ids=["configured", "unconfigured"])
+def test_verify_with_and_without_project_refs(remote_host, configured):
+    batch = remote_host.batch
+    release_ref = "refs/remotes/origin/release/v1"
+    tag_ref = "refs/tags/v1"
+    sha = _git(batch.project, "commit-tree", f"{batch.base}^{{tree}}", "-p", batch.base, "-m", "v1")
+    _git(batch.project, "update-ref", release_ref, sha)
+    _git(batch.project, "update-ref", tag_ref, batch.base)
+    assert (
+        _git(batch.project, "for-each-ref", "--contains", sha, "--format=%(refname)") == release_ref
+    )
+
+    command = (
+        f"refs=$(git for-each-ref --contains {sha} --format='%(refname)' "
+        f'refs/remotes/origin/release/) && test "$refs" = {release_ref}'
+    )
+    patterns = ("refs/remotes/origin/release/*", "refs/tags/*") if configured else ()
+    results = remote_host.run(
+        replace(batch, steps=(VerifyStep("release-reachable", command),), remote_refs=patterns)
+    )
+
+    assert results is not None, remote_host.events
+    (result,) = results
+    assert isinstance(result, VerifyResult) and result.passed is configured
+    assert [event for event, _ in remote_host.events] == ["host_batch"]
+    copied_refs = _git(
+        remote_host.mirror, "for-each-ref", "--format=%(refname)", "refs/remotes/", "refs/tags/"
+    ).splitlines()
+    assert copied_refs == ([release_ref, tag_ref] if configured else [])
+
+    calls = [json.loads(line) for line in remote_host.ssh_log.read_text().splitlines()]
+    pushes = [
+        call
+        for call in calls
+        if call[-1].startswith("git-receive-pack ")
+        and shlex.split(call[-1])[1] == str(remote_host.mirror)
+    ]
+    assert len(pushes) == (2 if configured else 1)
 
 
 def _evidence_batch(batch):

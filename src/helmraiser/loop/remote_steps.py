@@ -72,6 +72,7 @@ class StepBatch:
     isolation_level: str
     evidence_dir: Path
     logs_dir: Path
+    remote_refs: tuple[str, ...] = ()
 
     def request(self) -> dict[str, Any]:
         steps = []
@@ -404,33 +405,35 @@ def _push_mirror(host: hosts.Host, batch: StepBatch) -> None:
     if remote.returncode:
         raise RuntimeError(f"mirror init: {_failure_reason(remote.returncode, remote.stderr)}")
 
+    url = hosts.ssh_url(host, mirror)
+    env = {
+        **os.environ,
+        "GIT_SSH_COMMAND": hosts.git_ssh_command(host),
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+    def push(refspecs: Sequence[str], *, prune: bool = False) -> None:
+        options = ["--prune"] if prune else []
+        result = subprocess.run(
+            ["git", "push", "--quiet", "--no-verify", "--force", *options, url, *refspecs],
+            cwd=batch.project,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=300,
+            check=False,
+        )
+        if result.returncode:
+            operation = "mirror refs push" if prune else "mirror push"
+            raise RuntimeError(f"{operation}: {_failure_reason(result.returncode, result.stderr)}")
+
     ref = f"refs/helmraiser/runs/{batch.run_id}"
-    push = subprocess.run(
-        [
-            "git",
-            "push",
-            "--quiet",
-            "--no-verify",
-            "--force",
-            hosts.ssh_url(host, mirror),
-            f"{batch.head}:{ref}/head",
-            f"{batch.base}:{ref}/base",
-        ],
-        cwd=batch.project,
-        env={
-            **os.environ,
-            "GIT_SSH_COMMAND": hosts.git_ssh_command(host),
-            "GIT_TERMINAL_PROMPT": "0",
-        },
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        errors="replace",
-        timeout=300,
-        check=False,
-    )
-    if push.returncode:
-        raise RuntimeError(f"mirror push: {_failure_reason(push.returncode, push.stderr)}")
+    push((f"{batch.head}:{ref}/head", f"{batch.base}:{ref}/base"))
+    if batch.remote_refs:
+        # Prune only project refs, never the run refs pushed above.
+        push([f"{pattern}:{pattern}" for pattern in batch.remote_refs], prune=True)
 
 
 def _short_reason(error: Exception) -> str:

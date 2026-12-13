@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from helmraiser import hosts
 from helmraiser.loop import host_exec, remote_steps
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ServiceSpec, SetupConfig
@@ -178,3 +179,21 @@ def test_eligibility_checks_gitmodules_at_requested_head(batch):
     head = _git(batch.project, "rev-parse", "HEAD")
     assert remote_steps.ineligible_reason(replace(batch, head=head)) == ".gitmodules in head commit"
     assert remote_steps.ineligible_reason(batch) is None
+
+
+def test_acquire_slot(tmp_path):
+    host = hosts.Host("lab", "dev@lab", 22, 2, tmp_path / "host", None)
+    directory = tmp_path / "hosts/lab"
+    with pytest.raises(RuntimeError, match="release first slot"):
+        with remote_steps.acquire_slot(host, tmp_path) as first:
+            assert Path(first.name) == directory / "slot-0.lock"
+            with remote_steps.acquire_slot(host, tmp_path) as second:
+                assert Path(second.name) == directory / "slot-1.lock"
+                assert remote_steps.acquire_slot(host, tmp_path) is None
+            with remote_steps.acquire_slot(host, tmp_path) as reuse:
+                assert reuse.name == second.name
+            raise RuntimeError("release first slot")
+
+    with remote_steps.acquire_slot(host, tmp_path) as reuse:
+        assert reuse.name == first.name
+    assert {file.name for file in directory.iterdir()} == {"slot-0.lock", "slot-1.lock"}

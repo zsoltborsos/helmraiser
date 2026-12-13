@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import re
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from string import Template
-from typing import Any, Literal, TypedDict
+from typing import Any, BinaryIO, Literal, TypedDict
 
+from helmraiser import hosts
 from helmraiser.loop import host_exec
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ServiceSpec
@@ -122,3 +124,21 @@ def ineligible_reason(batch: StepBatch) -> str | None:
         check=False,
     )
     return ".gitmodules in head commit" if probe.returncode == 0 else None
+
+
+def acquire_slot(host: hosts.Host, data_dir: Path) -> BinaryIO | None:
+    """Lock the first free host slot; closing the returned file releases it."""
+    directory = data_dir / "hosts" / host.name
+    directory.mkdir(parents=True, exist_ok=True)
+    for index in range(host.slots):
+        slot = (directory / f"slot-{index}.lock").open("ab")
+        try:
+            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            slot.close()
+        except BaseException:
+            slot.close()
+            raise
+        else:
+            return slot
+    return None

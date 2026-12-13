@@ -679,3 +679,51 @@ def test_failed_fetch_does_not_publish_success(remote_host, monkeypatch):
 def test_completed_empty_batch_is_not_fallback(remote_host):
     assert remote_host.run(replace(remote_host.batch, steps=())) == []
     assert [name for name, _ in remote_host.events] == ["host_batch"]
+
+
+def test_drop_remote_run_is_idempotent(remote_host):
+    remote = remote_host
+    batch = _evidence_batch(remote.batch)
+    assert remote.run(batch), remote.events
+    run_dir = remote.host.root / "runs" / batch.run_id
+    artifact = batch.evidence_dir / "nested/data.txt"
+    assert remote.worktree.is_dir() and run_dir.is_dir()
+    assert remote.mirror.is_dir() and artifact.is_file()
+    remote.events.clear()
+    remote.config.pop("remote_projects")
+
+    for _ in range(2):
+        remote_steps.drop_remote_run(
+            remote.config, batch.project, batch.run_id, ["lab"], remote.on_event
+        )
+        assert not remote.worktree.exists() and not run_dir.exists()
+        ref = f"refs/helmraiser/runs/{batch.run_id}/head"
+        assert _git(remote.mirror, "rev-parse", ref) == batch.head
+        assert artifact.read_text() == "artifact\n"
+        assert not remote.events
+
+
+def test_drop_remote_run_continues_after_failure(remote_host):
+    remote = remote_host
+    assert remote.run(), remote.events
+    assert remote.worktree.is_dir()
+    remote.events.clear()
+    remote.ssh_log.write_text("")
+    remote_steps.drop_remote_run(
+        remote.config,
+        remote.batch.project,
+        remote.batch.run_id,
+        ["unknown", "unknown", "lab", "lab"],
+        remote.on_event,
+    )
+    assert remote.events == [("host_drop_failed", {"host": "unknown", "reason": "unknown host"})]
+    assert not remote.worktree.exists()
+    (ssh_call,) = [json.loads(line) for line in remote.ssh_log.read_text().splitlines()]
+    assert shlex.split(ssh_call[-1])[1:] == [
+        "host-exec",
+        "drop",
+        remote_steps.project_key(remote.batch.project),
+        remote.batch.run_id,
+        "--root",
+        str(remote.host.root),
+    ]

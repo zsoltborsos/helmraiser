@@ -16,7 +16,7 @@ import tarfile
 import tempfile
 import time
 import zlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from string import Template
@@ -168,9 +168,8 @@ def acquire_slot(host: hosts.Host, data_dir: Path) -> BinaryIO | None:
     return None
 
 
-def _host_exec_argv(host: hosts.Host, executable: Path, *args: str) -> list[str]:
-    command = shlex.join([str(executable), "host-exec", *args, "--root", str(host.root)])
-    return hosts.ssh_argv(host, command)
+def _host_exec_command(host: hosts.Host, executable: Path, *args: str) -> str:
+    return shlex.join([str(executable), "host-exec", *args, "--root", str(host.root)])
 
 
 def _run_batch_command(
@@ -190,7 +189,7 @@ def _run_batch_command(
 
     with (
         subprocess.Popen(
-            _host_exec_argv(host, executable, "run"),
+            hosts.ssh_argv(host, _host_exec_command(host, executable, "run")),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -327,7 +326,7 @@ def _copy_outputs(source: Path, destination: Path) -> None:
 
 def _fetch_outputs(host: hosts.Host, executable: Path, batch: StepBatch) -> None:
     result = subprocess.run(
-        _host_exec_argv(host, executable, "fetch", batch.run_id),
+        hosts.ssh_argv(host, _host_exec_command(host, executable, "fetch", batch.run_id)),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=300,
@@ -486,3 +485,42 @@ def run_remote_batch(
 
     on_event(*event)
     return results
+
+
+def drop_remote_run(
+    config: Mapping[str, Any],
+    project: Path,
+    run_id: str,
+    host_names: Iterable[str],
+    on_event: _EVENT,
+) -> None:
+    """Best-effort cleanup on the named hosts, even if the project opted out."""
+    names = dict.fromkeys(host_names)
+    if not names:
+        return
+
+    def failed(name: str, reason: str) -> None:
+        on_event("host_drop_failed", {"host": name, "reason": reason})
+
+    try:
+        registry = hosts.load_hosts(config)
+        key = project_key(project)
+    except _HOST_ERRORS as exc:
+        for name in names:
+            failed(name, _short_reason(exc))
+        return
+
+    for name in names:
+        host = registry.get(name)
+        if host is None:
+            failed(name, "unknown host")
+            continue
+        try:
+            executable, _ = _host_executable(host)
+            command = _host_exec_command(host, executable, "drop", key, run_id)
+            result = hosts.run_remote(host, command, timeout=120)
+        except _HOST_ERRORS as exc:
+            failed(name, _short_reason(exc))
+            continue
+        if result.returncode:
+            failed(name, _failure_reason(result.returncode, result.stderr))

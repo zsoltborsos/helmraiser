@@ -1185,3 +1185,197 @@ def test_land_series_refuses_upfront(env, series, case, message, tmp_path, git_i
     assert [env.ledger.get_run(run_id) for run_id in ids] == rows
     assert [env.ledger.approvals(run_id) for run_id in ids] == approvals
     assert git(env.origin, "show-ref") == refs_before
+
+
+def test_land_series_overlap_keeps_pending(env, cli_env):  # noqa: F811
+    cli_env["max_runs_per_project"] = 2
+    middle = "context\n" * 12
+    (env.project / "shared.txt").write_text(f"top\n{middle}bottom\n")
+    git(env.project, "add", "shared.txt")
+    git(env.project, "commit", "-m", "Add shared file")
+    git(env.project, "push", "origin", "main")
+    before = git(env.origin, "rev-parse", "main")
+    first = env.new(
+        task_id="first",
+        marker="shared.txt",
+        content=f"first edit\n{middle}bottom\n",
+        paths=("shared.txt",),
+    )
+    a = first["run_id"]
+    approved = invoke("approve", a, "--json", data_dir=env.data)
+    assert approved.exit_code == 0, approved.output
+    assert json.loads(approved.stdout)["pr_url"] == "https://example.test/pr/1"
+    first_head = git(env.origin, "rev-parse", f"refs/heads/{first['branch_name']}")
+    assert git(env.origin, "rev-parse", "main") == before
+
+    content = f"top\n{middle}second edit\n"
+    second = env.new(task_id="second", marker="shared.txt", content=content, paths=("shared.txt",))
+    third = env.new(task_id="third", marker="third.txt", paths=("third.txt",))
+    b, c = second["run_id"], third["run_id"]
+    branch = f"refs/heads/{second['branch_name']}"
+    second_head = git(env.project, "rev-parse", branch)
+    # Git can merge these edits: the series refuses because the *path* overlaps.
+    assert git(env.project, "merge-tree", "--write-tree", first_head, second_head)
+    approvals = env.ledger.approvals(b)
+    second_row, third_row = env.ledger.get_run(b), env.ledger.get_run(c)
+    worktree = Path(second["worktree_path"])
+    worktree_status = git(worktree, "status", "--porcelain")
+    ids = [a, b, c]
+
+    result = env.land_refs(ids)
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert not payload["landed"] and payload["remaining"] == [c]
+    merged, stopped = payload["runs"]
+    assert merged["landed"] and merged["run_id"] == a
+    assert _show(env, first)["last_land"]["result"] == "merged"
+    assert git(env.origin, "rev-parse", "main") == first_head
+    assert stopped["run_id"] == b and not stopped["landed"]
+    assert stopped["steps"][-1] == {
+        "name": "approve",
+        "status": "failed",
+        "detail": payload["error"],
+    }
+    assert "overlapping paths: shared.txt" in payload["error"]
+    assert f"helmraiser rework {b} --rebase" in payload["error"]
+    assert env.ledger.get_run(b) == second_row and env.ledger.get_run(c) == third_row
+    assert second_row["status"] == "awaiting_approval" and not second_row["pr_url"]
+    assert (
+        env.ledger.approvals(b) == approvals and env.ledger.pending_approval(b)["kind"] == "merge"
+    )
+    assert git(env.project, "rev-parse", branch) == second_head
+    assert git(env.origin, "for-each-ref", branch) == ""
+    assert git(worktree, "status", "--porcelain") == worktree_status
+    assert (worktree / "shared.txt").read_text() == content
+    assert env.ledger.events(b, types=("land",)) == []
+    assert sum(call.startswith("pr create ") for call in env.calls()) == 1
+
+    result = env.land_refs(ids, json_output=False)
+
+    assert result.exit_code == 1, result.output
+    lines = result.stdout.splitlines()
+    assert lines[0] == f"Run {a}" and lines[1].startswith("preflight: ok:")
+    assert lines[lines.index(f"Run {b}") + 1].startswith("preflight: ok:")
+    assert f"Run {c}" not in lines
+    assert lines[-1] == f"Landed: {a}; stopped: {b}; remaining: {c}"
+
+
+def test_land_series_first_ci_failure(env, series):
+    first, second = series
+    a, b = first["run_id"], second["run_id"]
+    base = git(env.origin, "rev-parse", "main")
+    branch = f"refs/heads/{second['branch_name']}"
+    second_head = git(env.project, "rev-parse", branch)
+    second_row = env.ledger.get_run(b)
+    pending = env.ledger.pending_approval(b)
+    env.checks.write_text("1|checks failed\n")
+
+    result = env.land_refs([a, b], "--no-ci")
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert not payload["landed"] and payload["remaining"] == [b]
+    (stopped,) = payload["runs"]
+    assert stopped["run_id"] == a and not stopped["landed"]
+    assert stopped["steps"][-1] == {"name": "ci", "status": "failed", "detail": payload["error"]}
+    assert "checks failed" in payload["error"]
+    assert git(env.origin, "rev-parse", "main") == base
+    create, view, check = env.calls()
+    assert create.startswith(f"pr create --base main --head {first['branch_name']} ")
+    assert view == "pr view https://example.test/pr/1 --json headRefOid"
+    assert check == "pr checks https://example.test/pr/1"
+    assert env.ledger.get_run(b) == second_row and env.ledger.pending_approval(b) == pending
+    assert git(env.project, "rev-parse", branch) == second_head
+    assert git(env.origin, "for-each-ref", branch) == ""
+
+
+def test_land_series_hold(env, series, fake_lb):
+    ids = [run["run_id"] for run in series]
+    approvals = [env.ledger.approvals(run_id) for run_id in ids]
+    refs_before = git(env.origin, "show-ref")
+    holds = [{"id": "hold-1", "title": "Tunnel open", "release": "close tunnel", "until": None}]
+    fake_lb.write_script({"check#merge": {"exit": 3, "stdout": json.dumps(holds)}})
+
+    result = env.land_refs(ids)
+
+    assert result.exit_code == 3, result.output
+    payload = json.loads(result.stdout)
+    assert not payload["landed"] and payload["remaining"] == ids[1:]
+    (stopped,) = payload["runs"]
+    assert stopped["run_id"] == ids[0] and stopped["holds"] == holds
+    assert stopped["steps"][-1] == {
+        "name": "leeboard",
+        "status": "blocked",
+        "detail": payload["error"],
+    }
+    assert env.calls() == []
+    assert [env.ledger.approvals(run_id) for run_id in ids] == approvals
+    assert git(env.origin, "show-ref") == refs_before
+
+
+def test_land_series_refreshes_eligibility(env, series, monkeypatch):
+    first, second = series
+    a, b = first["run_id"], second["run_id"]
+    pending = env.ledger.pending_approval(b)
+    real_wait = landing.wait_for_checks
+
+    def wait(*args, **kwargs):
+        env.ledger.decide_approval(pending["id"], "superseded")
+        env.ledger.record_approval(b, "scope", "pending")
+        return real_wait(*args, **kwargs)
+
+    monkeypatch.setattr(landing, "wait_for_checks", wait)
+    branch = f"refs/heads/{second['branch_name']}"
+    second_head = git(env.project, "rev-parse", branch)
+    result = env.land_refs([a, b])
+
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.stdout)
+    assert not payload["landed"] and payload["remaining"] == []
+    merged, stopped = payload["runs"]
+    assert merged["run_id"] == a and merged["landed"]
+    assert git(env.origin, "rev-parse", "main") == merged["head"]
+    assert stopped == {"run_id": b, "landed": False, "error": payload["error"], "steps": []}
+    assert "pending approval scope, not merge" in payload["error"]
+    assert env.ledger.pending_approval(b)["kind"] == "scope"
+    assert not env.ledger.get_run(b)["pr_url"]
+    assert env.ledger.events(b, types=("land",)) == []
+    assert all(second["branch_name"] not in call and "/pr/2" not in call for call in env.calls())
+    assert git(env.project, "rev-parse", branch) == second_head
+    assert git(env.origin, "for-each-ref", branch) == ""
+
+
+def test_land_series_resumes_after_stop(env, series):
+    ids = [run["run_id"] for run in series]
+    env.checks.write_text("0|passed\n1|second failed\n")
+    result = env.land_refs(ids)
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert not payload["landed"] and payload["remaining"] == []
+    merged, stopped = payload["runs"]
+    assert merged["run_id"] == ids[0] and merged["landed"]
+    assert stopped["run_id"] == ids[1] and not stopped["landed"]
+    assert stopped["steps"][-1]["name"] == "ci" and "second failed" in stopped["error"]
+    assert git(env.origin, "rev-parse", "main") == merged["head"]
+    approvals = [env.ledger.approvals(run_id) for run_id in ids]
+    calls_before = len(env.calls())
+    env.checks.write_text("0|passed\n")
+
+    result = env.land_refs(ids)
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["landed"] and payload["remaining"] == []
+    assert [run["run_id"] for run in payload["runs"]] == ids
+    assert [run["pr_url"] for run in payload["runs"]] == [
+        "https://example.test/pr/1",
+        "https://example.test/pr/2",
+    ]
+    assert [call for call in env.calls()[calls_before:] if "/pr/1" in call] == [
+        "pr view https://example.test/pr/1 --json state"
+    ]
+    assert sum(call.startswith("pr create ") for call in env.calls()) == 2
+    assert [env.ledger.approvals(run_id) for run_id in ids] == approvals
+    for path in ("first.txt", "second.txt"):
+        assert git(env.origin, "show", f"main:{path}") == "ok"

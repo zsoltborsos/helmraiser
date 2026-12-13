@@ -76,7 +76,8 @@ def run(root: Path = typer.Option(..., "--root", help="Absolute host state direc
             raise typer.Exit(130) from None
         raise typer.Exit(2) from None
 
-    from helmraiser.loop.host_exec import _Disconnected, run_batch
+    from helmraiser.loop.host_exec import run_batch
+    from helmraiser.loop.shell import ShellCancelled
 
     fd = _fileno(stdin) if current_thread() is main_thread() else None
     watch: _StdinWatch | None = None
@@ -87,7 +88,7 @@ def run(root: Path = typer.Option(..., "--root", help="Absolute host state direc
             # EOF can race with the final cleanup and the result decision. It wins
             # if the watcher recorded it before this terminal emission.
             if event.get("error") != "disconnected":
-                raise _Disconnected
+                raise ShellCancelled
         _emit_json(event)
         if event["event"] == "phase" and watch is None and fd is not None:
             # The batch's SIGTERM handler and cleanup are active by the first phase.

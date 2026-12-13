@@ -748,7 +748,11 @@ def test_drop_does_not_delete_an_unregistered_worktree(mirror, fake_docker, caps
 
 @contextmanager
 def batch_process(
-    root: Path, tmp_path: Path, *, disconnect_seen: Path | None = None
+    root: Path,
+    tmp_path: Path,
+    *,
+    disconnect_seen: Path | None = None,
+    shell_window: str | None = None,
 ) -> Iterator[subprocess.Popen[str]]:
     # Stub only the host capabilities; the CLI's shell launcher and process-group
     # controller stay real and manage only the child spawned by this batch.
@@ -772,12 +776,52 @@ if sys.orig_argv[1:3] == ["-m", "helmraiser"]:
             return install(signum, handler)
 
         signal.signal = observe_install
+
+    if window := os.environ.get("HOST_EXEC_TEST_SHELL_WINDOW"):
+        import subprocess, time
+        from helmraiser.loop import shell
+
+        def pause(pid):
+            ready = Path(__file__).with_name("shell-ready")
+            pending = ready.with_suffix(".tmp")
+            pending.write_text(str(pid))
+            pending.rename(ready)
+            deadline = time.monotonic() + 12
+            while not ready.with_name("release-shell").exists():
+                if time.monotonic() >= deadline:
+                    raise AssertionError("test did not release shell")
+                time.sleep(0.02)
+
+        if window == "launch":
+            init = subprocess.Popen.__init__
+
+            def pause_after_spawn(self, *args, **kwargs):
+                init(self, *args, **kwargs)
+                if kwargs.get("start_new_session"):
+                    pause(self.pid)
+
+            subprocess.Popen.__init__ = pause_after_spawn
+        else:
+            waitid = os.waitid
+            shell.STOP_GRACE_SECONDS = 0.5
+
+            def pause_in_grace(idtype, pid, options):
+                status = waitid(idtype, pid, options)
+                if status is None and options & os.WNOWAIT:
+                    pause(pid)
+                return status
+
+            os.waitid = pause_in_grace
 """)
     src = Path(host_exec.__file__).resolve().parents[2]
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(tmp_path), str(src)))}
-    env.pop("HOST_EXEC_TEST_DISCONNECT_SEEN", None)
-    if disconnect_seen is not None:
-        env["HOST_EXEC_TEST_DISCONNECT_SEEN"] = str(disconnect_seen)
+    for name, value in (
+        ("HOST_EXEC_TEST_DISCONNECT_SEEN", disconnect_seen),
+        ("HOST_EXEC_TEST_SHELL_WINDOW", shell_window),
+    ):
+        env.pop(name, None)
+        if value is not None:
+            env[name] = str(value)
     with subprocess.Popen(
         [sys.executable, "-m", "helmraiser", "host-exec", "run", "--root", str(root)],
         env=env,
@@ -804,6 +848,13 @@ if sys.orig_argv[1:3] == ["-m", "helmraiser"]:
 def send_request(proc, request):
     proc.stdin.write(json.dumps(request) + "\n")
     proc.stdin.flush()
+
+
+def wait_for_marker(path, proc):
+    deadline = time.monotonic() + 10
+    while not path.exists() and proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert path.is_file(), f"batch did not reach {path.name}"
 
 
 def test_stdin_eof_during_first_checkout_allows_retry_and_drop(
@@ -840,12 +891,6 @@ sys.stdout.buffer.write(contents)
     batch_request.update(
         head=git(mirror, "rev-parse", "main"), steps=[verify_step(run="test -s README.md")]
     )
-
-    def wait_for_marker(path, proc):
-        deadline = time.monotonic() + 10
-        while not path.exists() and proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert path.is_file(), f"did not reach {path.name} during initial checkout"
 
     with batch_process(root, tmp_path, disconnect_seen=seen) as proc:
         try:
@@ -908,11 +953,63 @@ def test_stdin_eof_stops_step_and_services(mirror, batch_request, tmp_path, fake
         {"event": "result", "ok": False, "error": "disconnected"}
     ]
     assert events[-1]["event"] == "result"
+    assert not same_process(pid, start_token)
+    assert not fake_docker.containers()
+
+
+def same_process(pid, start_token):
     try:
-        still_same_process = process_start_token(pid) == start_token
+        return process_start_token(pid) == start_token
     except (FileNotFoundError, ProcessLookupError):
-        still_same_process = False
-    assert not still_same_process
+        return False
+
+
+@pytest.mark.parametrize("window", ["launch", "teardown"])
+def test_stdin_eof_defers_until_step_can_be_safely_reaped(
+    mirror, batch_request, tmp_path, fake_docker, window
+):
+    root = mirror.parent.parent
+    ready, release, seen, fallback = (
+        tmp_path / name for name in ("shell-ready", "release-shell", "seen", "stop-payload")
+    )
+    step = (
+        "import signal, sys, time\n"
+        "from pathlib import Path\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "deadline = time.monotonic() + 25\n"
+        "while not Path(sys.argv[1]).exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+    )
+    batch_request.update(
+        services=[service_for()],
+        steps=[
+            verify_step(
+                run="exec " + shlex.join([sys.executable, "-c", step, str(fallback)]), timeout=3
+            )
+        ],
+    )
+    with batch_process(root, tmp_path, disconnect_seen=seen, shell_window=window) as proc:
+        try:
+            try:
+                send_request(proc, batch_request)
+                wait_for_marker(ready, proc)
+                pid = int(ready.read_text())
+                start_token = process_start_token(pid)
+                assert fake_docker.containers()
+                proc.stdin.close()
+                proc.stdin = None
+                wait_for_marker(seen, proc)  # The handler returned while the child was live.
+                assert same_process(pid, start_token)
+                assert proc.poll() is None
+            finally:
+                release.touch()
+            stdout, stderr = proc.communicate(timeout=15)
+            assert proc.returncode == 130, (stdout, stderr)
+            assert not same_process(pid, start_token)
+        finally:
+            fallback.touch()  # Let the test payload exit even if process cleanup regresses.
+    events = [json.loads(line) for line in stdout.splitlines()]
+    assert events[-1] == {"event": "result", "ok": False, "error": "disconnected"}
     assert not fake_docker.containers()
 
 

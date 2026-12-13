@@ -18,7 +18,9 @@ import re
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,6 +43,46 @@ SCRIPT_THRESHOLD = 4096
 STOP_GRACE_SECONDS = 5.0
 _CONTROLLER: ProcessController = PosixProcessController()
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+class ShellCancelled(BaseException):
+    """An opt-in interruption, not a failed shell command."""
+
+
+class ShellCancellation:
+    """Defer a signal-triggered cancellation except while waiting for a child."""
+
+    def __init__(self) -> None:
+        self.cancelled = self._waiting = False
+
+    def request(self) -> None:
+        if not self.cancelled:
+            self.cancelled = True
+            if self._waiting:
+                raise ShellCancelled
+
+    def check(self) -> None:
+        if self.cancelled:
+            raise ShellCancelled
+
+    @contextmanager
+    def activate(self) -> Iterator[None]:
+        token = _CANCELLATION.set(self)
+        try:
+            yield
+        finally:
+            _CANCELLATION.reset(token)
+
+    def _wait(self, proc: subprocess.Popen[str], timeout: float) -> tuple[str, str]:
+        try:
+            self._waiting = True
+            self.check()  # Handles a request that arrived in Popen or __enter__.
+            return proc.communicate(timeout=timeout)
+        finally:
+            self._waiting = False
+
+
+_CANCELLATION: ContextVar[ShellCancellation | None] = ContextVar("shell_cancellation", default=None)
 
 
 @dataclass(frozen=True)
@@ -106,24 +148,37 @@ def _communicate(
     argv: list[str], cwd: Path, timeout: float, env: dict[str, str], stdin: int | None
 ) -> subprocess.CompletedProcess[str]:
     """``subprocess.run`` with captured output, but stopping the whole process group."""
-    with subprocess.Popen(
-        argv,
-        cwd=str(cwd),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        stdin=stdin,
-        start_new_session=True,
-    ) as proc:
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except BaseException:
-            _stop_group(proc)
-            raise
+    cancellation = _CANCELLATION.get()
+    if cancellation is not None:
+        cancellation.check()
+    try:
+        with subprocess.Popen(
+            argv,
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            stdin=stdin,
+            start_new_session=True,
+        ) as proc:
+            try:
+                if cancellation is None:
+                    stdout, stderr = proc.communicate(timeout=timeout)
+                else:
+                    stdout, stderr = cancellation._wait(proc, timeout)
+            except BaseException:
+                if cancellation is not None:
+                    cancellation._waiting = False
+                _stop_group(proc)
+                raise
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    finally:
+        # A timeout and a disconnect may race; honor the latter only after reaping.
+        if cancellation is not None:
+            cancellation.check()
 
 
 def _run(

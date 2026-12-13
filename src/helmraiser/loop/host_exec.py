@@ -28,7 +28,7 @@ from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.evidence import EvidenceResult, run_evidence
 from helmraiser.loop.excerpt import FailureReport
 from helmraiser.loop.services import RunningService, ServiceError, stop_services
-from helmraiser.loop.shell import run_shell, tail_lines
+from helmraiser.loop.shell import ShellCancellation, ShellCancelled, run_shell, tail_lines
 from helmraiser.loop.verify import VerifyResult, run_verify
 from helmraiser.task import project as project_config
 from helmraiser.task.model import EvidenceStep, VerifyStep
@@ -223,31 +223,16 @@ def _parse_request(value: object) -> _BatchRequest:
     )
 
 
-class _Disconnected(BaseException):
-    """Unwind a running command through its process-group cleanup."""
-
-
 def run_batch(request: dict, root: Path, emit: Callable[[dict], None]) -> int:
     """Run a batch; failing steps still count as a completed batch."""
-    disconnected = executing = False
+    cancellation = ShellCancellation()
     previous = None
 
     def disconnect(_signum: int, _frame: FrameType | None) -> None:
-        nonlocal disconnected
-        if not disconnected:
-            disconnected = True
-            if executing:
-                raise _Disconnected
-
-    def sync_complete() -> None:
-        # Do not kill Git midway through creating or updating a linked worktree.
-        nonlocal executing
-        executing = True
-        if disconnected:
-            raise _Disconnected
+        cancellation.request()
 
     try:
-        with suppress(_Disconnected, BrokenPipeError):
+        with suppress(ShellCancelled, BrokenPipeError):
             try:
                 try:
                     spec, root = _parse_request(request), _root_path(root)
@@ -258,10 +243,10 @@ def run_batch(request: dict, root: Path, emit: Callable[[dict], None]) -> int:
                 if current_thread() is main_thread():
                     previous = signal.signal(signal.SIGTERM, disconnect)
                 try:
-                    payload = _run_phases(spec, root, emit, sync_complete)
+                    with cancellation.activate():
+                        payload = _run_phases(spec, root, emit, cancellation)
                     result, code = {"ok": True, **payload}, 0
                 finally:
-                    executing = False
                     _stop_batch_services(spec.run_id)
             except _BatchError as exc:
                 result, code = {"ok": False, **exc.fields}, exc.code
@@ -269,7 +254,7 @@ def run_batch(request: dict, root: Path, emit: Callable[[dict], None]) -> int:
                 raise
             except _HOST_ERRORS as exc:
                 result, code = {"ok": False, "error": f"host_error: {exc}"}, 1
-            if not disconnected:
+            if not cancellation.cancelled:
                 emit({"event": "result", **result})
                 return code
         with suppress(BrokenPipeError):
@@ -281,10 +266,16 @@ def run_batch(request: dict, root: Path, emit: Callable[[dict], None]) -> int:
 
 
 @contextmanager
-def _phase(name: str, timings: dict[str, float], emit: Callable[[dict], None]) -> Iterator[None]:
+def _phase(
+    name: str,
+    timings: dict[str, float],
+    emit: Callable[[dict], None],
+    cancellation: ShellCancellation,
+) -> Iterator[None]:
     started = time.monotonic()
     try:
         emit({"event": "phase", "phase": name, "status": "start", "seconds": 0.0})
+        cancellation.check()
         yield
     finally:
         timings[name] = time.monotonic() - started
@@ -292,14 +283,14 @@ def _phase(name: str, timings: dict[str, float], emit: Callable[[dict], None]) -
 
 
 def _run_phases(
-    spec: _BatchRequest, root: Path, emit: Callable[[dict], None], sync_complete: Callable[[], None]
+    spec: _BatchRequest, root: Path, emit: Callable[[dict], None], cancellation: ShellCancellation
 ) -> dict[str, Any]:
     from helmraiser.loop import runner
 
     timings: dict[str, float] = {}
-    with _phase("sync", timings, emit):
+    with _phase("sync", timings, emit, cancellation):
         worktree = _sync_worktree(spec, root)
-        sync_complete()
+        cancellation.check()  # Let Git finish updating the linked worktree first.
         rundir = RunDir(spec.run_id, data_dir=root)
         for path in (rundir.evidence, rundir.logs):
             path.mkdir(parents=True, exist_ok=True)
@@ -312,16 +303,19 @@ def _run_phases(
 
     helmraiser = runner.helmraiser_env(spec.run_id, worktree, rundir.evidence, spec.base)
     env = runner.command_env(helmraiser, spec.env)
-    with _phase("setup", timings, emit):
+    with _phase("setup", timings, emit, cancellation):
         setup = _run_setup(spec, root, config, isolation, worktree, rundir, env)
-    with _phase("services", timings, emit):
+    with _phase("services", timings, emit, cancellation):
         _stop_batch_services(spec.run_id)
+        cancellation.check()
         running: list[RunningService] = []
         try:
-            runner.start_services(spec.run_id, spec.services, helmraiser, lambda *_: None, running)
+            runner.start_services(
+                spec.run_id, spec.services, helmraiser, lambda *_: cancellation.check(), running
+            )
         except ServiceError as exc:
             raise _BatchError(5, f"services_failed: {exc}") from exc
-    with _phase("steps", timings, emit):
+    with _phase("steps", timings, emit, cancellation):
         wrap = runner.command_wrap(isolation, worktree, rundir.path, spec.kind, running)
         ports = tuple(service.host_port for service in running)
         failure = replace(spec.failure, log_dir=rundir.logs, provided_ports=ports)

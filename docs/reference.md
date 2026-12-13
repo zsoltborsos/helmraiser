@@ -792,6 +792,10 @@ This diagnostic appears in human failure output and JSON `check.steps[].tail`.
 For unmarked steps, expected red requires a known missing-target diagnostic for a
 literal file mentioned in the task's paths or body that is absent at HEAD. Globs,
 directory-only declarations and targets mentioned only in commands do not qualify.
+The diagnostic can name the file by its repository-relative path or by its path
+relative to a literal, optionally quoted, repository-relative `cd <dir>` at the start
+of a command; a short path without a matching `cd` remains a failure. Pytest can append
+a `::...` node ID to either path spelling.
 `--json` includes a `check` object with `summary`, `error`, and normalized `steps`.
 
 To review a proposal before queueing, use `intake --propose`: it asks the intake model as

@@ -110,7 +110,7 @@ the recorded-head ancestry check.
 See [Running unattended](../../docs/reference.md#running-unattended) and
 [Dependency holds](../../docs/reference.md#dependency-holds).
 
-## 7. Check sandbox readability
+## 7. Check sandbox readability and remote hosts
 
 The home directory is broadly readable except for built-in denials, including
 credential stores such as `~/.ssh`, cloud CLI/browser data and `~/.secrets`, plus
@@ -124,6 +124,16 @@ helmraiser preflight <repo> --run 'ls -A <path> | wc -l'
 Credentials interactive agents use but Helmraiser runs must not read belong in
 `~/.secrets/<project>/`. The sandbox is not a blanket home-directory privacy
 boundary. See [Isolation](../../docs/reference.md#isolation) for read rules and exceptions.
+
+A project can also run its verify and evidence batches on another machine
+(`helmraiser host list` shows which). `intake --check` and `preflight` always run locally,
+so a green check does not prove the step passes there. Keep steps portable: no paths that
+exist only on this machine, no reliance on files in the real home directory, and no refs
+other than the run's head and base. If a step fails only in a run, look at the `hosts:`
+lines of `helmraiser show <run>` before reworking it; when the change is not at fault, fix
+the host or `helmraiser host disable <name> <project-dir>`, then retry. Run a project's full
+checks on a host before enabling it there.
+See [Remote hosts](../../docs/reference.md#remote-hosts).
 
 ## 8. Review before final approval
 
@@ -142,8 +152,11 @@ While the PR remains OPEN, `helmraiser rework <run> --note '<feedback>'` restore
 its worktree and hands the same run back for implementation and governed checks;
 subsequent approval updates the original PR. Closed or merged PRs cannot be
 reworked. Plan/scope approvals instead resume work.
-When the base moved and nothing else needs changing, run
-`helmraiser rework <run> --rebase` with no `--note`. The worker then rebases (merges
+When only the base moved, a PR run needs no rework first: `helmraiser land <run>` merges
+the moved base itself, also for a reworked run whose PR is still open (plain `approve`
+refuses that one). Use `helmraiser rework <run> --rebase` with no `--note` when `land`
+refuses because the base changed the same files, or for a merge-delivery run whose
+`approve` cannot rebase. The worker then rebases (merges
 the base for a published PR), re-verifies and re-reviews with no implement session.
 On a conflict, uncommitted files or a failed verify, it records
 `rebase_mechanical_fallback` and hands the run to the implementer. Add `--note` only
@@ -155,8 +168,11 @@ Count assertions per test file across that diff (some repos ship a script for th
 such as `scripts/assertion-counts.sh BASE HEAD` in Helmraiser or `scripts/removed-assertions.sh`
 in Leeboard), and treat any drop the rework note did not
 ask for as a defect.
-Use `helmraiser land <run>` for governed PR landing, or `helmraiser land A B C` to
-land in that order and stop at the first failure. A PR run reads `landed` once its PR
+Use `helmraiser land <run>` for governed PR landing. For several reviewed runs of
+one project, run `helmraiser land A B C` instead of scripting a loop: it lands them in that
+order and stops at the first that does not merge (failed CI, a hold, or a file that also
+changed on the base), leaving the rest untouched. Fix that run, then rerun the same command;
+merged PRs are skipped. Review every run before you list it: `land` approves. A PR run reads `landed` once its PR
 opens; whether it merged is `land`'s exit code 0 or `last_land.result == "merged"` in
 `helmraiser show <run> --json`, never the status.
 See [Policies](../../docs/reference.md#policies) and

@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import json
+import os
 import re
+import selectors
+import shlex
 import subprocess
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from string import Template
@@ -142,3 +147,115 @@ def acquire_slot(host: hosts.Host, data_dir: Path) -> BinaryIO | None:
         else:
             return slot
     return None
+
+
+def _host_exec_argv(host: hosts.Host, executable: Path, *args: str) -> list[str]:
+    command = shlex.join([str(executable), "host-exec", *args, "--root", str(host.root)])
+    return hosts.ssh_argv(host, command)
+
+
+def _run_batch_command(
+    host: hosts.Host, executable: Path, request: dict[str, Any], deadline: float
+) -> tuple[dict[str, Any] | None, int, str]:
+    """Send one request, keeping stdin open until the host finishes the batch."""
+    pending = memoryview((json.dumps(request) + "\n").encode())
+    line = bytearray()
+    stderr = b""
+    result = None
+
+    def remaining() -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError("host batch timed out")
+        return seconds
+
+    with (
+        subprocess.Popen(
+            _host_exec_argv(host, executable, "run"),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as proc,
+        selectors.DefaultSelector() as selector,
+    ):
+        stdin, stdout, errors = proc.stdin, proc.stdout, proc.stderr
+        assert stdin is not None and stdout is not None and errors is not None
+        try:
+            for pipe in (stdin, stdout, errors):
+                os.set_blocking(pipe.fileno(), False)
+                selector.register(
+                    pipe, selectors.EVENT_WRITE if pipe is stdin else selectors.EVENT_READ
+                )
+
+            def close_input() -> None:
+                if not stdin.closed:
+                    if stdin.fileno() in selector.get_map():
+                        selector.unregister(stdin)
+                    stdin.close()
+
+            # Use the descriptors directly: buffered readline can block on a
+            # partial line or hide lines from the selector.
+            while selector.get_map():
+                for key, _ in selector.select(remaining()):
+                    if key.fileobj is stdin:
+                        if stdin.closed:
+                            continue  # stdout may have closed it in this same select cycle
+                        try:
+                            pending = pending[os.write(key.fd, pending) :]
+                        except BrokenPipeError:
+                            close_input()
+                        except BlockingIOError:
+                            pass
+                        else:
+                            if not pending:
+                                selector.unregister(stdin)
+                        continue
+
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(key.fd)
+                        if key.fileobj is stdout:
+                            close_input()
+                            if line:
+                                raise ValueError("incomplete host JSON line")
+                    elif key.fileobj is errors:
+                        stderr = (stderr + chunk)[-4096:]
+                    else:
+                        parts = chunk.split(b"\n")
+                        for part in parts[:-1]:
+                            line.extend(part)
+                            try:
+                                record = json.loads(line)
+                            except (ValueError, RecursionError) as exc:
+                                raise ValueError("malformed host JSON line") from exc
+                            line.clear()
+                            if not isinstance(record, dict):
+                                raise ValueError("host JSON line is not an object")
+                            if result is None and record.get("event") == "result":
+                                result = record
+                                close_input()
+                        line.extend(parts[-1])
+            status = proc.wait(timeout=remaining())
+            return result, status, stderr.decode(errors="replace")
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError("host batch timed out") from exc
+        finally:
+            stdin.close()  # EOF asks the host to stop, before signalling SSH itself.
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
+def _failure_reason(status: int, stderr: str) -> str:
+    detail = next((line.strip() for line in reversed(stderr.splitlines()) if line.strip()), "")
+    if status == 255:
+        return f"unreachable: {detail or 'SSH exit 255'}"[:240]
+    return (detail or f"exit {status}")[:240]

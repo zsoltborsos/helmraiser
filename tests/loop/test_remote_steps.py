@@ -1,9 +1,13 @@
 """Local remote-step client tests, without live SSH or services."""
 
 import hashlib
+import shlex
 import subprocess
+import sys
+import time
 from dataclasses import replace
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -11,6 +15,7 @@ from helmraiser import hosts
 from helmraiser.loop import host_exec, remote_steps
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ServiceSpec, SetupConfig
+from tests.test_hosts import fake_ssh as _fake_ssh_fixture  # noqa: F401
 
 RUN_ID = "155ed06e-b2ee-437f-8aec-77b4367bea19"
 
@@ -197,3 +202,86 @@ def test_acquire_slot(tmp_path):
     with remote_steps.acquire_slot(host, tmp_path) as reuse:
         assert reuse.name == first.name
     assert {file.name for file in directory.iterdir()} == {"slot-0.lock", "slot-1.lock"}
+
+
+def _executable(path, code):
+    command = shlex.join([sys.executable, "-c", dedent(code)])
+    path.write_text(f'#!/bin/sh\nexec {command} "$@"\n')
+    path.chmod(0o755)
+    return path
+
+
+@pytest.fixture
+def ssh_log(request):
+    return request.getfixturevalue("_fake_ssh_fixture")
+
+
+def test_batch_command_keeps_stdin_open(tmp_path, ssh_log):
+    host = hosts.Host("lab", "dev@lab", 22, 1, tmp_path / "host root", None)
+    executable = _executable(
+        tmp_path / "host's executable",
+        """
+        import json, os, sys
+        assert sys.argv[1:4] == ["host-exec", "run", "--root"], sys.argv
+        assert sys.argv[4].endswith("/host root") and len(sys.argv) == 5
+        request = json.loads(sys.stdin.buffer.readline())
+        assert request == {"data": "x" * (256 * 1024)}
+        os.set_blocking(0, False)
+        try:
+            os.read(0, 1)
+            raise AssertionError("stdin unexpectedly ready before result")
+        except BlockingIOError:
+            pass
+        finally:
+            os.set_blocking(0, True)
+        sys.stderr.write("x" * (256 * 1024) + "\\nlast diagnostic\\n")
+        sys.stderr.flush()
+        os.write(1, b'{"event":"phase"}\\n{"event":"result","ok":true}\\n')
+        assert sys.stdin.read() == ""
+        """,
+    )
+    result, status, stderr = remote_steps._run_batch_command(
+        host, executable, {"data": "x" * (256 * 1024)}, time.monotonic() + 5
+    )
+    assert status == 0, stderr
+    assert result == {"event": "result", "ok": True}
+    assert stderr.endswith("\nlast diagnostic\n") and len(stderr) <= 4096
+
+
+def test_batch_command_times_out_on_partial_line(tmp_path, ssh_log, monkeypatch):
+    host = hosts.Host("lab", "dev@lab", 22, 1, tmp_path, None)
+    executable = _executable(
+        tmp_path / "partial",
+        """
+        import os, sys
+        from pathlib import Path
+        sys.stdin.readline()
+        os.write(1, b'{"event":"res')
+        Path(sys.argv[-1], "partial-written").touch()
+        sys.stdin.read()
+        """,
+    )
+    spawned = []
+    popen = subprocess.Popen
+
+    def record_child(*args, **kwargs):
+        proc = popen(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(remote_steps.subprocess, "Popen", record_child)
+    with pytest.raises(TimeoutError, match="host batch timed out"):
+        remote_steps._run_batch_command(host, executable, {}, time.monotonic() + 1)
+    assert (tmp_path / "partial-written").is_file()
+    assert len(spawned) == 1 and spawned[0].returncode is not None
+    assert all(pipe.closed for pipe in (spawned[0].stdin, spawned[0].stdout, spawned[0].stderr))
+
+
+def test_batch_command_collects_unreachable_status(tmp_path, ssh_log, monkeypatch):
+    host = hosts.Host("lab", "dev@lab", 2222, 1, tmp_path, None)
+    monkeypatch.setenv("FAKE_SSH_UNREACHABLE", "1")
+    result, status, stderr = remote_steps._run_batch_command(
+        host, tmp_path / "unused", {"data": "x" * (256 * 1024)}, time.monotonic() + 5
+    )
+    assert result is None and status == 255
+    assert remote_steps._failure_reason(status, stderr).startswith("unreachable: ssh:")

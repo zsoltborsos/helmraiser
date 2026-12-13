@@ -1,6 +1,7 @@
 """Remote host registry, transport, and readiness tests."""
 
 import json
+import os
 import shlex
 import subprocess
 from dataclasses import FrozenInstanceError
@@ -55,6 +56,7 @@ def test_load_hosts(monkeypatch, tmp_path):
         ("ssh", "dev@my lab"),
         ("ssh", "dev@la\0b"),
         ("ssh", "-dev@lab"),
+        ("ssh", "dev@lab/path"),
         ("port", 0),
         ("port", 65536),
         ("port", "22"),
@@ -113,7 +115,7 @@ def test_invalid_remote_projects(projects):
 
 @pytest.fixture
 def lab(tmp_path):
-    return hosts.Host("lab", "dev@lab", 2222, 1, tmp_path / "host", None)
+    return hosts.Host("lab", "dev@lab", 2222, 1, tmp_path / "lab's code cache", None)
 
 
 @pytest.fixture
@@ -208,3 +210,86 @@ def test_code_commit_unresolved(tmp_project, tmp_path, monkeypatch):
     monkeypatch.setenv(code_snapshot.SNAPSHOT_ENV, "HEAD")
     with pytest.raises(RuntimeError, match="invalid Helmraiser code snapshot commit"):
         hosts.code_commit()
+
+
+@pytest.fixture
+def package_commit(tmp_project):
+    (tmp_project / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "sample"\nversion = "1.0"\n'
+        '[project.scripts]\nhelmraiser = "sample:main"\n'
+    )
+    (tmp_project / "sample.py").write_text("def main():\n    return 0\n")
+    _git(tmp_project, "add", "pyproject.toml", "sample.py")
+    _git(tmp_project, "commit", "-m", "Add minimal console package")
+    return _git(tmp_project, "rev-parse", "HEAD")
+
+
+def test_build_venv_command():
+    assert hosts.BUILD_VENV.splitlines() == [
+        'python3 -m venv "$dest/.venv"',
+        '"$dest/.venv/bin/pip" install -q "$dest"',
+    ]
+
+
+def test_ensure_code(lab, fake_ssh, package_commit, tmp_project, tmp_path, monkeypatch):
+    base = lab.root / "code"
+    current = base / package_commit
+    current.mkdir(parents=True)
+    (current / "partial").touch()
+    (current / ".ready").touch()  # A marker without its executable must not be reused.
+    for index, name in enumerate(("oldest", "old", "recent-1", "recent-2", "recent-3")):
+        other = base / name
+        other.mkdir()
+        marker = other / ".ready"
+        marker.touch()
+        os.utime(marker, (index, index))
+    (base / "missing-marker").mkdir()
+    link = base / "link"
+    link.symlink_to(tmp_project, target_is_directory=True)
+
+    builds = tmp_path / "builds"
+    monkeypatch.setattr(
+        hosts,
+        "BUILD_VENV",
+        'mkdir -p "$dest/.venv/bin"\n'
+        'printf "#!/bin/sh\\nexit 0\\n" > "$entrypoint"\n'
+        'chmod +x "$entrypoint"\n'
+        f"echo built >> {shlex.quote(str(builds))}\n",
+    )
+    entrypoint = hosts.ensure_code(lab, package_commit, tmp_project)
+    assert entrypoint == current / ".venv/bin/helmraiser"
+    assert entrypoint.is_file() and os.access(entrypoint, os.X_OK)
+    assert (current / ".ready").is_file()
+    assert not (current / "partial").exists()
+    assert (current / "sample.py").read_text() == (tmp_project / "sample.py").read_text()
+    assert (
+        _git(lab.root, "--git-dir=code.git", "rev-parse", f"refs/helmraiser/code/{package_commit}")
+        == package_commit
+    )
+    assert hosts.ensure_code(lab, package_commit, tmp_project) == entrypoint
+    assert builds.read_text().splitlines() == ["built"]
+    assert {p.name for p in base.iterdir()} == {
+        package_commit,
+        "recent-1",
+        "recent-2",
+        "recent-3",
+        "link",
+    }
+    assert link.is_symlink() and (tmp_project / "sample.py").is_file()
+    calls = [json.loads(line) for line in fake_ssh.read_text().splitlines()]
+    assert sum(call[-1].startswith("git-receive-pack ") for call in calls) == 2
+
+
+def test_ensure_code_build_failure(lab, fake_ssh, package_commit, tmp_project, monkeypatch):
+    monkeypatch.setattr(hosts, "BUILD_VENV", "echo 'pip failed' >&2\nexit 2\n")
+    with pytest.raises(RuntimeError, match="code sync build failed: pip failed"):
+        hosts.ensure_code(lab, package_commit, tmp_project)
+    assert not (lab.root / "code" / package_commit / ".ready").exists()
+    assert not list((lab.root / "code").glob("*.archive.*"))
+
+
+def test_ensure_code_rejects_invalid_commit(lab, fake_ssh, tmp_project):
+    with pytest.raises(RuntimeError, match="invalid code sync commit"):
+        hosts.ensure_code(lab, "../code.git", tmp_project)
+    assert not fake_ssh.exists()

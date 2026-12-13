@@ -9,6 +9,7 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 from helmraiser import code_snapshot
 
@@ -63,7 +64,7 @@ def load_hosts(config: Mapping[str, object]) -> dict[str, Host]:
         if (
             not isinstance(ssh, str)
             or ssh.startswith("-")
-            or not re.fullmatch(r"[^@\s\x00]+@[^@\s\x00]+", ssh)
+            or not re.fullmatch(r"[^@/\s\x00]+@[^@/\s\x00]+", ssh)
         ):
             raise ValueError(f"{label}: ssh must be user@address with no whitespace")
         port = entry.get("port", 22)
@@ -205,3 +206,105 @@ def code_commit() -> tuple[str, Path]:
     if not _is_commit_id(commit) or (snapshot is not None and commit != revision):
         raise RuntimeError(f"invalid Helmraiser code commit {revision} in {repo}")
     return commit, repo
+
+
+_BUILD_ARCHIVE = """\
+set -e
+store=$1
+dest=$2
+commit=$3
+entrypoint="$dest/.venv/bin/helmraiser"
+if [ -f "$dest/.ready" ] && [ -f "$entrypoint" ] && [ -x "$entrypoint" ]; then
+    exit 0
+fi
+rm -rf -- "$dest"
+mkdir -p -- "$dest"
+# Check the archive producer as well as tar in a shell without pipefail.
+status=$(mktemp "$dest.archive.XXXXXX")
+trap 'rm -f -- "$status"' EXIT
+(git --git-dir "$store" archive "$commit" && printf ok > "$status") | tar -x -C "$dest"
+if [ ! -s "$status" ]; then
+    echo 'git archive failed' >&2
+    exit 1
+fi
+"""
+BUILD_VENV = """\
+python3 -m venv "$dest/.venv"
+"$dest/.venv/bin/pip" install -q "$dest"
+"""
+_BUILD_READY = """\
+if [ ! -f "$entrypoint" ] || [ ! -x "$entrypoint" ]; then
+    echo "missing executable $entrypoint" >&2
+    exit 1
+fi
+touch "$dest/.ready"
+"""
+_PRUNE_CODE = """\
+import shutil
+import sys
+from pathlib import Path
+
+
+def by_ready(path):
+    try:
+        mtime = (path / '.ready').lstat().st_mtime_ns
+    except FileNotFoundError:
+        mtime = float('-inf')
+    return mtime, path.name
+
+
+base, current = sys.argv[1:]
+others = [p for p in Path(base).iterdir()
+          if p.name != current and not p.is_symlink() and p.is_dir()]
+for old in sorted(others, key=by_ready, reverse=True)[3:]:
+    shutil.rmtree(old)
+"""
+
+
+def _require_success(step: str, result: subprocess.CompletedProcess[str]) -> None:
+    if result.returncode:
+        raise RuntimeError(f"code sync {step} failed: {_failure_detail(result)}")
+
+
+def ensure_code(host: Host, commit: str, repo: Path, *, timeout: float = 900) -> Path:
+    """Sync a Helmraiser commit and return its executable path on the remote host."""
+    if not _is_commit_id(commit):
+        raise RuntimeError(f"invalid code sync commit: {commit!r}")
+    commit = commit.lower()
+    store = host.root / "code.git"
+    base = host.root / "code"
+    dest = base / commit
+
+    init = shlex.join(["git", "init", "--bare", "-q", str(store)])
+    _require_success("init", run_remote(host, init, timeout=timeout))
+
+    user, address = host.ssh.split("@", 1)
+    if ":" in address and not address.startswith("["):
+        address = f"[{address}]"
+    url = (
+        f"ssh://{quote(user, safe='')}@{quote(address, safe='[]:')}:{host.port}{quote(str(store))}"
+    )
+    push = _run_text(
+        ["git", "push", "--quiet", "--no-verify", url, f"{commit}:refs/helmraiser/code/{commit}"],
+        cwd=repo,
+        env={**os.environ, "GIT_SSH_COMMAND": git_ssh_command(host)},
+        timeout=timeout,
+    )
+    _require_success("push", push)
+
+    build = shlex.join(
+        [
+            "sh",
+            "-c",
+            _BUILD_ARCHIVE + BUILD_VENV + _BUILD_READY,
+            "helmraiser-build",
+            str(store),
+            str(dest),
+            commit,
+        ]
+    )
+    _require_success("build", run_remote(host, build, timeout=timeout))
+
+    prune = shlex.join(["python3", "-c", _PRUNE_CODE, str(base), commit])
+    _require_success("prune", run_remote(host, prune, timeout=timeout))
+    return dest / ".venv/bin/helmraiser"

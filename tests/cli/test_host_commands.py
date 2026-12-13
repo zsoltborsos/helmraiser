@@ -1,12 +1,15 @@
 """Remote host registry and readiness through the real CLI."""
 
 import json
+import shutil
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from helmraiser import config
+from helmraiser import config, hosts
 from helmraiser.cli import app
 
 runner = CliRunner()
@@ -134,3 +137,116 @@ def test_host_list_invalid_config(isolated_config):
     isolated_config.parent.mkdir()
     isolated_config.write_text('{"hosts": []}')
     assert invoke("list", exit_code=1) == {"error": "hosts must be an object"}
+
+
+@pytest.fixture
+def fake_ssh(tmp_path, monkeypatch):
+    script = Path(__file__).resolve().parents[1] / "mocks" / "fake_ssh.py"
+    log = tmp_path / "ssh.jsonl"
+    monkeypatch.setenv("HELMRAISER_SSH", str(script))
+    monkeypatch.setenv("FAKE_SSH_LOG", str(log))
+    monkeypatch.delenv("FAKE_SSH_UNREACHABLE", raising=False)
+    return log
+
+
+@pytest.fixture
+def check_target(isolated_config, tmp_path, tmp_project, monkeypatch, fake_ssh):
+    root = tmp_path / "host cache"
+    invoke("add", "lab", "--ssh", "dev@lab", "--port", "2222", "--root", root)
+    commit = _git(tmp_project, "rev-parse", "HEAD")
+    monkeypatch.setattr(hosts, "code_commit", lambda: (commit, tmp_project))
+    monkeypatch.setattr(
+        hosts,
+        "BUILD_VENV",
+        'mkdir -p "$dest/.venv/bin"\ntouch "$entrypoint"\nchmod +x "$entrypoint"\n',
+    )
+    return commit, root / "code" / commit / ".venv/bin/helmraiser"
+
+
+@pytest.fixture
+def probe_path(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "probe-bin"
+    bin_dir.mkdir()
+    for command in (
+        "awk",
+        "chmod",
+        "git",
+        "git-receive-pack",
+        "mkdir",
+        "mktemp",
+        "nproc",
+        "rm",
+        "sh",
+        "tar",
+        "touch",
+        "uname",
+    ):
+        binary = shutil.which(command)
+        assert binary is not None, f"missing test dependency: {command}"
+        (bin_dir / command).symlink_to(binary)
+    (bin_dir / "python3").symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    return bin_dir
+
+
+def test_host_check_missing_tools(check_target, probe_path):
+    docker = probe_path / "docker"
+    docker.write_text("#!/bin/sh\necho 28.0.0\nexit 1\n")  # Failed output is not a version.
+    docker.chmod(0o755)
+    commit, entrypoint = check_target
+    report = invoke("check", "lab", exit_code=1)
+    assert report["name"] == "lab"
+    assert report["reachable"] is True
+    assert report["ok"] is False
+    assert report["arch"]
+    assert report["cores"] > 0
+    assert report["memory_bytes"] > 0
+    assert report["git"].startswith("git version ")
+    assert report["docker"] is None
+    assert report["tools"] == {
+        "srt": None,
+        "bwrap": None,
+        "socat": None,
+        "rg": None,
+        "python3": str(probe_path / "python3"),
+    }
+    assert report["problems"] == [
+        "Docker server version unavailable",
+        "missing tool: srt",
+        "missing tool: bwrap",
+        "missing tool: socat",
+        "missing tool: rg",
+    ]
+    assert report["code_commit"] == commit
+    assert report["helmraiser"] == str(entrypoint)
+    assert entrypoint.is_file()
+
+
+def test_host_check_unreachable(check_target, fake_ssh, monkeypatch):
+    monkeypatch.setenv("FAKE_SSH_UNREACHABLE", "1")
+    report = invoke("check", "lab", exit_code=1)
+    assert report["reachable"] is False
+    assert report["ok"] is False
+    assert report["helmraiser"] is None
+    assert report["problems"] == [
+        "SSH probe failed: ssh: connect to host lab port 2222: Connection refused"
+    ]
+    calls = [json.loads(line) for line in fake_ssh.read_text().splitlines()]
+    assert len(calls) == 1 and calls[0][-1].startswith("sh -c ")
+
+
+def test_host_check_human_success(check_target, probe_path):
+    docker = probe_path / "docker"
+    docker.write_text("#!/bin/sh\necho 28.0.0\n")
+    docker.chmod(0o755)
+    for tool in ("srt", "bwrap", "socat", "rg"):
+        (probe_path / tool).symlink_to("sh")  # The probe only looks up these tools.
+    commit, entrypoint = check_target
+    result = runner.invoke(app, ["host", "check", "lab"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert "reachable: True" in result.output
+    assert "docker: 28.0.0" in result.output
+    assert f"  srt: {probe_path / 'srt'}" in result.output
+    assert f"code_commit: {commit}" in result.output
+    assert f"helmraiser: {entrypoint}" in result.output
+    assert "problems: (none)" in result.output

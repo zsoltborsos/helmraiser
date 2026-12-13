@@ -185,3 +185,31 @@ def host_disable(
 ) -> None:
     """Opt a project out of using a remote host."""
     _set_enabled(name, project_dir, enabled=False, as_json=as_json)
+
+
+def _show_check(report: hosts.HostCheck) -> str:
+    lines = [
+        f"{field}: {value if value is not None else '(unavailable)'}"
+        for field, value in report.items()
+        if field not in {"tools", "problems"}
+    ]
+    lines.append("tools:")
+    lines.extend(f"  {tool}: {path or '(missing)'}" for tool, path in report["tools"].items())
+    lines.append("problems:" if report["problems"] else "problems: (none)")
+    lines.extend(f"  {problem}" for problem in report["problems"])
+    return "\n".join(lines)
+
+
+@host_app.command("check")
+def host_check(name: str, as_json: bool = typer.Option(False, "--json")) -> None:
+    """Probe a remote host and sync the running Helmraiser code."""
+    _, registry, _ = _load_registry(as_json)
+    host = _find_host(as_json, registry, name)
+    try:
+        commit, repo = hosts.code_commit()
+    except RuntimeError as exc:
+        _error(as_json, str(exc))
+    report = hosts.check_host(host, commit=commit, repo=repo)
+    _emit(as_json, report, _show_check(report))
+    if not report["ok"]:
+        raise typer.Exit(1)

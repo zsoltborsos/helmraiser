@@ -191,6 +191,8 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
 
 ## Next
 
+- **Queued 2026-12-13: `land-integrates-reworked-pr`.** `land` merges a moved base into a reworked, still-open PR too. Since `land-integrates-moved-base` landed, 21 Mandy PRs landed with no rebase round; this is the one stale-base refusal left besides overlapping files. Landing several runs with one command is undecided.
+- **Queued 2026-12-13: `intake-missing-file-after-cd`.** Intake accepts a missing task-created test file after `cd <dir>` and with a pytest node id.
 - **Measure `land` integration on Mandy** (landed 2026-12-12, `land-integrates-moved-base`). Compare `rework --rebase` rounds and approval-to-landed time with the week from 2026-12-07 (22 rounds for 33 tasks), then decide on batching several approved PRs into one CI run, skipping CI for docs-only base moves, or path leases at dispatch.
 - **Done 2026-11-30: review model decided.** Replay (`~/.helmraiser/eval/experiment-replay-1/NOTES.md`):
   on the 32 experiment runs `astra:xhigh` found 71% of 26 confirmed defects, `sol:xhigh`

@@ -596,3 +596,20 @@ test("moveIndex steps and clamps the selection", () => {
 test("queueLine keeps a space after a long priority", () => {
   assert.equal(Model.queueLine({ priority: "critical", project: "/x/helmraiser", id: "t" }), "critical helmraiser:t")
 })
+
+test("a live preflight check shows in the bar, the tooltip and the panel line", () => {
+  const now = 1797192000000
+  const check = { pid: 7, process_start_token: "1", repo: "/home/user/alpha", started_at: 1797191400.5 }
+  const s = Model.parseStatus({ ...cliPayload, running: [], awaiting_count: 0, drafts: {}, preflight_check: check })
+  assert.deepEqual(s.check, { project: "/home/user/alpha", startedAt: 1797191400.5 })
+  assert.equal(Model.labelText(s), Model.GLYPH + " 1⧗")
+  assert.equal(Model.checkLine(s.check, now), "alpha: checking a task before queueing · 9m")
+  assert.equal(Model.tooltipText(s, now).split("\n")[1], "alpha: checking a task before queueing · 9m")
+  assert.equal(Model.isUrgent(s), false)
+
+  const idle = Model.parseStatus({ ...filePayload, preflight_check: null })
+  assert.equal(idle.check, null)
+  assert.equal(Model.checkLine(idle.check, now), "")
+  assert.equal(Model.mergeStatus(s, idle).check, null)
+  assert.equal(Model.parseStatus(filePayload).check, null)
+})

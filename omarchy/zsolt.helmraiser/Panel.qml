@@ -342,8 +342,13 @@ Panel {
           SectionLabel { text: "RUNNING" }
 
           DetailText {
-            visible: !root.status || root.status.running.length === 0
+            visible: !root.status || (root.status.running.length === 0 && !root.status.check)
             text: "None"
+          }
+
+          DetailText {
+            visible: !!root.status && !!root.status.check
+            text: root.status ? Model.checkLine(root.status.check, root.nowMs) : ""
           }
 
           Repeater {

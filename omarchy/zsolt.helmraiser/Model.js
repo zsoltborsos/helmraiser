@@ -113,8 +113,11 @@ function parseStatus(raw) {
     paused = { reason: text(data.paused.reason), until: until === null || until === undefined ? null : number(until) }
   }
 
+  var check = data.preflight_check && typeof data.preflight_check === "object" ? data.preflight_check : null
+
   return {
     updatedAt: text(data.updated_at),
+    check: check && text(check.repo) ? { project: text(check.repo), startedAt: number(check.started_at) } : null,
     queuedCount: number(data.queued_count),
     queueNext: queueNext,
     held: held,
@@ -219,12 +222,13 @@ function isUrgent(status) {
     }))
 }
 
-// "<glyph> 1▶ 2≣ 3? 4⊘ 5✎": running runs, running + queued batch jobs, awaiting
+// "<glyph> 1▶ 1⧗ 2≣ 3? 4⊘ 5✎": running runs, a pre-queue check, running + queued batch jobs, awaiting
 // approval, held tasks, drafts, then "‖" when paused. Zero counts are omitted.
 function labelText(status) {
   if (!status) return ""
   var parts = [GLYPH]
   if (status.running.length > 0) parts.push(status.running.length + "▶")
+  if (status.check) parts.push("1⧗")
   var batchCount = status.batches.runningCount + status.batches.queuedCount
   if (batchCount) parts.push(batchCount + "≣")
   if (status.awaitingCount > 0) parts.push(status.awaitingCount + "?")
@@ -234,10 +238,18 @@ function labelText(status) {
   return parts.join(" ")
 }
 
-function tooltipText(status) {
+// Checks run one at a time, so there is at most one. `started_at` is epoch seconds.
+function checkLine(check, nowMs) {
+  if (!check) return ""
+  var project = check.project.replace(/\/+$/, "").split("/").pop()
+  return project + ": checking a task before queueing · " + formatMinutes((nowMs / 1000 - check.startedAt) / 60)
+}
+
+function tooltipText(status, nowMs) {
   if (!status) return "Helmraiser"
   var held = list(status.held)
   var lines = ["Helmraiser: " + status.running.length + " running, " + status.awaitingCount + " awaiting approval, " + status.queuedCount + " queued" + (held.length ? " (" + held.length + " held)" : "")]
+  if (status.check) lines.push(checkLine(status.check, nowMs))
   var batches = status.batches
   if (batches.runningCount || batches.queuedCount || batches.pausedCount) {
     lines.push("Batch: " + batches.runningCount + " running, " + batches.queuedCount + " queued, " + batches.pausedCount + " paused")
@@ -564,6 +576,7 @@ if (typeof module !== "undefined") {
     shouldListDrafts: shouldListDrafts,
     isUrgent: isUrgent,
     labelText: labelText,
+    checkLine: checkLine,
     tooltipText: tooltipText,
     formatAge: formatAge,
     formatCost: formatCost,

@@ -6,7 +6,7 @@ approve or reject runs that await approval, and drop pending drafts.
 ## What it shows
 
 The bar button shows an airplane-takeoff glyph followed by counts. `1▶` means one run is
-running. The `≣` count follows the run count and adds up running and queued batch jobs.
+running, and `1⧗` that a task is being checked before queueing. The `≣` count follows the run count and adds up running and queued batch jobs.
 `2?` means two runs await approval, `3⊘` means three queued tasks are held (their
 project has a run that has not ended, such as one awaiting approval), `4✎` means four
 drafts await intake, and `‖` means the queue is paused. The draft count follows the held
@@ -31,6 +31,8 @@ The panel lists the following:
   (`1/2 runs`), with **Start** / **Stop**
 - subscription usage meters for the 5-hour, weekly and monthly windows, plus an
   **On** / **Off** control for caps enforcement
+- a running pre-queue check: project and minutes. Any check that takes the preflight slot
+  shows here, including a manual `helmraiser preflight`
 - each running run: task, stage, iteration, cost and minutes
 - a read-only **Batch jobs** section with job IDs and status-specific details such as
   progress, wait reasons or how to resume a pause. Active jobs come before jobs that

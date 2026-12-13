@@ -253,7 +253,7 @@ BarWidget {
     bar: root.bar
     text: root.vertical ? Model.GLYPH : Model.labelText(root.status)
     active: root.urgent
-    tooltipText: Model.tooltipText(root.status)
+    tooltipText: Model.tooltipText(root.status, Date.now())
 
     onPressed: function(b) {
       if (b === Qt.RightButton) root.refresh()

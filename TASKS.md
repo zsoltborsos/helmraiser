@@ -292,7 +292,7 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
 - **A flaky shell retry timing test.** `tests/loop/test_shell.py::test_retry_uses_remaining_timeout`
   asserts a timed-out retry finishes within 1.5 s; it failed once in a 40-minute full suite
   on a loaded machine (2026-11-30, replays and scouts running) and passes alone.
-- **An unnamed full-suite failure in an intake check** (2026-12-13, `ca951f0`). The suite failed once
+- **An unnamed full-suite failure in an intake check** (2026-12-13, `a2b5860`). The suite failed once
   and passed twice on that commit. The task sent pytest's output to its evidence file, which an
   intake check deletes, so the failing test is unknown. Such a step should print its failures.
 - **A flaky Leeboard timeout test.** `test_leeboard_supervisor_unavailable_warn_streak[timeout]`

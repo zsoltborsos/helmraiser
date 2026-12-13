@@ -1,6 +1,7 @@
 """Local remote-step client tests, without live SSH or services."""
 
 import base64
+import fcntl
 import hashlib
 import io
 import json
@@ -9,7 +10,9 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from textwrap import dedent
@@ -880,6 +883,67 @@ def test_prune_handles_unmatched_globs_under_a_strict_login_shell(
 
     assert not remote.events
     assert list(run_dir.parent.iterdir()) == []
+
+
+def test_prune_does_not_drop_a_retried_batch(remote_host, make_task, ledger, monkeypatch):
+    remote = remote_host
+    remote.data_dir = ledger.db_path.parent
+    run_id = remote.batch.run_id
+    ledger.create_run(run_record(make_task(), run_id, pi_version="0.87.1", started_at=1000.0))
+    assert remote.run(), remote.events
+    ledger.update_run(run_id, status="failed")
+
+    # Start the retry after the status check, just as the SSH drop begins. Let the
+    # drop proceed once dispatch either waits on a lock or completes without one.
+    can_drop = threading.Event()
+    flock = fcntl.flock
+
+    def notify_on_contention(fd, op):
+        if op == fcntl.LOCK_EX:
+            try:
+                return flock(fd, op | fcntl.LOCK_NB)
+            except BlockingIOError:
+                can_drop.set()
+        return flock(fd, op)
+
+    drop = remote_steps._drop_on_host
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def retry_during_drop(host, key, run_id):
+            ledger.update_run(run_id, status="verifying")
+            retry = pool.submit(remote.run)
+            retry.add_done_callback(lambda _: can_drop.set())
+            assert can_drop.wait(30), "retry neither waited for the drop nor ran"
+            drop(host, key, run_id)
+
+        monkeypatch.setattr(fcntl, "flock", notify_on_contention)
+        monkeypatch.setattr(remote_steps, "_drop_on_host", retry_during_drop)
+        remote_steps.prune_remote_runs(remote.config, ledger, [remote.host.name], remote.on_event)
+
+    assert [kind for kind, _ in remote.events] == ["host_batch", "host_batch"]
+    assert ledger.get_run(run_id)["status"] == "verifying"
+    assert remote.worktree.is_dir() and (remote.host.root / "runs" / run_id).is_dir()
+
+
+def test_prune_checks_status_after_acquiring_run_lock(remote_host, make_task, ledger, monkeypatch):
+    remote = remote_host
+    run_id = remote.batch.run_id
+    run_dir = remote.host.root / "runs" / run_id
+    run_dir.mkdir(parents=True)
+    ledger.create_run(run_record(make_task(), run_id, pi_version="0.87.1", started_at=1000.0))
+    ledger.update_run(run_id, status="failed")
+
+    flock = fcntl.flock
+
+    def retry_before_lock(fd, op):
+        ledger.update_run(run_id, status="resuming")
+        return flock(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", retry_before_lock)
+    remote_steps.prune_remote_runs(remote.config, ledger, [remote.host.name], remote.on_event)
+
+    assert run_dir.is_dir() and not remote.events
+    assert ledger.get_run(run_id)["status"] == "resuming"
 
 
 def test_prune_remote_runs_continues_after_listing_failure(remote_host, ledger, monkeypatch):

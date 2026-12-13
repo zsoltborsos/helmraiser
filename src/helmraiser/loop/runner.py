@@ -1720,7 +1720,7 @@ class GovernedRun:
             remote = run_remote_batch(
                 self._step_batch("verify", f"verify-{n}"),
                 self.config,
-                self.rundir.path.parent.parent,
+                self.ledger.db_path.parent,
                 lambda kind, payload: self._event(
                     kind, payload, stage=stage, session_id=session_id
                 ),
@@ -2557,7 +2557,7 @@ class GovernedRun:
         remote = run_remote_batch(
             self._step_batch("evidence", "evidence"),
             self.config,
-            self.rundir.path.parent.parent,
+            self.ledger.db_path.parent,
             lambda kind, payload: self._event(kind, payload, stage="implement"),
         )
         if remote is None:

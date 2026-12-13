@@ -2281,10 +2281,11 @@ checks, approvals and delivery stay local, as do mechanical-rebase verify, `pref
 Use a dedicated Linux account without sudo, in the `docker` group with access to the
 Docker daemon. Docker group membership is privileged; use a host you trust to run the
 project's code. The account's default SSH `PATH` needs `srt`, `bwrap`, `socat`, `rg`,
-`git`, `python3` with `venv`, Docker and the usual Linux utilities (including `flock`
-and `tar`). Authorize a dedicated SSH key for that account and set `identity` to the
-private key's path on the local machine. The host's `root` must be writable by the
-account. Use a dedicated root per controlling ledger: cleanup prunes unknown run IDs.
+`git`, `python3` (Python 3.12 or newer) with `venv`, Docker and the usual Linux
+utilities (including `flock` and `tar`). Authorize a dedicated SSH key for that account
+and set `identity` to the private key's path on the local machine. The host's `root` must
+be writable by the account. Use a dedicated root per controlling ledger: cleanup prunes
+unknown run IDs.
 
 ```bash
 helmraiser host add builder --ssh helmraiser@builder --port 22 --slots 2 \
@@ -2345,7 +2346,9 @@ and the human output has no `hosts:` lines.
 On close, Helmraiser tries to drop the run's worktree and run directory from each host
 where it recorded a completed batch, unless the run is awaiting approval. Closing a
 run also prunes finished and unknown run directories and their worktrees on those
-hosts, retaining queued, live, resuming and awaiting-approval runs.
+hosts, retaining queued, live, resuming and awaiting-approval runs. Pruning skips a
+busy batch. If a retry requests the same host while its old worktree is being dropped,
+its batch waits for the drop to finish before using the host.
 Runs finished by CLI approval or rejection can therefore be pruned on a later close
 that uses the same host. Cleanup leaves mirrors and local outputs in place and records
 failures as `host_drop_failed` events.

@@ -171,6 +171,13 @@ def acquire_slot(host: hosts.Host, data_dir: Path) -> BinaryIO | None:
     return None
 
 
+def _open_run_lock(host: hosts.Host, data_dir: Path, run_id: str) -> BinaryIO:
+    """Dispatch and prune flock the same inode; leave the file in place on release."""
+    directory = data_dir / "hosts" / host.name
+    directory.mkdir(parents=True, exist_ok=True)
+    return (directory / f"run-{resolve_run_id(run_id)}.lock").open("ab")
+
+
 def _host_exec_command(host: hosts.Host, executable: Path, *args: str) -> str:
     return shlex.join([str(executable), "host-exec", *args, "--root", str(host.root)])
 
@@ -472,7 +479,8 @@ def run_remote_batch(
     results: list[VerifyResult | EvidenceResult] | None = None
     event: tuple[str, dict[str, Any]]
     try:
-        with slot:
+        with slot, _open_run_lock(host, data_dir, batch.run_id) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
             started = time.monotonic()
             executable, commit = _host_executable(host)
             _push_mirror(host, batch)
@@ -579,6 +587,24 @@ def _list_directories(host: hosts.Host, pattern: str, *, parents: bool = False) 
     return result.stdout.split("\0")[:-1]
 
 
+def _prunable_keys(host: hosts.Host, ledger: Ledger, run_id: str) -> list[str]:
+    """Called under the run lock: a retry may have started since the directory listing."""
+    row = ledger.get_run(run_id)
+    if row is not None:
+        if row["status"] in LIVE_RUN_STATUSES | IDLE_RUN_STATUSES | {"queued"}:
+            return []
+        return [project_key(Path(row["project"]))]
+
+    root = shlex.quote(str(host.root))
+    keys = [
+        key
+        for key in _list_directories(host, f"{root}/worktrees/*/{run_id}", parents=True)
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*-[0-9a-f]{10}", key)
+    ]
+    # With no worktree, a key that no project can generate drops just the run dir.
+    return keys or ["orphan"]
+
+
 def prune_remote_runs(
     config: Mapping[str, Any],
     ledger: Ledger,
@@ -600,7 +626,6 @@ def prune_remote_runs(
             failed(name, f"load hosts: {_short_reason(exc)}")
         return
 
-    keep = LIVE_RUN_STATUSES | IDLE_RUN_STATUSES | {"queued"}
     for name in names:
         host = registry.get(name)
         if host is None:
@@ -618,34 +643,15 @@ def prune_remote_runs(
             except ValueError:
                 continue
             try:
-                row = ledger.get_run(run_id)
-            except sqlite3.Error as exc:
-                failed(name, f"look up run {run_id}: {_short_reason(exc)}")
-                continue
-            if row is not None:
-                if row["status"] in keep:
-                    continue
-                try:
-                    keys = [project_key(Path(row["project"]))]
-                except _HOST_ERRORS as exc:
-                    failed(name, f"resolve project for {run_id}: {_short_reason(exc)}")
-                    continue
-            else:
-                try:
-                    keys = [
-                        key
-                        for key in _list_directories(
-                            host, f"{root}/worktrees/*/{run_id}", parents=True
-                        )
-                        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*-[0-9a-f]{10}", key)
-                    ]
-                except _HOST_ERRORS as exc:
-                    failed(name, f"list worktrees for {run_id}: {_short_reason(exc)}")
-                    continue
-                # With no worktree, a key that no project can generate drops just the run dir.
-                keys = keys or ["orphan"]
-            for key in keys:
-                try:
-                    _drop_on_host(host, key, run_id)
-                except _HOST_ERRORS as exc:
-                    failed(name, f"drop run {run_id}: {_short_reason(exc)}")
+                with _open_run_lock(host, ledger.db_path.parent, run_id) as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue  # Busy batch or another pruner; don't wait for it.
+                    for key in _prunable_keys(host, ledger, run_id):
+                        try:
+                            _drop_on_host(host, key, run_id)
+                        except _HOST_ERRORS as exc:
+                            failed(name, f"drop run {run_id}: {_short_reason(exc)}")
+            except (*_HOST_ERRORS, sqlite3.Error) as exc:
+                failed(name, f"prune run {run_id}: {_short_reason(exc)}")

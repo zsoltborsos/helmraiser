@@ -543,6 +543,39 @@ def test_verify_runs_on_remote_host(remote_host):
     assert payload["seconds"] >= max(payload["timings"].values())
 
 
+def test_verify_extends_path_from_host_environment(remote_host, tmp_path, monkeypatch):
+    # The literal $PATH in this entry must survive the host's substitution.
+    host_path = f"{tmp_path / 'host-$PATH'}:{os.environ['PATH']}"
+    monkeypatch.setenv("PATH", str(tmp_path / "client-bin"), prepend=os.pathsep)
+    capture = tmp_path / "batch-request.jsonl"
+    ssh_argv = hosts.ssh_argv
+
+    def capture_host_request(host, command):
+        if shlex.split(command)[1:3] == ["host-exec", "run"]:
+            command = f"tee {shlex.quote(str(capture))} | PATH={shlex.quote(host_path)} {command}"
+        return ssh_argv(host, command)
+
+    monkeypatch.setattr(hosts, "ssh_argv", capture_host_request)
+    tool_dir = tmp_path / "tool-bin"
+    tool_dir.mkdir()
+    template = f"{tool_dir}:${{PATH}}"
+    batch = replace(
+        remote_host.batch,
+        env={"PATH": template},
+        steps=(VerifyStep("path", "printf '%s\\n' \"$PATH\""),),
+    )
+    results = remote_host.run(batch)
+
+    assert results is not None and len(results) == 1, remote_host.events
+    (result,) = results
+    assert isinstance(result, VerifyResult) and result.passed
+    assert result.sandbox == "srt"
+    assert json.loads(capture.read_text())["env"]["PATH"] == template
+    assert result.tail == f"{tool_dir}:{host_path}"
+    ((event, payload),) = remote_host.events
+    assert event == "host_batch" and payload["host"] == remote_host.host.name
+
+
 @pytest.mark.parametrize("configured", [True, False], ids=["configured", "unconfigured"])
 def test_verify_with_and_without_project_refs(remote_host, configured):
     batch = remote_host.batch

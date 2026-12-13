@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NoReturn
 
 import typer
 
 from helmraiser.cli import commands
+from helmraiser.ledger.db import Ledger
 from helmraiser.loop import landing
 from helmraiser.task.loader import TaskLoadError
+from helmraiser.task.model import TaskSpec
 
 
 def land_event(result: landing.LandingResult) -> dict[str, str | None]:
@@ -58,17 +61,41 @@ def land(
     config = commands.load_config()
     ledger = commands._ledger(data_dir)
     row = commands._find_run(ledger, run, as_json=as_json, failure=fail)
+    row, task, pending = _eligible_run(ledger, row, config, as_json=as_json, failure=fail)
+    result = _land_one(
+        ledger,
+        row,
+        task,
+        pending,
+        data_dir,
+        timeout=timeout,
+        interval=interval,
+        no_ci=no_ci,
+        as_json=as_json,
+    )
+    _print_run_result(result, as_json=as_json)
+    raise typer.Exit(result.exit_code)
+
+
+def _eligible_run(
+    ledger: Ledger,
+    row: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    as_json: bool,
+    failure: Callable[..., NoReturn],
+) -> tuple[dict[str, Any], TaskSpec, dict[str, Any] | None]:
     run_id = str(row["run_id"])
     if row["delivery"] != "pr":
-        fail(f"run {run_id} has delivery {row['delivery']}, not pr")
+        failure(f"run {run_id} has delivery {row['delivery']}, not pr")
     pending = ledger.pending_approval(run_id)
     if row["status"] == "awaiting_approval":
         if pending is None or pending["kind"] != "merge":
             kind = pending["kind"] if pending else "none"
-            fail(f"run {run_id} is awaiting_approval with pending approval {kind}, not merge")
-        commands._refuse_pair_arm(ledger, run_id, as_json=as_json, failure=fail)
+            failure(f"run {run_id} is awaiting_approval with pending approval {kind}, not merge")
+        commands._refuse_pair_arm(ledger, run_id, as_json=as_json, failure=failure)
     elif row["status"] != "landed" or not row.get("pr_url"):
-        fail(
+        failure(
             f"run {run_id} has status {row['status']}; requires awaiting_approval with merge approval or landed with pr_url"
         )
     try:
@@ -78,10 +105,26 @@ def land(
             config,
             as_json=as_json,
             statuses=("awaiting_approval", "landed"),
-            failure=fail,
+            failure=failure,
         )
     except TaskLoadError as exc:
-        fail(str(exc))
+        failure(str(exc))
+    return row, task, pending
+
+
+def _land_one(
+    ledger: Ledger,
+    row: dict[str, Any],
+    task: TaskSpec,
+    pending: dict[str, Any] | None,
+    data_dir: Path | None,
+    *,
+    timeout: float,
+    interval: float,
+    no_ci: bool,
+    as_json: bool,
+) -> landing.LandingResult:
+    run_id = str(row["run_id"])
     manager = commands.worktree_manager(task.project)
     manager.command_timeout = landing.COMMAND_TIMEOUT
 
@@ -138,8 +181,11 @@ def land(
     )
     if (ledger.get_run(run_id) or {}).get("status") == "landed":
         ledger.append_event(run_id, "helmraiser", "land", land_event(result))
+    return result
+
+
+def _print_run_result(result: landing.LandingResult, *, as_json: bool) -> None:
     if as_json:
         typer.echo(json.dumps(result.payload))
     elif result.exit_code == 0:
         typer.echo(f"{result.payload['pr_url']}\n{result.payload['head']}")
-    raise typer.Exit(result.exit_code)

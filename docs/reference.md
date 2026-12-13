@@ -1439,6 +1439,10 @@ deny_read = ["secrets", "~/private"]
 # Repository-relative path prefixes that scouts must not propose touching.
 exclude = ["projects/legacy"]
 
+[remote]
+# Optional: copy matching local refs to the remote host mirror.
+refs = ["refs/remotes/origin/release/*", "refs/tags/*"]
+
 # Optional: override the model profiles for this project's tasks.
 [models]
 implement = "opencode-go/deepseek-v4.1-flash:medium"
@@ -1455,6 +1459,11 @@ It is also what allows a verify/evidence step, or `[setup]`, to say
 `sandbox = "host"`; without it project loading or task validation fails. Unconfined
 setup is marked by a `step_unconfined` event, `setup_sandbox: "host"` in the outcome,
 and `ran unconfined (sandbox: host)` in `summary.md`.
+
+`[remote] refs` defaults to an empty list. Each entry must be a valid Git ref pattern
+starting with `refs/remotes/` or `refs/tags/` and ending in `/*`, with exactly one `*`.
+A pattern that matches no local refs is valid. See
+[Batch placement and results](#batch-placement-and-results).
 
 The `[models]` table sets this project's profile defaults. Keys are profile names
 (`intake`, `plan`, `implement`, `fallback`, `review`, `scout`, `judge`) and values are
@@ -2352,15 +2361,21 @@ or evidence shell bodies.
 For each eligible batch, Helmraiser takes the first free slot among the project's
 hosts in opt-in order. Slots are local lock files at
 `<data dir>/hosts/<name>/slot-*.lock`, held for one batch. A run is not pinned to a
-host. Helmraiser pushes the batch's head and base to the project's bare mirror on the
-host, then invokes `host-exec` at the requested head. Evidence and logs are fetched
-back into the local run directory; `diff.patch` is written locally. Changes in the
-host worktree are not copied back. The host resets and cleans the worktree for a
-later batch, keeping ignored files such as setup dependencies until cleanup.
+host. Helmraiser first pushes the batch's head and base to the project's bare mirror
+on the host. With a nonempty `[remote] refs` list, a second push copies matching refs
+from the local repository under their original names, without fetching. It prunes refs
+that are missing locally only within those patterns, never the run refs. Other project
+refs aren't copied and are absent on a fresh mirror. A verify or evidence step that
+needs a missing ref may fail remotely even when it passes locally.
+
+Helmraiser then invokes `host-exec` at the requested head. Evidence and logs are
+fetched back into the local run directory; `diff.patch` is written locally. Changes
+in the host worktree are not copied back. The host resets and cleans the worktree for
+a later batch, keeping ignored files such as setup dependencies until cleanup.
 
 Without an opt-in the batch runs locally without a host event. An ineligible batch,
-no free slot, or a host operation failure (for example an SSH or output transfer
-failure) runs locally and records `host_fallback` with the reason. A failed remote
+no free slot, or a host operation failure (for example a mirror push or output
+transfer failure) runs locally and records `host_fallback` with the reason. A failed remote
 setup runs the batch locally and records `host_setup_failed`. A completed remote
 batch records `host_batch`; a failed step in that batch counts as a normal step
 failure and does not trigger a local rerun.

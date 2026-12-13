@@ -187,6 +187,7 @@ claim, which uutils coreutils does not make atomic; the hook now claims with `se
 Mandy is opted in (2026-12-13; Python 3.12 and Poetry 2.5.1 under the host's `helmraiser`
 user via uv). Accepted on Mandy the same day: `ci-runner-per-runner-settings` and
 `ci-runner-ubuntu-setup` ran verify and evidence on the host (Poetry setup 13 s, services 3 s).
+Remaining: on 2026-12-20 review that machine's load log, then keep or change its 4 slots.
 
 ## Next
 

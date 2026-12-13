@@ -165,6 +165,39 @@ def test_eligibility_checks_env_and_setup(batch, where, reference):
     assert remote_steps.ineligible_reason(batch) == "references local variable GH_TOKEN"
 
 
+@pytest.mark.parametrize("reference", ["$PATH", "${PATH}"])
+def test_eligibility_allows_batch_env_that_extends_path(batch, reference):
+    batch = replace(batch, env={"PATH": f"/opt/node/22/bin:{reference}"})
+    assert remote_steps.ineligible_reason(batch) is None
+
+
+@pytest.mark.parametrize(
+    "where", ["env", "service", "command", "key", "write", "allowed_domains", "path"]
+)
+def test_eligibility_extends_path_rejects_other_references(batch, where):
+    batch = replace(batch, env={"PATH": "/opt/node/22/bin:$PATH"})
+    variable = "PATH"
+    if where == "path":
+        batch = replace(batch, env={"PATH": "/opt/node/22/bin:$PATH:$HOME"})
+        variable = "HOME"
+    elif where == "env":
+        batch = replace(batch, env={**batch.env, "OTHER": "$PATH"})
+    elif where == "service":
+        service = ServiceSpec("cache", "cache:1", 6379, env={"PATH": "$PATH"})
+        batch = replace(batch, services=(service,))
+    else:
+        setup = {
+            "command": "true",
+            "key": "key",
+            "sandbox": None,
+            "write": (),
+            "allowed_domains": (),
+        }
+        setup[where] = ("$PATH",) if where in ("write", "allowed_domains") else "$PATH"
+        batch = replace(batch, setup=setup)
+    assert remote_steps.ineligible_reason(batch) == f"references local variable {variable}"
+
+
 def test_eligibility_allows_host_templates_and_shell_variables(batch):
     setup = {
         "command": 'mkdir -p "$HELMRAISER_WORKTREE/cache"',

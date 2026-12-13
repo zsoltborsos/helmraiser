@@ -129,18 +129,25 @@ def ineligible_reason(batch: StepBatch) -> str | None:
     if any(step.sandbox == "host" for step in batch.steps):
         return "step uses sandbox: host"
 
-    templates = list(batch.env.values())
+    templates = [(key == "PATH", value) for key, value in batch.env.items()]
     for service in batch.services:
-        templates.extend(service.env.values())
+        templates.extend((False, value) for value in service.env.values())
     if (setup := batch.setup) is not None:
         templates.extend(
-            (setup["command"], setup["key"], *setup["write"], *setup["allowed_domains"])
+            (False, value)
+            for value in (
+                setup["command"],
+                setup["key"],
+                *setup["write"],
+                *setup["allowed_domains"],
+            )
         )
-    for template in templates:
+    for allows_path, template in templates:
         for match in Template.pattern.finditer(template):
             name = match["named"] or match["braced"]
-            if name and not name.startswith("HELMRAISER_"):
-                return f"references local variable {name}"
+            if not name or name.startswith("HELMRAISER_") or (allows_path and name == "PATH"):
+                continue
+            return f"references local variable {name}"
 
     probe = subprocess.run(
         ["git", "--no-replace-objects", "cat-file", "-e", f"{batch.head}:.gitmodules"],

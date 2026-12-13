@@ -1915,22 +1915,26 @@ base branch. It removes the worktree, keeps the local branch, and records the ru
 requires `gh` on `PATH` and logged in, and does
 not require the primary checkout to be clean because it does not merge into it.
 
-Before rebasing for PR approval, `approve` and `land` synchronize the local base with
-its configured upstream, fast-forwarding when safe. Approval refuses if it cannot
-prove the local base contains that upstream; dirty or other-worktree checkouts are
-never moved by this check.
+During PR approval, both `approve` and `land` check the local base against its configured
+upstream, fast-forwarding when safe. Approval refuses if it cannot prove the local base
+contains that upstream; dirty or other-worktree checkouts are never moved by this check.
 
 **Landing a pull request.** `helmraiser land <run-or-unique-prefix> [--json]` takes a
 `delivery: pr` run awaiting **merge** approval (or an already approved run with a PR)
-through preflight, optional [Leeboard holds](#leeboard-optional), and the same delivery
-as `approve`. After approval, `land` fetches `origin/<base>`. If the fetched base is
-not an ancestor of the PR head, the `integrate` step merges it into the PR branch when
-the files changed on each side since their merge base do not overlap and Git can merge
-cleanly. CI runs on the merge commit without a new LLM review. Each integration updates
-the run's `head_commit` and `base_commit` and records a `rebased` event with `by: land`
-before waiting for CI. If files overlap or Git reports a conflict, `land` refuses with
-the `helmraiser rework <run> --rebase` hint. Integration also refuses before pushing
-if the PR branch is checked out in any local worktree.
+through preflight and optional [Leeboard holds](#leeboard-optional). On first approval,
+`land` opens a PR. On approval after rework, it requires the original PR to still be open
+and updates it without rebasing. Plain `approve` refuses the update if the PR branch lacks
+the current local base; `land` can integrate a moved base after approval.
+
+After approval, `land` fetches `origin/<base>`. If the fetched base is not an ancestor
+of the PR head, the `integrate` step merges it into the PR branch when the files changed
+on each side since their merge base do not overlap and Git can merge cleanly. CI runs
+on the merge commit without a new LLM review. Each integration updates the run's
+`head_commit` and `base_commit` and records a `rebased` event with `by: land` before
+waiting for CI. If files overlap or Git reports a conflict, `land` stops: the run stays
+`landed` with its PR updated, but the PR is not merged into the base. The refusal points
+to `helmraiser rework <run> --rebase`. Integration also refuses before pushing if the PR
+branch is checked out in any local worktree.
 
 For each CI wait, `land` requires GitHub to report the expected PR head before it
 reads the checks. After CI it fetches the base again. If the base moved during CI,
@@ -3345,8 +3349,8 @@ that base even when the local base branch is behind.
 A recreated worktree runs setup again before base integration or implementation. The
 ledger records `rework_reopened` and clears the delivered head. Dependents stay held
 during rework and until the newly delivered head is in their local base. The same notes,
-governed gates and bounded allowances below apply. Subsequent `approve` updates the **original PR branch**
-with a non-force fast-forward push, without opening another PR; `land` waits for CI as usual.
+governed gates and bounded allowances below apply. A successful subsequent approval updates
+the **original PR branch** with a non-force fast-forward push, without opening another PR.
 
 `--rebase` (alone or with `--note`) is for a run whose base branch moved, including
 one parked by `finalize_refused`. It is refused (exit 2) when the local base branch
@@ -3392,8 +3396,10 @@ Resolve conflicts preserving both sides' intent and complete the rebase or merge
 if resolution is impossible, abort it and answer `BLOCKED: <reason>`. The `rebase`
 verify gate checks the integration before other verify steps. Published commits
 must not be rewritten or force-pushed. For unpublished branches, `approve` still
-rebases automatically when it can. Approval never rebases an existing PR: if its
-base moved again, it refuses with a hint to use `rework --rebase`.
+rebases automatically when it can. Neither `approve` nor `land` rebases published
+commits during approval. If the reworked PR branch lacks the current local base,
+`approve` refuses with a hint to use `land` or `rework --rebase`. `land` can update
+the PR and then integrate the fetched base before CI.
 
 Like `retry`, rework first re-reads the task file and makes it the run's snapshot, so
 edits made since reach the run; an invalid file refuses the rework (exit 2). The worker

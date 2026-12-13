@@ -32,7 +32,13 @@ from helmraiser.isolation.setup import prepare_setup
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.evidence import run_evidence
 from helmraiser.loop.excerpt import FailureReport
-from helmraiser.loop.services import RunningService, ServiceError, stop_services
+from helmraiser.loop.services import (
+    RunningService,
+    ServiceError,
+    remove_containers,
+    run_containers,
+    stop_services,
+)
 from helmraiser.loop.shell import Wrap, run_shell, tail_lines
 from helmraiser.loop.verify import run_verify
 from helmraiser.task.model import EvidenceStep, VerifyStep
@@ -47,6 +53,7 @@ from helmraiser.task.project import (
 
 PROTOCOL = 1
 FETCH_MAX_BYTES = 200_000_000
+_SERVICES_USED = "services-used"
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _SHA = re.compile(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?")
@@ -403,6 +410,12 @@ def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -
     with _phase("setup", timings, emit):
         setup = _run_setup(spec, root, config, isolation, worktree, rundir, env)
     with _phase("services", timings, emit):
+        if spec.services:
+            # Record this before Docker can create the first container. A later drop
+            # must not forget a disconnected batch just because Docker is offline.
+            marker = rundir.path / _SERVICES_USED
+            _no_symlinks(root, marker)
+            marker.touch()
         running = _start_batch_services(spec, helmraiser)
     with _phase("steps", timings, emit):
         _no_symlinks(root, rundir.path / COMMAND_SETTINGS_FILENAME.format(kind=spec.kind))
@@ -855,11 +868,22 @@ def drop(project: str, run_id: str, root: Path) -> int:
         print(f"host-exec drop: {exc}", file=sys.stderr)
         return 1
 
-    code = 0
     try:
-        mirror, worktree = _paths(root, project, run_id)
         rundir = RunDir(run_id, data_dir=root)
-        _no_symlinks(root, rundir.path)
+        marker = rundir.path / _SERVICES_USED
+        _no_symlinks(root, marker)
+        ids = run_containers(run_id)
+        if ids is None:
+            if marker.exists():
+                raise ServiceError("cannot check this run's services: docker ps failed")
+        elif error := remove_containers(ids):
+            # Even an otherwise unmarked run can have labelled leftovers. Retain
+            # the obligation across retries if the daemon goes down after this.
+            rundir.path.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+            raise ServiceError(error)
+
+        mirror, worktree = _paths(root, project, run_id)
         if mirror.exists() or worktree.exists():
             _mirror_format(mirror)
             if worktree.exists():
@@ -868,10 +892,7 @@ def drop(project: str, run_id: str, root: Path) -> int:
             _git(mirror, "worktree", "prune", "--expire", "now")
         if rundir.path.exists():
             shutil.rmtree(rundir.path)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, ServiceError, subprocess.SubprocessError) as exc:
         print(f"host-exec drop: {exc}", file=sys.stderr)
-        code = 1
-    finally:
-        if _stop_batch_services(run_id) is not None:
-            code = 1
-    return code
+        return 1
+    return 0

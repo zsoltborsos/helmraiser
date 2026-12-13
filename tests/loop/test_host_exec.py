@@ -812,6 +812,38 @@ def test_drop_is_idempotent(mirror, batch_request, fake_docker):
     assert set(fake_docker.containers()) == {other_container}
 
 
+def test_drop_service_free_run_without_docker(mirror, batch_request):
+    # The suite's guard docker always fails, just like an unavailable daemon.
+    root = mirror.parent.parent
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 0
+    assert not (root / "runs" / RUN_ID).exists()
+    assert not (root / "worktrees" / PROJECT / RUN_ID).exists()
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 0
+
+
+def test_drop_retries_when_services_may_remain(mirror, batch_request, service_stubs):
+    docker = service_stubs
+    root = mirror.parent.parent
+    docker.write_script({"rm_fail": "daemon busy"})
+    batch_request["services"] = [service_for()]
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert docker.containers()
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 1
+    offline = docker.bin.rename(docker.bin.with_suffix(".offline"))
+    try:
+        assert host_exec.drop(PROJECT, RUN_ID, root) == 1
+        assert (root / "runs" / RUN_ID).is_dir()
+    finally:
+        offline.rename(docker.bin)
+    docker.write_script({})
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 0
+    assert not docker.containers()
+    assert not (root / "runs" / RUN_ID).exists()
+
+
 def test_drop_does_not_delete_an_unregistered_worktree(mirror, fake_docker, capsys):
     root = mirror.parent.parent
     worktree = root / "worktrees" / PROJECT / RUN_ID

@@ -1922,7 +1922,7 @@ contains that upstream; dirty or other-worktree checkouts are never moved by thi
 **Landing a pull request.** `helmraiser land <run-or-unique-prefix> [--json]` takes a
 `delivery: pr` run awaiting **merge** approval (or an already approved run with a PR)
 through preflight and optional [Leeboard holds](#leeboard-optional). On first approval,
-`land` opens a PR. On approval after rework, it requires the original PR to still be open
+`land` opens a PR. If a reworked run already has a PR, it requires that PR to still be open
 and updates it without rebasing. Plain `approve` refuses the update if the PR branch lacks
 the current local base; `land` can integrate a moved base after approval.
 

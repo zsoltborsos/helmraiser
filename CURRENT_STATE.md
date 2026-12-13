@@ -254,6 +254,10 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
 - **Pytest subsets need `--no-cov`.** Otherwise the full-suite coverage floor can
   fail a valid subset.
 
+- **A host account needs the folders that tools expect in the home directory.** A sandboxed check
+  cannot create them there. On one host, Wrangler's tests failed until
+  `~/.config/.wrangler/registry` existed; `helmraiser host check` does not look for this. Run a
+  project's full checks on a host, and compare the test counts, before `host enable`.
 - **A remote host has only the refs it is given.** Batches push the run's head and base, plus the
   local refs matching `[remote] refs` in `project.toml` (under `refs/remotes/` or `refs/tags/`),
   pruned when they go. A check that needs any other ref fails there and passes locally.

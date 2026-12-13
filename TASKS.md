@@ -192,7 +192,6 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
 ## Next
 
 - **Queued 2026-12-13: `intake-missing-file-after-cd`.** Intake accepts a missing task-created test file after `cd <dir>` and with a pytest node id.
-- **Let more projects use remote hosts** (owner, 2026-12-13). For each project: run its full checks on the host, compare with a local run, then `host enable`.
 - **Decide the remote host's slot count** with the load review on 20 December. Three heavy batches at once made timing-sensitive tests fail (`test_retry_uses_remaining_timeout`, and one in FunkyOctopus, fixed).
 - **Follow-up, after the tasks above: show a running intake check.** Status publishes `preflight_check` (project, start time), but the bar widget does not read it, so a long check looks idle. Show "checking a task before queueing" in the widget, and ask the FunkyOctopus project for the same (owner, 2026-12-13).
 - **Measure `land` integration on Mandy** (landed 2026-12-12, `land-integrates-moved-base`). Compare `rework --rebase` rounds and approval-to-landed time with the week from 2026-12-07 (22 rounds for 33 tasks), then decide on batching several approved PRs into one CI run, skipping CI for docs-only base moves, or path leases at dispatch.

@@ -19,7 +19,7 @@ def write_project(project: Path, text: str) -> Path:
     return path
 
 
-@pytest.mark.parametrize("table", ["", "defaults", "setup", "sandbox", "scout"])
+@pytest.mark.parametrize("table", ["", "defaults", "setup", "sandbox", "scout", "remote"])
 @pytest.mark.parametrize("value", ['"typo"', "{}"])
 def test_unknown_keys_are_named_and_sorted(tmp_path: Path, table: str, value: str):
     header = f"[{table}]\n" if table else ""
@@ -82,6 +82,8 @@ deny_read = ["secrets"]
 exclude = ["vendor"]
 [models]
 implement = "p/m"
+[remote]
+refs = ["refs/tags/*"]
 [[services]]
 name = "postgres"
 image = "postgres:16"
@@ -108,6 +110,7 @@ provides = { DATABASE_URL = "postgres://{host}:{port}/postgres" }
         deny_read=("secrets",),
         scout_exclude=("vendor",),
         models={"implement": "p/m"},
+        remote_refs=("refs/tags/*",),
         max_runs_per_project=2,
         services=(
             ServiceSpec(

@@ -14,6 +14,14 @@ from tests.loop.test_services_run import REVIEW_PASS
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 VERIFY = 'test -f done.txt && printf "%s\\n" "$HELMRAISER_WORKTREE"'
+SETUP = "mkdir -p .venv; echo setup >> .venv/setup-calls"
+EVIDENCE = {
+    "name": "where",
+    "run": 'test "$(wc -l < .venv/setup-calls)" -eq 1 && '
+    'printf "%s\\n" "$HELMRAISER_WORKTREE" > "$HELMRAISER_EVIDENCE_DIR/where.txt"',
+    "artifacts": ["where.txt"],
+    "criteria": "Identifies the worktree used for evidence.",
+}
 
 
 @pytest.fixture
@@ -27,7 +35,12 @@ def runner_host(remote_host, config, make_task, make_run, monkeypatch):
 
     def create(*, opted_in=True, verify=VERIFY, **task_options):
         config["remote_projects"] = remote_host.config["remote_projects"] if opted_in else {}
-        task = replace(make_task(verify=[("marker", verify)], **task_options), isolation="process")
+        task = replace(
+            make_task(
+                verify=[("marker", verify)], setup=SETUP, evidence=[EVIDENCE], **task_options
+            ),
+            isolation="process",
+        )
         adapter = ScriptedPiAdapter(
             {
                 "implement": PiScript(files=[("done.txt", "ok\n")]),
@@ -54,20 +67,36 @@ def _host_worktree(remote, run):
     return remote.host.root / "worktrees" / project_key(run.task.project) / run.run_id
 
 
-async def test_opted_in_verify_runs_on_host(runner_host, remote_host):
+def _assert_evidence(run, worktree):
+    assert (run.rundir.evidence / "where.txt").read_text().strip() == str(worktree)
+    (evidence,) = run.ledger.evidence(run.run_id)
+    assert evidence["name"] == "where" and evidence["ok"] == 1
+    assert evidence["artifacts"] == ["where.txt"]
+    assert "+++ b/done.txt\n" in run.rundir.diff_patch.read_text()
+
+
+async def test_opted_in_verify_and_evidence_run_on_host(runner_host, remote_host):
     run = runner_host()
     outcome = await run.run()
 
     assert outcome.status == "awaiting_approval", outcome
     iteration, result = _verify_iteration(run)
     assert iteration["verify_passed"] == 1
-    assert result["tail"] == str(_host_worktree(remote_host, run))
-    (event,) = _host_events(run)
-    assert event["type"] == "host_batch"
-    assert event["payload"]["kind"] == "verify"
-    assert event["payload"]["log_prefix"] == "verify-1"
-    assert event["payload"]["host"] == "lab"
-    assert event["stage"] == "implement" and event["session_id"] == iteration["session_id"]
+    worktree = _host_worktree(remote_host, run)
+    assert result["tail"] == str(worktree)
+    verify, evidence = _host_events(run)
+    assert verify["type"] == evidence["type"] == "host_batch"
+    assert verify["payload"]["kind"] == "verify" and evidence["payload"]["kind"] == "evidence"
+    assert verify["payload"]["log_prefix"] == "verify-1"
+    assert evidence["payload"]["log_prefix"] == "evidence"
+    assert verify["payload"]["host"] == evidence["payload"]["host"] == "lab"
+    assert verify["stage"] == "implement" and verify["session_id"] == iteration["session_id"]
+    assert evidence["stage"] == "implement" and evidence["session_id"] is None
+    _assert_evidence(run, worktree)
+    (setup,) = run.ledger.events(run.run_id, types=("setup_result",))
+    assert setup["payload"]["ok"]
+    assert (run.worktree / ".venv/setup-calls").read_text() == "setup\n"
+    assert (worktree / ".venv/setup-calls").read_text() == "setup\n"
 
     calls = remote_host.ssh_log.read_text()
     (mechanical,) = run._run_verify(iteration["session_id"], 1, mechanical=True)
@@ -82,6 +111,7 @@ async def test_non_opted_in_run_is_local(runner_host, remote_host):
     assert outcome.status == "awaiting_approval", outcome
     iteration, result = _verify_iteration(run)
     assert iteration["verify_passed"] == 1 and result["tail"] == str(run.worktree)
+    _assert_evidence(run, run.worktree)
     assert not _host_events(run)
     assert not remote_host.ssh_log.read_text()
 
@@ -94,9 +124,13 @@ async def test_unreachable_host_falls_back_to_local(runner_host, monkeypatch):
     assert outcome.status == "awaiting_approval", outcome
     iteration, result = _verify_iteration(run)
     assert iteration["verify_passed"] == 1 and result["tail"] == str(run.worktree)
-    (event,) = _host_events(run)
-    assert event["type"] == "host_fallback" and event["payload"]["kind"] == "verify"
-    assert "Connection refused" in event["payload"]["reason"]
+    _assert_evidence(run, run.worktree)
+    events = _host_events(run)
+    assert [(e["type"], e["payload"]["kind"]) for e in events] == [
+        ("host_fallback", "verify"),
+        ("host_fallback", "evidence"),
+    ]
+    assert all("Connection refused" in e["payload"]["reason"] for e in events)
 
 
 async def test_host_step_failure_is_not_rerun_locally(runner_host, remote_host):

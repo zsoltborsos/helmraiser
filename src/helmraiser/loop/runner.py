@@ -2548,16 +2548,26 @@ class GovernedRun:
         assert self.worktree is not None and self.base_commit is not None
         diff = self._git("diff", f"{self.base_commit}..HEAD")
         self.rundir.diff_patch.write_text(diff.stdout, encoding="utf-8")
-        results = run_evidence(
-            self.task.evidence,
-            self.worktree,
-            self.run_id,
-            self.rundir.evidence,
-            self.tail_lines,
-            self._step_env(),
-            self._command_wrap("evidence"),
-            self._failure_report("evidence"),
+        remote = run_remote_batch(
+            self._step_batch("evidence", "evidence"),
+            self.config,
+            self.rundir.path.parent.parent,
+            lambda kind, payload: self._event(kind, payload, stage="implement"),
         )
+        if remote is None:
+            results = run_evidence(
+                self.task.evidence,
+                self.worktree,
+                self.run_id,
+                self.rundir.evidence,
+                self.tail_lines,
+                self._step_env(),
+                self._command_wrap("evidence"),
+                self._failure_report("evidence"),
+            )
+        else:
+            # The remote client decodes results according to the batch kind.
+            results = cast(list[EvidenceResult], remote)
         self._note_unconfined("evidence", results)
         for result in results:
             self.ledger.record_evidence(

@@ -148,6 +148,35 @@ Known gap (found reviewing `batch-job-scheduling`, landed 2026-12-11): `Supervis
 Known gap found on the way: scout spend is stored on `scouts` rows but not counted in the
 caps spend totals (`loop/spend.py` reads runs and iterations only).
 
+## Remote hosts (agreed 2026-12-13, building)
+
+A **host** (GLOSSARY.md, task 3) is a machine that runs steps for Helmraiser; "worker"
+stays the queue process. Owner decisions from the grilling session:
+
+- v1 moves a governed run's **setup, services, verify and evidence** to a remote host.
+  The ledger, primary checkout, git operations, pi sessions, review, delivery and every
+  approval stay on the local machine. Agent sessions stay local; so do `intake --check`,
+  `preflight`, scouts, batch jobs and mechanical-rebase verify.
+- The local machine drives the host over SSH only; the host runs the **same Helmraiser
+  commit** (pushed, venv built once per commit) as `helmraiser host-exec`, JSON on stdin,
+  JSON lines out, `"protocol": 1`. One SSH call per batch; evidence and logs come back as
+  a tar; the host kills the batch and its services when the connection closes.
+- Hosts and per-project opt-in live in the local `config.json` only (`hosts`,
+  `remote_projects`); projects are off by default. No credentials on hosts: a run whose
+  env references anything but literals and `HELMRAISER_*` stays local, as do runs not
+  under process isolation or with `sandbox: host` steps.
+- A run binds to one host (free slot, ledger `runs.host`); per batch the head and base are
+  pushed to the host's bare mirror and its worktree checks out the commit. Setup runs
+  locally as today and once per run on the host; services start and stop per batch on the
+  host. Files steps write into the host worktree are not brought back.
+- A missing or dropped host never fails a run: the batch reruns locally and a
+  `host_fallback` event says why. A real step failure on the host is a normal failure.
+- The host account has no sudo. Rollout: Helmraiser first,
+  then Mandy; done when a real task's batches ran remotely and a mid-run fallback was shown.
+
+Tasks: `hosts-registry-and-check` and `host-exec-runs-step-batches` (parallel), then the
+runner wiring with docs and glossary (written once those land).
+
 ## Next
 
 - **Measure `land` integration on Mandy** (landed 2026-12-12, `land-integrates-moved-base`). Compare `rework --rebase` rounds and approval-to-landed time with the week from 2026-12-07 (22 rounds for 33 tasks), then decide on batching several approved PRs into one CI run, skipping CI for docs-only base moves, or path leases at dispatch.

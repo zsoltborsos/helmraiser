@@ -12,8 +12,9 @@ from uuid import UUID
 
 import pytest
 
+from helmraiser.isolation import process
 from helmraiser.isolation.process import ProcessIsolation
-from helmraiser.loop import host_exec
+from helmraiser.loop import host_exec, services
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ServiceSpec
 
@@ -417,3 +418,93 @@ def test_failed_setup(mirror, host_srt, batch_request):
     assert not (root / "worktrees" / PROJECT / RUN_ID / "step-ran").exists()
     assert {e["phase"] for e in events[:-1]} == {"sync", "setup"}
     assert len(srt_calls(host_srt)) == 1
+
+
+def service_for(**fields):
+    return {
+        "name": "redis",
+        "image": "redis:7",
+        "port": 6379,
+        "host_port": 16379,
+        "provides": {"REDIS_URL": "redis://{host}:{port}/0"},
+        **fields,
+    }
+
+
+@pytest.fixture
+def service_stubs(fake_docker, monkeypatch):
+    monkeypatch.setattr(services, "port_ready", lambda port: True)
+    monkeypatch.setattr(process, "relay_argv", lambda argv, ports: argv)
+    return fake_docker
+
+
+@pytest.mark.parametrize("exit_code", [0, 9])
+def test_services_are_replaced_and_removed(
+    mirror, host_srt, batch_request, service_stubs, exit_code
+):
+    docker = service_stubs
+    old = docker.add_container("leftover", {services.RUN_LABEL: RUN_ID})
+    other = docker.add_container("different-run", {services.RUN_LABEL: "other"})
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    name = services.container_name(RUN_ID, "redis")
+    batch_request.update(
+        services=[service_for(env={"PROJECT_PATH": "$HELMRAISER_WORKTREE"})],
+        steps=[
+            verify_step(
+                run=(
+                    f"grep -q {shlex.quote(name)} {shlex.quote(str(docker.state))} || exit 91; "
+                    f'printf "%s\\n" "$REDIS_URL"; exit {exit_code}'
+                )
+            )
+        ],
+    )
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    result = events[-1]["results"][0]
+    assert result["exit_code"] == exit_code
+    assert result["tail"] == "redis://127.0.0.1:16379/0"
+    calls = docker.calls()
+    started = next(i for i, call in enumerate(calls) if call["argv"][0] == "run")
+    assert ["rm", "-f", "-v", old] in [c["argv"] for c in calls[:started]]
+    assert calls[started]["env"] == {"PROJECT_PATH": str(worktree)}
+    assert set(docker.containers()) == {other}
+    assert srt_calls(host_srt)[0]["settings"]["network"]["allowedDomains"] == ["127.0.0.1:16379"]
+
+
+def test_partial_service_start_is_cleaned_up(mirror, host_srt, batch_request, service_stubs):
+    docker = service_stubs
+    docker.write_script({"run_fail": {"second": "Unable to find image"}})
+    other = docker.add_container("different-run", {services.RUN_LABEL: "other"})
+    batch_request["services"] = [
+        service_for(),
+        service_for(name="second", host_port=16380, provides={}),
+    ]
+    batch_request["steps"] = [verify_step()]
+    events = []
+    assert host_exec.run_batch(batch_request, mirror.parent.parent, events.append) == 5
+    assert events[-1]["error"].startswith("services_failed:")
+    assert "Unable to find image" in events[-1]["error"]
+    assert [call["argv"][0] for call in docker.calls()].count("run") == 2
+    assert set(docker.containers()) == {other}
+    assert not host_srt.exists()
+
+
+def test_prestart_sweep_failure(mirror, batch_request, service_stubs, capsys):
+    docker = service_stubs
+    docker.add_container("leftover", {services.RUN_LABEL: RUN_ID})
+    docker.write_script({"rm_fail": "daemon busy"})
+    batch_request["services"] = [service_for()]
+    events = []
+    assert host_exec.run_batch(batch_request, mirror.parent.parent, events.append) == 5
+    assert events[-1]["error"] == "services_failed: daemon busy"
+    assert not any(call["argv"][0] == "run" for call in docker.calls())
+    assert "daemon busy" in capsys.readouterr().err
+
+
+def test_sync_failure_still_cleans_services(mirror, batch_request, fake_docker):
+    fake_docker.add_container("leftover", {services.RUN_LABEL: RUN_ID})
+    batch_request["head"] = "b" * 40
+    events = []
+    assert host_exec.run_batch(batch_request, mirror.parent.parent, events.append) == 3
+    assert not fake_docker.containers()

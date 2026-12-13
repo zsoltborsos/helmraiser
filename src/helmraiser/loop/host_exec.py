@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator, Set
 from contextlib import contextmanager
@@ -27,8 +28,10 @@ from helmraiser.loop.runner import (
     command_env,
     command_wrap,
     helmraiser_env,
+    start_services,
     step_env,
 )
+from helmraiser.loop.services import RunningService, ServiceError, stop_services
 from helmraiser.loop.shell import run_shell, tail_lines
 from helmraiser.loop.verify import run_verify
 from helmraiser.task.model import EvidenceStep, VerifyStep
@@ -302,15 +305,18 @@ def run_batch(request: dict, root: Path, emit: Callable[[dict], None]) -> int:
         return 1
 
     try:
-        result = _run_phases(spec, root, emit)
+        result = {"ok": True, **_run_phases(spec, root, emit)}
+        code = 0
     except _BatchError as exc:
-        emit({"event": "result", "ok": False, **exc.fields})
-        return exc.code
+        result = {"ok": False, **exc.fields}
+        code = exc.code
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        emit({"event": "result", "ok": False, "error": f"host_error: {exc}"})
-        return 1
-    emit({"event": "result", "ok": True, **result})
-    return 0
+        result = {"ok": False, "error": f"host_error: {exc}"}
+        code = 1
+    finally:
+        _stop_batch_services(spec.run_id)
+    emit({"event": "result", **result})
+    return code
 
 
 def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -> dict[str, Any]:
@@ -334,11 +340,15 @@ def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -
     with _phase("setup", timings, emit):
         setup = _run_setup(spec, root, config, isolation, worktree, rundir, env)
     with _phase("services", timings, emit):
-        running = []
+        running = _start_batch_services(spec, helmraiser)
     with _phase("steps", timings, emit):
         _no_symlinks(root, rundir.path / COMMAND_SETTINGS_FILENAME.format(kind=spec.kind))
         failure = FailureReport(
-            spec.excerpt_lines, spec.excerpt_chars, rundir.logs, spec.log_prefix
+            spec.excerpt_lines,
+            spec.excerpt_chars,
+            rundir.logs,
+            spec.log_prefix,
+            tuple(service.host_port for service in running),
         )
         for index, step in enumerate(spec.verify_steps, 1):
             log = failure.log_path(index, step.name)
@@ -419,6 +429,28 @@ def _run_setup(
     _no_symlinks(root, key_path)
     key_path.write_bytes(key)
     return summary
+
+
+def _start_batch_services(spec: _BatchRequest, helmraiser: dict[str, str]) -> list[RunningService]:
+    error = _stop_batch_services(spec.run_id)
+    if error is not None and spec.services:
+        raise _BatchError(5, f"services_failed: {error}")
+    running: list[RunningService] = []
+    try:
+        start_services(spec.run_id, spec.services, helmraiser, lambda *_: None, running)
+    except ServiceError as exc:
+        raise _BatchError(5, f"services_failed: {exc}") from exc
+    return running
+
+
+def _stop_batch_services(run_id: str) -> str | None:
+    try:
+        _, error = stop_services(run_id)
+    except Exception as exc:  # Cleanup must not mask the batch result.
+        error = str(exc)
+    if error is not None:
+        print(f"host-exec: services cleanup for {run_id}: {error}", file=sys.stderr)
+    return error
 
 
 def _load_host_config(root: Path) -> dict[str, Any]:

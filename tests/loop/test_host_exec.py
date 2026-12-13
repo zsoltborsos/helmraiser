@@ -337,3 +337,83 @@ def test_sandbox_unavailable_fails_closed(mirror, batch_request, monkeypatch):
         "error": "host_error: sandbox unavailable",
     }
     assert not (root / "worktrees" / PROJECT / RUN_ID / "escaped").exists()
+
+
+def setup_for(command, **fields):
+    return {
+        "command": command,
+        "key": "setup-1",
+        "allowed_domains": [],
+        "write": [],
+        "sandbox": None,
+        **fields,
+    }
+
+
+def test_setup_key(mirror, host_srt, batch_request):
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    rundir = root / "runs" / RUN_ID
+    batch_request["setup"] = setup_for(
+        "mkdir -p .venv; echo ran >> .venv/marker; echo setup",
+        allowed_domains=["example.invalid"],
+        write=[".venv"],
+    )
+    batch_request["steps"] = [verify_step(run="test -f .venv/marker")]
+    events = []
+    for key, expected, rerun in [
+        ("exact\r\nkey", 1, True),
+        ("exact\r\nkey", 1, False),
+        ("new key", 2, True),
+    ]:
+        batch_request["setup"]["key"] = key
+        assert host_exec.run_batch(batch_request, root, events.append) == 0
+        assert events[-1]["results"][0]["passed"]
+        assert (worktree / ".venv" / "marker").read_text().splitlines() == ["ran"] * expected
+        assert (rundir / "setup-key").read_bytes() == key.encode()
+        setup = events[-1]["setup"]
+        if rerun:
+            assert setup["exit_code"] == 0 and setup["tail"] == "setup"
+            assert setup["seconds"] >= 0
+        else:
+            assert setup is None
+    setups = [
+        call for call in srt_calls(host_srt) if Path(call["file"]).name == "srt-settings-setup.json"
+    ]
+    assert len(setups) == 2
+    assert setups[0]["settings"]["network"]["allowedDomains"] == ["example.invalid"]
+    assert str(worktree / ".venv") in setups[0]["settings"]["filesystem"]["allowWrite"]
+
+
+def test_host_setup(mirror, host_srt, batch_request):
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    batch_request["setup"] = setup_for(
+        'test "$(readlink /proc/$$/fd/0)" = /dev/null && echo done > setup-output',
+        sandbox="host",
+    )
+    batch_request["steps"] = [verify_step(run="cat setup-output")]
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert events[-1]["setup"]["exit_code"] == 0
+    assert events[-1]["results"][0]["tail"] == "done"
+    assert (worktree / "setup-output").is_file()
+    assert [Path(call["file"]).name for call in srt_calls(host_srt)] == ["srt-settings-verify.json"]
+
+
+def test_failed_setup(mirror, host_srt, batch_request):
+    root = mirror.parent.parent
+    rundir = root / "runs" / RUN_ID
+    batch_request.update(setup=setup_for("echo first; echo setup-broke; exit 11"), tail_lines=1)
+    batch_request["steps"] = [verify_step(run="touch step-ran")]
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 4
+    result = events[-1]
+    assert result["event"] == "result" and not result["ok"]
+    assert result["error"] == "setup_failed"
+    assert result["setup"]["exit_code"] == 11
+    assert result["setup"]["tail"] == "setup-broke"
+    assert not (rundir / "setup-key").exists()
+    assert not (root / "worktrees" / PROJECT / RUN_ID / "step-ran").exists()
+    assert {e["phase"] for e in events[:-1]} == {"sync", "setup"}
+    assert len(srt_calls(host_srt)) == 1

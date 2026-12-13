@@ -14,10 +14,22 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
-from helmraiser.isolation.process import COMMAND_SETTINGS_FILENAME, ProcessIsolation
+from helmraiser.isolation.process import (
+    COMMAND_SETTINGS_FILENAME,
+    SETUP_SETTINGS_FILENAME,
+    ProcessIsolation,
+)
+from helmraiser.isolation.setup import prepare_setup
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.excerpt import FailureReport
-from helmraiser.loop.runner import command_env, command_wrap, helmraiser_env, step_env
+from helmraiser.loop.runner import (
+    DEFAULT_SETUP_TIMEOUT,
+    command_env,
+    command_wrap,
+    helmraiser_env,
+    step_env,
+)
+from helmraiser.loop.shell import run_shell, tail_lines
 from helmraiser.loop.verify import run_verify
 from helmraiser.task.model import EvidenceStep, VerifyStep
 from helmraiser.task.project import ENV_NAME, SERVICE_NAME, ServiceSpec, SetupConfig, _services
@@ -320,7 +332,7 @@ def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -
     helmraiser = helmraiser_env(spec.run_id, worktree, rundir.evidence, spec.base)
     env = command_env(helmraiser, spec.env)
     with _phase("setup", timings, emit):
-        setup = None
+        setup = _run_setup(spec, root, config, isolation, worktree, rundir, env)
     with _phase("services", timings, emit):
         running = []
     with _phase("steps", timings, emit):
@@ -358,6 +370,55 @@ def _phase(name: str, timings: dict[str, float], emit: Callable[[dict], None]) -
     finally:
         timings[name] = time.monotonic() - started
         emit({"event": "phase", "phase": name, "status": "end", "seconds": timings[name]})
+
+
+def _run_setup(
+    spec: _BatchRequest,
+    root: Path,
+    config: dict[str, Any],
+    isolation: ProcessIsolation,
+    worktree: Path,
+    rundir: RunDir,
+    env: dict[str, str],
+) -> dict[str, Any] | None:
+    setup = spec.setup
+    if setup is None:
+        return None
+    key_path = rundir.path / "setup-key"
+    _no_symlinks(root, key_path)
+    key = setup.key.encode("utf-8")
+    try:
+        if key_path.read_bytes() == key:
+            return None
+    except FileNotFoundError:
+        pass
+    timeout = _integer(config.get("setup_timeout", DEFAULT_SETUP_TIMEOUT), "setup_timeout", 1)
+    if setup.config.sandbox == "host":
+        # An identity wrap keeps the control stream out of even an unconfined setup's stdin.
+        result = run_shell(setup.command, worktree, timeout, env, lambda argv: argv)
+    else:
+        _no_symlinks(root, rundir.path / SETUP_SETTINGS_FILENAME)
+        setup_env, write, cache = prepare_setup(worktree, root, setup.config, env)
+
+        def wrap(argv: list[str]) -> list[str]:
+            return isolation.wrap_setup(
+                argv, worktree, rundir.path, write, setup.config.allowed_domains, setup_cache=cache
+            )
+
+        result = run_shell(setup.command, worktree, timeout, setup_env, wrap)
+    output = result.output
+    if result.timed_out:
+        output += f"\n[helmraiser] setup timed out after {timeout}s"
+    summary = {
+        "exit_code": result.exit_code,
+        "seconds": result.seconds,
+        "tail": tail_lines(output, spec.tail_lines),
+    }
+    if result.exit_code != 0:
+        raise _BatchError(4, "setup_failed", setup=summary)
+    _no_symlinks(root, key_path)
+    key_path.write_bytes(key)
+    return summary
 
 
 def _load_host_config(root: Path) -> dict[str, Any]:

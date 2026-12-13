@@ -843,6 +843,26 @@ def test_drop_remote_run_reports_registry_load_error(tmp_path):
     ]
 
 
+def test_drop_remote_run_reports_project_key_error_before_registry_error(tmp_path, monkeypatch):
+    def fail_project_key(project):
+        raise OSError("project path unavailable")
+
+    monkeypatch.setattr(remote_steps, "project_key", fail_project_key)
+    events = []
+    remote_steps.drop_remote_run(
+        {"hosts": "invalid"},
+        tmp_path,
+        RUN_ID,
+        iter(("beta", "alpha", "beta")),
+        lambda event, payload: events.append((event, payload)),
+    )
+
+    assert events == [
+        ("host_drop_failed", {"host": "beta", "reason": "project path unavailable"}),
+        ("host_drop_failed", {"host": "alpha", "reason": "project path unavailable"}),
+    ]
+
+
 def test_prune_remote_runs_drops_finished_and_unknown_runs(remote_host, make_task, ledger):
     remote = remote_host
     assert remote.run(), remote.events  # Sets up a real mirror and an unknown linked worktree.

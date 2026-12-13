@@ -17,7 +17,7 @@ import tarfile
 import tempfile
 import time
 import zlib
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from string import Template
@@ -540,25 +540,18 @@ def _drop_on_host(host: hosts.Host, key: str, run_id: str) -> None:
 
 def _named_hosts(
     config: Mapping[str, Any],
-    host_names: Iterable[str],
+    names: Collection[str],
     failed: Callable[[str, str], None],
-    *,
-    before_lookup: Callable[[], None] | None = None,
 ) -> Iterable[hosts.Host]:
     """Resolve hosts lazily so unknown-host failures stay in cleanup order."""
-    names = dict.fromkeys(host_names)
     if not names:
         return
 
-    prefix = "load hosts: "
     try:
         registry = hosts.load_hosts(config)
-        prefix = ""
-        if before_lookup is not None:
-            before_lookup()
     except _HOST_ERRORS as exc:
         for name in names:
-            failed(name, f"{prefix}{_short_reason(exc)}")
+            failed(name, f"load hosts: {_short_reason(exc)}")
         return
 
     for name in names:
@@ -577,17 +570,21 @@ def drop_remote_run(
     on_event: _EVENT,
 ) -> None:
     """Best-effort cleanup on the named hosts, even if the project opted out."""
+    names = dict.fromkeys(host_names)
+    if not names:
+        return
 
     def failed(name: str, reason: str) -> None:
         on_event("host_drop_failed", {"host": name, "reason": reason})
 
-    key: str
-
-    def prepare_project_key() -> None:
-        nonlocal key
+    try:
         key = project_key(project)
+    except _HOST_ERRORS as exc:
+        for name in names:
+            failed(name, _short_reason(exc))
+        return
 
-    for host in _named_hosts(config, host_names, failed, before_lookup=prepare_project_key):
+    for host in _named_hosts(config, names, failed):
         try:
             _drop_on_host(host, key, run_id)
         except _HOST_ERRORS as exc:
@@ -638,7 +635,7 @@ def prune_remote_runs(
     def failed(name: str, reason: str) -> None:
         on_event("host_drop_failed", {"host": name, "reason": reason})
 
-    for host in _named_hosts(config, host_names, failed):
+    for host in _named_hosts(config, dict.fromkeys(host_names), failed):
         name = host.name
         root = shlex.quote(str(host.root))
         try:

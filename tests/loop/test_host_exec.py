@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tarfile
@@ -427,6 +428,19 @@ def test_failed_setup(mirror, host_srt, batch_request):
     assert len(srt_calls(host_srt)) == 1
 
 
+def test_setup_uses_host_timeout(mirror, batch_request):
+    root = mirror.parent.parent
+    path = root / "config.json"
+    config = json.loads(path.read_text())
+    path.write_text(json.dumps({**config, "setup_timeout": 1}))
+    batch_request.update(setup=setup_for("exec sleep 60", sandbox="host"), tail_lines=1)
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 4
+    assert events[-1]["setup"]["exit_code"] is None
+    assert events[-1]["setup"]["tail"] == "[helmraiser] setup timed out after 1s"
+    assert not (root / "runs" / RUN_ID / "setup-key").exists()
+
+
 def service_for(**fields):
     return {
         "name": "redis",
@@ -579,6 +593,30 @@ def test_combined_archive_cap(mirror, monkeypatch, capsys):
     assert host_exec.fetch(RUN_ID, root, out) == 0
 
 
+def test_fetch_does_not_follow_an_entry_replaced_after_prewalk(mirror, tmp_path, monkeypatch):
+    root = mirror.parent.parent
+    evidence = root / "runs" / RUN_ID / "evidence"
+    evidence.mkdir(parents=True)
+    artifact = evidence / "file"
+    artifact.write_bytes(b"ok")
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"no")
+    entries = host_exec._archive_entries
+
+    def replace_after_prewalk(rundir):
+        listed = entries(rundir)
+        artifact.unlink()
+        artifact.symlink_to(outside)
+        return listed
+
+    monkeypatch.setattr(host_exec, "_archive_entries", replace_after_prewalk)
+    out = io.BytesIO()
+    assert host_exec.fetch(RUN_ID, root, out) == 1
+    out.seek(0)
+    with tarfile.open(fileobj=out, mode="r:gz") as archive:
+        assert archive.getnames() == ["evidence"]
+
+
 def test_drop_is_idempotent(mirror, batch_request, fake_docker):
     root = mirror.parent.parent
     worktree = root / "worktrees" / PROJECT / RUN_ID
@@ -699,6 +737,30 @@ def test_stdin_eof_stops_step_and_services(mirror, batch_request, tmp_path, fake
         still_same_process = False
     assert not still_same_process
     assert not fake_docker.containers()
+
+
+def test_disconnect_during_final_cleanup_does_not_interrupt_cleanup(
+    mirror, batch_request, monkeypatch
+):
+    calls = 0
+    prior = signal.getsignal(signal.SIGTERM)
+
+    def stop(run_id):
+        nonlocal calls
+        assert run_id == RUN_ID
+        calls += 1
+        if calls == 2:
+            # Deliver at the point of final cleanup without signaling pytest.
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            calls += 1
+        return [], None
+
+    monkeypatch.setattr(host_exec, "stop_services", stop)
+    events = []
+    assert host_exec.run_batch(batch_request, mirror.parent.parent, events.append) == 130
+    assert calls == 3
+    assert events[-1] == {"event": "result", "ok": False, "error": "disconnected"}
+    assert signal.getsignal(signal.SIGTERM) == prior
 
 
 def test_batch_exits_with_control_stream_open(mirror, batch_request, tmp_path, fake_docker):

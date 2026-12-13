@@ -349,7 +349,13 @@ def _execute_batch(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]
                 code = exc.code
             except BrokenPipeError:
                 raise
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            except (
+                OSError,
+                ValueError,
+                RuntimeError,
+                OverflowError,
+                subprocess.SubprocessError,
+            ) as exc:
                 result = {"ok": False, "error": f"host_error: {exc}"}
                 code = 1
             finally:
@@ -401,7 +407,9 @@ def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -
             spec.log_prefix,
             tuple(service.host_port for service in running),
         )
-        steps = spec.verify_steps if spec.kind == "verify" else spec.evidence_steps
+        steps: tuple[VerifyStep | EvidenceStep, ...] = (
+            spec.verify_steps if spec.kind == "verify" else spec.evidence_steps
+        )
         for index, step in enumerate(steps, 1):
             log = failure.log_path(index, step.name)
             if log is not None:
@@ -437,8 +445,8 @@ def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -
 @contextmanager
 def _phase(name: str, timings: dict[str, float], emit: Callable[[dict], None]) -> Iterator[None]:
     started = time.monotonic()
-    emit({"event": "phase", "phase": name, "status": "start", "seconds": 0.0})
     try:
+        emit({"event": "phase", "phase": name, "status": "start", "seconds": 0.0})
         yield
     finally:
         timings[name] = time.monotonic() - started
@@ -613,24 +621,45 @@ class _ArchiveTooLarge(Exception):
     pass
 
 
-def _archive_entries(rundir: RunDir) -> list[Path]:
-    entries: list[Path] = []
+@contextmanager
+def _archive_entry_fd(path: Path) -> Iterator[int]:
+    """Pin an archive entry without following a symlink in any component."""
+    flags = os.O_PATH | os.O_NOFOLLOW
+    fd = os.open("/", flags | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        entry = os.open(path.name, flags, dir_fd=fd)
+        try:
+            yield entry
+        finally:
+            os.close(entry)
+    finally:
+        os.close(fd)
+
+
+def _archive_entries(rundir: RunDir) -> list[tuple[Path, int | None]]:
+    entries: list[tuple[Path, int | None]] = []
     pending = [rundir.logs, rundir.evidence]
     total = 0
     while pending:
         path = pending.pop()
         try:
-            info = path.lstat()
+            with _archive_entry_fd(path) as fd:
+                info = os.fstat(fd)
+                if stat.S_ISDIR(info.st_mode):
+                    entries.append((path, None))
+                    names = os.listdir(f"/proc/self/fd/{fd}")
+                    pending.extend(path / name for name in sorted(names, reverse=True))
+                elif path.parent != rundir.path and stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+                    if total > FETCH_MAX_BYTES:
+                        raise _ArchiveTooLarge
+                    entries.append((path, info.st_size))
         except FileNotFoundError:
             continue
-        if stat.S_ISDIR(info.st_mode):
-            entries.append(path)
-            pending.extend(sorted(path.iterdir(), reverse=True))
-        elif path.parent != rundir.path and stat.S_ISREG(info.st_mode):
-            total += info.st_size
-            if total > FETCH_MAX_BYTES:
-                raise _ArchiveTooLarge
-            entries.append(path)
     return entries
 
 
@@ -649,9 +678,25 @@ def fetch(run_id: str, root: Path, out: BinaryIO) -> int:
     try:
         _no_symlinks(root, rundir.path)
         entries = _archive_entries(rundir)
-        with tarfile.open(fileobj=out, mode="w|gz") as archive:
-            for path in entries:
-                archive.add(path, arcname=path.relative_to(rundir.path), recursive=False)
+        with tarfile.open(fileobj=out, mode="w|gz", dereference=True) as archive:
+            for path, size in entries:
+                with _archive_entry_fd(path) as fd:
+                    # The only link we dereference is this descriptor, pinned above.
+                    # Never reopen the prewalk path through a possibly replaced symlink.
+                    mode = os.fstat(fd).st_mode
+                    if not (stat.S_ISDIR(mode) if size is None else stat.S_ISREG(mode)):
+                        raise ValueError(f"archive entry changed type: {path}")
+                    pinned = f"/proc/self/fd/{fd}"
+                    member = archive.gettarinfo(pinned, arcname=str(path.relative_to(rundir.path)))
+                    if member is None:
+                        raise ValueError(f"not an archiveable entry: {path}")
+                    if size is None:
+                        archive.addfile(member)
+                    else:
+                        if member.size != size:
+                            raise ValueError(f"archive entry changed size: {path}")
+                        with open(pinned, "rb") as data:
+                            archive.addfile(member, data)
     except _ArchiveTooLarge:
         print(f"host-exec fetch: evidence and logs exceed {FETCH_MAX_BYTES} bytes", file=sys.stderr)
         return 6

@@ -324,6 +324,47 @@ fi
     assert sum(call[-1].startswith("git-receive-pack ") for call in calls) == 3
 
 
+def test_code_sync_rebuilds_if_evicted_before_prune(
+    lab, fake_ssh, package_commit, tmp_project, monkeypatch
+):
+    monkeypatch.setattr(
+        hosts,
+        "BUILD_VENV",
+        "mkdir -p {dest}/.venv/bin\ntouch {dest}/.venv/bin/helmraiser\n"
+        "chmod +x {dest}/.venv/bin/helmraiser\n",
+    )
+    entrypoint = hosts.ensure_code(lab, package_commit, tmp_project)
+    base = lab.root / "code"
+    ready = base / package_commit / ".ready"
+    os.utime(ready, (1, 1))
+    for name in ("newer-a", "newer-b", "newer-c"):
+        peer = base / name
+        peer.mkdir()
+        (peer / ".ready").touch()
+    _git(tmp_project, "commit", "--allow-empty", "-m", "Another code commit")
+    other_commit = _git(tmp_project, "rev-parse", "HEAD")
+
+    run_remote = hosts.run_remote
+    evicted = False
+
+    def interleave(host, command, *, timeout):
+        nonlocal evicted
+        args = shlex.split(command)
+        if not evicted and "helmraiser-prune" in args and package_commit in args:
+            evicted = True
+            assert entrypoint.is_file() and ready.is_file()
+            # Run the competing sync after the first caller released its build lock
+            # but before it takes its prune lock. The first entry is still oldest.
+            assert hosts.ensure_code(lab, other_commit, tmp_project).is_file()
+            assert not entrypoint.exists()
+        return run_remote(host, command, timeout=timeout)
+
+    monkeypatch.setattr(hosts, "run_remote", interleave)
+    assert hosts.ensure_code(lab, package_commit, tmp_project) == entrypoint
+    assert evicted and ready.is_file()
+    assert entrypoint.is_file() and os.access(entrypoint, os.X_OK)
+
+
 def test_code_sync_reports_retry_failure(lab, fake_ssh, package_commit, tmp_project, monkeypatch):
     run = hosts._run_text
     push_attempts = []

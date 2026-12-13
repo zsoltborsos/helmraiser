@@ -206,13 +206,18 @@ def code_commit() -> tuple[str, Path]:
 
 
 _INIT_STORE = 'if [ ! -e "$1" ]; then git init --bare -q "$1"; fi'
+_CODE_READY = """\
+code_ready() {
+    [ -f "$1/.ready" ] && [ -f "$1/.venv/bin/helmraiser" ] && [ -x "$1/.venv/bin/helmraiser" ]
+}
+"""
 _BUILD_ARCHIVE = """\
 set -e
 store=$1
 dest=$2
 commit=$3
 entrypoint="$dest/.venv/bin/helmraiser"
-if [ -f "$dest/.ready" ] && [ -f "$entrypoint" ] && [ -x "$entrypoint" ]; then
+if code_ready "$dest"; then
     exit 0
 fi
 rm -rf -- "$dest"
@@ -235,9 +240,14 @@ fi
 touch "$dest/.ready"
 """
 KEEP_CODE = 3
+_CACHE_EVICTED = 75
 _PRUNE_CODE = """\
 set -e
 cd "$1"
+if ! code_ready "./$2"; then
+    printf 'code cache entry %s is no longer ready\\n' "$2" >&2
+    exit "$4"
+fi
 keep=$3
 set -- "./$2"
 
@@ -311,14 +321,29 @@ def ensure_code(host: Host, commit: str, repo: Path, *, timeout: float = 900) ->
             push = _run_text(argv, cwd=repo, env=env, timeout=timeout)
         _require_success("push", push)
 
-    script = _BUILD_ARCHIVE + BUILD_VENV.format(dest=shlex.quote(str(dest))) + _BUILD_READY
-    build = shlex.join([*locked, script, "helmraiser-build", str(store), str(dest), commit])
-    _require_success("build", run_remote(host, build, timeout=timeout))
-
-    prune = shlex.join(
-        [*locked, _PRUNE_CODE, "helmraiser-prune", str(base), commit, str(KEEP_CODE)]
+    script = (
+        _CODE_READY + _BUILD_ARCHIVE + BUILD_VENV.format(dest=shlex.quote(str(dest))) + _BUILD_READY
     )
-    _require_success("prune", run_remote(host, prune, timeout=timeout))
+    build = shlex.join([*locked, script, "helmraiser-build", str(store), str(dest), commit])
+    prune = shlex.join(
+        [
+            *locked,
+            _CODE_READY + _PRUNE_CODE,
+            "helmraiser-prune",
+            str(base),
+            commit,
+            str(KEEP_CODE),
+            str(_CACHE_EVICTED),
+        ]
+    )
+    # The locks are separate: another prune can evict a ready entry after a
+    # cache hit. Rebuild once; repeated eviction is a prune failure, not success.
+    for _ in range(2):
+        _require_success("build", run_remote(host, build, timeout=timeout))
+        result = run_remote(host, prune, timeout=timeout)
+        if result.returncode != _CACHE_EVICTED:
+            break
+    _require_success("prune", result)
     return dest / ".venv/bin/helmraiser"
 
 

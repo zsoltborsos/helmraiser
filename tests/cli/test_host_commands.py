@@ -114,7 +114,8 @@ def test_host_add_validation_and_replace(isolated_config, tmp_project, tmp_path,
     assert invoke("list") == {"hosts": [{**new, "projects": [str(tmp_project.resolve())]}]}
 
 
-def test_host_project_errors(isolated_config, tmp_project, tmp_path):
+@pytest.mark.parametrize("bare_path", ["bare.git", "bare-project/.git"])
+def test_host_project_errors(isolated_config, tmp_project, tmp_path, bare_path):
     outside = tmp_path / "not-a-checkout"
     outside.mkdir()
     invoke("add", "lab", "--ssh", "dev@lab")
@@ -125,13 +126,30 @@ def test_host_project_errors(isolated_config, tmp_project, tmp_path):
         assert str(outside) in error and "not a git repository" in error
     assert "unknown host 'missing'" in invoke("remove", "missing", exit_code=1)["error"]
 
-    bare = tmp_path / "bare.git"
+    bare = tmp_path / bare_path
     linked = tmp_path / "linked"
     _git(tmp_path, "clone", "--bare", str(tmp_project), str(bare))
     assert "no primary checkout" in invoke("enable", "lab", bare, exit_code=1)["error"]
     _git(bare, "worktree", "add", "--detach", str(linked))
     assert "no primary checkout" in invoke("enable", "lab", linked, exit_code=1)["error"]
     assert isolated_config.read_text() == original
+
+
+def test_host_project_with_separate_git_dir(isolated_config, tmp_project, tmp_path):
+    metadata = tmp_project / "metadata"
+    linked = tmp_path / "linked"
+    _git(tmp_project, "init", "--separate-git-dir", str(metadata))
+    _git(tmp_project, "worktree", "add", "--detach", str(linked))
+    invoke("add", "lab", "--ssh", "dev@lab")
+    project = str(tmp_project.resolve())
+    assert invoke("enable", "lab", linked) == {"name": "lab", "project": project, "enabled": True}
+    assert json.loads(isolated_config.read_text())["remote_projects"] == {project: ["lab"]}
+    assert invoke("disable", "lab", tmp_project) == {
+        "name": "lab",
+        "project": project,
+        "enabled": False,
+    }
+    assert json.loads(isolated_config.read_text())["remote_projects"] == {}
 
 
 def test_host_list_invalid_config(isolated_config):

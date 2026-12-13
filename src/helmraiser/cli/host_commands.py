@@ -67,16 +67,19 @@ def _project_git(path: Path, *args: str) -> str:
 
 def _project_root(project_dir: Path) -> Path:
     path = project_dir.expanduser().resolve()
-    result = _project_git(
-        path, "rev-parse", "--path-format=absolute", "--git-common-dir", "--is-bare-repository"
-    )
-    directory, _, bare = result.removesuffix("\n").rpartition("\n")
-    common = Path(directory)
-    # A linked worktree can itself be non-bare even when the common repository
-    # is bare. Require the common directory to identify a primary checkout.
-    if bare != "false" or common.name != ".git" or not common.is_absolute():
-        raise ValueError(f"{path}: repository has no primary checkout")
-    return common.parent.resolve()
+    directory = _project_git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    common = Path(directory.removesuffix("\n")).resolve()
+    primary = common.parent
+    error = f"{path}: repository has no primary checkout"
+    # Validate the candidate as a checkout rooted here that uses the common Git
+    # directory directly. A linked checkout can be non-bare even if its common repo is bare.
+    try:
+        actual = _project_git(primary, "rev-parse", "--absolute-git-dir", "--show-toplevel")
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    if actual != f"{common}\n{primary}\n":
+        raise ValueError(error)
+    return primary
 
 
 @host_app.command("add")

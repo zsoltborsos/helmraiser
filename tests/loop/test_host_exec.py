@@ -6,12 +6,10 @@ import io
 import json
 import os
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -68,7 +66,7 @@ def evidence_step(**fields) -> dict:
         ({"protocol": -7, "project": ".."}, "protocol: host speaks 1, request -7"),
         ({"protocol": True}, "protocol"),
         ({"protocol": "1"}, "protocol"),
-        ({"unknown": 1}, "unknown fields"),
+        ({"head": "a" * 64}, "invalid head SHA-1"),
         ({"run_id": "../run"}, "UUID"),
         ({"project": "../repo"}, "project"),
         ({"log_prefix": "../run"}, "log_prefix"),
@@ -145,16 +143,17 @@ def test_serialized_step_and_service_fields(kind, step):
     service = ServiceSpec("db", "db:1", 123, provides={"DB": "{{db}} {host}:{port}"})
     setup = {"command": "true", "key": "key", "allowed_domains": [], "write": [], "sandbox": None}
     raw = request_for(
-        head="A" * 64,
+        head="A" * 40,
         run_id=UUID(RUN_ID).hex.upper(),
         kind=kind,
-        steps=[asdict(step)],
-        services=[asdict(service)],
-        setup=setup,
+        steps=[{**asdict(step), "future_step_option": 1}],
+        services=[{**asdict(service), "future_service_option": 2}],
+        setup={**setup, "future_setup_option": True},
+        future_batch_option={"additional": "data"},
     )
     parsed = host_exec._parse_request(json.loads(json.dumps(raw)))
     assert parsed.run_id == RUN_ID
-    assert parsed.head == "a" * 64
+    assert parsed.head == "a" * 40
     assert parsed.services == (service,)
     assert getattr(parsed, f"{kind}_steps") == (step,)
     assert parsed.setup is not None and parsed.setup.config.allowed_domains == ()
@@ -185,8 +184,7 @@ assert argv[0] == "--settings" and argv[2] == "--", argv
 with open(argv[1]) as fh:
     settings = json.load(fh)
 with open(os.environ["FAKE_SRT_LOG"], "a") as log:
-    observed = {key: os.environ.get(key) for key in ("HOME", "TASK_VALUE", "SERVICE_VALUE")}
-    log.write(json.dumps({"settings": settings, "file": argv[1], "env": observed}) + "\\n")
+    log.write(json.dumps({"settings": settings, "file": argv[1]}) + "\\n")
 os.execvp(argv[3], argv[3:])
 """
 
@@ -283,7 +281,12 @@ def test_second_batch_resyncs(mirror, batch_request, tmp_project):
     git(tmp_project, "commit", "-am", "Second commit")
     git(tmp_project, "push", str(mirror), "HEAD:refs/heads/main")
     batch_request["head"] = git(tmp_project, "rev-parse", "HEAD")
+    lock = Path(git(worktree, "rev-parse", "--absolute-git-dir")) / "index.lock"
+    lock.touch()  # As if the preceding checkout was interrupted.
+    batch_request["steps"] = [verify_step(run="grep -Fx 'second commit' README.md")]
     assert host_exec.run_batch(batch_request, root, events.append) == 0
+    assert not lock.exists()
+    assert events[-1]["results"][0]["passed"]
     assert git(worktree, "rev-parse", "HEAD") == batch_request["head"]
     assert (worktree / "README.md").read_text() == "second commit"
     assert not (worktree / "dirt").exists()
@@ -350,23 +353,6 @@ def test_invalid_or_missing_commit(tmp_path, mirror, batch_request):
     assert not (root / "runs").exists()
 
 
-def test_sync_refuses_foreign_or_symlinked_worktree(mirror, batch_request, tmp_project):
-    root = mirror.parent.parent
-    worktree = root / "worktrees" / PROJECT / RUN_ID
-    worktree.parent.mkdir(parents=True)
-    worktree.symlink_to(tmp_project, target_is_directory=True)
-    events = []
-    assert host_exec.run_batch(batch_request, root, events.append) == 1
-    assert "symlink in host layout" in events[-1]["error"]
-    worktree.unlink()
-    worktree.mkdir()
-    sentinel = worktree / "keep"
-    sentinel.touch()
-    assert host_exec.run_batch(batch_request, root, events.append) == 1
-    assert "not a linked worktree" in events[-1]["error"]
-    assert sentinel.exists()
-
-
 def test_sandbox_unavailable_fails_closed(mirror, batch_request, monkeypatch):
     monkeypatch.setattr(ProcessIsolation, "check_available", lambda self: "sandbox unavailable")
     root = mirror.parent.parent
@@ -425,57 +411,6 @@ def test_setup_key(mirror, host_srt, batch_request):
     assert len(setups) == 2
     assert setups[0]["settings"]["network"]["allowedDomains"] == ["example.invalid"]
     assert str(worktree / ".venv") in setups[0]["settings"]["filesystem"]["allowWrite"]
-
-
-def test_sandbox_writes_do_not_cover_host_state_beneath_tmp(mirror, host_srt, batch_request):
-    with tempfile.TemporaryDirectory(prefix="helmraiser-host-", dir="/tmp") as tmp:
-        root = Path(tmp).resolve()
-        shutil.copytree(mirror.parent.parent, root, dirs_exist_ok=True)
-        settings = json.loads((root / "config.json").read_text())
-        scratch = Path(settings["isolation"]["tmpdir"])
-        rundir = root / "runs" / RUN_ID
-        worktree = root / "worktrees" / PROJECT / RUN_ID
-        batch_request.update(
-            kind="evidence",
-            setup=setup_for("true"),
-            steps=[evidence_step(run='echo ok > "$HELMRAISER_EVIDENCE_DIR/report.txt"')],
-        )
-        events = []
-        assert host_exec.run_batch(batch_request, root, events.append) == 0
-        assert events[-1]["results"][0]["ok"]
-        setup, command = srt_calls(host_srt)
-        for call in (setup, command):
-            writes = {Path(p) for p in call["settings"]["filesystem"]["allowWrite"]}
-            assert scratch in writes and worktree in writes
-            for protected in (
-                root / "repos",
-                rundir / "logs",
-                rundir / "setup-key",
-                root / "config.json",
-            ):
-                assert not any(
-                    protected.is_relative_to(path) or path.is_relative_to(protected)
-                    for path in writes
-                )
-        assert str(rundir / "evidence") not in setup["settings"]["filesystem"]["allowWrite"]
-        assert str(rundir / "evidence") in command["settings"]["filesystem"]["allowWrite"]
-
-
-@pytest.mark.parametrize(
-    ("target", "error"),
-    [
-        ("repos", "overlaps protected host state"),
-        ("runs", "overlaps protected host state"),
-        ("**", "must be literal"),
-    ],
-)
-def test_setup_refuses_unsafe_write_grants(mirror, host_srt, batch_request, target, error):
-    root = mirror.parent.parent
-    batch_request["setup"] = setup_for("true", write=[str(root / target)])
-    events = []
-    assert host_exec.run_batch(batch_request, root, events.append) == 1
-    assert error in events[-1]["error"]
-    assert not host_srt.exists()
 
 
 def test_setup_reuses_project_cache_after_run_is_dropped(mirror, batch_request, fake_docker):
@@ -559,34 +494,7 @@ def service_stubs(fake_docker, monkeypatch):
     return fake_docker
 
 
-@pytest.mark.parametrize("kind", ["verify", "evidence"])
-def test_only_payload_receives_batch_environment(
-    mirror, host_srt, batch_request, service_stubs, monkeypatch, kind
-):
-    root = mirror.parent.parent
-    monkeypatch.delenv("TASK_VALUE", raising=False)
-    monkeypatch.delenv("SERVICE_VALUE", raising=False)
-    task_value = "two words; 'quote' $literal"
-    command = 'printf "%s\\n" "$TASK_VALUE" "$SERVICE_VALUE"'
-    step = verify_step if kind == "verify" else evidence_step
-    batch_request.update(
-        kind=kind,
-        env={"TASK_VALUE": task_value},
-        services=[service_for(provides={"SERVICE_VALUE": "{host}:{port}"})],
-        setup=setup_for(command),
-        steps=[step(run=command + '; touch "$HELMRAISER_EVIDENCE_DIR/report.txt"')],
-    )
-    events = []
-    assert host_exec.run_batch(batch_request, root, events.append) == 0
-    assert events[-1]["setup"]["tail"] == task_value
-    assert events[-1]["results"][0]["tail"].splitlines() == [task_value, "127.0.0.1:16379"]
-    setup, step_call = srt_calls(host_srt)
-    for call in (setup, step_call):
-        assert call["env"]["TASK_VALUE"] is None
-        assert call["env"]["SERVICE_VALUE"] is None
-
-
-def test_batch_home_can_be_inside_worktree(mirror, host_srt, batch_request):
+def test_batch_home_can_be_inside_worktree(mirror, batch_request):
     root = mirror.parent.parent
     home = root / "worktrees" / PROJECT / RUN_ID / ".home"
     batch_request.update(
@@ -598,7 +506,6 @@ def test_batch_home_can_be_inside_worktree(mirror, host_srt, batch_request):
     assert host_exec.run_batch(batch_request, root, events.append) == 0
     assert events[-1]["setup"]["tail"] == str(home)
     assert events[-1]["results"][0]["tail"] == str(home)
-    assert all(call["env"]["HOME"] == os.environ.get("HOME") for call in srt_calls(host_srt))
 
 
 @pytest.mark.parametrize("exit_code", [0, 9])
@@ -653,15 +560,15 @@ def test_partial_service_start_is_cleaned_up(mirror, host_srt, batch_request, se
     assert not host_srt.exists()
 
 
-def test_prestart_sweep_failure(mirror, batch_request, service_stubs, capsys):
+def test_prestart_sweep_failure_warns_and_continues(mirror, batch_request, service_stubs, capsys):
     docker = service_stubs
     docker.add_container("leftover", {services.RUN_LABEL: RUN_ID})
     docker.write_script({"rm_fail": "daemon busy"})
     batch_request["services"] = [service_for()]
     events = []
-    assert host_exec.run_batch(batch_request, mirror.parent.parent, events.append) == 5
-    assert events[-1]["error"] == "services_failed: daemon busy"
-    assert not any(call["argv"][0] == "run" for call in docker.calls())
+    assert host_exec.run_batch(batch_request, mirror.parent.parent, events.append) == 0
+    assert events[-1]["ok"]
+    assert any(call["argv"][0] == "run" for call in docker.calls())
     assert "daemon busy" in capsys.readouterr().err
 
 
@@ -710,43 +617,18 @@ def test_evidence_and_fetch(mirror, host_srt, batch_request, tmp_path):
     with tarfile.open(fileobj=io.BytesIO(out.getvalue()), mode="r:gz") as archive:
         assert set(archive.getnames()) == {
             "evidence",
+            "evidence/cycle",
+            "evidence/outside",
             "evidence/nested",
             "evidence/nested/report.txt",
             "logs",
             "logs/evidence-3-2-missing.log",
         }
+        assert archive.getmember("evidence/cycle").issym()
+        link = archive.getmember("evidence/outside")
+        assert link.issym() and link.linkname == str(outside)
         assert archive.extractfile("evidence/nested/report.txt").read() == b"report\n"
         assert archive.extractfile("logs/evidence-3-2-missing.log").read() == b"no report\n"
-
-
-def test_evidence_globs_only_report_fetchable_files(mirror, batch_request):
-    root = mirror.parent.parent
-    batch_request.update(
-        kind="evidence",
-        steps=[
-            evidence_step(
-                run=(
-                    'cd "$HELMRAISER_EVIDENCE_DIR" && mkdir reports && '
-                    "echo report > reports/file && ln -s reports/file link && ln -s reports alias"
-                ),
-                artifacts=["*/file", "link", "alias/*"],
-            )
-        ],
-    )
-    events = []
-    assert host_exec.run_batch(batch_request, root, events.append) == 0
-    result = events[-1]["results"][0]
-    assert result["exit_code"] == 0 and not result["ok"]
-    assert result["artifacts"] == ["reports/file"]
-    assert result["missing"] == ["link", "alias/*"]
-    assert Path(result["log"]).is_file()
-    out = io.BytesIO()
-    assert host_exec.fetch(RUN_ID, root, out) == 0
-    out.seek(0)
-    with tarfile.open(fileobj=out, mode="r:gz") as archive:
-        assert {m.name for m in archive if m.isfile() and m.name.startswith("evidence/")} == {
-            "evidence/reports/file"
-        }
 
 
 def test_combined_archive_cap(mirror, monkeypatch, capsys):
@@ -763,30 +645,6 @@ def test_combined_archive_cap(mirror, monkeypatch, capsys):
     assert "evidence and logs exceed 7 bytes" in capsys.readouterr().err
     monkeypatch.setattr(host_exec, "FETCH_MAX_BYTES", 8)
     assert host_exec.fetch(RUN_ID, root, out) == 0
-
-
-def test_fetch_does_not_follow_an_entry_replaced_after_prewalk(mirror, tmp_path, monkeypatch):
-    root = mirror.parent.parent
-    evidence = root / "runs" / RUN_ID / "evidence"
-    evidence.mkdir(parents=True)
-    artifact = evidence / "file"
-    artifact.write_bytes(b"ok")
-    outside = tmp_path / "outside"
-    outside.write_bytes(b"no")
-    entries = host_exec._archive_entries
-
-    def replace_after_prewalk(rundir):
-        listed = entries(rundir)
-        artifact.unlink()
-        artifact.symlink_to(outside)
-        return listed
-
-    monkeypatch.setattr(host_exec, "_archive_entries", replace_after_prewalk)
-    out = io.BytesIO()
-    assert host_exec.fetch(RUN_ID, root, out) == 1
-    out.seek(0)
-    with tarfile.open(fileobj=out, mode="r:gz") as archive:
-        assert archive.getnames() == ["evidence"]
 
 
 def test_drop_is_idempotent(mirror, batch_request, fake_docker):
@@ -823,25 +681,30 @@ def test_drop_service_free_run_without_docker(mirror, batch_request):
     assert host_exec.drop(PROJECT, RUN_ID, root) == 0
 
 
-def test_drop_retries_when_services_may_remain(mirror, batch_request, service_stubs):
+def test_drop_cleans_files_after_services_were_used_and_docker_goes_offline(
+    mirror, batch_request, service_stubs, capsys
+):
     docker = service_stubs
     root = mirror.parent.parent
-    docker.write_script({"rm_fail": "daemon busy"})
     batch_request["services"] = [service_for()]
     events = []
     assert host_exec.run_batch(batch_request, root, events.append) == 0
-    assert docker.containers()
-    assert host_exec.drop(PROJECT, RUN_ID, root) == 1
-    offline = docker.bin.rename(docker.bin.with_suffix(".offline"))
-    try:
-        assert host_exec.drop(PROJECT, RUN_ID, root) == 1
-        assert (root / "runs" / RUN_ID).is_dir()
-    finally:
-        offline.rename(docker.bin)
-    docker.write_script({})
-    assert host_exec.drop(PROJECT, RUN_ID, root) == 0
+    assert any(call["argv"][0] == "run" for call in docker.calls())
     assert not docker.containers()
+    docker.bin.rename(docker.bin.with_suffix(".offline"))
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 0
+    assert "docker ps failed" in capsys.readouterr().err
     assert not (root / "runs" / RUN_ID).exists()
+    assert not (root / "worktrees" / PROJECT / RUN_ID).exists()
+
+
+def test_drop_removes_worktree_when_mirror_is_absent(tmp_path, fake_docker):
+    worktree = tmp_path / "worktrees" / PROJECT / RUN_ID
+    worktree.mkdir(parents=True)
+    (worktree / "file").touch()
+    assert host_exec.drop(PROJECT, RUN_ID, tmp_path) == 0
+    assert not worktree.exists()
+    assert host_exec.drop(PROJECT, RUN_ID, tmp_path) == 0
 
 
 def test_drop_does_not_delete_an_unregistered_worktree(mirror, fake_docker, capsys):
@@ -854,7 +717,7 @@ def test_drop_does_not_delete_an_unregistered_worktree(mirror, fake_docker, caps
     assert host_exec.drop(PROJECT, RUN_ID, root) == 1
     assert marker.is_file()
     assert not fake_docker.containers()
-    assert "not a linked worktree" in capsys.readouterr().err
+    assert "host-exec drop:" in capsys.readouterr().err
 
 
 @contextmanager

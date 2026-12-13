@@ -502,6 +502,41 @@ class TestIntakeAcceptanceCheck:
             }
         ]
 
+    @pytest.mark.parametrize(
+        ("command", "output", "expected"),
+        [
+            (None, "ERROR: file or directory not found: backend/tests/test_new.py", "expected red"),
+            (
+                "pytest backend/tests/test_new.py::test_a",
+                "ERROR: file or directory not found: backend/tests/test_new.py::test_a",
+                "expected red",
+            ),
+            (
+                'pytest "backend/tests/test_new.py::test_a"',
+                'ERROR: file or directory not found: "backend/tests/test_new.py::test_a"',
+                "expected red",
+            ),
+            (
+                "pytest backend/tests/test_new.py.bak::test_a",
+                "ERROR: file or directory not found: backend/tests/test_new.py.bak::test_a",
+                "fail",
+            ),
+            (
+                "node backend/tests/test_new.py::test_a",
+                "Error: Cannot find module 'backend/tests/test_new.py::test_a'",
+                "fail",
+            ),
+        ],
+    )
+    def test_missing_target(self, tmp_project, command, output, expected):
+        result = {"exit_code": 4, "output": output}
+        if command is not None:
+            result["command"] = command
+        assert (
+            preflight.classify_preflight_step(tmp_project, result, ("backend/tests/test_new.py",))
+            == expected
+        )
+
     def test_preflight_error(self, tmp_project, tmp_path, monkeypatch):
         def unavailable(*args, **kwargs):
             raise PreflightError("no sandbox")

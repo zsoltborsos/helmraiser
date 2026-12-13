@@ -46,7 +46,7 @@ def _is_missing_target_diagnostic(line: str, path: str) -> bool:
     escaped = re.escape(path)
     diagnostic_patterns = (
         rf"^\s*(?:Error:\s*)?Could not find\s+(['\"]){escaped}\1(?:\s|$)",
-        rf"^\s*ERROR:\s+file or directory not found:\s*(['\"]?){escaped}\1(?:\s|$)",
+        rf"^\s*ERROR:\s+file or directory not found:\s*(['\"]?){escaped}(?:::\S.*?)?\1(?:\s|$)",
         rf"^\s*(?:Error:\s*)?Cannot find module\s+(['\"]){escaped}\1(?:\s|$)",
         rf"^\s*\S*python\S*:\s+can't open file[^\n]*{escaped}" rf"[^\n]*No such file or directory",
         rf"^\s*(?:FileNotFoundError|OSError):[^\n]*No such file or directory" rf"[^\n]*{escaped}",

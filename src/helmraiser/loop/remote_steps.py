@@ -16,7 +16,7 @@ import tarfile
 import tempfile
 import time
 import zlib
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from string import Template
@@ -324,7 +324,30 @@ def _copy_outputs(source: Path, destination: Path) -> None:
                 shutil.copyfileobj(src, dst)
 
 
-def _fetch_outputs(host: hosts.Host, executable: Path, batch: StepBatch) -> None:
+def _check_artifacts(staged: Path, results: Sequence[VerifyResult | EvidenceResult]) -> None:
+    # The host's glob can match through symlinks, but the overlay skips them.
+    for result in results:
+        if not isinstance(result, EvidenceResult):
+            continue
+        if not isinstance(result.artifacts, list):
+            raise ValueError("fetch: invalid reported artifact list")
+        for name in result.artifacts:
+            if not isinstance(name, str):
+                raise ValueError("fetch: invalid reported artifact path")
+            relative = Path(name)
+            if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+                raise ValueError("fetch: invalid reported artifact path")
+            path = staged / relative
+            if path.resolve() != path or not path.is_file():
+                raise ValueError("fetch: a reported evidence artifact could not be published")
+
+
+def _fetch_outputs(
+    host: hosts.Host,
+    executable: Path,
+    batch: StepBatch,
+    results: Sequence[VerifyResult | EvidenceResult],
+) -> None:
     result = subprocess.run(
         hosts.ssh_argv(host, _host_exec_command(host, executable, "fetch", batch.run_id)),
         stdin=subprocess.DEVNULL,
@@ -339,8 +362,12 @@ def _fetch_outputs(host: hosts.Host, executable: Path, batch: StepBatch) -> None
     with tempfile.TemporaryDirectory() as staging:
         with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:gz") as archive:
             archive.errorlevel = 2  # Treat extraction warnings as failures too.
-            archive.extractall(staging, filter="data")
-        root = Path(staging)
+            try:
+                archive.extractall(staging, filter="data")
+            except KeyError as exc:
+                raise tarfile.ExtractError("fetch: archive link target is missing") from exc
+        root = Path(staging).resolve()
+        _check_artifacts(root / "evidence", results)
         _copy_outputs(root / "evidence", batch.evidence_dir)
         _copy_outputs(root / "logs", batch.logs_dir)
 
@@ -468,7 +495,7 @@ def run_remote_batch(
                 if not isinstance(timings, dict):
                     raise ValueError("host timings must be an object")
                 results = _decode_results(batch, payload)
-                _fetch_outputs(host, executable, batch)
+                _fetch_outputs(host, executable, batch, results)
                 event = (
                     "host_batch",
                     {

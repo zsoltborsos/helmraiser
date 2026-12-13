@@ -329,18 +329,19 @@ def test_decode_results_rejects_invalid_payload(batch, payload, error):
         remote_steps._decode_results(batch, payload)
 
 
-def _fetch_executable(path, files, *, links=None, status=0):
+def _fetch_executable(path, files, *, links=None, hard_links=None, status=0):
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w:gz") as archive:
         for name, contents in files.items():
             info = tarfile.TarInfo(name)
             info.size = len(contents)
             archive.addfile(info, io.BytesIO(contents))
-        for name, link in (links or {}).items():
-            info = tarfile.TarInfo(name)
-            info.type = tarfile.SYMTYPE
-            info.linkname = link
-            archive.addfile(info)
+        for link_type, targets in ((tarfile.SYMTYPE, links), (tarfile.LNKTYPE, hard_links)):
+            for name, link in (targets or {}).items():
+                info = tarfile.TarInfo(name)
+                info.type = link_type
+                info.linkname = link
+                archive.addfile(info)
     encoded = base64.b64encode(data.getvalue())
     return _executable(
         path,
@@ -377,7 +378,7 @@ def test_fetch_overlays_output(batch, tmp_path, ssh_log):
     (batch.logs_dir / "lint.log").write_text("old log")
     (batch.logs_dir / "keep.log").write_text("existing log")
 
-    remote_steps._fetch_outputs(host, executable, batch)
+    remote_steps._fetch_outputs(host, executable, batch, ())
 
     assert (batch.evidence_dir / "sub/result.txt").read_text() == "artifact"
     replaced = batch.evidence_dir / "replaced.txt"
@@ -396,7 +397,7 @@ def test_fetch_rejects_escaping_archive(batch, tmp_path, ssh_log):
         tmp_path / "fetch", {"evidence/result.txt": b"not published", "../escape": b"bad"}
     )
     with pytest.raises(tarfile.FilterError):
-        remote_steps._fetch_outputs(host, executable, batch)
+        remote_steps._fetch_outputs(host, executable, batch, ())
     assert not batch.evidence_dir.exists()
     assert not batch.logs_dir.exists()
 
@@ -526,6 +527,28 @@ def test_evidence_fetches_artifacts_and_failed_step_log(remote_host):
     assert log.read_text() == "".join(f"line {n}\n" for n in range(1, 121))
     assert len(result.tail) < len(log.read_text())
     assert [name for name, _ in remote_host.events] == ["host_batch"]
+
+
+def test_reported_symlink_artifact_falls_back_even_if_a_stale_file_exists(remote_host):
+    step = EvidenceStep(
+        "collect",
+        'cd "$HELMRAISER_EVIDENCE_DIR" && echo fresh > report.json && ln -s report.json latest.json',
+        ("latest.json",),
+        "current report",
+    )
+    batch = replace(remote_host.batch, kind="evidence", steps=(step,))
+    batch.evidence_dir.mkdir(parents=True)
+    local_artifact = batch.evidence_dir / "latest.json"
+    local_artifact.write_text("stale\n")
+
+    assert remote_host.run(batch) is None
+    remote_artifact = remote_host.host.root / "runs" / batch.run_id / "evidence/latest.json"
+    assert remote_artifact.is_symlink() and remote_artifact.read_text() == "fresh\n"
+    ((event, payload),) = remote_host.events
+    assert (event, payload["host"], payload["kind"]) == ("host_fallback", "lab", "evidence")
+    assert "artifact" in payload["reason"]
+    assert local_artifact.read_text() == "stale\n"
+    assert not (batch.evidence_dir / "report.json").exists()
 
 
 def test_same_run_reuses_setup_and_synced_executable(remote_host, monkeypatch):
@@ -673,6 +696,32 @@ def test_failed_fetch_does_not_publish_success(remote_host, monkeypatch):
     ((event, payload),) = remote_host.events
     assert event == "host_fallback" and payload["kind"] == "evidence"
     assert "fetch" in payload["reason"] and "exceed" in payload["reason"]
+    assert not batch.evidence_dir.exists() and not batch.logs_dir.exists()
+
+
+def test_fetch_with_missing_hard_link_target_falls_back(remote_host, tmp_path, monkeypatch):
+    fetch = _fetch_executable(
+        tmp_path / "fetch",
+        {"evidence/nested/data.txt": b"not published"},
+        hard_links={"evidence/broken": "evidence/missing"},
+    )
+    executable = _executable(
+        tmp_path / "host",
+        f"""
+        import os, sys
+        if sys.argv[2] == "fetch":
+            fetch = {str(fetch)!r}
+            os.execv(fetch, [fetch, *sys.argv[1:]])
+        os.execv(sys.executable, [sys.executable, "-m", "helmraiser", *sys.argv[1:]])
+        """,
+    )
+    monkeypatch.setattr(hosts, "ensure_code", lambda *args: executable)
+    batch = _evidence_batch(remote_host.batch)
+
+    assert remote_host.run(batch) is None
+    ((event, payload),) = remote_host.events
+    assert (event, payload["host"], payload["kind"]) == ("host_fallback", "lab", "evidence")
+    assert "archive" in payload["reason"]
     assert not batch.evidence_dir.exists() and not batch.logs_dir.exists()
 
 

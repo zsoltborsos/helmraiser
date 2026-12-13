@@ -1099,3 +1099,89 @@ def test_rework_clears_last_land_until_the_next_attempt(env, fake_pi):
     env.checks.write_text("0|passed\n")
     assert env.land(out).exit_code == 0
     assert _show(env, out)["last_land"]["result"] == "merged"
+
+
+@pytest.fixture
+def series(env, cli_env):  # noqa: F811
+    cli_env["max_runs_per_project"] = 2
+    first = env.new(task_id="first", marker="first.txt", paths=("first.txt",))
+    second = env.new(task_id="second", marker="second.txt", paths=("second.txt",))
+    return first, second
+
+
+def test_land_series_disjoint(env, series, fake_pi):
+    first, second = series
+    ids = [first["run_id"], second["run_id"]]
+    pi_calls = fake_pi.calls()
+
+    result = env.land_refs([ids[0][:12], ids[1]])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["landed"] and payload["remaining"] == [] and "error" not in payload
+    assert [run["run_id"] for run in payload["runs"]] == ids
+    urls = ["https://example.test/pr/1", "https://example.test/pr/2"]
+    assert [run["pr_url"] for run in payload["runs"]] == urls
+    assert [call for call in env.calls() if call.startswith("pr checks ")] == [
+        f"pr checks {url}" for url in urls
+    ]
+    assert all(_show(env, run)["last_land"]["result"] == "merged" for run in series)
+    assert git(env.origin, "rev-parse", "main") == payload["runs"][-1]["head"]
+    assert git(
+        env.origin, "ls-tree", "--name-only", "main", "first.txt", "second.txt"
+    ).splitlines() == [
+        "first.txt",
+        "second.txt",
+    ]
+    assert fake_pi.calls() == pi_calls
+
+
+@pytest.mark.parametrize(
+    "case, message",
+    [
+        ("status", "has status failed"),
+        ("duplicate", "duplicate run"),
+        ("unknown", "unknown run: missing"),
+        ("base", "base branch"),
+        ("project", "project"),
+        ("duration", "--timeout must be finite and nonnegative"),
+    ],
+)
+def test_land_series_refuses_upfront(env, series, case, message, tmp_path, git_init, fake_pi):
+    first, second = series
+    if case == "project":
+        other = tmp_path / "other"
+        other.mkdir()
+        git_init(other)
+        second = queue_and_run(other, env.data, fake_pi, delivery="pr", task_id="other")
+    ids = [first["run_id"], second["run_id"]]
+    refs, remaining = ids.copy(), ids
+    if case == "status":
+        env.ledger.update_run(ids[1], status="failed")
+    elif case == "duplicate":
+        refs.insert(1, ids[0][:12])
+        remaining = [ids[0], *ids]
+    elif case == "unknown":
+        refs.insert(1, "missing")
+    elif case == "base":
+        env.ledger.update_run(ids[1], base_branch="other-base")
+    args = ["--timeout", "nan"] if case == "duration" else []
+    rows = [env.ledger.get_run(run_id) for run_id in ids]
+    approvals = [env.ledger.approvals(run_id) for run_id in ids]
+    refs_before = git(env.origin, "show-ref")
+
+    result = env.land_refs(refs, *args)
+
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.stdout)
+    assert payload == {
+        "landed": False,
+        "error": payload["error"],
+        "runs": [],
+        "remaining": remaining,
+    }
+    assert message in payload["error"]
+    assert env.calls() == []
+    assert [env.ledger.get_run(run_id) for run_id in ids] == rows
+    assert [env.ledger.approvals(run_id) for run_id in ids] == approvals
+    assert git(env.origin, "show-ref") == refs_before

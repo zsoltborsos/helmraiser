@@ -34,7 +34,7 @@ def land_event(result: landing.LandingResult) -> dict[str, str | None]:
 
 
 def land(
-    run: str = typer.Argument(..., help="Run id (or unique prefix)"),
+    run: list[str] = typer.Argument(..., help="One or more run IDs or unique prefixes, in order"),
     timeout: float = typer.Option(1800, "--timeout", help="CI deadline in seconds"),
     interval: float = typer.Option(
         10, "--interval", help="CI polling interval in seconds (0 allowed)"
@@ -45,7 +45,13 @@ def land(
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
-    """Approve a PR run, wait for CI, and non-force push its head into its origin base."""
+    """Land PR runs in order through CI, stopping at the first failure."""
+    if len(run) > 1:
+        raise typer.Exit(
+            _land_series(
+                run, data_dir, timeout=timeout, interval=interval, no_ci=no_ci, as_json=as_json
+            )
+        )
 
     def fail(message: str, *, as_json: bool = as_json, code: int = 2) -> NoReturn:
         typer.echo(
@@ -55,12 +61,11 @@ def land(
         )
         raise typer.Exit(code)
 
-    for name, value in (("timeout", timeout), ("interval", interval)):
-        if not math.isfinite(value) or value < 0:
-            fail(f"--{name} must be finite and nonnegative")
+    if error := _duration_error(timeout, interval):
+        fail(error)
     config = commands.load_config()
     ledger = commands._ledger(data_dir)
-    row = commands._find_run(ledger, run, as_json=as_json, failure=fail)
+    row = commands._find_run(ledger, run[0], as_json=as_json, failure=fail)
     row, task, pending = _eligible_run(ledger, row, config, as_json=as_json, failure=fail)
     result = _land_one(
         ledger,
@@ -75,6 +80,13 @@ def land(
     )
     _print_run_result(result, as_json=as_json)
     raise typer.Exit(result.exit_code)
+
+
+def _duration_error(timeout: float, interval: float) -> str | None:
+    for name, value in (("timeout", timeout), ("interval", interval)):
+        if not math.isfinite(value) or value < 0:
+            return f"--{name} must be finite and nonnegative"
+    return None
 
 
 def _eligible_run(
@@ -123,6 +135,7 @@ def _land_one(
     interval: float,
     no_ci: bool,
     as_json: bool,
+    guard_approval_overlap: bool = False,
 ) -> landing.LandingResult:
     run_id = str(row["run_id"])
     manager = commands.worktree_manager(task.project)
@@ -178,6 +191,7 @@ def _land_one(
         no_ci=no_ci,
         progress=None if as_json else progress,
         on_integrated=on_integrated,
+        guard_approval_overlap=guard_approval_overlap,
     )
     if (ledger.get_run(run_id) or {}).get("status") == "landed":
         ledger.append_event(run_id, "helmraiser", "land", land_event(result))
@@ -189,3 +203,124 @@ def _print_run_result(result: landing.LandingResult, *, as_json: bool) -> None:
         typer.echo(json.dumps(result.payload))
     elif result.exit_code == 0:
         typer.echo(f"{result.payload['pr_url']}\n{result.payload['head']}")
+
+
+class _SeriesRefusal(Exception):
+    def __init__(self, message: str, code: int) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _land_series(
+    refs: list[str],
+    data_dir: Path | None,
+    *,
+    timeout: float,
+    interval: float,
+    no_ci: bool,
+    as_json: bool,
+) -> int:
+    def fail(message: str, *, as_json: bool = as_json, code: int = 2) -> NoReturn:
+        raise _SeriesRefusal(message, code)
+
+    config = commands.load_config()
+    ledger = commands._ledger(data_dir)
+    resolved = []
+    lookup_error = None
+    for ref in refs:
+        try:
+            resolved.append(commands._find_run(ledger, ref, as_json=as_json, failure=fail))
+        except _SeriesRefusal as exc:
+            if lookup_error is None:
+                lookup_error = str(exc)
+    ids = [str(row["run_id"]) for row in resolved]
+
+    target: tuple[Path, str | None] | None = None
+
+    def eligible(row: dict[str, Any]) -> tuple[dict[str, Any], TaskSpec, dict[str, Any] | None]:
+        nonlocal target
+        row, task, pending = _eligible_run(ledger, row, config, as_json=as_json, failure=fail)
+        base = row["base_branch"]
+        if target is None:
+            target = (task.project, base)
+        else:
+            if task.project != target[0]:
+                fail(
+                    f"run {row['run_id']} has a different project: {task.project} (expected {target[0]})"
+                )
+            if base != target[1]:
+                fail(
+                    f"run {row['run_id']} has a different base branch: {base} (expected {target[1]})"
+                )
+        return row, task, pending
+
+    try:
+        if error := _duration_error(timeout, interval) or lookup_error:
+            fail(error)
+        seen: set[str] = set()
+        for run_id, row in zip(ids, resolved, strict=True):
+            if run_id in seen:
+                fail(f"duplicate run: {run_id}")
+            seen.add(run_id)
+            eligible(row)
+    except _SeriesRefusal as exc:
+        _finish_series([], ids, as_json=as_json, error=str(exc))
+        return 2
+
+    attempts: list[dict[str, Any]] = []
+    for index, run_id in enumerate(ids):
+        if not as_json:
+            typer.echo(f"Run {run_id}")
+        try:
+            refreshed = ledger.get_run(run_id)
+            if refreshed is None:
+                fail(f"unknown run: {run_id}", code=1)
+            row, task, pending = eligible(refreshed)
+        except _SeriesRefusal as exc:
+            result = landing.LandingResult(
+                {"landed": False, "error": str(exc), "steps": []}, exc.code
+            )
+        else:
+            result = _land_one(
+                ledger,
+                row,
+                task,
+                pending,
+                data_dir,
+                timeout=timeout,
+                interval=interval,
+                no_ci=no_ci,
+                as_json=as_json,
+                guard_approval_overlap=True,
+            )
+        attempts.append({**result.payload, "run_id": run_id})
+        if result.exit_code:
+            _finish_series(
+                attempts, ids[index + 1 :], as_json=as_json, error=result.payload["error"]
+            )
+            return result.exit_code
+        if not as_json:
+            _print_run_result(result, as_json=False)
+
+    _finish_series(attempts, [], as_json=as_json)
+    return 0
+
+
+def _finish_series(
+    attempts: list[dict[str, Any]], remaining: list[str], *, as_json: bool, error: str | None = None
+) -> None:
+    if as_json:
+        payload = {"landed": error is None, "runs": attempts, "remaining": remaining}
+        if error is not None:
+            payload["error"] = error
+        typer.echo(json.dumps(payload))
+        return
+
+    stopped = "none"
+    if error is not None:
+        if not attempts or not attempts[-1]["steps"]:
+            typer.echo(f"Error: {error}")
+        if attempts:
+            stopped = attempts[-1]["run_id"]
+    landed = ", ".join(run["run_id"] for run in attempts if run["landed"]) or "none"
+    typer.echo(f"Landed: {landed}; stopped: {stopped}; remaining: {', '.join(remaining) or 'none'}")

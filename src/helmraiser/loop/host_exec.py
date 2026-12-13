@@ -13,13 +13,13 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Set
+from collections.abc import Callable, Generator, Iterator, Set
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import current_thread, main_thread
 from types import FrameType
-from typing import Any, BinaryIO, Literal
+from typing import Any, BinaryIO, Literal, Self
 from uuid import UUID
 
 from helmraiser.isolation.environment import command_environment
@@ -439,7 +439,7 @@ def _run_phases(spec: _BatchRequest, root: Path, emit: Callable[[dict], None]) -
                     spec.evidence_steps,
                     worktree,
                     spec.run_id,
-                    rundir.evidence,
+                    _FetchableEvidence(rundir.evidence),
                     spec.tail_lines,
                     helmraiser,
                     wrap,
@@ -760,6 +760,20 @@ def _archive_entry_fd(path: Path) -> Iterator[int]:
             os.close(entry)
     finally:
         os.close(fd)
+
+
+class _FetchableEvidence(Path):
+    """The evidence runner's glob view: only files that host-exec can actually send."""
+
+    def glob(self, pattern: str, **kwargs: Any) -> Generator[Self, None, None]:
+        for path in super().glob(pattern, **kwargs):
+            try:
+                with _archive_entry_fd(path) as fd:
+                    regular = stat.S_ISREG(os.fstat(fd).st_mode)
+            except (NotADirectoryError, FileNotFoundError):
+                continue  # A directory component was a symlink, or the entry vanished.
+            if regular:
+                yield path
 
 
 def _archive_entries(rundir: RunDir) -> list[tuple[Path, int | None]]:

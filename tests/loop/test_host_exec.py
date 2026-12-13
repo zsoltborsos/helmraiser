@@ -719,6 +719,36 @@ def test_evidence_and_fetch(mirror, host_srt, batch_request, tmp_path):
         assert archive.extractfile("logs/evidence-3-2-missing.log").read() == b"no report\n"
 
 
+def test_evidence_globs_only_report_fetchable_files(mirror, batch_request):
+    root = mirror.parent.parent
+    batch_request.update(
+        kind="evidence",
+        steps=[
+            evidence_step(
+                run=(
+                    'cd "$HELMRAISER_EVIDENCE_DIR" && mkdir reports && '
+                    "echo report > reports/file && ln -s reports/file link && ln -s reports alias"
+                ),
+                artifacts=["*/file", "link", "alias/*"],
+            )
+        ],
+    )
+    events = []
+    assert host_exec.run_batch(batch_request, root, events.append) == 0
+    result = events[-1]["results"][0]
+    assert result["exit_code"] == 0 and not result["ok"]
+    assert result["artifacts"] == ["reports/file"]
+    assert result["missing"] == ["link", "alias/*"]
+    assert Path(result["log"]).is_file()
+    out = io.BytesIO()
+    assert host_exec.fetch(RUN_ID, root, out) == 0
+    out.seek(0)
+    with tarfile.open(fileobj=out, mode="r:gz") as archive:
+        assert {m.name for m in archive if m.isfile() and m.name.startswith("evidence/")} == {
+            "evidence/reports/file"
+        }
+
+
 def test_combined_archive_cap(mirror, monkeypatch, capsys):
     root = mirror.parent.parent
     rundir = root / "runs" / RUN_ID

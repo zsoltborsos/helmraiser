@@ -29,6 +29,9 @@ checkout's committed HEAD). Use `--check` alone to look first. The following
 unchanged check inputs, so looking first need not run the gates twice.
 For a single command, use `helmraiser preflight`.
 Expect only failures the task explicitly intends to fix; investigate any others.
+A step that fails only because a file the task creates is missing counts as `expected red`
+without a marker, also after a literal `cd <dir>` and with a pytest `::test` id. The same
+short path without the `cd` is refused: the step would still fail once the task is done.
 Steps run under `bash -o pipefail`, so `cmd | grep -q x` fails whenever `cmd` exits
 non-zero, even on a match: capture the output first (`out=$(cmd || true)`), then grep it.
 Let a step pass or fail on its exit code rather than on grepped output, whose

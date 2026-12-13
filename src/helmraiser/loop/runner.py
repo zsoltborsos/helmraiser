@@ -80,7 +80,13 @@ from helmraiser.loop.prompts import (
     scope_approved_prompt,
     scope_declined_prompt,
 )
-from helmraiser.loop.remote_steps import StepBatch, StepSetup, run_remote_batch
+from helmraiser.loop.remote_steps import (
+    StepBatch,
+    StepSetup,
+    drop_remote_run,
+    prune_remote_runs,
+    run_remote_batch,
+)
 from helmraiser.loop.report import (
     APPROVAL_SUBJECTS,
     render_path_scope_failures,
@@ -2751,6 +2757,13 @@ class GovernedRun:
     def _close(self, status: str, reason: str | None) -> RunOutcome:
         self._stop_services()
         minutes = (self.clock() - self.started_at) / 60.0
+        used_hosts: dict[str, None] = {}
+        for event in self.ledger.events(self.run_id, types=("host_batch",)):
+            host = event["payload"].get("host")
+            if isinstance(host, str) and host:
+                used_hosts[host] = None
+        if used_hosts and status != "awaiting_approval":
+            drop_remote_run(self.config, self.task.project, self.run_id, used_hosts, self._event)
         self.ledger.update_run(self.run_id, head_commit=self.head_commit, stage=None)
         pending_approval = (
             self.pending_approval
@@ -2768,6 +2781,8 @@ class GovernedRun:
             pending_approval=pending_approval,
             active_minutes=minutes,
         )
+        if used_hosts:
+            prune_remote_runs(self.config, self.ledger, used_hosts, self._event)
         outcome = RunOutcome(
             run_id=self.run_id,
             status=status,

@@ -8,6 +8,7 @@ import pytest
 
 from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.loop.remote_steps import project_key
+from helmraiser.loop.transitions import settle_run
 from tests.loop.test_remote_steps import _fake_ssh_fixture, batch, ssh_log  # noqa: F401
 from tests.loop.test_remote_steps import remote_host as remote_host
 from tests.loop.test_services_run import REVIEW_PASS
@@ -65,6 +66,10 @@ def _verify_iteration(run):
 
 def _host_worktree(remote, run):
     return remote.host.root / "worktrees" / project_key(run.task.project) / run.run_id
+
+
+def _host_run_dir(remote, run):
+    return remote.host.root / "runs" / run.run_id
 
 
 def _assert_evidence(run, worktree):
@@ -150,6 +155,27 @@ async def test_host_step_failure_is_not_rerun_locally(runner_host, remote_host):
     assert log.is_relative_to(run.rundir.logs) and "remote failure" in log.read_text()
     assert [event["type"] for event in _host_events(run)] == ["host_batch"]
     assert not (run.worktree / "local-rerun").exists()
+    assert not _host_worktree(remote_host, run).exists()
+    assert not _host_run_dir(remote_host, run).exists()
+
+
+async def test_next_remote_close_prunes_a_finished_run_but_keeps_its_own(runner_host, remote_host):
+    first = runner_host()
+    assert (await first.run()).status == "awaiting_approval"
+    worktree = _host_worktree(remote_host, first)
+    run_dir = _host_run_dir(remote_host, first)
+    assert worktree.is_dir() and run_dir.is_dir()
+
+    settle_run(
+        first.ledger, first.run_id, "failed", "rejected", state=first.state, data_dir=first.data_dir
+    )
+    assert worktree.is_dir() and run_dir.is_dir()
+
+    second = runner_host(task_id="next-run")
+    assert (await second.run()).status == "awaiting_approval"
+    assert not worktree.exists() and not run_dir.exists()
+    assert _host_worktree(remote_host, second).is_dir()
+    assert _host_run_dir(remote_host, second).is_dir()
 
 
 async def test_path_scope_failure_skips_remote_verify(runner_host, remote_host):

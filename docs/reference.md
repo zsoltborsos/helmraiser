@@ -2355,8 +2355,12 @@ the host root, and reuses that venv when the commit is already ready.
 A batch is eligible only with `isolation: process`, no `sandbox: host` steps in the
 batch, and no `.gitmodules` at the requested head. Task and service environment
 values and the setup command, key, write paths and allowed domains may refer only to
-`HELMRAISER_*` variables in template references. This check does not scan the verify
-or evidence shell bodies.
+`HELMRAISER_*` variables in template references, with one exception: the batch environment
+value named `PATH` may also reference `$PATH` or `${PATH}`. For example,
+`PATH = "/opt/node/22/bin:$PATH"` prepends a tool directory to the host account's `PATH`
+when the batch runs remotely. Command lookup skips missing directories without error, so
+list each machine's tool directory and install the same tool versions on all machines.
+This check does not scan the verify or evidence shell bodies.
 
 For each eligible batch, Helmraiser takes the first free slot among the project's
 hosts in opt-in order. Slots are local lock files at

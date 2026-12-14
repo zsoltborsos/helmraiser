@@ -123,6 +123,7 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
   - Two data dirs can share a host root, but each keeps its own slot locks, so together they can exceed the host's slots.
   - A connection dropped mid-batch is reported as `unreachable: SSH exit 255`, the same as a host that cannot be reached.
   - A host's tools can differ from the local machine's: another Git version, or uutils coreutils, whose `mkdir` can report success to both of two racing calls (so `mkdir` is no lock there). Steps whose results depend on tool versions can pass locally and fail on the host.
+- **Implementer pool.** If `retry --implement` uses a pool run's last iteration, the fallback's old session is archived although its review fix never starts, so a later rework starts that session fresh.
 - **Experiment pairs.**
   - Blinding covers what the commands print. Not hidden: the subscription `usage` fractions of `status` and `caps` (sums over all runs, which gate caps and routing), and a run's own files (`events.jsonl`, the pi sessions, its worktree and branch).
   - `report` lists an arm of an unpicked pair as any awaiting run, with `approve` and `rework` hints that are refused for it.

@@ -194,9 +194,9 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
   High-risk and unassessed tasks stay on Codex; other tasks go to a weighted pool of Go models
   regardless of size, with one in four on Sol as a control group. Sol makes the review fixes.
   Landed 2026-12-14: `risk` and `risk_reason` on tasks, proposed by intake (`task-risk-flag`); the pool itself,
-  off by default (`implement-model-pool`).
+  off by default (`implement-model-pool`); review findings and rework notes on pool runs go to Sol
+  (`pool-review-fixes-by-fallback`).
   Queued in order, each depending on the one before:
-  - `pool-review-fixes-by-fallback`: review findings and rework notes on pool runs go to Sol.
   - `hold-finished-runs-for-reviewer`: pool runs wait for the reviewer's quota instead of failing.
   - `report-implementers-by-size-and-risk`: results per model, effort, size and risk.
 

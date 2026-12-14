@@ -567,14 +567,21 @@ class GovernedRun:
             payload = event["payload"]
             if event["type"] != "routing" or "from" not in payload or "to" not in payload:
                 continue
-            if payload.get("lever") == "implement" and payload["from"] != payload["to"]:
-                task = replace(
-                    task,
-                    models={
+            if payload.get("lever") == "implement":
+                pool = payload.get("pool")
+                pool_selected = isinstance(pool, dict) and pool.get("outcome") == "pool_selected"
+                if pool_selected or payload["from"] != payload["to"]:
+                    models = {
                         **task.models,
                         "implement": ModelSpec.parse(str(row["model_implement"])),
-                    },
-                )
+                    }
+                    if pool_selected:
+                        fallback = row["model_fallback"]
+                        if fallback is None:
+                            models.pop("fallback", None)
+                        else:
+                            models["fallback"] = ModelSpec.parse(str(fallback))
+                    task = replace(task, models=models)
             elif (
                 payload.get("lever") == "plan"
                 and payload["from"] is False

@@ -1604,3 +1604,56 @@ def test_implement_pool_stable_draw(dispatch_task, config, implement_pool):
     control = choices.count(PROFILE)
     assert control / len(choices) == pytest.approx(0.25, abs=0.06)
     assert choices.count(POOL_ALPHA) / (len(choices) - control) == pytest.approx(0.25, abs=0.06)
+
+
+@pytest.mark.parametrize("same_implement", [False, True])
+async def test_implement_pool_resume_restores_fallback(
+    dispatch_task, config, implement_pool, make_run, ledger, data_dir, same_implement
+):
+    if same_implement:
+        config["profiles"]["implement"] = POOL_ALPHA
+    original = dispatch_task(risk="normal", policy="approve-plan-first")
+    snapshot = original.source_path.read_text()
+    task, decisions = route_dispatch(original, config, _pool_readings(), NOW)
+    (decision,) = decisions
+    assert decision["reason"] == "pool_selected"
+    assert (decision["from"] == decision["to"]) is same_implement
+    run, _ = make_run(task, _adapter(), routing_decisions=decisions)
+    paused = await run.run()
+    assert paused.pending_approval == "plan"
+    row = ledger.get_run(run.run_id)
+    assert (row["model_implement"], row["model_fallback"]) == (POOL_ALPHA, POOL_FALLBACK)
+    _assert_recorded(run, ledger, decisions)
+    pending = ledger.pending_approval(run.run_id)
+    ledger.decide_approval(pending["id"], "approved", "go")
+    config["profiles"].update(implement="newco/standard:low", fallback="newco/rescue:low")
+    del config["routing"]["implement"]["pool"]
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": [
+                PiScript(ok=False, error_kind="quota", error_message="429 rate limit hit"),
+                PiScript(files=[("done.txt", "ok\n")]),
+            ],
+            "review": PiScript(final_text=REVIEW),
+        }
+    )
+    resumed = GovernedRun.resume(
+        run.run_id,
+        config=config,
+        ledger=ledger,
+        data_dir=data_dir,
+        adapter_factory=lambda state, isolation: adapter,
+        pi_version="0.87.1",
+        auth_check=lambda model: None,
+    )
+    outcome = await resumed.run()
+    assert outcome.pending_approval == "merge"
+    assert [call.model.render() for call in adapter.calls_for("implement")] == [
+        POOL_ALPHA,
+        POOL_FALLBACK,
+    ]
+    assert adapter.calls_for("review")[0].model.render() == POOL_REVIEWER
+    _assert_recorded(resumed, ledger, decisions)
+    assert original.source_path.read_text() == snapshot
+    assert resumed.rundir.task_md.read_text() == snapshot
+    assert ledger.get_task(task.task_id)["snapshot"] == snapshot

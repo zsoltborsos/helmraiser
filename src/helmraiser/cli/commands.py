@@ -466,7 +466,7 @@ def intake(
                 )
             else:
                 for note in notes:
-                    console.print(f"[dim]{note}[/dim]")
+                    console.print(note, style="dim", markup=False)
                 console.print(rendered, markup=False, highlight=False)
                 console.print(
                     "[yellow]Not a terminal, so no editor was opened; re-run with --yes to accept.[/yellow]"
@@ -475,7 +475,7 @@ def intake(
 
         # The notes (a structure check, for one) must be seen before the task is queued.
         for note in notes:
-            console.print(f"[dim]{note}[/dim]")
+            console.print(note, style="dim", markup=False)
         shown = len(notes)
         edited = _edit_proposal(
             prepared.spec,
@@ -522,7 +522,7 @@ def intake(
         typer.echo(json.dumps(payload))
     else:
         for note in notes[shown:]:
-            console.print(f"[dim]{note}[/dim]")
+            console.print(note, style="dim", markup=False)
         if propose:
             console.print(render_task(queued.spec), markup=False, highlight=False)
             typer.echo(

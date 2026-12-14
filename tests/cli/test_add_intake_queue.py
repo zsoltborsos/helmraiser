@@ -13,7 +13,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-from rich.errors import MarkupError
 from typer.testing import CliRunner
 
 from helmraiser.cli import app, commands
@@ -227,20 +226,7 @@ def test_risk_flag_intake_output(tmp_project, data_dir, monkeypatch, as_json):
     assert fm["risk_reason"] == "Ordinary widget change."
 
 
-@pytest.mark.parametrize(
-    "as_json",
-    [
-        True,
-        pytest.param(
-            False,
-            marks=pytest.mark.xfail(
-                raises=MarkupError,
-                strict=True,
-                reason="Intake's human note renderer interprets reasons as Rich markup",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("as_json", [True, False])
 def test_risk_flag_literal_owner_reason(tmp_project, data_dir, monkeypatch, as_json):
     monkeypatch.setenv("COLUMNS", "120")
     reason = "Mentions [tool.ruff] and a literal [/tag]."

@@ -119,7 +119,7 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
 
 - **Remote hosts.**
   - Per-run lock files under `<data dir>/hosts/<name>/` are never removed.
-  - Pruning drops host run state the ledger does not know: use one host root per ledger.
+  - Two data dirs can share a host root, but each keeps its own slot locks, so together they can exceed the host's slots.
   - A connection dropped mid-batch is reported as `unreachable: SSH exit 255`, the same as a host that cannot be reached.
   - A host's tools can differ from the local machine's: another Git version, or uutils coreutils, whose `mkdir` can report success to both of two racing calls (so `mkdir` is no lock there). Steps whose results depend on tool versions can pass locally and fail on the host.
 - **Experiment pairs.**

@@ -193,8 +193,8 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
   letting it expire, and keep working when one subscription runs out. Codex Astra always reviews.
   High-risk and unassessed tasks stay on Codex; other tasks go to a weighted pool of Go models
   regardless of size, with one in four on Sol as a control group. Sol makes the review fixes.
+  Landed 2026-12-14: `risk` and `risk_reason` on tasks, proposed by intake (`task-risk-flag`).
   Queued in order, each depending on the one before:
-  - `task-risk-flag`: `risk` and `risk_reason` on tasks, proposed by intake.
   - `implement-model-pool`: weighted choice, monthly pacing, control group (off by default).
   - `pool-review-fixes-by-fallback`: review findings and rework notes on pool runs go to Sol.
   - `hold-finished-runs-for-reviewer`: pool runs wait for the reviewer's quota instead of failing.
@@ -202,8 +202,9 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
 
   Then: set `risk` in the helmraiser-tasks skill, enable the pool on the owner's word, and judge it
   on Codex cost and time per landed task. Later: let a Codex implementer or an escalation wait out a
-  quota hold too; a blind second review by a Go model, with a fresh Astra session judging both, only
-  if the reviewer replay (`~/.helmraiser/eval/go-reviewers-1/NOTES.md`) supports it.
+  quota hold too. No second review by a Go model: in the reviewer replay
+  (`~/.helmraiser/eval/go-reviewers-1/NOTES.md`) five Go setups added one real, minor finding to
+  what Codex reported on 22 changes.
 - **Decide the second machine's slot count** with the load review on 20 December. Three heavy batches at once made timing-sensitive tests fail there (such as `test_retry_uses_remaining_timeout`).
 - **Measure `land` integration on Mandy** (landed 2026-12-12, `land-integrates-moved-base`). Compare `rework --rebase` rounds and approval-to-landed time with the week from 2026-12-07 (22 rounds for 33 tasks), then decide on batching several approved PRs into one CI run, skipping CI for docs-only base moves, or path leases at dispatch.
 - **Done 2026-11-30: review model decided.** Replay (`~/.helmraiser/eval/experiment-replay-1/NOTES.md`):

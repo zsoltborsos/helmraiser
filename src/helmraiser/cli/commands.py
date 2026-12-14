@@ -834,6 +834,8 @@ def _batch_summary(
     held: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     statuses = ("landed", "awaiting_approval", "failed", "aborted")
+    if any(item["status"] == "resuming" for item in outcomes):
+        statuses += ("resuming",)
     entries = []
     for outcome in outcomes:
         entry: dict[str, Any] = {
@@ -880,6 +882,7 @@ def _batch_line(summary: dict[str, Any]) -> str:
         "awaiting_approval": "awaiting approval",
         "failed": "failed",
         "aborted": "aborted",
+        "resuming": "resuming",
     }
     counts = ", ".join(
         f"{count} {labels[status]}" for status, count in summary["counts"].items() if count

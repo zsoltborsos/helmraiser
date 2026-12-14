@@ -501,6 +501,37 @@ def test_work_fails_without_pausing_when_pi_reports_quota(
     ]
 
 
+@pytest.mark.parametrize("as_json", [True, False])
+def test_reviewer_park_work_summary(
+    tmp_project, data_dir, fake_pi, cli_config, monkeypatch, as_json
+):
+    _set_review_pool(cli_config)
+    models = {"implement": "opencode-go/implement:high", "review": "openai-codex/check:high"}
+    task_id = _queue_task(tmp_project, data_dir, models=models)
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": PiScript(files=[("done.txt", "ok\n")]),
+            "review": _review_quota(),
+        }
+    )
+    monkeypatch.setattr(
+        commands, "make_adapter_factory", lambda config: lambda state, isolation: adapter
+    )
+    argv = ["work", "--once", "--data-dir", str(data_dir)]
+    if as_json:
+        argv.append("--json")
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 0, result.output
+    assert [call.stage for call in adapter.calls] == ["implement", "review"]
+    if as_json:
+        outcome, batch = [json.loads(line) for line in result.output.strip().splitlines()]
+        assert outcome["status"] == "resuming" and outcome["task_id"] == task_id
+        assert batch["summary"]["counts"]["resuming"] == 1
+    else:
+        assert "Batch: 1 run — 1 resuming" in result.output
+
+
 def test_work_exits_3_when_already_paused(
     tmp_project: Path, data_dir: Path, fake_pi: FakePi, cli_config: dict
 ):

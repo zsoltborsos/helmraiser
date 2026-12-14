@@ -10,8 +10,9 @@ from helmraiser.loop import runner
 from helmraiser.loop.prompts import review_feedback_prompt
 from helmraiser.loop.report import build_report, render_report
 from helmraiser.loop.routing import pool_settings
+from helmraiser.loop.runner import GovernedRun
 from helmraiser.pi.protocol import Usage
-from tests.loop.test_evidence_review_merge import EVIDENCE, SHOTS_MET, verdict_text
+from tests.loop.test_evidence_review_merge import EVIDENCE, SHOTS_MET, _git, verdict_text
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 SEVERE = [{"severity": "severe", "file": "done.txt", "line": 1, "note": "race remains"}]
@@ -123,6 +124,178 @@ async def test_pool_review_fix_severe_uses_fresh_fallback(make_task, make_run, l
         "max_iterations": 2,
     }
     assert "escalated to fallback" in run.rundir.summary_md.read_text()
+
+
+@pytest.mark.parametrize(
+    "fix_minor,verdict,findings,checks,limit,expected_rounds",
+    [
+        pytest.param(None, "concerns", MINOR, None, 1, 1, id="minor-default"),
+        pytest.param(False, "concerns", MINOR, None, 1, 0, id="minor-disabled"),
+        pytest.param(False, "uncertain", MINOR, None, 1, 1, id="uncertain"),
+        pytest.param(
+            False, "pass", MINOR, [{"name": "shots", "meets_criteria": None}], 1, 1, id="forced"
+        ),
+        pytest.param(
+            False,
+            "concerns",
+            MINOR,
+            [{"name": "shots", "meets_criteria": False}],
+            1,
+            1,
+            id="unmet-evidence",
+        ),
+        pytest.param(None, "uncertain", [], None, 1, 0, id="no-findings"),
+        pytest.param(None, None, [], None, 1, 0, id="unparsed"),
+        pytest.param(None, "concerns", SEVERE, None, 0, 0, id="feedback-disabled"),
+    ],
+)
+async def test_pool_review_fix_triggers(
+    make_task,
+    make_run,
+    config,
+    ledger,
+    fix_minor,
+    verdict,
+    findings,
+    checks,
+    limit,
+    expected_rounds,
+):
+    config["review_feedback_rounds"] = limit
+    task = make_task(evidence=EVIDENCE if checks is not None else None)
+    if fix_minor is not None:
+        config["routing"]["implement"]["pool"] = {
+            "enabled": True,
+            "entries": [{"model": task.models["implement"].render(), "weight": 1}],
+            "fallback": task.models["fallback"].render(),
+            "fix_minor": fix_minor,
+        }
+    first_review = (
+        verdict_text(verdict, findings, evidence_checks=checks)
+        if verdict is not None
+        else "Could not produce a structured review."
+    )
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": [
+                PiScript(files=[("done.txt", "first\n")]),
+                PiScript(files=[("done.txt", "fixed\n")]),
+            ],
+            "review": [
+                PiScript(final_text=first_review),
+                PiScript(
+                    final_text=verdict_text("pass", evidence_checks=SHOTS_MET if checks else None)
+                ),
+            ],
+        }
+    )
+    run, _ = make_run(task, adapter, routing_decisions=_pool_decisions(task))
+
+    outcome = await run.run()
+
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert outcome.review_rounds == expected_rounds
+    calls = adapter.calls_for("implement")
+    assert len(calls) == len(adapter.calls_for("review")) == expected_rounds + 1
+    events = ledger.events(run.run_id, types=("escalated", "review_feedback"))
+    if expected_rounds:
+        assert calls[1].model == task.models["fallback"]
+        assert calls[1].session_id == f"{run.run_id}-implement-2"
+        assert [event["type"] for event in events] == ["escalated", "review_feedback"]
+        assert events[0]["payload"]["reason"] == "pool_review"
+    else:
+        assert not events and not outcome.escalated
+    if checks:
+        first_verdict = ledger.events(run.run_id, types=("review_verdict",))[0]["payload"]
+        assert first_verdict["evidence_checks"] == checks
+        if verdict == "pass":
+            assert first_verdict["forced"] == "evidence check shots not assessed"
+        else:
+            assert first_verdict["verdict"] == "concerns" and first_verdict["forced"] is None
+
+
+@pytest.mark.parametrize("routing", ["pool", "arm", "ordinary"])
+async def test_pool_review_fix_resume_excludes_arm(
+    make_task, make_run, config, ledger, data_dir, routing
+):
+    task = make_task(policy="approve-plan-first")
+    decisions = _pool_decisions(task) if routing != "ordinary" else []
+    if routing == "arm":
+        decisions[0]["arm"] = ""  # Key presence, not truthiness, excludes an arm.
+    planner = ScriptedPiAdapter({"plan": PiScript(final_text="# Plan\nFix the widget.")})
+    run, _ = make_run(task, planner, routing_decisions=decisions)
+    parked = await run.run()
+    assert parked.pending_approval == "plan"
+    ledger.decide_approval(ledger.pending_approval(run.run_id)["id"], "approved", "approved plan")
+    assert ledger.hand_back(run.run_id, "implement")
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": [
+                PiScript(files=[("done.txt", "first\n")]),
+                PiScript(files=[("done.txt", "fixed\n")]),
+            ],
+            "review": [
+                PiScript(final_text=verdict_text("concerns", SEVERE)),
+                PiScript(final_text=verdict_text("pass")),
+            ],
+        }
+    )
+    resumed = GovernedRun.resume(
+        run.run_id,
+        config=config,
+        ledger=ledger,
+        data_dir=data_dir,
+        adapter_factory=lambda state, isolation: adapter,
+        pi_version="fake",
+        auth_check=lambda model: None,
+    )
+
+    outcome = await resumed.run()
+
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert outcome.review_rounds == 1 and outcome.verdict["verdict"] == "pass"
+    initial, fix = adapter.calls_for("implement")
+    assert initial.model == task.models["implement"]
+    assert initial.session_id == f"{run.run_id}-implement"
+    assert len(adapter.calls_for("review")) == 2
+    escalations = ledger.events(run.run_id, types=("escalated",))
+    if routing == "pool":
+        assert fix.model == task.models["fallback"]
+        assert fix.session_id == f"{run.run_id}-implement-2"
+        (event,) = escalations
+        assert event["payload"]["reason"] == "pool_review"
+    else:
+        assert fix.model == initial.model and fix.session_id == initial.session_id
+        assert fix.prompt == review_feedback_prompt(SEVERE)
+        assert not escalations and not outcome.escalated
+
+
+async def test_pool_review_fix_later_round_stays_on_fallback(make_task, make_run, config, ledger):
+    config["review_feedback_rounds"] = 2
+    task = make_task()
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": [PiScript(files=[("done.txt", f"version {n}\n")]) for n in range(3)],
+            "review": [
+                PiScript(final_text=verdict_text("concerns", SEVERE)),
+                PiScript(final_text=verdict_text("concerns", SEVERE)),
+                PiScript(final_text=verdict_text("pass")),
+            ],
+        }
+    )
+    run, _ = make_run(task, adapter, routing_decisions=_pool_decisions(task))
+
+    outcome = await run.run()
+
+    assert outcome.review_rounds == 2 and outcome.verdict["verdict"] == "pass"
+    assert len(adapter.calls_for("review")) == 3
+    _, first_fix, second_fix = adapter.calls_for("implement")
+    for fix in (first_fix, second_fix):
+        assert fix.model == task.models["fallback"]
+        assert fix.session_id == f"{run.run_id}-implement-2"
+    assert second_fix.prompt == review_feedback_prompt(SEVERE)
+    (event,) = ledger.events(run.run_id, types=("escalated",))
+    assert event["payload"]["reason"] == "pool_review"
 
 
 async def test_severe_review_gets_fix_round_and_second_review(
@@ -358,6 +531,51 @@ async def test_failed_review_fix_is_rolled_back(make_task, make_run, ledger, fin
     assert abandoned["payload"]["reason"] == "verify_exhausted"
 
 
+@pytest.mark.parametrize("cost_stop", [False, True], ids=["verify-failure", "cost-stop"])
+async def test_pool_review_fix_abandonment_restores_reviewed_state(
+    make_task, make_run, ledger, monkeypatch, cost_stop
+):
+    task = make_task(
+        verify=[("clean", "test ! -f broken.txt")], max_iterations=2, max_cost_usd=0.01
+    )
+    first_review = verdict_text("concerns", SEVERE)
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": [
+                PiScript(files=[("done.txt", "reviewed\n")]),
+                PiScript(
+                    files=[("broken.txt", "bad\n")], usage=Usage(cost_usd=0.02 if cost_stop else 0)
+                ),
+            ],
+            "review": PiScript(final_text=first_review),
+        }
+    )
+    run, _ = make_run(task, adapter, routing_decisions=_pool_decisions(task))
+    merge = Mock(wraps=run.decide_merge)
+    monkeypatch.setattr(run, "decide_merge", merge)
+
+    outcome = await run.run()
+
+    assert outcome.status == "awaiting_approval" and outcome.pending_approval == "merge"
+    assert outcome.review_rounds == 1 and outcome.escalated
+    initial, fix = ledger.iterations(run.run_id)
+    assert fix["session_id"] == f"{run.run_id}-implement-2"
+    assert outcome.head_commit == initial["commit_sha"] == _git(run.worktree, "rev-parse", "HEAD")
+    assert _git(run.worktree, "status", "--porcelain") == ""
+    assert (run.worktree / "done.txt").read_text() == "reviewed\n"
+    assert not (run.worktree / "broken.txt").exists()
+    assert run.rundir.review_md.read_text() == first_review
+    assert len(adapter.calls_for("review")) == 1
+    merge.assert_called_once_with("concerns")
+    assert outcome.verdict["findings"] == SEVERE
+    assert len(outcome.verify_results) == 1 and outcome.verify_results[0]["passed"]
+    assert ledger.get_run(run.run_id)["escalated"] == 1
+    (abandoned,) = ledger.events(run.run_id, types=("review_round_abandoned",))
+    assert abandoned["payload"]["reason"] == ("budget:cost" if cost_stop else "verify_exhausted")
+    (event,) = ledger.events(run.run_id, types=("escalated",))
+    assert event["payload"]["reason"] == "pool_review"
+
+
 @pytest.mark.parametrize("repair", [False, True])
 async def test_review_fix_scope_feedback_and_rollback(
     make_task, make_run, ledger, monkeypatch, repair
@@ -458,6 +676,40 @@ async def test_already_escalated_run_fixes_on_fallback(make_task, make_run, ledg
     assert fix.model.render() == "openai-codex/gpt-6-astra:high"
     assert fix.session_id == f"{run.run_id}-implement-2"
     assert len([e for e in ledger.events(run.run_id) if e["type"] == "escalated"]) == 1
+
+
+@pytest.mark.parametrize("findings", [SEVERE, MINOR], ids=["severe", "minor"])
+async def test_pool_review_fix_after_verify_escalation(make_task, make_run, ledger, findings):
+    task = make_task(verify=[("marker", "grep -q ready done.txt")], max_iterations=2)
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": [
+                PiScript(files=[("done.txt", "first failure\n")]),
+                PiScript(files=[("done.txt", "second failure\n")]),
+                PiScript(files=[("done.txt", "fallback ready\n")]),
+                PiScript(files=[("done.txt", "fix ready\n")]),
+            ],
+            "review": [
+                PiScript(final_text=verdict_text("concerns", findings)),
+                PiScript(final_text=verdict_text("pass")),
+            ],
+        }
+    )
+    run, _ = make_run(task, adapter, routing_decisions=_pool_decisions(task))
+
+    outcome = await run.run()
+
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert outcome.escalated and outcome.review_rounds == (1 if findings == SEVERE else 0)
+    calls = adapter.calls_for("implement")
+    assert len(calls) == 3 + outcome.review_rounds
+    assert len(adapter.calls_for("review")) == 1 + outcome.review_rounds
+    assert all(call.model == task.models["fallback"] for call in calls[2:])
+    assert {call.session_id for call in calls[2:]} == {f"{run.run_id}-implement-2"}
+    if findings == SEVERE:
+        assert calls[-1].prompt == review_feedback_prompt(SEVERE)
+    (event,) = ledger.events(run.run_id, types=("escalated",))
+    assert event["payload"] == {"model": task.models["fallback"].render(), "max_iterations": 1}
 
 
 @pytest.mark.parametrize(

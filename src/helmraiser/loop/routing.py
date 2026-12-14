@@ -39,6 +39,50 @@ def _live_start(window: str, resets_at: float) -> float | None:
     return None
 
 
+@dataclass(frozen=True)
+class _Window:
+    used: float | None
+    elapsed: float | None
+    target: float
+    in_ramp: bool
+
+
+def _subscription_windows(
+    usage_windows: Any, sub_config: dict[str, Any], routing: dict[str, Any], now: float
+) -> dict[str, _Window]:
+    if not isinstance(usage_windows, Mapping):
+        return {}
+    configured_target = _number(routing.get("target"))
+    target = 0.95 if configured_target is None else configured_target
+    stop_at = _number(sub_config.get("stop_at"))
+    if stop_at is not None:
+        target = min(target, stop_at)
+    configured_ramp = _number(routing.get("ramp_hours"))
+    ramp_seconds = 24 * 3600 if configured_ramp is None else configured_ramp * 3600
+    windows: dict[str, _Window] = {}
+    for window in spend.SUBSCRIPTION_WINDOWS:
+        reading = usage_windows.get(window)
+        if not isinstance(reading, Mapping):
+            continue
+        used = _number(reading.get("fraction"))
+        resets_at = _number(reading.get("resets_at"))
+        elapsed: float | None = None
+        in_ramp = False
+        if resets_at is not None and resets_at >= now:
+            if reading.get("source") == "live":
+                start = _live_start(window, resets_at)
+            else:
+                try:
+                    start = spend.window_start(window, now, sub_config)
+                except (TypeError, ValueError, OverflowError):
+                    start = None
+            if start is not None and start <= now and resets_at > start:
+                elapsed = (now - start) / (resets_at - start)
+                in_ramp = resets_at - now <= ramp_seconds
+        windows[window] = _Window(used, elapsed, target, in_ramp)
+    return windows
+
+
 def calculate_headroom(
     usage_payload: dict[str, Any],
     config: dict[str, Any],
@@ -46,54 +90,30 @@ def calculate_headroom(
 ) -> dict[str, dict[str, Any]]:
     """Return paced allowance headroom for every configured or reported subscription."""
     routing = config.get("routing") or {}
-    configured_target = _number(routing.get("target"))
-    target_default = 0.95 if configured_target is None else configured_target
     configured_margin = _number(routing.get("margin"))
     margin = 0.02 if configured_margin is None else configured_margin
-    configured_ramp = _number(routing.get("ramp_hours"))
-    ramp_seconds = 24 * 3600 if configured_ramp is None else configured_ramp * 3600
     subscriptions = spend.subscriptions(config)
     result: dict[str, dict[str, Any]] = {}
 
     for name in sorted(set(subscriptions) | set(usage_payload)):
-        sub_config = subscriptions.get(name) or {}
-        stop_at = _number(sub_config.get("stop_at"))
-        target = min(target_default, stop_at) if stop_at is not None else target_default
-        usage_windows = usage_payload.get(name)
+        windows = _subscription_windows(
+            usage_payload.get(name), subscriptions.get(name) or {}, routing, now
+        )
         output: dict[str, Any] = {"has_headroom": False}
         calculated: list[float | None] = []
-        if isinstance(usage_windows, dict):
-            for window in spend.SUBSCRIPTION_WINDOWS:
-                reading = usage_windows.get(window)
-                if not isinstance(reading, dict):
-                    continue
-                used = _number(reading.get("fraction"))
-                resets_at = _number(reading.get("resets_at"))
-                elapsed: float | None = None
-                headroom: float | None = None
-                if resets_at is not None and resets_at >= now:
-                    if reading.get("source") == "live":
-                        start = _live_start(window, resets_at)
-                    else:
-                        try:
-                            start = spend.window_start(window, now, sub_config)
-                        except (TypeError, ValueError, OverflowError):
-                            start = None
-                    if start is not None and start <= now and resets_at > start:
-                        elapsed = (now - start) / (resets_at - start)
-                        if used is not None:
-                            if resets_at - now <= ramp_seconds:
-                                headroom = target - used
-                            else:
-                                headroom = target * elapsed - used
-                rounded_headroom = None if headroom is None else round(headroom, 6)
-                output[window] = {
-                    "used": None if used is None else round(used, 6),
-                    "elapsed": None if elapsed is None else round(elapsed, 6),
-                    "target": round(target, 6),
-                    "headroom": rounded_headroom,
-                }
-                calculated.append(rounded_headroom)
+        for window, figure in windows.items():
+            used, elapsed = figure.used, figure.elapsed
+            headroom = None
+            if elapsed is not None and used is not None:
+                headroom = (figure.target if figure.in_ramp else figure.target * elapsed) - used
+            rounded_headroom = None if headroom is None else round(headroom, 6)
+            output[window] = {
+                "used": None if used is None else round(used, 6),
+                "elapsed": None if elapsed is None else round(elapsed, 6),
+                "target": round(figure.target, 6),
+                "headroom": rounded_headroom,
+            }
+            calculated.append(rounded_headroom)
         output["has_headroom"] = bool(calculated) and all(
             value is not None and value > margin for value in calculated
         )
@@ -208,6 +228,45 @@ def pool_settings(config: dict[str, Any]) -> PoolSettings | None:
         _pool_number(block.get("month_ahead", 0.10), "pool.month_ahead"),
         _pool_number(block.get("window_max", 0.8), "pool.window_max"),
     )
+
+
+def _pool_pacing(
+    settings: PoolSettings, usage_payload: dict[str, Any], config: dict[str, Any], now: float
+) -> tuple[str | None, dict[str, Any]]:
+    windows = _subscription_windows(
+        usage_payload.get(settings.provider),
+        spend.subscriptions(config).get(settings.provider) or {},
+        config.get("routing") or {},
+        now,
+    )
+    diagnostics: dict[str, Any] = {}
+    month_limit = None
+    for name, window in windows.items():
+        if name == "month":
+            if window.elapsed is not None:
+                month_limit = window.target * window.elapsed + settings.month_ahead
+                if window.in_ramp:
+                    month_limit = max(month_limit, window.target)
+            limit = month_limit
+        else:
+            limit = settings.window_max
+        diagnostics[name] = {
+            "used": window.used,
+            "elapsed": window.elapsed,
+            "target": window.target,
+            "in_ramp": window.in_ramp,
+            "limit": limit,
+        }
+    month = windows.get("month")
+    if month is None or month.used is None or month_limit is None:
+        return "pool_no_month_reading", diagnostics
+    if month.used >= month_limit:
+        return "pool_month_ahead", diagnostics
+    for name in ("week", "5h"):
+        window = windows.get(name)
+        if window is not None and window.used is not None and window.used >= settings.window_max:
+            return f"pool_{name}_busy", diagnostics
+    return None, diagnostics
 
 
 def _near_limit(figures: dict[str, Any], overflow_at: float) -> bool:

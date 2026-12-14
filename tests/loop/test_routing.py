@@ -8,7 +8,12 @@ from datetime import UTC, datetime
 import pytest
 
 from helmraiser.config import DEFAULT_CONFIG, SUBSCRIPTION_TEMPLATES
-from helmraiser.loop.routing import calculate_headroom, emit_routing_event, pool_settings
+from helmraiser.loop.routing import (
+    _pool_pacing,
+    calculate_headroom,
+    emit_routing_event,
+    pool_settings,
+)
 
 WEEK = 7 * 86400
 WEEK_START = datetime(2026, 9, 28, tzinfo=UTC).timestamp()
@@ -287,3 +292,93 @@ def test_implement_pool_invalid_settings(block, field):
         config["routing"]["implement"]["pool"] = block
     with pytest.raises(ValueError, match=field):
         pool_settings(config)
+
+
+MONTH_START = datetime(2026, 1, 1, tzinfo=UTC).timestamp()
+MONTH_RESET = datetime(2026, 2, 1, tzinfo=UTC).timestamp()
+MONTH_MID = (MONTH_START + MONTH_RESET) / 2
+
+
+def _pacing_config(**overrides):
+    config = _pool_config(**overrides)
+    config["routing"]["target"] = 0.95
+    config["subscriptions"]["poolco"] = {"stop_at": 0.8}
+    return config
+
+
+@pytest.mark.parametrize(
+    ("now", "used", "reset", "ahead", "outcome", "limit", "ramp"),
+    [
+        (MONTH_START, 0, MONTH_RESET, 0.10, None, 0.10, False),
+        (MONTH_MID, 0.45, MONTH_RESET, 0.10, None, 0.50, False),
+        (MONTH_MID, 0.4999999, MONTH_RESET, 0.10, None, 0.50, False),
+        (MONTH_MID, 0.50, MONTH_RESET, 0.10, "pool_month_ahead", 0.50, False),
+        (MONTH_RESET - 43200, 0.795, MONTH_RESET, 0, None, 0.80, True),
+        (MONTH_RESET - 43200, 0.8, MONTH_RESET, 0, "pool_month_ahead", 0.80, True),
+        (MONTH_MID, None, MONTH_RESET, 0.10, "pool_no_month_reading", 0.50, False),
+        (MONTH_MID, 0.2, None, 0.10, "pool_no_month_reading", None, False),
+        (MONTH_MID, 0.2, MONTH_MID - 1, 0.10, "pool_no_month_reading", None, False),
+    ],
+)
+def test_implement_pool_pacing(now, used, reset, ahead, outcome, limit, ramp):
+    config = _pacing_config(month_ahead=ahead)
+    usage = {"poolco": {"month": {"fraction": used, "resets_at": reset, "source": "live"}}}
+    actual, windows = _pool_pacing(pool_settings(config), usage, config, now)
+    assert actual == outcome
+    assert windows["month"]["used"] == used
+    assert windows["month"]["limit"] == limit
+    assert windows["month"]["in_ramp"] is ramp
+    if now == MONTH_START:
+        assert calculate_headroom(usage, config, now)["poolco"]["has_headroom"] is False
+
+
+def test_implement_pool_pacing_requires_month():
+    config = _pacing_config()
+    assert _pool_pacing(pool_settings(config), {}, config, MONTH_MID) == (
+        "pool_no_month_reading",
+        {},
+    )
+
+
+@pytest.mark.parametrize(
+    ("short_windows", "outcome"),
+    [
+        ({}, None),
+        ({"week": None, "5h": None}, None),
+        ({"week": 0.7999999, "5h": 0.7999999}, None),
+        ({"week": 0.8}, "pool_week_busy"),
+        ({"5h": 0.8}, "pool_5h_busy"),
+        ({"week": 0.8, "5h": 0.8}, "pool_week_busy"),
+    ],
+)
+def test_implement_pool_short_windows(short_windows, outcome):
+    config = _pacing_config()
+    usage = {
+        "poolco": {
+            "month": {"fraction": 0.45, "resets_at": MONTH_RESET, "source": "live"},
+            **{name: {"fraction": used} for name, used in short_windows.items()},
+        }
+    }
+    actual, windows = _pool_pacing(pool_settings(config), usage, config, MONTH_MID)
+    assert actual == outcome
+    assert set(windows) == {"month", *short_windows}
+    for name, used in short_windows.items():
+        assert windows[name] == {
+            "used": used,
+            "elapsed": None,
+            "target": 0.8,
+            "in_ramp": False,
+            "limit": 0.8,
+        }
+
+
+def test_implement_pool_pacing_keeps_headroom_contract():
+    config = _pacing_config()
+    config["subscriptions"] = {"poolco": {"stop_at": 0.8}}
+    usage = {"poolco": {"month": {"fraction": 0.45, "resets_at": MONTH_RESET, "source": "live"}}}
+    assert calculate_headroom(usage, config, MONTH_MID) == {
+        "poolco": {
+            "has_headroom": False,
+            "month": {"used": 0.45, "elapsed": 0.5, "target": 0.8, "headroom": -0.05},
+        }
+    }

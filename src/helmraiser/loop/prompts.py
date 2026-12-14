@@ -333,6 +333,16 @@ def review_feedback_prompt(findings: list[dict[str, Any]], *, rework: bool = Fal
     return "\n".join(lines)
 
 
+def pool_review_fix_prompt(task: TaskSpec, findings: list[dict[str, Any]], base_commit: str) -> str:
+    return (
+        f"{paths_block(task)}{task.body.strip()}\n\n{acceptance_block(task)}\n\n"
+        f"Start by reading the run's diff (`git diff {base_commit}`). "
+        "Simplify the code added by this run where that preserves behaviour. "
+        "Stay within the task's allowed paths. Do not refactor code outside the diff. "
+        "Never weaken, remove, or skip an assertion or test.\n\n" + review_feedback_prompt(findings)
+    )
+
+
 def escalation_prompt(task: TaskSpec, iterations: list[dict[str, Any]], base_commit: str) -> str:
     return (
         f"{paths_block(task)}{task.body.strip()}\n\n{acceptance_block(task)}\n\n"

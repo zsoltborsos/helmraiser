@@ -23,6 +23,20 @@ FEEDBACK_OPENING = (
 )
 
 
+def _pool_decisions(task):
+    model = task.models["implement"].render()
+    return [
+        {
+            "lever": "implement",
+            "from": model,
+            "to": model,
+            "reason": "pool_selected",
+            "headroom": {},
+            "pool": {"outcome": "pool_selected"},
+        }
+    ]
+
+
 @pytest.mark.parametrize(
     "findings,sections",
     [
@@ -62,6 +76,53 @@ def test_pool_review_fix_config():
         pool["fix_minor"] = invalid
         with pytest.raises(ValueError, match=r"pool\.fix_minor must be a boolean"):
             pool_settings(config)
+
+
+async def test_pool_review_fix_severe_uses_fresh_fallback(make_task, make_run, ledger):
+    task = make_task(max_iterations=3, paths=("done.txt",))
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": [
+                PiScript(files=[("done.txt", "first\n")]),
+                PiScript(files=[("done.txt", "fallback fix\n")]),
+            ],
+            "review": PiScript(final_text=verdict_text("concerns", SEVERE)),
+        }
+    )
+    run, _ = make_run(task, adapter, routing_decisions=_pool_decisions(task))
+
+    outcome = await run.run()
+
+    assert outcome.status == "awaiting_approval"
+    assert outcome.review_rounds == 1 and outcome.escalated
+    assert outcome.verdict["findings"] == SEVERE
+    assert len(adapter.calls_for("review")) == 2
+    initial, fix = adapter.calls_for("implement")
+    assert initial.model == task.models["implement"]
+    assert fix.model == task.models["fallback"] and fix.attempt == 2
+    assert fix.session_id == f"{run.run_id}-implement-2"
+    for text in (
+        "## Allowed paths\n\n- `done.txt`",
+        task.body.strip(),
+        "## Acceptance",
+        "- marker: `test -f done.txt`",
+        f"Start by reading the run's diff (`git diff {outcome.base_commit}`)",
+        "Simplify the code added by this run where that preserves behaviour",
+        "Stay within the task's allowed paths",
+        "Do not refactor code outside the diff",
+        "Never weaken, remove, or skip an assertion or test",
+        review_feedback_prompt(SEVERE),
+    ):
+        assert text in fix.prompt
+    assert "could not make verify pass" not in fix.prompt
+    assert ledger.get_run(run.run_id)["escalated"] == 1
+    (event,) = ledger.events(run.run_id, types=("escalated",))
+    assert event["payload"] == {
+        "reason": "pool_review",
+        "model": task.models["fallback"].render(),
+        "max_iterations": 2,
+    }
+    assert "escalated to fallback" in run.rundir.summary_md.read_text()
 
 
 async def test_severe_review_gets_fix_round_and_second_review(

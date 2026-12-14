@@ -72,6 +72,7 @@ from helmraiser.loop.prompts import (
     mechanical_rebase_dirty_note,
     mechanical_rebase_verify_note,
     plan_prompt,
+    pool_review_fix_prompt,
     retry_implement_prompt,
     retry_prompt,
     retry_restart_prompt,
@@ -94,7 +95,7 @@ from helmraiser.loop.report import (
     render_scope_request,
 )
 from helmraiser.loop.review import ScopeDecision, Verdict, build_review_prompt, parse_verdict
-from helmraiser.loop.routing import format_dispatch_decision
+from helmraiser.loop.routing import format_dispatch_decision, pool_settings
 from helmraiser.loop.services import RunningService, ServiceError, start_service, stop_services
 from helmraiser.loop.shell import SANDBOX_HOST, UNCONFINED_NOTE, Wrap, run_shell, tail_lines
 from helmraiser.loop.spend import provider
@@ -638,6 +639,28 @@ class GovernedRun:
         """Handed back by ``retry`` after a ``budget:*`` failure."""
         return (self.retried_from or "").startswith("budget:")
 
+    def _is_pool_run(self) -> bool:
+        """Read the dispatch decision from the ledger, including on resume."""
+        for event in self.ledger.events(self.run_id, types=("routing",)):
+            decision = event["payload"]
+            pool = decision.get("pool")
+            if (
+                decision.get("lever") == "implement"
+                and "arm" not in decision
+                and isinstance(pool, dict)
+                and pool.get("outcome") == "pool_selected"
+            ):
+                return True
+        return False
+
+    def _pool_fixes_minor(self) -> bool:
+        try:
+            settings = pool_settings(self.config)
+        except ValueError:
+            # The pool configuration can have changed since the run was dispatched.
+            return False
+        return settings is None or settings.fix_minor
+
     # ── public ──────────────────────────────────────────────────────────
 
     async def run(self) -> RunOutcome:
@@ -985,15 +1008,15 @@ class GovernedRun:
         )
         feedback_limit = max(0, int(self.config.get("review_feedback_rounds", 1)))
         round_abandoned = False
+        fallback = self.task.models.get("fallback")
 
-        # Send all findings back if any are severe, the verdict is uncertain or forced,
-        # or an evidence check is unmet. Otherwise, leave minor findings for the approver.
         while (
             feedback_limit > self.review_rounds
             and self.verdict is not None
             and self.verdict.parsed
             and self.verdict.findings
-            and (
+        ):
+            needs_feedback = (
                 self.verdict.severe
                 or self.verdict.verdict == "uncertain"
                 or self.verdict.forced is not None
@@ -1001,18 +1024,47 @@ class GovernedRun:
                     check.get("meets_criteria") is False for check in self.verdict.evidence_checks
                 )
             )
-        ):
+            round_limit = None
+            if (
+                self.review_rounds == 0
+                and not self.escalated
+                and fallback is not None
+                and fallback.render() != self.implement_model.render()
+                and self._is_pool_run()
+                and (needs_feedback or self._pool_fixes_minor())
+            ):
+                self.escalated = True
+                self.ledger.update_run(self.run_id, escalated=1)
+                self.implement_model = fallback
+                self.implement_attempt = 2
+                self.implement_session_id = session_id_for(self.run_id, "implement", 2)
+                round_limit = math.ceil(self.task.budget.max_iterations / 2)
+                self._event(
+                    "escalated",
+                    {
+                        "model": fallback.render(),
+                        "max_iterations": round_limit,
+                        "reason": "pool_review",
+                    },
+                    stage="implement",
+                )
+                assert self.base_commit is not None
+                prompt = pool_review_fix_prompt(self.task, self.verdict.findings, self.base_commit)
+            elif needs_feedback:
+                prompt = review_feedback_prompt(self.verdict.findings)
+            else:
+                break
             completed = await self._run_review_round(
-                review_feedback_prompt(self.verdict.findings),
+                prompt,
                 plan=plan,
                 plan_approved=plan_approved,
+                max_iterations=round_limit,
             )
             if not completed:
                 round_abandoned = True
                 break
             verdict = self.verdict.verdict if self.verdict else verdict
 
-        fallback = self.task.models.get("fallback")
         if (
             feedback_limit > 0
             and self.verdict is not None

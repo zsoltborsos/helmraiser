@@ -685,6 +685,20 @@ It splits at the first colon (so later colons remain in the session), accepts `f
 session that queues the task owns its review. The option also works with `--propose`
 and editor-based intake; an intake-model proposal cannot set or change the origin.
 If the task file already has a valid acceptance block, intake does not ask the model.
+Only when intake asks the model for an acceptance block does it also ask for a risk
+assessment. The model is told to propose `risk: high` for authentication and permissions,
+payments, data migration or deletion, concurrency and locking, security, or secrets and
+sandboxing. Further high-risk areas in owner-maintained project notes also count. The model
+should propose `normal` otherwise, or `high` when unsure, with a short `risk_reason` naming
+the category or explaining why the task is ordinary.
+
+Intake keeps the owner's risk and reason if the file sets `risk`, even if the owner omitted
+the reason. It drops an invalid proposed risk and its reason with a note; if only the
+proposed reason is invalid, it drops just the reason with a note. Without a proposal the
+file's assessment stands, and a file without `risk` stays not assessed. Intake reports
+`risk: high`, `risk: normal`, or `risk: not assessed` in human output and in JSON `notes`,
+with the reason in parentheses only when present.
+
 Intake never proposes `policy: auto` unless you pass `--allow-auto`. It never proposes
 `sandbox: host` either: it removes `sandbox` from every proposed step, with a note.
 The intake prompt includes a project environment section with the effective setup command
@@ -1239,6 +1253,8 @@ punctuation-only input prints an empty line. Leave `test_slug.py` unchanged.
 | `paths` | no | Allowed repository-relative POSIX globs, e.g. `["src/**/*.py", "tests/"]`; checked before verify |
 | `status` | no | `draft` (default), `dropped`, `intake`, `queued`, `running`, `awaiting_approval`, `landed`, `failed` or `aborted`; Helmraiser writes `draft` or `queued` at intake and `dropped` when a draft is dropped. Run progress after that lives in the ledger (`status`, `report`), not in the file |
 | `policy` | to queue | `auto`, `review` or `approve-plan-first` |
+| `risk` | no | Exactly `high` or `normal`; omitted means not assessed. Invalid values are refused |
+| `risk_reason` | no | Non-empty text explaining the assessment; requires `risk`. Invalid values are refused |
 | `origin` | no | Review origin as `{kind: claude-code | fo, session: <id>}`; `session` is a non-empty string of at most 1024 characters with no control characters |
 | `plan` | no | `true` runs the `plan` profile before implementation without waiting for plan approval; default `false` |
 | `experiment` | no | `false` keeps the task out of the active [experiment](#experiments): it runs once, with no arm; must be a boolean, default `true` |

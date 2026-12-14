@@ -578,7 +578,7 @@ def route_dispatch(
                 pool_final or task.models["implement"].render() == original_model
             ):
                 reason = pool_outcome
-        decision = {
+        decision: dict[str, Any] = {
             "lever": "implement",
             "from": original_model,
             "to": task.models["implement"].render() if current else None,

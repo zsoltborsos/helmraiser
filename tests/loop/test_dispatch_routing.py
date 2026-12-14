@@ -18,9 +18,15 @@ from helmraiser.cli.supervisor import SupervisorResult
 from helmraiser.config import DEFAULT_CONFIG, SUBSCRIPTION_TEMPLATES
 from helmraiser.ledger.db import ProjectScope
 from helmraiser.loop import admission
-from helmraiser.loop.routing import format_dispatch_decision, route_dispatch
+from helmraiser.loop.routing import (
+    _choose_pool,
+    format_dispatch_decision,
+    pool_settings,
+    route_dispatch,
+)
 from helmraiser.loop.runner import GovernedRun
 from helmraiser.task.loader import parse_task
+from helmraiser.task.model import ModelSpec
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 WEEK = 7 * 86400
@@ -1120,3 +1126,112 @@ def test_supervisor_previews_routing_without_events(
     assert ledger.list_runs() == []
     assert ledger.get_task(task.task_id)["snapshot"] == snapshot
     assert not (data_dir / "runs").exists()
+
+
+POOL_ALPHA = "poolco/alpha:low"
+POOL_BETA = "poolco/beta:medium"
+POOL_FALLBACK = "backupco/rescue:high"
+POOL_REVIEWER = "reviewco/check:high"
+PROFILE = "profileco/standard:high"
+PROFILE_FALLBACK = "legacyco/rescue:high"
+
+
+@pytest.fixture
+def implement_pool(config):
+    config["profiles"].update(implement=PROFILE, fallback=PROFILE_FALLBACK, review=POOL_REVIEWER)
+    block = config["routing"]["implement"]["pool"] = {
+        "enabled": True,
+        "entries": [{"model": POOL_ALPHA, "weight": 1}],
+        "control_share": 0,
+        "fallback": POOL_FALLBACK,
+    }
+    return block
+
+
+def _pool_readings(*, month=0.2, week=None, five_hours=None):
+    return {
+        "poolco": {
+            name: {"fraction": used, "resets_at": NOW + duration / 2, "source": "live"}
+            for name, used, duration in (
+                ("month", month, 30 * 86400),
+                ("week", week, WEEK),
+                ("5h", five_hours, 5 * 3600),
+            )
+            if used is not None
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("size", "effort"), [("S", "low"), ("M", "high"), ("L", "high"), (None, "high")]
+)
+def test_implement_pool_choice_thinking(dispatch_task, config, implement_pool, size, effort):
+    implement_pool["entries"][0]["hard_thinking"] = "high"
+    task = dispatch_task(risk="normal", **({"size": size} if size else {}))
+    settings = pool_settings(config)
+    effective, outcome, control, skipped = _choose_pool(
+        task, settings, settings.fallback, config, {}, NOW, caps_enforced=False
+    )
+    assert (outcome, control, skipped) == ("pool_selected", False, [])
+    assert effective.models["implement"].render() == "poolco/alpha:" + effort
+    assert effective.models["fallback"].render() == POOL_FALLBACK
+    assert effective.models["review"] is task.models["review"]
+    assert task.models["implement"].render() == PROFILE
+    assert task.models["fallback"].render() == PROFILE_FALLBACK
+
+
+def test_implement_pool_choice_filters(dispatch_task, config, implement_pool):
+    implement_pool["entries"] = [
+        {"model": POOL_ALPHA, "weight": 10},
+        {"model": "poolco/alpha:high", "weight": 20},
+        {"model": POOL_BETA, "weight": 0.00001},
+    ]
+    task = dispatch_task(risk="normal", models={"review": "poolco/alpha:medium"})
+    settings = pool_settings(config)
+    effective, outcome, control, skipped = _choose_pool(
+        task, settings, settings.fallback, config, {}, NOW, caps_enforced=False
+    )
+    assert (outcome, control) == ("pool_selected", False)
+    assert skipped == [
+        {"model": POOL_ALPHA, "why": "reviewer_equal"},
+        {"model": "poolco/alpha:high", "why": "reviewer_equal"},
+    ]
+    assert effective.models["implement"].render() == POOL_BETA
+
+
+@pytest.mark.parametrize(
+    ("monthly_limit", "fallback_limit", "survivor", "reason"),
+    [
+        (6, 100, False, "usage:poolco:5h"),
+        (5, 100, True, "never_startable:poolco:5h"),
+        (100, 5, False, "never_startable:backupco:5h"),
+    ],
+)
+def test_implement_pool_choice_caps(
+    dispatch_task, config, implement_pool, monthly_limit, fallback_limit, survivor, reason
+):
+    config["subscriptions"]["poolco"] = {
+        "stop_at": 0.9,
+        "monthly_limit_usd": {"alpha": monthly_limit, "beta": 100},
+    }
+    config["subscriptions"]["backupco"] = {
+        "stop_at": 0.9,
+        "default_monthly_limit_usd": fallback_limit,
+    }
+    if survivor:
+        implement_pool["entries"].append({"model": POOL_BETA, "weight": 0.00001})
+    # Use a fixed draw that picks alpha whenever it is usable.
+    task = replace(dispatch_task(risk="normal"), project=Path("/pool-fixed"), id="sample-0")
+    settings = pool_settings(config)
+    readings = _pool_readings(five_hours=0.1)
+    effective, outcome, control, skipped = _choose_pool(
+        task, settings, settings.fallback, config, readings, NOW, caps_enforced=True
+    )
+    assert (outcome, control) == ("pool_selected" if survivor else "pool_capped", False)
+    assert skipped == [{"model": POOL_ALPHA, "why": reason}]
+    assert effective.models["implement"].render() == (POOL_BETA if survivor else PROFILE)
+    uncapped, outcome, _, skipped = _choose_pool(
+        task, settings, ModelSpec.parse(POOL_FALLBACK), config, readings, NOW, caps_enforced=False
+    )
+    assert (outcome, skipped) == ("pool_selected", [])
+    assert uncapped.models["implement"].render() == POOL_ALPHA

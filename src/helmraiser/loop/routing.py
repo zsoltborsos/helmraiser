@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from calendar import monthrange
 from collections.abc import Callable, Mapping
@@ -329,6 +330,56 @@ def _overflow_outcome(
     if not _has_room(figures[overflow_provider]):
         return "overflow_no_headroom", trigger
     return "implement_overflow", trigger
+
+
+def _choose_pool(
+    task: TaskSpec,
+    settings: PoolSettings,
+    fallback: ModelSpec | None,
+    config: dict[str, Any],
+    usage_payload: dict[str, Any],
+    now: float,
+    *,
+    caps_enforced: bool,
+) -> tuple[TaskSpec, str, bool, list[dict[str, str]]]:
+    u = int.from_bytes(hashlib.sha256(task.task_id.encode()).digest()[:8], "big") / 2**64
+    if u < settings.control_share:
+        return task, "pool_control", True, []
+
+    reviewer = task.models["review"]
+    usable: list[tuple[TaskSpec, float]] = []
+    skipped: list[dict[str, str]] = []
+    all_reviewer_equal = True
+    for entry in settings.entries:
+        model = entry.model
+        if entry.hard_thinking is not None and task.extra.get("size") in (None, "M", "L"):
+            model = replace(model, thinking=entry.hard_thinking)
+        if model.model == reviewer.model:
+            skipped.append({"model": model.render(), "why": "reviewer_equal"})
+            continue
+        all_reviewer_equal = False
+        models = {**task.models, "implement": model}
+        if fallback is not None:
+            models["fallback"] = fallback
+        candidate = replace(task, models=models)
+        if caps_enforced and (block := spend.stop_block(usage_payload, config, candidate, now)):
+            skipped.append({"model": model.render(), "why": str(block["reason"])})
+            continue
+        usable.append((candidate, entry.weight))
+
+    if not usable:
+        return task, "pool_reviewer_equal" if all_reviewer_equal else "pool_capped", False, skipped
+
+    # Scale before summing so even very large finite weights can be compared.
+    maximum = max(weight for _, weight in usable)
+    v = (u - settings.control_share) / (1 - settings.control_share)
+    draw = v * sum(weight / maximum for _, weight in usable)
+    cumulative = 0.0
+    for candidate, weight in usable:
+        cumulative += weight / maximum
+        if draw < cumulative:
+            return candidate, "pool_selected", False, skipped
+    return usable[-1][0], "pool_selected", False, skipped
 
 
 def route_dispatch(

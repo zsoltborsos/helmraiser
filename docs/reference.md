@@ -3307,9 +3307,9 @@ There is no cap on repeated parks.
 
 The worker or next `work` pass can pick up the same run, worktree and recorded reviewer
 when the 30-minute hold expires or `helmraiser queue resume` clears it. No other reviewer
-substitutes. The run continues from the saved review inputs, or from verify if a declared
-evidence result is missing. The time spent waiting does not count against the run's active
-budget. The parked run still occupies a project slot: with the default
+substitutes. The run continues from the saved review inputs, or from verify if an evidence
+result is missing or duplicate step names make the saved results ambiguous. The time spent
+waiting does not count against the run's active budget. The parked run still occupies a project slot: with the default
 `max_runs_per_project: 1` the project's queue stays held until the run can continue.
 
 ### Cleaning up failed runs’ worktrees

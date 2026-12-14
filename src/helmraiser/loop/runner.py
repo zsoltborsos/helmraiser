@@ -614,8 +614,8 @@ class GovernedRun:
             run_id=run_id,
             **overrides,
         )
-        if row["stage"] == "review":
-            # The parked review belongs to the recorded reviewer, not today's profile or arm.
+        if row["stage"] == "review" or run._pool_enabled():
+            # Any continuation that can park must use the reviewer the ledger checks.
             run.task = replace(
                 run.task,
                 models={**run.task.models, "review": ModelSpec.parse(row["model_review"])},
@@ -1062,7 +1062,7 @@ class GovernedRun:
     def _restore_parked_review(
         self, row: dict[str, Any], iterations: list[dict[str, Any]], boundary_id: int
     ) -> bool:
-        """Restore the review inputs and limits; return false if evidence is missing."""
+        """Restore the review inputs and limits; return false for missing or ambiguous evidence."""
         self.head_commit = row["head_commit"]
         self.last_results = last_verify_results(iterations)
         if iterations:
@@ -1087,10 +1087,12 @@ class GovernedRun:
             else:
                 result = EvidenceResult.from_dict(event["payload"])
                 evidence[result.name] = result
-        self.evidence_results = [
-            evidence[step.name] for step in self.task.evidence if step.name in evidence
-        ]
-        return len(self.evidence_results) == len(self.task.evidence)
+        names = [step.name for step in self.task.evidence]
+        # Events carry names but no step index, so duplicate names cannot be matched safely.
+        if len(names) != len(set(names)) or any(name not in evidence for name in names):
+            return False
+        self.evidence_results = [evidence[name] for name in names]
+        return True
 
     async def _finish_from_rework(
         self,

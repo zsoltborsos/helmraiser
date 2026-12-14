@@ -235,6 +235,46 @@ def _set_pool_models(task):
     task.models["fallback"] = ModelSpec.parse("openai-codex/fix:high")
 
 
+def _inherit_reviewer(task, config, ledger):
+    source = task.source_path.read_text()
+    snapshot = source.replace(f"  review: {task.models['review'].render()}\n", "")
+    assert snapshot != source
+    task.source_path.write_text(snapshot)
+    config["profiles"]["review"] = task.models["review"].render()
+    ledger.upsert_task(task, snapshot)
+
+
+async def test_reviewer_park_keeps_recorded_reviewer_after_plan_approval(
+    make_task, make_run, config, ledger, park_clock
+):
+    _set_review_pool(config)
+    task = make_task(policy="approve-plan-first")
+    _inherit_reviewer(task, config, ledger)
+    planner = ScriptedPiAdapter({"plan": PiScript(final_text="# Plan\nFix the widget.")})
+    run, _ = make_run(task, planner, clock=park_clock)
+    assert (await run.run()).pending_approval == "plan"
+    approval = ledger.pending_approval(run.run_id)
+    assert ledger.decide_approval(approval["id"], "approved")
+    assert ledger.hand_back(run.run_id, "implement")
+
+    config["profiles"]["review"] = "otherco/new-reviewer:low"
+    worker = ScriptedPiAdapter(
+        {"implement": PiScript(files=[("done.txt", "ok\n")]), "review": _review_quota()}
+    )
+    assert (await _resume(run, worker, park_clock).run()).status == "resuming"
+    assert ledger.get_run(run.run_id)["model_review"] == task.models["review"].render()
+    (park,) = ledger.events(run.run_id, types=("run_parked",))
+    assert park["payload"]["provider"] == "openai-codex"
+    _expire_review_hold(run, park_clock)
+
+    reviewer = ScriptedPiAdapter({"review": PiScript(final_text=verdict_text("pass"))})
+    outcome = await _resume(run, reviewer, park_clock).run()
+    assert outcome.pending_approval == "merge"
+    (before,) = worker.calls_for("review")
+    (after,) = reviewer.calls
+    assert before.model == after.model == task.models["review"]
+
+
 @pytest.mark.parametrize("evidence_state", ["saved", "missing", "failed"])
 async def test_reviewer_park_resume_review_inputs(
     make_task, make_run, config, ledger, park_clock, evidence_state
@@ -252,12 +292,7 @@ async def test_reviewer_park_resume_review_inputs(
         ],
     )
     # Dispatch with an inherited reviewer so today's profile would change it on resume.
-    source = task.source_path.read_text()
-    snapshot = source.replace(f"  review: {task.models['review'].render()}\n", "")
-    assert snapshot != source
-    task.source_path.write_text(snapshot)
-    config["profiles"]["review"] = task.models["review"].render()
-    ledger.upsert_task(task, snapshot)
+    _inherit_reviewer(task, config, ledger)
     adapter = ScriptedPiAdapter(
         {
             "implement": PiScript(files=[("done.txt", "ok\n")], action=lambda _: clock.advance(60)),
@@ -306,6 +341,41 @@ async def test_reviewer_park_resume_review_inputs(
         assert resume["payload"]["stage"] == "review"
         assert more_steps == []
         assert outcome.evidence_results == parked.evidence_results
+
+
+async def test_reviewer_park_duplicate_evidence_cannot_hide_failure(
+    make_task, make_run, config, ledger, park_clock
+):
+    _set_review_pool(config)
+    task = make_task(
+        policy="auto",
+        evidence=[
+            {"name": "shots", "run": "echo first-failed; exit 1", "criteria": "first check"},
+            {"name": "shots", "run": "echo second-passed", "criteria": "second check"},
+        ],
+    )
+    adapter = ScriptedPiAdapter(
+        {"implement": PiScript(files=[("done.txt", "ok\n")]), "review": _review_quota()}
+    )
+    run, _ = make_run(task, adapter, clock=park_clock)
+    assert (await run.run()).status == "resuming"
+    _expire_review_hold(run, park_clock)
+
+    reviewer = ScriptedPiAdapter(
+        {"review": PiScript(final_text=verdict_text("pass", evidence_checks=SHOTS_MET))}
+    )
+    outcome = await _resume(run, reviewer, park_clock).run()
+    assert outcome.status == "awaiting_approval" and outcome.pending_approval == "merge"
+    assert outcome.verdict["verdict"] == "uncertain"
+    assert outcome.verdict["forced"] == "evidence not ok: shots"
+    assert [(r["name"], r["ok"], r["criteria"]) for r in outcome.evidence_results] == [
+        ("shots", False, "first check"),
+        ("shots", True, "second check"),
+    ]
+    (review,) = reviewer.calls
+    assert "first-failed" in review.prompt and "second-passed" in review.prompt
+    (resume,) = ledger.events(run.run_id, types=("run_resume",))
+    assert (resume["payload"]["from"], resume["payload"]["stage"]) == ("park", "verify")
 
 
 @pytest.mark.parametrize("during_fix_review", [False, True])
@@ -400,6 +470,13 @@ async def test_reviewer_park_resume_spent_rework_allowance(
         ("park", 1),
         ("park", 1),
     ]
+    shown = runner.invoke(app, ["show", run.run_id, "--json", "--data-dir", str(run.data_dir)])
+    assert shown.exit_code == 0, shown.output
+    assert json.loads(shown.stdout)["limits"]["iterations"] == {
+        "used": 2,
+        "limit": 2,
+        "limit_source": "rework_allowance",
+    }
 
 
 @pytest.mark.parametrize("feedback", [False, True])

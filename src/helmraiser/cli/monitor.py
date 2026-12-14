@@ -1343,7 +1343,12 @@ def build_show(
     limit: int | None = None
     limit_source: str | None = None
     if budget is not None:
-        resume_events = ledger.events(run_id, types=("run_resume", "handed_back"))
+        # A reviewer park pauses the current segment; it does not reset its ceiling.
+        resume_events = [
+            event
+            for event in ledger.events(run_id, types=("run_resume", "handed_back"))
+            if not (event["type"] == "run_resume" and event["payload"].get("from") == "park")
+        ]
         limit, limit_source = iteration_limit(budget.max_iterations, reworks, resume_events)
 
     segments = ledger.events(run_id, types=("run_start", "run_resume", "run_end"))

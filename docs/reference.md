@@ -2424,8 +2424,8 @@ the array is empty and the human output has no `hosts:` lines.
 On close, Helmraiser tries to drop the run's worktree and run directory from each host
 where it recorded a completed batch, unless the run is awaiting approval. Closing a
 run also prunes finished and unknown run directories and their worktrees on those
-hosts, retaining queued, live, resuming and awaiting-approval runs. Pruning skips a
-busy batch. If a retry requests the same host while its old worktree is being dropped,
+hosts, retaining queued, live, resuming and awaiting-approval runs. Pruning leaves runs
+dispatched from another data dir alone and skips a busy batch. If a retry requests the same host while its old worktree is being dropped,
 its batch waits for the drop to finish before using the host.
 Runs finished by CLI approval or rejection can therefore be pruned on a later close
 that uses the same host. Cleanup leaves mirrors and local outputs in place and records

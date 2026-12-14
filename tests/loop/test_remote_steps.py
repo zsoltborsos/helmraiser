@@ -1055,6 +1055,7 @@ def test_drop_remote_run_reports_project_key_error_before_registry_error(tmp_pat
 
 def test_prune_remote_runs_drops_finished_and_unknown_runs(remote_host, make_task, ledger):
     remote = remote_host
+    remote.data_dir = ledger.db_path.parent
     assert remote.run(), remote.events  # Sets up a real mirror and an unknown linked worktree.
     remote.events.clear()
     remote.config.pop("remote_projects")
@@ -1062,6 +1063,9 @@ def test_prune_remote_runs_drops_finished_and_unknown_runs(remote_host, make_tas
     worktrees = remote.worktree.parent
     unknown_dir = runs / resolve_run_id()
     unknown_dir.mkdir()
+    remote_steps._open_run_lock(remote.host, remote.data_dir, unknown_dir.name).close()
+    foreign_dir = runs / resolve_run_id()  # Dispatched from another data dir.
+    foreign_dir.mkdir()
     invalid_dir = runs / "not-a-run"
     invalid_dir.mkdir()
     symlink = runs / resolve_run_id()
@@ -1085,6 +1089,7 @@ def test_prune_remote_runs_drops_finished_and_unknown_runs(remote_host, make_tas
     assert all(path.is_dir() for pair in paths.values() for path in pair)
     assert not remote.worktree.exists() and not (runs / remote.batch.run_id).exists()
     assert not unknown_dir.exists()
+    assert foreign_dir.is_dir()
     assert invalid_dir.is_dir() and symlink.is_symlink()
     assert remote.mirror.is_dir()
 
@@ -1098,6 +1103,7 @@ def test_prune_handles_unmatched_globs_under_a_strict_login_shell(
     run_dir.parent.mkdir()
     if orphan:
         run_dir.mkdir()
+        remote_steps._open_run_lock(remote.host, ledger.db_path.parent, run_dir.name).close()
     run_remote = hosts.run_remote
 
     def strict_login_shell(host, command, **kwargs):
@@ -1174,6 +1180,7 @@ def test_prune_checks_status_after_acquiring_run_lock(remote_host, make_task, le
 
 def test_prune_remote_runs_continues_after_listing_failure(remote_host, ledger, monkeypatch):
     remote = remote_host
+    remote.data_dir = ledger.db_path.parent
     assert remote.run(), remote.events
     remote.events.clear()
     remote.config["hosts"]["broken"] = {"ssh": "dev@broken", "root": str(remote.host.root)}

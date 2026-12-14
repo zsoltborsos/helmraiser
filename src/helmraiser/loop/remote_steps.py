@@ -179,11 +179,15 @@ def acquire_slot(host: hosts.Host, data_dir: Path) -> BinaryIO | None:
     return None
 
 
+def _run_lock_path(host: hosts.Host, data_dir: Path, run_id: str) -> Path:
+    return data_dir / "hosts" / host.name / f"run-{resolve_run_id(run_id)}.lock"
+
+
 def _open_run_lock(host: hosts.Host, data_dir: Path, run_id: str) -> BinaryIO:
     """Dispatch and prune flock the same inode; leave the file in place on release."""
-    directory = data_dir / "hosts" / host.name
-    directory.mkdir(parents=True, exist_ok=True)
-    return (directory / f"run-{resolve_run_id(run_id)}.lock").open("ab")
+    path = _run_lock_path(host, data_dir, run_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path.open("ab")
 
 
 def _host_exec_command(host: hosts.Host, executable: Path, *args: str) -> str:
@@ -643,7 +647,11 @@ def prune_remote_runs(
     host_names: Iterable[str],
     on_event: _EVENT,
 ) -> None:
-    """Best-effort cleanup of finished and unknown runs on the named hosts."""
+    """Best-effort cleanup of finished and unknown runs on the named hosts.
+
+    Another data dir may use the same host root, so an unknown run is pruned only when
+    this data dir once dispatched it, which its lock file records."""
+    data_dir = ledger.db_path.parent
 
     def failed(name: str, reason: str) -> None:
         on_event("host_drop_failed", {"host": name, "reason": reason})
@@ -662,7 +670,12 @@ def prune_remote_runs(
             except ValueError:
                 continue
             try:
-                with _open_run_lock(host, ledger.db_path.parent, run_id) as lock:
+                if (
+                    ledger.get_run(run_id) is None
+                    and not _run_lock_path(host, data_dir, run_id).exists()
+                ):
+                    continue
+                with _open_run_lock(host, data_dir, run_id) as lock:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:

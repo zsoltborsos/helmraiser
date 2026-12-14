@@ -1750,7 +1750,7 @@ whole nested dictionaries.
   Overflow is evaluated before the two fallback triggers and wins when selectable;
   the fallback and reviewer stay as configured. The reviewer must differ from the
   overflow model (thinking level does not make it different). When the reviewer's
-  provider is under a hold, the task waits (`quota:<provider>`), as for any task: with
+  provider is under a hold, the overflow task waits (`quota:<provider>`): with
   the implement profile and reviewer both on codex, a codex hold keeps the task queued.
   Selection records `reason: implement_overflow`; the `routing` event also has an
   `overflow` object with `model`, `outcome` and `trigger` (`near_limit`, `provider_held`
@@ -1783,8 +1783,17 @@ whole nested dictionaries.
   readiness checks before routing; `pool.fallback` does not satisfy those checks.
   An active, unexpired experiment disables the pool for all tasks, even tasks with
   `experiment: false` and in previews that do not evaluate arms. The reviewer is
-  unchanged. `fix_minor` is an optional boolean (default `true`): it lets minor-only
-  findings trigger the first fallback feedback round.
+  unchanged. A `pool_selected` task can start while the reviewer’s provider is held;
+  its implement provider and any required (`approve-plan-first`) or explicit (`plan: true`)
+  plan provider still have to be available. If the plan lever would add an automatic
+  plan on a held provider to a pool-selected task, it leaves `plan` off and records
+  `plan_provider_held`. With the pool enabled, a run that reaches a held reviewer
+  [parks at review](#resuming-runs) rather than failing over to a different reviewer.
+
+  `fix_minor` is an optional boolean (default `true`): it lets minor-only findings trigger
+  the first fallback feedback round. An implement escalation to a held fallback fails with
+  `quota: …`. A held fallback in a pool feedback round abandons that optional round; the
+  merge decision uses the reviewed verdict without a second review or a park.
 
   All entries must share one provider so they are paced against one subscription. That
   provider must not be held, and its month reading must have known usage and elapsed
@@ -2601,8 +2610,9 @@ new run. A nonqueued task without a run is an error naming its status.
 
 `--until attention` (default) stops at `awaiting_approval` (plan, scope or merge)
 or a terminal status. `--until end` stops only at `landed`, `failed` or `aborted`.
-In particular, `starting` and `aborting` keep waiting. `--timeout` defaults to
-unlimited; zero checks once without sleeping. `--interval` defaults to 10 seconds.
+In particular, `starting`, `aborting` and `resuming` keep waiting. A run parked for
+reviewer quota is `resuming` at `review`, not a failure or a request for approval.
+`--timeout` defaults to unlimited; zero checks once without sleeping. `--interval` defaults to 10 seconds.
 Both accept finite seconds; timeout must be nonnegative and interval at least 1.
 The condition is checked before sleeping, and sleeps never pass the deadline.
 
@@ -2629,9 +2639,10 @@ timeout notice goes to stderr.
 | `ended_at` | ISO-8601 string (UTC) or null | Run end time |
 | `timed_out` | boolean | Deadline elapsed before the condition was met |
 | `scope_request` | object, optional | Pending scope request `{paths, reason}`, when available |
+| `parked` | object, optional | `{provider, until}` for `resuming` at `review` while the reviewer's provider hold is active. `until` is epoch seconds and `provider` is `hidden` for a blinded run |
 
 A task timing out without an eligible new run keeps `task_id`, `status: "queued"`
-and `timed_out: true`; all other required fields are null. `scope_request` is omitted.
+and `timed_out: true`; all other required fields are null. Optional fields are omitted.
 
 A task whose latest run is one of a pair is waited for as the pair, and its object has
 one more field, `pair`: see [`wait`, `show` and `diff` by task](#wait-show-and-diff-by-task).
@@ -3035,7 +3046,8 @@ The `status.json` object has these fields:
 | `held` | list | Ledger-based admission skips in queue order, reported even while paused, followed by the running worker's last surveyed Leeboard holds for tasks that are still queued and have no other `held` row. Every row has `task_id`, `id`, `title`, `project`, and `origin`. Project and dependency holds have the unchanged `queue_next[].held_by` payload and no `kind` or top-level `text`. Other reported skips carry their skip payload plus `kind` (`invalid`, `provider`, `caps`, `never_startable`, or `leeboard`) and `text`. Leeboard rows also carry `checked_at` |
 | `never_startable` | list | With caps enforced, every queued task whose pre-routing projection alone reaches `stop_at`: `task_id`, `id`, `title`, `project`, `reason` (`never_startable:<provider>:<window>`), `model` (whose monthly limit is used), `projected` (fraction of the window), `projection_usd`, `stop_at`, and `text` (what to change). Empty with caps off |
 | `running` | list | One object per run that is neither terminal, awaiting approval nor resuming: `run_id`, `task`, `project`, `id`, `title`, `stage`, `iteration` (count so far), `cost_usd`, `minutes` since start. `id` and `title` are the task's short id and title from the ledger, or `null` when the task row is missing |
-| `resuming` | list | One object per run handed back to the worker (see [Resuming runs](#resuming-runs)): `run_id`, `task`, `project`, `id`, `title`, and `stage`, where the worker resumes it (`start`, `implement` or `verify`; `new` for a pair's second run that has not started, see [Forking a task into a pair](#forking-a-task-into-a-pair)). `held_by` is `null` when no project-admission hold prevents resuming, otherwise the hold preventing this run from resuming now, using the same shape as `queue_next[].held_by` |
+| `resuming` | list | One object per run handed back to the worker (see [Resuming runs](#resuming-runs)): `run_id`, `task`, `project`, `id`, `title`, and `stage`, where the worker resumes it (`start`, `implement`, `verify` or `review`; `new` for a pair's second run that has not started, see [Forking a task into a pair](#forking-a-task-into-a-pair)). `held_by` is `null` when no project-admission hold prevents resuming, otherwise the hold preventing this run from resuming now, using the same shape as `queue_next[].held_by` |
+| `resuming[].parked` | object, optional | `{provider, until}` only while the recorded reviewer's provider is held for a run resuming at `review`. `until` is epoch seconds; `provider` is `hidden` for a blinded run |
 | `reworks` | list | Reworked active/awaiting runs and terminal runs from the last 24h: `run_id`, `task`, `status`, `rework_rounds`, and ordered `reworks` requests with full notes. Reworked `running`/`resuming` rows also include `rework_rounds` and `reworks`; unrelated rows keep their shape |
 | `awaiting_count` | integer | Count of runs waiting for `helmraiser approve`, `reject`, or merge `rework`; rows are in the CLI's `awaiting` list |
 | `awaiting_pick_count` | integer | Count of pairs that wait for `helmraiser pick`: no pick yet, both arms awaiting merge approval or over, and at least one awaiting merge approval. Both arms of such a pair are also counted in `awaiting_count` while they await approval |
@@ -3155,12 +3167,14 @@ snapshot, `queue next` continues past those errors and can name a later task. It
 text, even when it names a task to start. `approve` and `reject`, once they settle a run,
 list that project's queued tasks that are now eligible (`"eligible": {"task_ids", "worker", "worker_serves_project",
 "project"}` with `--json`) and say whether a running background worker serves that
-project; they do not start one. Provider quota
-holds skip tasks whose implement or review model uses that provider while tasks on other
-providers continue. After running at least one task, skipping one, or honouring a
+project; they do not start one. Provider quota holds can skip tasks whose models use that
+provider; see [Why a task is not starting](#why-a-task-is-not-starting). After running at
+least one task, skipping one, or honouring a
 `worker stop` request, `work` prints a
 `Batch:` summary with outcome counts, total cost and time, each run, skipped tasks,
-provider holds, and any pause. It also sends that one-line summary through
+provider holds, and any pause. `summary.counts` includes `resuming` only when at least
+one outcome parked at review; the human summary counts it as `resuming` too.
+`work` also sends that one-line summary through
 `notify-send` when available. Set `"notify": false` in `~/.helmraiser/config.json` to turn
 desktop notifications off, or pass `--no-notify` for one invocation.
 
@@ -3240,6 +3254,12 @@ holds separately, even when every slot is occupied.
 | `never_startable` | Skip when the projection alone reaches the enforced cap | `skips` | Tagged `held` when this is the admission reason; legacy `never_startable` remains |
 | `leeboard` | Skip when the optional check blocks | `skips` | Tagged `held` from the running worker's last survey, for still-queued tasks without another `held` row |
 
+Only tasks actually selected by the implementer pool are exempt from a reviewer quota hold.
+Control, high-risk, unassessed, pool-off, and other nonselected tasks still report
+`quota:<provider>` when their implement or review provider is held. A pool-selected task
+still reports that skip for a held implement provider or a held plan provider when the plan
+is required by policy or explicitly requested.
+
 Both readers' admission checks use the persistent caps switch, not a `work --no-caps`
 override. Neither applies the running worker's project scope, worker-only in-flight
 exclusions or error backoff, or experiment arms in its own checks. Ledger-visible project
@@ -3277,6 +3297,20 @@ the limit does not terminate existing runs. The resumed run is
 the same run and worktree: after a plan approval it continues exactly as a run does
 after its plan; after a retry see below. `work --dry-run` does not resume runs. `reject`
 also accepts a resuming run that the worker has not picked up yet.
+
+With the implementer pool enabled, a run that reaches a held reviewer or gets a quota
+error during review parks as `resuming` at `review`, without ending the run or asking for
+approval. `status` and timeout results from `wait` show the active hold. `log` records
+`run_parked` and then `run_resume` with `from: "park"`. A hold already known at review
+start costs no review call; a newly discovered hold can cost one failed review attempt.
+There is no cap on repeated parks.
+
+The worker or next `work` pass can pick up the same run, worktree and recorded reviewer
+when the 30-minute hold expires or `helmraiser queue resume` clears it. No other reviewer
+substitutes. The run continues from the saved review inputs, or from verify if a declared
+evidence result is missing. The time spent waiting does not count against the run's active
+budget. The parked run still occupies a project slot: with the default
+`max_runs_per_project: 1` the project's queue stays held until the run can continue.
 
 ### Cleaning up failed runs’ worktrees
 
@@ -3948,7 +3982,11 @@ direct entry-file edits or deliberate `LEEBOARD_HARNESS` overrides. Explicit tas
   inspect `helmraiser status` and use `helmraiser queue resume` to clear it. Provider quota
   errors instead hold only that provider for 30 minutes. An implement-stage quota
   immediately escalates to an unheld fallback on another provider when available;
-  otherwise the run fails with `quota: …`. Tasks using other providers continue.
+  otherwise the run fails with `quota: …`. A pool-selected task can still start during
+  a reviewer hold, subject to its implement and mandatory plan providers. With the pool
+  enabled, review waits on quota as `resuming` at `review`; the worker retries the same
+  reviewer once the hold clears. Use `helmraiser status` to see the hold and
+  `helmraiser queue resume` to clear it early.
 - **`finalize_refused: …`.** Landing is a local `git merge --ff-only` in the primary
   checkout. It is refused when that checkout is dirty (outside `.helmraiser/`), detached,
   on another branch, or has moved since the run started. The run stays

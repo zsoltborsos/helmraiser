@@ -68,6 +68,12 @@ brief, so an item dropped there goes unnoticed. State each constraint with its r
 and check the reason against the code before writing it: a constraint without one is
 followed literally, even where it forces a worse design.
 
+Set `risk` and `risk_reason` in every hand-written task: intake asks the model for them only
+when it also has to propose an acceptance block. Use `risk: high` for authentication and
+permissions, payments, data migration or deletion, concurrency and locking, security, secrets
+or sandboxing, for any further area the project's notes name, and when unsure; otherwise
+`normal`. `risk_reason` is one sentence naming the category, or why the task is ordinary.
+
 ## 4. Keep the brief safe to share
 
 Briefs go to hosted models and into PR bodies. Describe weaknesses factually,

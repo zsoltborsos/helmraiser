@@ -1,9 +1,11 @@
 """Queued-task admission against a real queue and controlled external inputs."""
 
+import hashlib
 import json
 import sqlite3
 from contextlib import closing
 from datetime import datetime
+from itertools import count
 from types import MappingProxyType
 from unittest.mock import Mock
 
@@ -584,6 +586,64 @@ def _implement_pool_usage():
             "5h": {"fraction": 0.1, "resets_at": NOW + 3600, "source": "live"},
         }
     }
+
+
+@pytest.mark.parametrize(
+    ("case", "blocked_by"),
+    [
+        ("selected", None),
+        ("control", "reviewco"),
+        ("high-risk", "reviewco"),
+        ("unassessed", "reviewco"),
+        ("pool-off", "reviewco"),
+        ("required-plan", "planco"),
+        ("explicit-plan", "planco"),
+        ("held-implement", "profileco"),
+    ],
+)
+def test_reviewer_park_admission(ledger, tmp_project, config, admission_pool, case, blocked_by):
+    name = "first"
+    options = {"risk": "normal", "models": {}, "explicit_models": frozenset()}
+    if case == "control":
+        admission_pool["control_share"] = 0.5
+        name = next(
+            slug
+            for slug in (f"control-{n}" for n in count())
+            if hashlib.sha256(make_spec(tmp_project, slug).task_id.encode()).digest()[0] < 128
+        )
+    elif case == "high-risk":
+        options["risk"] = "high"
+    elif case == "unassessed":
+        options["risk"] = None
+    elif case == "pool-off":
+        admission_pool["enabled"] = False
+    elif case == "required-plan":
+        options.update(policy="approve-plan-first", plan=False, plan_explicit=True)
+    elif case == "explicit-plan":
+        options.update(plan=True, plan_explicit=True)
+    config["profiles"]["plan"] = "planco/plan:high"
+    task = queue_spec(ledger, tmp_project, name, **options)
+    ledger.hold_provider("reviewco", NOW + 1800, "review quota")
+    if blocked_by in ("planco", "profileco"):
+        ledger.hold_provider(blocked_by, NOW + 900, "quota")
+    if case == "held-implement":
+        ledger.hold_provider("poolco", NOW + 900, "pool quota")
+    result = admission.decide(
+        ledger, config, ProjectScope(), readings=_implement_pool_usage(), now=NOW
+    )
+    assert not result.errors
+    if blocked_by is None:
+        assert result.next_task == ledger.get_task(task.task_id)
+        assert result.routing[0]["pool"]["outcome"] == "pool_selected"
+        assert not result.skips
+    else:
+        assert result.next_task is None
+        (skip,) = result.skips
+        assert skip.to_json() == {
+            "skipped": task.task_id,
+            "reason": f"quota:{blocked_by}",
+            "until": NOW + (1800 if blocked_by == "reviewco" else 900),
+        }
 
 
 def test_decide_implement_pool_selection(ledger, tmp_project, config, admission_pool, monkeypatch):

@@ -211,6 +211,7 @@ def _check(
     task_id: str,
     task: TaskSpec,
     inputs: _AdmissionInputs,
+    records: list[dict[str, Any]],
     *,
     gate: HoldGate | None,
     no_caps: bool,
@@ -224,21 +225,23 @@ def _check(
         if missing := _models_skip(task_id, candidate, config):
             return missing
     held_providers = inputs.provider_holds()
-    held = next(
-        (
-            (name, held_providers[name])
-            for candidate in armed
-            for name in (
-                provider(candidate.models["implement"].render()),
-                provider(candidate.models["review"].render()),
-            )
-            if name in held_providers
-        ),
-        None,
+    pool_selected = fork is None and any(
+        record["lever"] == "implement" and record.get("pool", {}).get("outcome") == "pool_selected"
+        for record in records
     )
-    if held is not None:
-        name, hold = held
-        return _provider_skip(task_id, name, hold)
+    for candidate in armed:
+        implement = candidate.models["implement"]
+        models = [implement]
+        if not pool_selected:
+            models.append(candidate.models["review"])
+        elif candidate.policy == "approve-plan-first" or (
+            candidate.plan_explicit and candidate.plan is True
+        ):
+            models.append(candidate.models.get("plan", implement))
+        for model in models:
+            name = provider(model.model)
+            if name in held_providers:
+                return _provider_skip(task_id, name, held_providers[name])
     if inputs.caps_enforced() and not no_caps:
         block = stop_block(inputs.readings(), config, task, inputs.now)
         if block is not None and str(block["reason"]).startswith("never_startable:"):
@@ -360,7 +363,13 @@ def decide(
                         # Start over from the snapshot so arms inherit no pool choices.
                         effective, records = _dispatch_task(parsed, inputs, no_caps=no_caps)
                 skip = _check(
-                    task_id, effective, inputs, gate=gate, no_caps=no_caps, fork=candidate_fork
+                    task_id,
+                    effective,
+                    inputs,
+                    records,
+                    gate=gate,
+                    no_caps=no_caps,
+                    fork=candidate_fork,
                 )
         except Exception as exc:
             if survey:

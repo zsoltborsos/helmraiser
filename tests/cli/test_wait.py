@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import re
+from datetime import datetime
 
 import pytest
 import typer
@@ -13,7 +15,10 @@ from helmraiser.cli import app, monitor
 from helmraiser.config import DEFAULT_CONFIG
 from helmraiser.ledger.db import RUN_STATUSES, Ledger
 from helmraiser.ledger.rundir import RunDir
-from helmraiser.task.loader import parse_task
+from helmraiser.task.loader import parse_task, render_task
+from tests.ledger.test_db import make_spec
+from tests.loop.test_experiment_forking import start
+from tests.loop.test_pairs import claim_pair
 
 runner = CliRunner()
 TASK = """---
@@ -218,6 +223,63 @@ def test_human_timeout(ledger, data_dir, tmp_path, clock):
     assert "reason: [bold]café[/bold]" in result.stdout
     assert "branch: [blue]branch" in result.stdout
     assert "Timed out" in result.stderr
+
+
+def test_reviewer_park_wait(ledger, data_dir, tmp_path, clock, monkeypatch):
+    now = 1_800_000_000.0
+    until = now + 1800
+    monkeypatch.setattr(monitor.time, "time", lambda: now)
+    monkeypatch.setenv("COLUMNS", "120")
+    task = seed_task(ledger, tmp_path, status="resuming")
+    seed_run(ledger, task, status="resuming", stage="review")
+    other = seed_task(ledger, tmp_path / "other", status="resuming")
+    seed_run(ledger, other, "verify-run", "resuming", stage="verify")
+    ledger.hold_provider("p", until, "quota")
+    result = invoke("verify-run", data_dir, "--timeout", "0")
+    assert result.exit_code == 124 and set(json.loads(result.stdout)) == KEYS
+
+    for held in (True, False):
+        if not held:
+            now = until
+        result = invoke("run-1", data_dir, "--timeout", "0")
+        assert result.exit_code == 124, result.output
+        row = json.loads(result.stdout)
+        assert set(row) == KEYS | ({"parked"} if held else set())
+        assert row["status"] == "resuming" and row["pending"] is None and row["timed_out"]
+        if held:
+            assert row["parked"] == {"provider": "p", "until": until}
+        human = invoke("run-1", data_dir, "--timeout", "0", human=True)
+        assert human.exit_code == 124 and "Timed out" in human.stderr
+        text = re.sub(r"\x1b\[[0-9;]*m", "", human.stdout)
+        assert "resuming" in text and "helmraiser approve" not in text
+        assert (
+            f"waiting for p quota until {datetime.fromtimestamp(until):%Y-%m-%d %H:%M}" in text
+        ) == held
+    assert not clock.sleeps
+    assert ledger.provider_holds(until - 1, prune_expired=False)["p"]["until"] == until
+
+
+def test_reviewer_park_wait_blinded_arm(ledger, data_dir, tmp_path, clock, monkeypatch):
+    now = 1_800_000_000.0
+    monkeypatch.setattr(monitor.time, "time", lambda: now)
+    task = make_spec(tmp_path, "paired")
+    task.source_path.parent.mkdir()
+    snapshot = render_task(task)
+    task.source_path.write_text(snapshot)
+    ledger.upsert_task(task, snapshot)
+    start(ledger)
+    pair = claim_pair(ledger, task, DEFAULT_CONFIG)
+    assert ledger.hand_back(pair["run_x"], "review")
+    until = now + 1800
+    ledger.hold_provider("a", until, "quota")
+
+    result = invoke("paired", data_dir, "--timeout", "0")
+    assert result.exit_code == 124, result.output
+    row = json.loads(result.stdout)
+    assert "parked" not in row and "parked" not in row["pair"]["y"]
+    assert row["pair"]["x"]["parked"] == {"provider": "hidden", "until": until}
+    human = invoke("paired", data_dir, "--timeout", "0", human=True)
+    assert human.exit_code == 124 and "waiting for hidden quota until" in human.stdout
 
 
 def test_interrupt_is_silent(ledger, data_dir, tmp_path, clock):

@@ -43,6 +43,7 @@ from helmraiser.isolation.process import (
 from helmraiser.ledger.db import (
     BATCH_TERMINAL,
     PARKED_RUN_STATUSES,
+    RESUMING_RUN_STATUS,
     TERMINAL_RUN_STATUSES,
     Ledger,
     default_db_path,
@@ -64,6 +65,7 @@ from helmraiser.loop.status import (
     ended_since,
     held_task_text,
     pair_field,
+    parked_review,
     run_origin,
     status_path,
     write_status_atomic,
@@ -454,6 +456,11 @@ def _wait_run_row(
             scope = pending_scope_request(ledger, str(run["run_id"]))
             if scope:
                 row["scope_request"] = scope
+    if run and run["status"] == RESUMING_RUN_STATUS and run["stage"] == "review":
+        holds = ledger.provider_holds(time.time(), prune_expired=False)
+        parked = parked_review(ledger, run, holds)
+        if parked is not None:
+            row["parked"] = parked
     return row
 
 
@@ -883,6 +890,8 @@ def _print_wait_result(row: dict[str, Any]) -> None:
     ):
         if row[key]:
             console.print(f"  {label}: {row[key]}", markup=False)
+    if "parked" in row:
+        console.print(f"  {_quota_wait_text(row['parked'])}", markup=False, soft_wrap=True)
     if "scope_request" in row:
         request = row["scope_request"]
         console.print(
@@ -905,6 +914,10 @@ def _print_wait_result(row: dict[str, Any]) -> None:
                 markup=False,
                 soft_wrap=True,
             )
+            if "parked" in arm and not pair["picked"]:
+                console.print(
+                    f"    {_quota_wait_text(arm['parked'])}", markup=False, soft_wrap=True
+                )
             if "scope_request" in arm:
                 request = arm["scope_request"]
                 console.print(

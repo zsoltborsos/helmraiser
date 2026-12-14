@@ -282,7 +282,7 @@ class TestShellSyntaxSteps:
         result = invoke("intake", str(path), "--yes", "--json", data_dir=data_dir)
 
         assert result.exit_code == 0, result.output
-        assert json.loads(result.output)["notes"] == []
+        assert json.loads(result.output)["notes"] == ["risk: not assessed"]
         assert not marker.exists()
 
     def test_syntax_checks_use_stdin_and_a_short_timeout(self, monkeypatch):

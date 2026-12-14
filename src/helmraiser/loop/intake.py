@@ -49,7 +49,7 @@ from helmraiser.task.loader import (
     spec_to_frontmatter,
     write_task,
 )
-from helmraiser.task.model import ISOLATIONS, ModelSpec, TaskSpec, VerifyStep, project_slug
+from helmraiser.task.model import ISOLATIONS, RISKS, ModelSpec, TaskSpec, VerifyStep, project_slug
 from helmraiser.task.project import (
     ProjectDefaults,
     effective_env,
@@ -79,6 +79,8 @@ PROPOSAL_KEYS: tuple[str, ...] = (
     "isolation",
     "budget",
     "models",
+    "risk",
+    "risk_reason",
 )
 INTAKE_TOOLS: tuple[str, ...] = ("read", "grep", "find", "ls")
 
@@ -970,8 +972,17 @@ def run_intake(
     """
     notes: list[str] = []
     proposal: dict[str, Any] | None = None
+
+    def finish(final_spec: TaskSpec, errors: list[str]) -> IntakeOutcome:
+        if final_spec.risk in RISKS:
+            reason = f" ({final_spec.risk_reason})" if final_spec.risk_reason else ""
+            notes.append(f"risk: {final_spec.risk}{reason}")
+        else:
+            notes.append("risk: not assessed")
+        return IntakeOutcome(final_spec, proposal, notes, errors)
+
     if refused := protected_path_errors(spec):  # no acceptance block makes it startable
-        return IntakeOutcome(spec, None, notes, refused)
+        return finish(spec, refused)
     frontmatter = spec_to_frontmatter(spec)
     original_models = frontmatter.get("models", {})
 
@@ -987,6 +998,21 @@ def run_intake(
         elif proposal.get("policy") == "auto" and not allow_auto:
             proposal["policy"] = "review"
             notes.append("proposal asked for policy auto; set to review (pass --allow-auto)")
+        if spec.risk is not None:
+            proposal.pop("risk", None)
+            proposal.pop("risk_reason", None)
+        elif "risk" in proposal or "risk_reason" in proposal:
+            proposed_risk = proposal.get("risk")
+            proposed_reason = proposal.get("risk_reason")
+            if not isinstance(proposed_risk, str) or proposed_risk not in RISKS:
+                proposal.pop("risk", None)
+                proposal.pop("risk_reason", None)
+                notes.append("proposal's risk was invalid; task stays not assessed")
+            elif "risk_reason" in proposal and (
+                not isinstance(proposed_reason, str) or not proposed_reason.strip()
+            ):
+                proposal.pop("risk_reason")
+                notes.append("proposal's risk_reason was invalid; omitted")
         proposed_isolation = proposal.get("isolation")
         if (
             isinstance(proposed_isolation, str)
@@ -1037,8 +1063,8 @@ def run_intake(
     try:
         merged = parse_task(serialize_frontmatter(frontmatter, spec.body), spec.source_path, config)
     except TaskLoadError as exc:
-        return IntakeOutcome(spec, proposal, notes, [str(exc)])
+        return finish(spec, [str(exc)])
     if collect_scope_warnings:
         notes += _scope_warnings(merged)
         notes += related_tests_warnings(merged)
-    return IntakeOutcome(merged, proposal, notes, validate_task(replace(merged, status="queued")))
+    return finish(merged, validate_task(replace(merged, status="queued")))

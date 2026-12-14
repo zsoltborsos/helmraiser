@@ -97,7 +97,13 @@ def test_prepare_merges_proposal_and_reports_scope_notes_once(
     assert result.spec.status == "draft"
     assert result.spec.paths == ("src/widget.py",)
     assert result.check is None and result.passed
-    assert result.notes + result.scope_notes == [VERIFY_NOTE, BODY_NOTE, BUDGET_NOTE, RELATED_NOTE]
+    assert result.notes + result.scope_notes == [
+        "risk: not assessed",
+        VERIFY_NOTE,
+        BODY_NOTE,
+        BUDGET_NOTE,
+        RELATED_NOTE,
+    ]
     assert result.source_text.encode("utf-8") == spec.source_path.read_bytes() == source
 
 
@@ -120,8 +126,134 @@ def test_prepare_keeps_valid_acceptance_without_calling_adapter(
     assert result.proposal is None
     assert result.spec.verify == spec.verify
     assert result.spec.status == "queued"
-    assert result.notes == ["task already carries a valid acceptance block; intake model not asked"]
+    assert result.notes == [
+        "task already carries a valid acceptance block; intake model not asked",
+        "risk: not assessed",
+    ]
     assert adapter.calls == []
+
+
+def test_risk_flag_merges_proposal(tmp_project, configured_config, tmp_path):
+    spec = _task(tmp_project, configured_config)
+    adapter = _adapter(ACCEPTANCE + "risk: normal\nrisk_reason: Ordinary widget change.\n")
+    result = intake.run_intake(
+        spec,
+        config=configured_config,
+        adapter=adapter,
+        model=spec.models["intake"],
+        data_dir=tmp_path / "data",
+        allow_auto=False,
+    )
+
+    assert result.errors == []
+    assert len(adapter.calls_for("intake")) == 1
+    assert (result.spec.risk, result.spec.risk_reason) == ("normal", "Ordinary widget change.")
+    assert result.notes[-1] == "risk: normal (Ordinary widget change.)"
+
+
+@pytest.mark.parametrize("reason", ["Changes locking.", None])
+def test_risk_flag_preserves_owner(tmp_project, configured_config, tmp_path, reason):
+    owner_reason = f"risk_reason: {reason}\n" if reason else ""
+    spec = _task(tmp_project, configured_config, acceptance=f"risk: high\n{owner_reason}")
+    result = intake.run_intake(
+        spec,
+        config=configured_config,
+        adapter=_adapter(ACCEPTANCE + "risk: normal\nrisk_reason: Ordinary widget change.\n"),
+        model=spec.models["intake"],
+        data_dir=tmp_path / "data",
+        allow_auto=False,
+    )
+
+    assert result.errors == []
+    assert (result.spec.risk, result.spec.risk_reason) == ("high", reason)
+    assert result.proposal is not None
+    assert "risk" not in result.proposal and "risk_reason" not in result.proposal
+    assert result.notes[-1] == (f"risk: high ({reason})" if reason else "risk: high")
+
+
+@pytest.mark.parametrize("risk_line", ["risk: low\n", "risk: 1\n", "risk:\n", ""])
+def test_risk_flag_invalid_proposal(tmp_project, configured_config, tmp_path, risk_line):
+    spec = _task(tmp_project, configured_config)
+    result = intake.run_intake(
+        spec,
+        config=configured_config,
+        adapter=_adapter(ACCEPTANCE + risk_line + "risk_reason: Ordinary widget change.\n"),
+        model=spec.models["intake"],
+        data_dir=tmp_path / "data",
+        allow_auto=False,
+    )
+
+    assert result.errors == []
+    assert (result.spec.risk, result.spec.risk_reason) == (None, None)
+    assert result.proposal is not None
+    assert "risk" not in result.proposal and "risk_reason" not in result.proposal
+    assert "proposal's risk was invalid; task stays not assessed" in result.notes
+    assert result.notes[-1] == "risk: not assessed"
+
+
+@pytest.mark.parametrize("reason", ["1", "null", '"  "'])
+def test_risk_flag_invalid_proposed_reason(tmp_project, configured_config, tmp_path, reason):
+    spec = _task(tmp_project, configured_config)
+    result = intake.run_intake(
+        spec,
+        config=configured_config,
+        adapter=_adapter(ACCEPTANCE + f"risk: normal\nrisk_reason: {reason}\n"),
+        model=spec.models["intake"],
+        data_dir=tmp_path / "data",
+        allow_auto=False,
+    )
+
+    assert result.errors == []
+    assert (result.spec.risk, result.spec.risk_reason) == ("normal", None)
+    assert result.proposal is not None and "risk_reason" not in result.proposal
+    assert "proposal's risk_reason was invalid; omitted" in result.notes
+    assert result.notes[-1] == "risk: normal"
+
+
+@pytest.mark.parametrize("with_adapter", [True, False])
+@pytest.mark.parametrize(
+    ("fields", "summary"),
+    [
+        ("", "risk: not assessed"),
+        ("risk: high\nrisk_reason: Changes locking.\n", "risk: high (Changes locking.)"),
+    ],
+)
+def test_risk_flag_skips_model_for_valid_acceptance(
+    tmp_project, configured_config, tmp_path, with_adapter, fields, summary
+):
+    spec = _task(tmp_project, configured_config, acceptance=ACCEPTANCE + fields)
+    adapter = _adapter() if with_adapter else None
+    result = intake.run_intake(
+        spec,
+        config=configured_config,
+        adapter=adapter,
+        model=spec.models["intake"] if with_adapter else None,
+        data_dir=tmp_path / "data",
+        allow_auto=False,
+    )
+
+    assert result.errors == []
+    assert result.proposal is None
+    assert adapter is None or adapter.calls == []
+    assert (result.spec.risk, result.spec.risk_reason) == (spec.risk, spec.risk_reason)
+    assert result.notes[-1] == summary
+
+
+def test_risk_flag_parse_refusal_keeps_original_summary(tmp_project, configured_config, tmp_path):
+    spec = _task(tmp_project, configured_config)
+    result = intake.run_intake(
+        spec,
+        config=configured_config,
+        adapter=_adapter("policy: review\nverify: [1]\nrisk: normal\n"),
+        model=spec.models["intake"],
+        data_dir=tmp_path / "data",
+        allow_auto=False,
+    )
+
+    assert result.errors == ["verify[1] must be a mapping"]
+    assert result.spec is spec
+    assert result.proposal is not None and result.proposal["risk"] == "normal"
+    assert result.notes[-1] == "risk: not assessed"
 
 
 def test_prepare_refuses_invalid_acceptance_before_check(
@@ -171,6 +303,7 @@ def test_prepare_ignores_allow_auto_when_project_requires_approval(
     assert result.spec.policy == "review"
     assert result.notes + result.scope_notes == [
         "proposal asked for policy auto; set to review (pass --allow-auto)",
+        "risk: not assessed",
         "project requires approval; --allow-auto ignored",
         VERIFY_NOTE,
         RELATED_NOTE,

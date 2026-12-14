@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from calendar import monthrange
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from math import isfinite
 from typing import Any
@@ -122,6 +122,92 @@ def overflow_at(config: dict[str, Any]) -> float:
     """Return the usage threshold for a configured overflow implementer."""
     threshold = _number(((config.get("routing") or {}).get("implement") or {}).get("overflow_at"))
     return 0.9 if threshold is None else threshold
+
+
+@dataclass(frozen=True)
+class PoolEntry:
+    model: ModelSpec
+    weight: float
+    hard_thinking: str | None
+
+
+@dataclass(frozen=True)
+class PoolSettings:
+    entries: tuple[PoolEntry, ...]
+    provider: str
+    fallback: ModelSpec
+    control_share: float
+    month_ahead: float
+    window_max: float
+
+
+def _pool_number(value: Any, field: str) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            number = _number(value)
+        except OverflowError:
+            number = None
+        if number is not None:
+            return number
+    raise ValueError(f"{field} must be a finite number")
+
+
+def _pool_model(value: Any, field: str) -> ModelSpec:
+    if isinstance(value, str):
+        model = ModelSpec.parse(value)
+        provider, slash, model_id = model.model.partition("/")
+        if slash and provider.strip() and model_id.strip():
+            return model
+    raise ValueError(f"{field} must be a provider/id[:thinking] string")
+
+
+def pool_settings(config: dict[str, Any]) -> PoolSettings | None:
+    """Parse the opt-in pool without reading usage; invalid settings raise ValueError."""
+    implement = (config.get("routing") or {}).get("implement") or {}
+    if "pool" not in implement:
+        return None
+    block = implement["pool"]
+    if not isinstance(block, Mapping):
+        raise ValueError("pool must be an object")
+    enabled = block.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ValueError("pool.enabled must be a boolean")
+    if not enabled:
+        return None
+
+    raw_entries = block.get("entries")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        raise ValueError("pool.entries must be a non-empty list")
+    entries: list[PoolEntry] = []
+    for index, raw in enumerate(raw_entries):
+        field = f"pool.entries[{index}]"
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"{field} must be an object")
+        model = _pool_model(raw.get("model"), f"{field}.model")
+        weight = _pool_number(raw.get("weight"), f"{field}.weight")
+        if weight <= 0:
+            raise ValueError(f"{field}.weight must be positive")
+        hard_thinking = raw.get("hard_thinking")
+        if "hard_thinking" in raw and (
+            not isinstance(hard_thinking, str) or not hard_thinking.strip()
+        ):
+            raise ValueError(f"{field}.hard_thinking must be a non-blank string")
+        entries.append(PoolEntry(model, weight, hard_thinking))
+
+    provider = spend.provider(entries[0].model.model)
+    if any(spend.provider(entry.model.model) != provider for entry in entries):
+        raise ValueError("pool.entries must share one provider")
+    control_share = _pool_number(block.get("control_share", 0.25), "pool.control_share")
+    if not 0 <= control_share < 1:
+        raise ValueError("pool.control_share must be in [0, 1)")
+    return PoolSettings(
+        tuple(entries),
+        provider,
+        _pool_model(block.get("fallback"), "pool.fallback"),
+        control_share,
+        _pool_number(block.get("month_ahead", 0.10), "pool.month_ahead"),
+        _pool_number(block.get("window_max", 0.8), "pool.window_max"),
+    )
 
 
 def _near_limit(figures: dict[str, Any], overflow_at: float) -> bool:

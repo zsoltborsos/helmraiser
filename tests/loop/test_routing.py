@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 import pytest
 
 from helmraiser.config import DEFAULT_CONFIG, SUBSCRIPTION_TEMPLATES
-from helmraiser.loop.routing import calculate_headroom, emit_routing_event
+from helmraiser.loop.routing import calculate_headroom, emit_routing_event, pool_settings
 
 WEEK = 7 * 86400
 WEEK_START = datetime(2026, 9, 28, tzinfo=UTC).timestamp()
@@ -203,3 +203,87 @@ def test_routing_event_has_exact_contract():
             },
         )
     ]
+
+
+def _pool_config(**overrides):
+    config = _config()
+    config["routing"]["implement"]["pool"] = {
+        "enabled": True,
+        "entries": [{"model": "poolco/alpha:low", "weight": 1}],
+        "fallback": "backupco/rescue:high",
+        **overrides,
+    }
+    return config
+
+
+def test_implement_pool_settings():
+    assert pool_settings(_config()) is None
+    assert pool_settings(_pool_config(enabled=False, entries=None)) is None
+    config = _pool_config(
+        entries=[
+            {"model": "poolco/alpha:low", "weight": 1},
+            {"model": "poolco/alpha:medium", "weight": 3, "hard_thinking": "high"},
+        ]
+    )
+    settings = pool_settings(config)
+    assert settings is not None
+    assert settings.provider == "poolco"
+    assert settings.fallback.render() == "backupco/rescue:high"
+    assert (settings.control_share, settings.month_ahead, settings.window_max) == (0.25, 0.10, 0.8)
+    assert [(e.model.render(), e.weight, e.hard_thinking) for e in settings.entries] == [
+        ("poolco/alpha:low", 1.0, None),
+        ("poolco/alpha:medium", 3.0, "high"),
+    ]
+    assert pool_settings(_pool_config(control_share=0)).control_share == 0
+
+
+@pytest.mark.parametrize(
+    ("block", "field"),
+    [
+        (None, "pool"),
+        ([], "pool"),
+        ({}, "enabled"),
+        ({"enabled": 0}, "enabled"),
+        ({"enabled": "false"}, "enabled"),
+        ({"entries": []}, "entries"),
+        ({"entries": {}}, "entries"),
+        ({"entries": [False]}, r"entries\[0\]"),
+        *[
+            ({"entries": [{"model": model, "weight": 1}]}, "model")
+            for model in (True, "no-slash", "poolco/", "/alpha", "poolco/ :high")
+        ],
+        (
+            {
+                "entries": [
+                    {"model": "poolco/alpha", "weight": 1},
+                    {"model": "otherco/beta", "weight": 1},
+                ]
+            },
+            "provider",
+        ),
+        *[
+            ({"entries": [{"model": "poolco/alpha", "weight": weight}]}, "weight")
+            for weight in (True, "1", 0, -1, float("inf"), 10**400)
+        ],
+        *[
+            (
+                {"entries": [{"model": "poolco/alpha", "weight": 1, "hard_thinking": hard}]},
+                "hard_thinking",
+            )
+            for hard in (None, "  ", False)
+        ],
+        ({"fallback": None}, "fallback"),
+        ({"fallback": "backup"}, "fallback"),
+        *[({"control_share": share}, "control_share") for share in (-0.1, 1, True)],
+        ({"month_ahead": float("nan")}, "month_ahead"),
+        ({"window_max": "0.8"}, "window_max"),
+    ],
+)
+def test_implement_pool_invalid_settings(block, field):
+    config = _pool_config()
+    if isinstance(block, dict) and block:
+        config["routing"]["implement"]["pool"].update(block)
+    else:
+        config["routing"]["implement"]["pool"] = block
+    with pytest.raises(ValueError, match=field):
+        pool_settings(config)

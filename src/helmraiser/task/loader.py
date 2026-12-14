@@ -21,6 +21,7 @@ from helmraiser.task.model import (
     VerifyStep,
     parse_depends_on,
     parse_origin,
+    parse_risk,
 )
 from helmraiser.task.paths import parse_paths
 from helmraiser.task.project import load_project_defaults
@@ -49,6 +50,8 @@ SCHEMA_KEYS: frozenset[str] = frozenset(
         "depends_on",
         "paths",
         "experiment",
+        "risk",
+        "risk_reason",
     }
 )
 
@@ -208,6 +211,11 @@ def parse_task(content: str, source_path: Path, config: dict[str, Any]) -> TaskS
         origin = parse_origin(fm.get("origin"))
         depends_on = parse_depends_on(fm.get("depends_on", []))
         paths = parse_paths(fm["paths"]) if "paths" in fm else None
+        if "risk" in fm and fm["risk"] is None:
+            raise ValueError("risk must be 'high' or 'normal'")
+        if "risk_reason" in fm and fm["risk_reason"] is None:
+            raise ValueError("risk_reason must be a non-empty string")
+        risk, risk_reason = parse_risk(fm.get("risk"), fm.get("risk_reason"))
     except ValueError as exc:
         raise TaskLoadError(str(exc)) from exc
 
@@ -247,6 +255,8 @@ def parse_task(content: str, source_path: Path, config: dict[str, Any]) -> TaskS
         experiment=fm.get("experiment", True),
         depends_on=depends_on,
         paths=paths,
+        risk=risk,
+        risk_reason=risk_reason,
     )
 
 
@@ -293,6 +303,10 @@ def spec_to_frontmatter(spec: TaskSpec) -> dict[str, Any]:
         fm["models"] = models
     if spec.policy is not None:
         fm["policy"] = spec.policy
+    if spec.risk is not None:
+        fm["risk"] = spec.risk
+    if spec.risk_reason is not None:
+        fm["risk_reason"] = spec.risk_reason
     if spec.paths is not None:
         fm["paths"] = list(spec.paths)
     if spec.depends_on:

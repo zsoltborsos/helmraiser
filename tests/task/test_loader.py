@@ -380,3 +380,46 @@ def test_depends_on_roundtrip(tmp_path, config, dependencies):
     assert again == spec
     if not dependencies:
         assert "depends_on" not in parse_frontmatter(render_task(spec))["frontmatter"]
+
+
+@pytest.mark.parametrize(
+    ("risk", "reason"),
+    [("normal", "  Ordinary widget change.  "), ("high", None), (None, None)],
+)
+def test_risk_flag_roundtrip(tmp_path: Path, config: dict, risk: str | None, reason: str | None):
+    fields = {
+        key: value for key, value in (("risk", risk), ("risk_reason", reason)) if value is not None
+    }
+    content = serialize_frontmatter({"id": "t", **fields}, "body")
+    spec = load_task(write(tmp_path, content), config)
+    assert (spec.risk, spec.risk_reason) == (risk, reason)
+    assert "risk" not in spec.extra
+    assert "risk_reason" not in spec.extra
+
+    rendered = render_task(spec)
+    fm = parse_frontmatter(rendered)["frontmatter"]
+    assert {key: fm[key] for key in ("risk", "risk_reason") if key in fm} == fields
+    again = load_task(write(tmp_path, rendered, "rt.md"), config)
+    assert (again.risk, again.risk_reason) == (risk, reason)
+
+
+@pytest.mark.parametrize("value", ["Normal", "low", "1", "", '""'])
+def test_risk_flag_invalid_risk(tmp_path: Path, config: dict, value: str):
+    path = write(tmp_path, f"---\nid: t\nrisk: {value}\n---\nbody\n")
+    with pytest.raises(TaskLoadError, match=r"^risk must be"):
+        load_task(path, config)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        "risk_reason: Ordinary.",
+        "risk: high\nrisk_reason:",
+        "risk: high\nrisk_reason: 1",
+        'risk: high\nrisk_reason: "  "',
+    ],
+)
+def test_risk_flag_invalid_reason(tmp_path: Path, config: dict, fields: str):
+    path = write(tmp_path, f"---\nid: t\n{fields}\n---\nbody\n")
+    with pytest.raises(TaskLoadError, match=r"^risk_reason (?:requires risk|must be)"):
+        load_task(path, config)

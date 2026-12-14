@@ -41,6 +41,7 @@ PROFILE_NAMES: tuple[str, ...] = (
     "judge",
 )
 ORIGIN_KINDS: tuple[str, ...] = ("claude-code", "fo")
+RISKS: tuple[str, ...] = ("high", "normal")
 
 
 class TaskOrigin(TypedDict):
@@ -77,6 +78,18 @@ def parse_origin(value: Any) -> TaskOrigin | None:
     if any(unicodedata.category(character) == "Cc" for character in session):
         raise ValueError("origin.session must not contain control characters")
     return {"kind": kind, "session": session}
+
+
+def parse_risk(value: object, reason: object) -> tuple[str | None, str | None]:
+    """Validate an optional task risk assessment, preserving the reason text."""
+    if value is not None and (not isinstance(value, str) or value not in RISKS):
+        raise ValueError("risk must be 'high' or 'normal'")
+    if reason is not None:
+        if value is None:
+            raise ValueError("risk_reason requires risk")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("risk_reason must be a non-empty string")
+    return value, reason
 
 
 def project_slug(project: Path | str) -> str:
@@ -177,6 +190,8 @@ class TaskSpec:
     budget_explicit: bool = False
     # ``experiment: false`` keeps the task out of the active live experiment.
     experiment: bool = True
+    risk: str | None = None
+    risk_reason: str | None = None
 
     @property
     def task_id(self) -> str:

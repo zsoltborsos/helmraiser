@@ -1759,11 +1759,14 @@ whole nested dictionaries.
   ```
 
   An absent block or `enabled: false` leaves routing unchanged. The pool is independent
-  of `routing.implement.enabled`. It needs the implement profile and effective reviewer,
-  not a fallback profile, and only tasks with `risk: normal` and no explicit implementer
-  are eligible. An active, unexpired experiment disables the pool for all tasks, even
-  tasks with `experiment: false` and in previews that do not evaluate arms. The reviewer
-  is unchanged.
+  of `routing.implement.enabled`. Only tasks with `risk: normal` and no explicit
+  implementer are eligible. Pool selection itself needs the implement profile and
+  effective reviewer, not a fallback profile. However, `helmraiser work` and
+  `helmraiser worker start` still require a resolved fallback role in their model
+  readiness checks before routing; `pool.fallback` does not satisfy those checks.
+  An active, unexpired experiment disables the pool for all tasks, even tasks with
+  `experiment: false` and in previews that do not evaluate arms. The reviewer is
+  unchanged.
 
   All entries must share one provider so they are paced against one subscription. That
   provider must not be held, and its month reading must have known usage and elapsed

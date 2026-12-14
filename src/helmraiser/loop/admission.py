@@ -111,6 +111,13 @@ class _AdmissionInputs:
             raise self._experiment_active
         return self._experiment_active
 
+    def observe_fork(self) -> bool:
+        """Correct a stale pool snapshot when fork evaluation finds an experiment."""
+        if self._experiment_active is not False:
+            return False
+        self._experiment_active = True
+        return True
+
     def caps_enforced(self, *, for_pool: bool = False) -> bool:
         if self._caps_enforced is not None:
             return self._caps_enforced
@@ -349,6 +356,9 @@ def decide(
                     candidate_fork = fork_decision(
                         effective, ledger, config, inputs.now, readings=inputs.readings
                     )
+                    if candidate_fork is not None and inputs.observe_fork():
+                        # Start over from the snapshot so arms inherit no pool choices.
+                        effective, records = _dispatch_task(parsed, inputs, no_caps=no_caps)
                 skip = _check(
                     task_id, effective, inputs, gate=gate, no_caps=no_caps, fork=candidate_fork
                 )

@@ -723,6 +723,69 @@ def test_decide_implement_pool_experiment(
         lookup.assert_not_called()
 
 
+@pytest.mark.parametrize("paired", [True, False])
+def test_decide_implement_pool_experiment_starts_mid_pass(
+    ledger, tmp_project, config, admission_pool, monkeypatch, paired
+):
+    task = _implement_pool_queue(ledger, tmp_project)
+    readings = _implement_pool_usage()
+    if paired:
+        readings["openai-codex"] = {"week": {"fraction": 0.1, "resets_at": NOW + 3600}}
+    args = ledger, config, ProjectScope()
+    opts = {"now": NOW, "readings": readings}
+    before = admission.decide(*args, **opts, forks=False)
+    assert before.routing[0]["reason"] == "pool_selected"
+    assert before.task.models["fallback"].render() == POOL_FALLBACK
+
+    arms = {"A": {}, "B": {"models": {"implement": "armco/variant:high"}}}
+    active_experiment = ledger.active_experiment
+
+    def start_after_first_read():
+        row = active_experiment()
+        if row is None:
+            ledger.start_experiment("mid-pass", arms, quota_brake=0.85)
+        return row
+
+    monkeypatch.setattr(ledger, "active_experiment", start_after_first_read)
+    selected = admission.decide(*args, **opts)
+    preview = admission.decide(*args, **opts, forks=False)
+
+    assert selected.next_task == preview.next_task == ledger.get_task(task.task_id)
+    assert not selected.errors and not selected.skips
+    assert selected.fork is not None and selected.fork.paired is paired
+    assert selected.fork.experiment_id == active_experiment()["id"]
+    assert selected.routing == preview.routing
+    (decision,) = selected.routing
+    assert decision["reason"] == decision["pool"]["outcome"] == "pool_experiment_active"
+    assert "fallback" not in decision["pool"]
+    assert decision["from"] == decision["to"] == PROFILE_MODEL
+    assert selected.task.models == preview.task.models
+    assert {
+        armed.models["fallback"].render() for armed in selected.fork.tasks(selected.task, config)
+    } == {PROFILE_FALLBACK}
+
+
+def test_decide_implement_pool_does_not_replace_base_model_readiness(
+    ledger, tmp_project, config, admission_pool
+):
+    task = _implement_pool_queue(ledger, tmp_project)
+    del config["profiles"]["fallback"]
+    args = ledger, config, ProjectScope()
+    opts = {"now": NOW, "readings": _implement_pool_usage(), "forks": False}
+    preview = admission.decide(*args, **opts)
+    assert preview.routing[0]["reason"] == "pool_selected"
+    assert preview.task.models["fallback"].render() == POOL_FALLBACK
+
+    work = admission.decide(*args, **opts, require_base_models=True)
+    assert work.task is None and work.routing == [] and work.errors == []
+    (skip,) = work.skips
+    assert (skip.kind, skip.task_id, skip.payload["missing"]) == (
+        "models",
+        task.task_id,
+        ["fallback"],
+    )
+
+
 @pytest.fixture
 def project_holder(ledger, second_project):
     holder = queue_spec(ledger, second_project, "holder", status="running")

@@ -20,6 +20,7 @@ from uuid import UUID
 import pytest
 
 from helmraiser.isolation import process
+from helmraiser.isolation.placeholders import PLACEHOLDER_NAMES
 from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.loop import host_exec, services
 from helmraiser.task.model import EvidenceStep, VerifyStep
@@ -266,6 +267,25 @@ def test_verify_batch(mirror, host_srt, batch_request):
         assert Path(call["file"]) == rundir / "srt-settings-verify.json"
         assert call["settings"]["network"]["allowedDomains"] == []
         assert str(worktree / "README.md") in call["settings"]["filesystem"]["denyRead"]
+
+
+def test_untracked_check_ignores_sandbox_placeholders(mirror, host_srt, batch_request):
+    exclude = mirror / "info" / "exclude"
+    exclude.write_text("*.local\n/.bashrc")
+    batch_request["steps"] = [
+        # Stands in for srt, which mounts over missing names while a step runs.
+        verify_step(
+            run="touch .bashrc .gitconfig .vscode stray notes.local"
+            " && git ls-files --others --exclude-standard"
+        )
+    ]
+    for _ in range(2):
+        events = []
+        assert host_exec.run_batch(batch_request, mirror.parent.parent, events.append) == 0
+        assert events[-1]["results"][0]["tail"].splitlines() == ["stray"]
+    lines = exclude.read_text().splitlines()
+    assert lines[:2] == ["*.local", "/.bashrc"]
+    assert len(lines) == len(set(lines)) == 1 + len(PLACEHOLDER_NAMES)
 
 
 def test_second_batch_resyncs(mirror, batch_request, tmp_project):

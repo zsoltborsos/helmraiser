@@ -20,8 +20,9 @@ from subprocess import SubprocessError
 from threading import current_thread, main_thread
 from types import FrameType
 from typing import Any, BinaryIO, Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
+from helmraiser.isolation.placeholders import PLACEHOLDER_NAMES
 from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.isolation.setup import prepare_setup
 from helmraiser.ledger.rundir import RunDir
@@ -414,12 +415,32 @@ def _git(repo: Path, *args: str, check: bool = True) -> str:
     ).stdout.rstrip("\n")
 
 
+def _exclude_placeholders(mirror: Path) -> None:
+    """Hide srt's mount-point placeholders from untracked-file checks in run worktrees.
+
+    A step sees them while it runs, and ``git ls-files --others`` would list them."""
+    path = mirror / "info" / "exclude"
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    present = set(text.splitlines())
+    missing = [f"/{name}" for name in PLACEHOLDER_NAMES if f"/{name}" not in present]
+    if not missing:
+        return
+    if text and not text.endswith("\n"):
+        text += "\n"
+    path.parent.mkdir(exist_ok=True)
+    # Batches of one project can run at once; replace the file whole.
+    temporary = path.with_name(f"exclude.{uuid4().hex}.tmp")
+    temporary.write_text(text + "\n".join(missing) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
 def _sync_worktree(spec: _BatchRequest, root: Path) -> Path:
     mirror, worktree = _paths(root, spec.project, spec.run_id)
     if not mirror.is_dir() or _git(mirror, "cat-file", "-t", spec.head, check=False) != "commit":
         raise _BatchError(3, "missing_commit")
     if _git(mirror, "rev-parse", "--is-bare-repository", "--show-object-format") != "true\nsha1":
         raise ValueError(f"not a SHA-1 bare repository: {mirror}")
+    _exclude_placeholders(mirror)
     if worktree.exists():
         admin = Path(_git(worktree, "rev-parse", "--absolute-git-dir"))
         # Batches of this run never overlap. A disconnected checkout can leave this lock.

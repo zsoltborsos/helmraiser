@@ -379,6 +379,7 @@ def test_code_sync_accepts_ref_published_by_racing_sync(
     lab, fake_ssh, package_commit, tmp_project, monkeypatch
 ):
     run = hosts._run_text
+    sleep = hosts.time.sleep
     push_attempts = []
     racer = []
 
@@ -390,7 +391,9 @@ def test_code_sync_accepts_ref_published_by_racing_sync(
         return subprocess.CompletedProcess(argv, 1, "", "failed to lock ref")
 
     def finish_racer(seconds):
-        assert seconds == hosts.PUSH_RETRY_SECONDS
+        # ``time.sleep`` is global: subprocess polls with it on a busy machine.
+        if seconds != hosts.PUSH_RETRY_SECONDS:
+            return sleep(seconds)
         while racer:
             assert racer.pop()().returncode == 0
 
@@ -404,6 +407,7 @@ def test_code_sync_accepts_ref_published_by_racing_sync(
     )
     path = hosts.ensure_code(lab, package_commit, tmp_project)
     assert len(push_attempts) == 1
+    assert not racer
     assert path == lab.root / "code" / package_commit / ".venv/bin/helmraiser"
     assert (lab.root / "code" / package_commit / ".ready").is_file()
 

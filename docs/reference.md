@@ -2065,6 +2065,9 @@ The `isolation` level applies per task:
 - `vm`: reserved. It always reports unavailable.
 
 Helmraiser removes untracked empty srt mount-point placeholders at the worktree root after sandboxed steps, including timeouts, and before automatic commits, preserving tracked and non-empty paths.
+While a step runs, the placeholders are visible to `git ls-files --others`. On a remote host,
+Helmraiser lists them in the mirror's `info/exclude`, so a check for untracked files ignores them.
+Locally, add them to the repository's `.git/info/exclude` if a verify step makes such a check.
 
 Helmraiser sets repository-local `maintenance.auto=false` before fresh runs: automatic
 ref packing can remove branch-ref directories bind-mounted into live sessions. The

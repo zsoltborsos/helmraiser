@@ -953,19 +953,23 @@ class GovernedRun:
         )
         self.ledger.set_task_status(task.task_id, "running", run_id=self.run_id)
         self.state.update_run_status(self.run_id, "running")
-        self._event(
-            "run_resume",
-            {
-                "task_id": task.task_id,
-                "from": origin,
-                "stage": stage,
-                **({"restarted_without_commits": True} if restart else {}),
-                **({"budget_retry": True} if self._budget_retry else {}),
-                **({"rework_round": rework["round"]} if rework is not None else {}),
-            },
-        )
-        write_status(self.ledger, self.data_dir)
 
+        def record_resume() -> None:
+            self._event(
+                "run_resume",
+                {
+                    "task_id": task.task_id,
+                    "from": origin,
+                    "stage": stage,
+                    **({"restarted_without_commits": True} if restart else {}),
+                    **({"budget_retry": True} if self._budget_retry else {}),
+                    **({"rework_round": rework["round"]} if rework is not None else {}),
+                },
+            )
+            write_status(self.ledger, self.data_dir)
+
+        if not parked:
+            record_resume()
         status = "failed"
         reason: str | None = None
         try:
@@ -985,6 +989,14 @@ class GovernedRun:
                 self.worktree = self.worktrees.create(task.id, self.run_id, resume=True)
             except RuntimeError as exc:
                 raise _RunFailed("failed", f"worktree: {exc}") from exc
+            if parked:
+                if stage == "review" and (
+                    self._git("rev-parse", "HEAD").stdout.strip() != self.head_commit
+                    or self._uncommitted_changes()
+                ):
+                    stage = "verify"
+                    self.ledger.update_run(self.run_id, stage=stage)
+                record_resume()
             self.rundir.create()
             if restart:
                 self._run_restart_setup()
@@ -1239,7 +1251,7 @@ class GovernedRun:
     ) -> tuple[str, str | None]:
         """Verify the branch as it stands, then evidence, review and the merge decision.
 
-        Only a park with missing evidence resumes the review feedback loop here.
+        Only a parked review that needs fresh verify results resumes the feedback loop here.
         """
         assert self.worktree is not None
         self._stage("verify")
@@ -2984,35 +2996,7 @@ class GovernedRun:
         self._stop_services()
         active_minutes = max(0.0, self.clock() - self.started_at) / 60.0
         cumulative_minutes = self.guard.prior_minutes + active_minutes
-        used_hosts: dict[str, None] = {}
         lock_topic = self.lock_topic if self.locked else None
-        if parked is None:
-            for event in self.ledger.events(self.run_id, types=("host_batch",)):
-                host = event["payload"].get("host")
-                if isinstance(host, str) and host:
-                    used_hosts[host] = None
-            if used_hosts and status != "awaiting_approval":
-                drop_remote_run(
-                    self.config, self.task.project, self.run_id, used_hosts, self._event
-                )
-            self.ledger.update_run(self.run_id, head_commit=self.head_commit, stage=None)
-            pending_approval = (
-                self.pending_approval
-                if status == "awaiting_approval"
-                and self.pending_approval in ("plan", "merge", "scope")
-                else None
-            )
-            settle_run(
-                self.ledger,
-                self.run_id,
-                status,
-                reason,
-                state=self.state,
-                data_dir=self.data_dir,
-                lock_topic=lock_topic,
-                pending_approval=pending_approval,
-                active_minutes=active_minutes,
-            )
         outcome = RunOutcome(
             run_id=self.run_id,
             status=status,
@@ -3038,21 +3022,51 @@ class GovernedRun:
             setup_sandbox=self.setup_sandbox,
             scope_request=self.scope_request if status == "awaiting_approval" else None,
         )
-        self._write_summary(outcome)
         if parked is not None:
-            park_run(
-                self.ledger,
-                self.run_id,
-                state=self.state,
-                data_dir=self.data_dir,
-                lock_topic=lock_topic,
-                head_commit=self.head_commit,
-                active_minutes=active_minutes,
-                provider=parked.provider,
-                until=parked.until,
-                reason=parked.reason,
-            )
-            return outcome
+            self._write_summary(outcome)
+            # An abort during service shutdown must win before the ledger hand-back.
+            if not self._abort_requested():
+                park_run(
+                    self.ledger,
+                    self.run_id,
+                    state=self.state,
+                    data_dir=self.data_dir,
+                    lock_topic=lock_topic,
+                    head_commit=self.head_commit,
+                    active_minutes=active_minutes,
+                    provider=parked.provider,
+                    until=parked.until,
+                    reason=parked.reason,
+                )
+                return outcome
+            status = outcome.status = "aborted"
+            reason = outcome.failure_reason = "aborted: while parking"
+
+        used_hosts: dict[str, None] = {}
+        for event in self.ledger.events(self.run_id, types=("host_batch",)):
+            host = event["payload"].get("host")
+            if isinstance(host, str) and host:
+                used_hosts[host] = None
+        if used_hosts and status != "awaiting_approval":
+            drop_remote_run(self.config, self.task.project, self.run_id, used_hosts, self._event)
+        self.ledger.update_run(self.run_id, head_commit=self.head_commit, stage=None)
+        pending_approval = (
+            self.pending_approval
+            if status == "awaiting_approval" and self.pending_approval in ("plan", "merge", "scope")
+            else None
+        )
+        settle_run(
+            self.ledger,
+            self.run_id,
+            status,
+            reason,
+            state=self.state,
+            data_dir=self.data_dir,
+            lock_topic=lock_topic,
+            pending_approval=pending_approval,
+            active_minutes=active_minutes,
+        )
+        self._write_summary(outcome)
         # An owner can settle a parked run while this SSH cleanup is in progress.
         if used_hosts:
             prune_remote_runs(self.config, self.ledger, used_hosts, self._event)

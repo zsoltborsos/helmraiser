@@ -3303,14 +3303,16 @@ error during review parks as `resuming` at `review`, without ending the run or a
 approval. `status` and timeout results from `wait` show the active hold. `log` records
 `run_parked` and then `run_resume` with `from: "park"`. A hold already known at review
 start costs no review call; a newly discovered hold can cost one failed review attempt.
-There is no cap on repeated parks.
+There is no cap on repeated parks. If the worker detects an abort before handing the
+run back, including one requested during service shutdown, it ends the run as `aborted`.
 
 The worker or next `work` pass can pick up the same run, worktree and recorded reviewer
 when the 30-minute hold expires or `helmraiser queue resume` clears it. No other reviewer
 substitutes. The run continues from the saved review inputs, or from verify if an evidence
-result is missing or duplicate step names make the saved results ambiguous. The time spent
-waiting does not count against the run's active budget. The parked run still occupies a project slot: with the default
-`max_runs_per_project: 1` the project's queue stays held until the run can continue.
+result is missing or duplicate step names make the saved results ambiguous. It also resumes
+from verify if the worktree's HEAD changed while parked or it has uncommitted changes. The time spent waiting does not count against the run's active budget.
+The parked run still occupies a project slot: with the default `max_runs_per_project: 1`
+the project's queue stays held until the run can continue.
 
 ### Cleaning up failed runs’ worktrees
 
@@ -3370,9 +3372,11 @@ For an ordinary retry, the worker then commits any uncommitted changes in the wo
 when the history is Conventional Commits), runs verify, and on a pass runs
 evidence, the review and the policy decision as usual, so the run usually ends
 `awaiting_approval` and `approve`, `reject`, `status` and `report` treat it like any
-other run. There is no implement session and no review-feedback round; the retry's
-verify result replaces the last iteration's in the ledger. When verify fails again the
-run ends `failed` with `verify_failed: <step names>`, which can be retried again.
+other run. There is no implement session or review-feedback round unless the retry parks
+at review for quota, in which case it resumes with the usual review-feedback rounds. The
+same exception applies to a mechanical rebase that parks at review. The retry's verify
+result replaces the last iteration's in the ledger. When verify fails again the run ends
+`failed` with `verify_failed: <step names>`, which can be retried again.
 
 `helmraiser retry <run> --implement [--json]` is for a run whose branch needs more work
 rather than a re-check: on 2026-09-30 a run's tests were wrong because the implementer

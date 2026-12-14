@@ -202,6 +202,50 @@ async def test_reviewer_park_already_held(make_task, make_run, ledger, config):
     assert ledger.provider_holds(clock.now)["openai-codex"]["until"] == until
 
 
+@pytest.mark.parametrize("abort_status", ["aborting", "aborted"])
+async def test_reviewer_park_abort_during_service_shutdown(
+    make_task, make_run, ledger, config, park_clock, monkeypatch, abort_status
+):
+    _set_review_pool(config)
+    task = make_task(policy="auto")
+    adapter = ScriptedPiAdapter(
+        {"implement": PiScript(files=[("done.txt", "ok\n")]), "review": _review_quota()}
+    )
+    run, _ = make_run(task, adapter, clock=park_clock)
+    stop = run._stop_services
+    dropped = []
+
+    def stop_with_abort():
+        stop()
+        request = run.state.request_abort(run.run_id)
+        assert request is not None and request.status == "aborting"
+        if abort_status == "aborted":
+            run.state.update_run_status(run.run_id, "aborted")
+        ledger.append_event(run.run_id, "helmraiser", "host_batch", {"host": "remote"})
+
+    monkeypatch.setattr(run, "_stop_services", stop_with_abort)
+    monkeypatch.setattr(
+        "helmraiser.loop.runner.drop_remote_run",
+        lambda config, project, run_id, hosts, emit: dropped.append((run_id, list(hosts))),
+    )
+    monkeypatch.setattr("helmraiser.loop.runner.prune_remote_runs", lambda *args: None)
+    outcome = await run.run()
+
+    row = ledger.get_run(run.run_id)
+    assert outcome.status == row["status"] == ledger.get_task(task.task_id)["status"] == "aborted"
+    assert outcome.failure_reason == row["failure_reason"] == "aborted: while parking"
+    assert row["ended_at"] is not None and row["stage"] is None
+    assert run.state.get_run(run.run_id)["status"] == "aborted"
+    assert run.state.get_lock(task.id) is None
+    assert ledger.events(run.run_id, types=("run_parked",)) == []
+    assert dropped == [(run.run_id, ["remote"])]
+    summary = run.rundir.summary_md.read_text()
+    assert summary.splitlines()[0].endswith("— aborted")
+    assert "- failure: aborted: while parking" in summary
+    park_clock.advance(PAUSE_SECONDS)
+    assert ledger.next_resumable(config=config) is None
+
+
 @pytest.fixture
 def park_clock(monkeypatch):
     clock = FakeClock(time.time())
@@ -341,6 +385,48 @@ async def test_reviewer_park_resume_review_inputs(
         assert resume["payload"]["stage"] == "review"
         assert more_steps == []
         assert outcome.evidence_results == parked.evidence_results
+
+
+@pytest.mark.parametrize("committed", [True, False])
+async def test_reviewer_park_reverifies_changed_worktree(
+    make_task, make_run, config, ledger, park_clock, committed
+):
+    _set_review_pool(config)
+    task = make_task(verify=[("marker", "cat done.txt")])
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": PiScript(files=[("done.txt", "original-marker\n")]),
+            "review": _review_quota(),
+        }
+    )
+    run, _ = make_run(task, adapter, clock=park_clock)
+    parked = await run.run()
+    assert parked.status == "resuming" and parked.head_commit
+    worktree = Path(parked.worktree_path)
+    (worktree / "done.txt").write_text("changed-marker\n")
+    if committed:
+        subprocess.run(["git", "commit", "-am", "edit while parked"], cwd=worktree, check=True)
+        head = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=worktree, text=True
+        ).strip()
+        assert head != parked.head_commit
+
+    _expire_review_hold(run, park_clock)
+    reviewer = ScriptedPiAdapter({"review": PiScript(final_text=verdict_text("pass"))})
+    outcome = await _resume(run, reviewer, park_clock).run()
+
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert outcome.head_commit != parked.head_commit
+    if committed:
+        assert outcome.head_commit == head
+    (resume,) = ledger.events(run.run_id, types=("run_resume",))
+    assert (resume["payload"]["from"], resume["payload"]["stage"]) == ("park", "verify")
+    verify = ledger.events(run.run_id, types=("verify_result",))[-1]
+    assert verify["id"] > resume["id"] and verify["stage"] == "verify"
+    assert verify["payload"]["results"][0]["tail"].strip() == "changed-marker"
+    (review,) = reviewer.calls
+    assert review.stage == "review" and "\nchanged-marker\n" in review.prompt
+    assert "\n+changed-marker\n" in review.prompt
 
 
 async def test_reviewer_park_duplicate_evidence_cannot_hide_failure(

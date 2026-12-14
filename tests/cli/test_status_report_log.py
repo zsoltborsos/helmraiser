@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from helmraiser.cli import app, monitor, worker_commands
+from helmraiser.cli import app, commands, monitor, worker_commands
 from helmraiser.config import DEFAULT_CONFIG, SUBSCRIPTION_TEMPLATES
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
@@ -437,6 +437,32 @@ def test_status_resuming_held_free_line_unchanged(ledger, data_dir, tmp_path, mo
     assert human.exit_code == 0, human.output
     line = next(line for line in human.output.splitlines() if line.startswith("Resuming:"))
     assert line == f"Resuming: back {spec.task_id} at verify"
+
+
+def test_reviewer_park_batch_totals_count_only_latest_outcome_per_run():
+    first, second = "sameprefix-first", "sameprefix-second"
+    outcomes = [
+        {"run_id": run_id, "status": status, "cost_usd": cost, "minutes": minutes}
+        for run_id, status, cost, minutes in (
+            (first, "resuming", 1, 2),
+            (first, "resuming", 3, 5),
+            (second, "landed", 2.5, 4),
+            (first, "awaiting_approval", 4, 6),
+        )
+    ]
+    summary = commands._batch_summary(outcomes, set())
+    assert summary["total_cost_usd"] == 6.5
+    assert summary["total_minutes"] == 10
+    assert summary["counts"] == {
+        "resuming": 2,
+        "awaiting_approval": 1,
+        "landed": 1,
+        "failed": 0,
+        "aborted": 0,
+    }
+    assert [(entry["status"], entry["cost_usd"]) for entry in summary["runs"]] == [
+        (outcome["status"], outcome["cost_usd"]) for outcome in outcomes
+    ]
 
 
 def test_reviewer_park_status(ledger, data_dir, tmp_project, monkeypatch):

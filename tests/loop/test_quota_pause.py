@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import copy
 import json
+import sqlite3
 import subprocess
 import time
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -16,9 +19,14 @@ from helmraiser.cli import app, caps_commands, commands, monitor
 from helmraiser.config import SUBSCRIPTION_TEMPLATES
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop.budget import PAUSE_SECONDS
+from helmraiser.loop.runner import GovernedRun
+from helmraiser.pi.adapter import session_id_for
 from helmraiser.task.model import ModelSpec
 from tests.conftest import FakePi, configured_test_config
 from tests.loop.conftest import FakeClock
+from tests.loop.test_evidence_review_merge import SHOTS_MET, verdict_text
+from tests.loop.test_review_feedback import SEVERE, _pool_decisions
+from tests.loop.test_rework import hand_back_rework
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 runner = CliRunner()
@@ -192,6 +200,206 @@ async def test_reviewer_park_already_held(make_task, make_run, ledger, config):
         "reason": "held",
     }
     assert ledger.provider_holds(clock.now)["openai-codex"]["until"] == until
+
+
+@pytest.fixture
+def park_clock(monkeypatch):
+    clock = FakeClock(time.time())
+    monkeypatch.setattr("helmraiser.ledger.db.time", SimpleNamespace(time=clock))
+    return clock
+
+
+def _resume(run, adapter, clock):
+    resumed = GovernedRun.resume(
+        run.run_id,
+        config=run.config,
+        ledger=run.ledger,
+        data_dir=run.data_dir,
+        adapter_factory=lambda state, isolation: adapter,
+        pi_version="fake",
+        auth_check=lambda model: None,
+        clock=clock,
+    )
+    assert resumed.claim_resume()
+    return resumed
+
+
+def _expire_review_hold(run, clock):
+    assert run.ledger.next_resumable(config=run.config) is None
+    clock.advance(PAUSE_SECONDS)
+    assert run.ledger.next_resumable(config=run.config)["run_id"] == run.run_id
+
+
+def _set_pool_models(task):
+    task.models["implement"] = ModelSpec.parse("opencode-go/implement:high")
+    task.models["fallback"] = ModelSpec.parse("openai-codex/fix:high")
+
+
+@pytest.mark.parametrize("evidence_state", ["saved", "missing", "failed"])
+async def test_reviewer_park_resume_review_inputs(
+    make_task, make_run, config, ledger, park_clock, evidence_state
+):
+    _set_review_pool(config)
+    clock = park_clock
+    task = make_task(
+        verify=[("marker", "test -f done.txt && echo verified-output")],
+        evidence=[
+            {
+                "name": "shots",
+                "run": "echo evidence-output" + ("; exit 1" if evidence_state == "failed" else ""),
+                "criteria": "show the recorded result",
+            }
+        ],
+    )
+    # Dispatch with an inherited reviewer so today's profile would change it on resume.
+    source = task.source_path.read_text()
+    snapshot = source.replace(f"  review: {task.models['review'].render()}\n", "")
+    assert snapshot != source
+    task.source_path.write_text(snapshot)
+    config["profiles"]["review"] = task.models["review"].render()
+    ledger.upsert_task(task, snapshot)
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": PiScript(files=[("done.txt", "ok\n")], action=lambda _: clock.advance(60)),
+            "review": _review_quota(),
+        }
+    )
+    run, _ = make_run(task, adapter, clock=clock)
+    parked = await run.run()
+    assert parked.status == "resuming"
+    if evidence_state == "missing":
+        with closing(sqlite3.connect(ledger.db_path)) as conn, conn:
+            conn.execute(
+                "DELETE FROM run_events WHERE run_id = ? AND type = 'evidence_result'",
+                (run.run_id,),
+            )
+        assert ledger.evidence(run.run_id)[0]["name"] == "shots"
+
+    step_types = ("iteration_start", "verify_result", "evidence_result")
+    previous_steps = ledger.events(run.run_id, types=step_types)
+    config["profiles"]["review"] = "otherco/new-reviewer:low"
+    config["routing"]["implement"]["pool"]["enabled"] = False
+    _expire_review_hold(run, clock)
+    reviewer = ScriptedPiAdapter(
+        {"review": PiScript(final_text=verdict_text("pass", evidence_checks=SHOTS_MET))}
+    )
+    resumed = _resume(run, reviewer, clock)
+    outcome = await resumed.run()
+
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert outcome.run_id == parked.run_id and outcome.worktree_path == parked.worktree_path
+    assert outcome.head_commit == parked.head_commit and outcome.minutes == 1.0
+    assert outcome.pending_approval == "merge"
+    assert outcome.verdict["verdict"] == ("uncertain" if evidence_state == "failed" else "pass")
+    (review,) = reviewer.calls
+    assert review.stage == "review" and review.model == task.models["review"]
+    assert review.session_id == session_id_for(run.run_id, "review")
+    for text in ("verified-output", "evidence-output", "show the recorded result"):
+        assert f"\n{text}" in review.prompt or f": {text}" in review.prompt
+    (resume,) = ledger.events(run.run_id, types=("run_resume",))
+    assert resume["payload"]["from"] == "park"
+    more_steps = ledger.events(run.run_id, types=step_types)[len(previous_steps) :]
+    if evidence_state == "missing":
+        assert resume["payload"]["stage"] == "verify"
+        assert [e["type"] for e in more_steps] == ["verify_result", "evidence_result"]
+    else:
+        assert resume["payload"]["stage"] == "review"
+        assert more_steps == []
+        assert outcome.evidence_results == parked.evidence_results
+
+
+@pytest.mark.parametrize("during_fix_review", [False, True])
+async def test_reviewer_park_resume_pool_feedback(
+    make_task, make_run, config, ledger, park_clock, during_fix_review
+):
+    _set_review_pool(config)
+    config["review_feedback_rounds"] = 1
+    task = make_task()
+    _set_pool_models(task)
+    findings = PiScript(final_text=verdict_text("concerns", SEVERE))
+    fix = PiScript(files=[("done.txt", "fixed\n")])
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": [PiScript(files=[("done.txt", "initial\n")]), fix],
+            "review": [findings, _review_quota()] if during_fix_review else _review_quota(),
+        }
+    )
+    run, _ = make_run(task, adapter, clock=park_clock, routing_decisions=_pool_decisions(task))
+    parked = await run.run()
+    assert parked.status == "resuming"
+    assert parked.review_rounds == int(during_fix_review)
+
+    _expire_review_hold(run, park_clock)
+    reviewer = ScriptedPiAdapter({"implement": fix, "review": findings})
+    resumed = _resume(run, reviewer, park_clock)
+    outcome = await resumed.run()
+
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert outcome.review_rounds == 1 and outcome.escalated and outcome.iterations == 2
+    (feedback,) = ledger.events(run.run_id, types=("review_feedback",))
+    assert feedback["payload"]["round"] == 1
+    assert feedback["payload"]["model"] == task.models["fallback"].render()
+    assert feedback["session_id"] == session_id_for(run.run_id, "implement", 2)
+    attempts = reviewer.calls_for("implement")
+    reviews = [r.session_id for r in reviewer.calls_for("review")]
+    second_review = session_id_for(run.run_id, "review", 2)
+    if during_fix_review:
+        assert attempts == [] and reviews == [second_review]
+        assert resumed.implement_attempt == 2 and resumed.implement_model == task.models["fallback"]
+        assert outcome.head_commit == parked.head_commit
+    else:
+        (attempt,) = attempts
+        assert attempt.model == task.models["fallback"] and attempt.attempt == 2
+        assert attempt.session_id == feedback["session_id"]
+        assert reviews == [session_id_for(run.run_id, "review"), second_review]
+        assert outcome.head_commit != parked.head_commit
+
+
+async def test_reviewer_park_resume_spent_rework_allowance(
+    make_task, make_run, config, ledger, park_clock
+):
+    _set_review_pool(config)
+    task = make_task(max_iterations=1)
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": PiScript(
+                files=[("done.txt", "initial\n")], action=lambda _: park_clock.advance(60)
+            ),
+            "review": PiScript(final_text=verdict_text("pass")),
+        }
+    )
+    run, _ = make_run(task, adapter, clock=park_clock)
+    assert (await run.run()).status == "awaiting_approval"
+    hand_back_rework(ledger, run.run_id, task)
+    reworker = ScriptedPiAdapter(
+        {
+            "implement": PiScript(
+                files=[("done.txt", "reworked\n")], action=lambda _: park_clock.advance(120)
+            ),
+            "review": _review_quota(),
+        }
+    )
+    assert (await _resume(run, reworker, park_clock).run()).status == "resuming"
+    # A second quota response must not lose the recovered rework allowance or charge the wait.
+    _expire_review_hold(run, park_clock)
+    assert (await _resume(run, reworker, park_clock).run()).status == "resuming"
+    _expire_review_hold(run, park_clock)
+    reviewer = ScriptedPiAdapter({"review": PiScript(final_text=verdict_text("concerns", SEVERE))})
+    resumed = _resume(run, reviewer, park_clock)
+    outcome = await resumed.run()
+
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert outcome.iterations == resumed.rework_ceiling == 2
+    assert outcome.review_rounds == 0 and outcome.minutes == 3.0
+    (review,) = reviewer.calls
+    assert review.stage == "review" and review.session_id == session_id_for(run.run_id, "review", 2)
+    assert [a["decision"] for a in ledger.approvals(run.run_id)] == ["rework", "pending"]
+    resumes = [e["payload"] for e in ledger.events(run.run_id, types=("run_resume",))]
+    assert [(e["from"], e["rework_round"]) for e in resumes] == [
+        ("rework", 1),
+        ("park", 1),
+        ("park", 1),
+    ]
 
 
 @pytest.fixture

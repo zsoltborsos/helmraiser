@@ -562,8 +562,8 @@ class GovernedRun:
     ) -> GovernedRun:
         """A run handed back to the worker; ``run()`` continues at the run's ``stage``:
         ``implement`` (an approved plan, the default, or ``retry --implement``) or
-        ``verify`` (a retry), or ``start`` (a retry without commits). A retried run
-        still carries its failure reason."""
+        ``verify`` (a retry), ``start`` (a retry without commits), or ``review``
+        (a reviewer quota hold). A retried run still carries its failure reason."""
         row = ledger.get_run(run_id)
         if row is None:
             raise ValueError(f"unknown run: {run_id}")
@@ -614,6 +614,12 @@ class GovernedRun:
             run_id=run_id,
             **overrides,
         )
+        if row["stage"] == "review":
+            # The parked review belongs to the recorded reviewer, not today's profile or arm.
+            run.task = replace(
+                run.task,
+                models={**run.task.models, "review": ModelSpec.parse(row["model_review"])},
+            )
         paired = ledger.pair_for_run(run_id)
         if paired is not None:
             run.lock_topic = pair_lock_topic(task.id, run_id)
@@ -860,15 +866,24 @@ class GovernedRun:
         if self.resume_stage == NEW_RUN_STAGE:
             return await self._run_new()
         self.started_at = self.clock()  # the time budget counts active time only
-        prior_minutes = (
-            completed_active_minutes(
-                self.ledger.events(self.run_id, types=("run_start", "run_resume", "run_end")),
-                started_at=float(row["started_at"]),
-                ended_at=row["ended_at"],
+        parked = self.resume_stage == "review"
+        prior_minutes = 0.0
+        boundary_id = 0
+        rework_round = None
+        if parked or self.reworks or self.cumulative_budgets:
+            segments = self.ledger.events(self.run_id, types=("run_start", "run_resume", "run_end"))
+            if parked:
+                for i in range(len(segments) - 1, -1, -1):
+                    event = segments[i]
+                    if event["type"] == "run_resume" and event["payload"].get("from") != "park":
+                        boundary_id = event["id"]
+                        rework_round = event["payload"].get("rework_round")
+                        if not (self.reworks or self.cumulative_budgets):
+                            segments = segments[i:]
+                        break
+            prior_minutes = completed_active_minutes(
+                segments, started_at=float(row["started_at"]), ended_at=row["ended_at"]
             )
-            if self.reworks or self.cumulative_budgets
-            else 0.0
-        )
         self.guard = BudgetGuard(
             task.budget,
             self.started_at,
@@ -882,9 +897,15 @@ class GovernedRun:
         )
         self._cost_at_start = self.usage.cost_usd
         self.guard.settle(self.usage.cost_usd)
-        self.iteration = len(self.ledger.iterations(self.run_id))
-        if self.rework_request is not None:
-            self.rework_ceiling = rework_iteration_ceiling(self.rework_request)
+        iterations = self.ledger.iterations(self.run_id)
+        self.iteration = len(iterations)
+        rework = (
+            next((r for r in self.reworks if r["round"] == rework_round), None)
+            if parked
+            else self.rework_request
+        )
+        if rework is not None:
+            self.rework_ceiling = rework_iteration_ceiling(rework)
         elif self.cumulative_budgets:
             self.rework_ceiling = task.budget.max_iterations
         self.escalated = bool(row["escalated"])
@@ -892,12 +913,28 @@ class GovernedRun:
         self.branch_name = row["branch_name"]
         self.pr_url = row["pr_url"]
         stage = self.resume_stage
+        if parked and not self._restore_parked_review(row, iterations, boundary_id):
+            stage = "verify"
         retry_implement = stage == "implement" and self.retried_from is not None
         restart = stage == "start"
+        if parked:
+            origin = "park"
+        elif rework is not None:
+            origin = "rework"
+        elif self.scope_grant is not None:
+            origin = "scope"
+        elif restart or stage == "verify" or retry_implement:
+            origin = "retry"
+        else:
+            origin = "plan"
         if (
             restart
             or retry_implement
-            or (self.rework_request is not None and self._pool_rework_fallback() is None)
+            or (
+                not parked
+                and self.rework_request is not None
+                and self._pool_rework_fallback() is None
+            )
         ):
             # A fresh escalation ladder: the implement model first, then the fallback.
             self.escalated = False
@@ -911,19 +948,11 @@ class GovernedRun:
             "run_resume",
             {
                 "task_id": task.task_id,
-                "from": (
-                    "rework"
-                    if self.rework_request is not None
-                    else (
-                        "scope"
-                        if self.scope_grant is not None
-                        else "retry" if restart or stage == "verify" or retry_implement else "plan"
-                    )
-                ),
+                "from": origin,
                 "stage": stage,
                 **({"restarted_without_commits": True} if restart else {}),
                 **({"budget_retry": True} if self._budget_retry else {}),
-                **({"rework_round": self.rework_request["round"]} if self.rework_request else {}),
+                **({"rework_round": rework["round"]} if rework is not None else {}),
             },
         )
         write_status(self.ledger, self.data_dir)
@@ -933,7 +962,8 @@ class GovernedRun:
         try:
             self._check_arm_models()
             mechanical = (
-                self.rework_request is not None
+                not parked
+                and self.rework_request is not None
                 and self.rework_request.get("mechanical") is True
                 and self.rebase_onto is not None
             )
@@ -949,10 +979,17 @@ class GovernedRun:
             self.rundir.create()
             if restart:
                 self._run_restart_setup()
-            elif self.rework_request and self.rework_request.get("worktree_recreated"):
+            elif (
+                not parked and self.rework_request and self.rework_request.get("worktree_recreated")
+            ):
                 self._run_setup()
             plan = self._read_plan()
-            if restart:
+            if parked:
+                if stage == "verify":
+                    status, reason = await self._finish_from_verify(plan, review_feedback=True)
+                else:
+                    status, reason = await self._review_and_decide(plan, self._plan_approved())
+            elif restart:
                 if plan is None and task.policy == "approve-plan-first":
                     await self._plan(wait_for_approval=True)
                     status, reason = "awaiting_approval", None
@@ -1013,6 +1050,39 @@ class GovernedRun:
             raise
         return self._close(status, reason)
 
+    def _restore_parked_review(
+        self, row: dict[str, Any], iterations: list[dict[str, Any]], boundary_id: int
+    ) -> bool:
+        """Restore the review inputs and limits; return false if evidence is missing."""
+        self.head_commit = row["head_commit"]
+        self.last_results = last_verify_results(iterations)
+        if iterations:
+            last = iterations[-1]
+            self.implement_model = ModelSpec.parse(last["model"])
+            self.implement_session_id = last["session_id"]
+            self.implement_attempt = (
+                2 if last["session_id"] == session_id_for(self.run_id, "implement", 2) else 1
+            )
+
+        self.review_count = 0
+        self.review_rounds = 0
+        evidence = {}
+        for event in self.ledger.events(
+            self.run_id, types=("review_verdict", "review_feedback", "evidence_result")
+        ):
+            if event["type"] == "review_verdict":
+                self.review_count += 1
+            elif event["type"] == "review_feedback":
+                if event["id"] > boundary_id:
+                    self.review_rounds += 1
+            else:
+                result = EvidenceResult.from_dict(event["payload"])
+                evidence[result.name] = result
+        self.evidence_results = [
+            evidence[step.name] for step in self.task.evidence if step.name in evidence
+        ]
+        return len(self.evidence_results) == len(self.task.evidence)
+
     async def _finish_from_rework(
         self,
         plan: str | None,
@@ -1044,6 +1114,11 @@ class GovernedRun:
         self._start_services()
         self.head_commit = await self._implement(plan, plan_approved=plan_approved, prompt=prompt)
         self.run_evidence()
+        return await self._review_and_decide(plan, plan_approved)
+
+    async def _review_and_decide(
+        self, plan: str | None, plan_approved: bool
+    ) -> tuple[str, str | None]:
         verdict = (
             await self.run_review(plan, plan_approved=plan_approved)
             if plan is not None
@@ -1148,10 +1223,13 @@ class GovernedRun:
         decision = self.decide_merge(verdict)
         return decision.status, decision.failure_reason
 
-    async def _finish_from_verify(self, plan: str | None) -> tuple[str, str | None]:
-        """A retried run: verify the branch as it stands (uncommitted work is committed
-        first), then evidence, review and the merge decision. No implement session and
-        no review-feedback round."""
+    async def _finish_from_verify(
+        self, plan: str | None, *, review_feedback: bool = False
+    ) -> tuple[str, str | None]:
+        """Verify the branch as it stands, then evidence, review and the merge decision.
+
+        Only a park with missing evidence resumes the review feedback loop here.
+        """
         assert self.worktree is not None
         self._stage("verify")
         # Before the services: a run they fail keeps its work and resumes here, not at start.
@@ -1160,6 +1238,9 @@ class GovernedRun:
         if not self._verify_existing_head():
             failed = ", ".join(r.name for r in self.last_results if not r.passed)
             raise _RunFailed("failed", f"verify_failed: {failed}")
+        if review_feedback:
+            self.run_evidence()
+            return await self._review_and_decide(plan, self._plan_approved())
         return await self._finish_after_verify(plan)
 
     def _require_mechanical_checkout(self) -> None:
@@ -1386,6 +1467,7 @@ class GovernedRun:
             session_id=self.implement_session_id,
         )
         try:
+            self._start_services()
             commit = await self._iterate_review_fixes(prompt, limit)
         except (_RunFailed, _RoundAbandoned) as exc:
             if isinstance(exc, _RunFailed) and not exc.reason.startswith("budget:"):

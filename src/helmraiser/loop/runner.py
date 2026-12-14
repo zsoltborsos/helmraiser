@@ -661,6 +661,17 @@ class GovernedRun:
             return False
         return settings is None or settings.fix_minor
 
+    def _pool_rework_fallback(self) -> ModelSpec | None:
+        fallback = self.task.models.get("fallback")
+        if (
+            self.rework_request is not None
+            and fallback is not None
+            and fallback.render() != self.task.models["implement"].render()
+            and self._is_pool_run()
+        ):
+            return fallback
+        return None
+
     # ── public ──────────────────────────────────────────────────────────
 
     async def run(self) -> RunOutcome:
@@ -857,7 +868,11 @@ class GovernedRun:
         stage = self.resume_stage
         retry_implement = stage == "implement" and self.retried_from is not None
         restart = stage == "start"
-        if restart or retry_implement or self.rework_request is not None:
+        if (
+            restart
+            or retry_implement
+            or (self.rework_request is not None and self._pool_rework_fallback() is None)
+        ):
             # A fresh escalation ladder: the implement model first, then the fallback.
             self.escalated = False
             self.ledger.update_run(self.run_id, escalated=0)
@@ -2020,7 +2035,14 @@ class GovernedRun:
         attempt = 1
         model = task.models["implement"]
         fallback = task.models.get("fallback")
-        if self.scope_grant is not None and self.escalated and fallback is not None:
+        rework_fallback = self._pool_rework_fallback()
+        if rework_fallback is not None:
+            # Use the fallback's session without cutting the rework's iteration allowance.
+            attempt, model = 2, rework_fallback
+            if not self.escalated:
+                self.escalated = True
+                self.ledger.update_run(self.run_id, escalated=1)
+        elif self.scope_grant is not None and self.escalated and fallback is not None:
             # The fallback asked for the scope: continue after either decision in its session.
             attempt, model = 2, fallback
             max_iterations = min(math.ceil(task.budget.max_iterations / 2), max_iterations)

@@ -9,6 +9,7 @@ from helmraiser.loop.prompts import review_feedback_prompt, rework_prompt
 from helmraiser.loop.runner import GovernedRun
 from helmraiser.storage.state import StateManager
 from tests.loop.test_evidence_review_merge import verdict_text
+from tests.loop.test_review_feedback import _pool_decisions
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 
@@ -194,6 +195,102 @@ async def test_rework_resumes_same_pipeline_twice(
         "rework",
         "pending",
     ]
+
+
+@pytest.mark.parametrize(
+    "pool,prior_escalation",
+    [(True, False), (True, True), (False, True)],
+    ids=["pool-fresh-fallback", "pool-existing-fallback", "non-pool"],
+)
+async def test_pool_review_fix_rework_uses_fallback(
+    make_task, make_run, ledger, data_dir, config, pool, prior_escalation
+):
+    task = make_task(verify=[("marker", "grep -q ready done.txt")], max_iterations=2)
+    initial_edits = (
+        [PiScript(files=[("done.txt", f"failure {n}\n")]) for n in range(2)]
+        if prior_escalation
+        else []
+    )
+    first_adapter = ScriptedPiAdapter(
+        {
+            "implement": [*initial_edits, PiScript(files=[("done.txt", "initial ready\n")])],
+            "review": PiScript(final_text=verdict_text("pass")),
+        }
+    )
+    first, _ = make_run(
+        task, first_adapter, routing_decisions=_pool_decisions(task) if pool else []
+    )
+    parked = await first.run()
+    assert parked.status == "awaiting_approval", parked.failure_reason
+    escalations = ledger.events(first.run_id, types=("escalated",))
+    assert len(escalations) == int(prior_escalation)
+    note = "Please preserve the full note.\nMake the widget ready in this case too."
+    hand_back_rework(ledger, first.run_id, task, note)
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": [
+                PiScript(files=[("done.txt", "first rework edit\n")]),
+                PiScript(files=[("done.txt", "rework ready\n")]),
+            ],
+            "review": PiScript(final_text=verdict_text("pass")),
+        }
+    )
+    resumed = resume_rework(first.run_id, adapter, config, ledger, data_dir)
+
+    outcome = await resumed.run()
+
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert outcome.iterations == parked.iterations + 2
+    assert outcome.verify_results[0]["passed"]
+    edit, fix = adapter.calls_for("implement")
+    assert note in edit.prompt
+    assert "### marker (exit 1)" in fix.prompt
+    model = task.models["fallback" if pool else "implement"]
+    session_id = f"{first.run_id}-implement" + ("-2" if pool else "")
+    assert edit.model == fix.model == model
+    assert edit.session_id == fix.session_id == session_id
+    assert edit.attempt == fix.attempt == (2 if pool else 1)
+    if pool and prior_escalation:
+        assert edit.session_id == first_adapter.calls_for("implement")[-1].session_id
+    assert outcome.escalated is pool
+    assert ledger.get_run(first.run_id)["escalated"] == int(pool)
+    assert ledger.events(first.run_id, types=("escalated",)) == escalations
+
+
+async def test_pool_review_fix_retry_implement_starts_on_primary(
+    make_task, make_run, ledger, data_dir, config
+):
+    task = make_task(verify=[("marker", "grep -q ready done.txt")], max_iterations=2)
+    first_adapter = ScriptedPiAdapter(
+        {
+            "implement": [PiScript(files=[("done.txt", f"failure {n}\n")]) for n in range(3)],
+        }
+    )
+    first, _ = make_run(task, first_adapter, routing_decisions=_pool_decisions(task))
+    failed = await first.run()
+    assert failed.status == "failed" and failed.failure_reason == "verify_exhausted"
+    assert failed.head_commit != failed.base_commit and failed.escalated
+    escalations = ledger.events(first.run_id, types=("escalated",))
+    assert len(escalations) == 1
+    assert ledger.hand_back(first.run_id, "implement")  # retry --implement with commits
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": PiScript(files=[("done.txt", "ready on retry\n")]),
+            "review": PiScript(final_text=verdict_text("pass")),
+        }
+    )
+
+    outcome = await resume_rework(first.run_id, adapter, config, ledger, data_dir).run()
+
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    (retry,) = adapter.calls_for("implement")
+    assert retry.model == task.models["implement"]
+    assert retry.session_id == f"{first.run_id}-implement"
+    assert "handed this run back to you after it ended failed (verify_exhausted)" in retry.prompt
+    assert "### marker (exit 1)" in retry.prompt
+    assert "Approver's rework note" not in retry.prompt
+    assert not outcome.escalated and ledger.get_run(first.run_id)["escalated"] == 0
+    assert ledger.events(first.run_id, types=("escalated",)) == escalations
 
 
 @pytest.mark.parametrize("approved", [True, False])

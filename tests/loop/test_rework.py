@@ -8,7 +8,7 @@ import pytest
 from helmraiser.loop.prompts import review_feedback_prompt, rework_prompt
 from helmraiser.loop.runner import GovernedRun
 from helmraiser.storage.state import StateManager
-from tests.loop.test_evidence_review_merge import verdict_text
+from tests.loop.test_evidence_review_merge import _git, verdict_text
 from tests.loop.test_review_feedback import _pool_decisions
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
@@ -291,6 +291,52 @@ async def test_pool_review_fix_retry_implement_starts_on_primary(
     assert "Approver's rework note" not in retry.prompt
     assert not outcome.escalated and ledger.get_run(first.run_id)["escalated"] == 0
     assert ledger.events(first.run_id, types=("escalated",)) == escalations
+
+
+@pytest.mark.parametrize("needs_repair", [False, True], ids=["verify-passes", "implement-handover"])
+async def test_pool_review_fix_mechanical_rework(
+    make_task, make_run, ledger, data_dir, config, needs_repair
+):
+    task = make_task(
+        verify=[("upstream-compat", "test ! -f upstream.txt || grep -q fixed done.txt")]
+    )
+    first_adapter = ScriptedPiAdapter(
+        {
+            "implement": PiScript(files=[("done.txt", "first\n" if needs_repair else "fixed\n")]),
+            "review": PiScript(final_text=verdict_text("pass")),
+        }
+    )
+    first, _ = make_run(task, first_adapter, routing_decisions=_pool_decisions(task))
+    parked = await first.run()
+    assert parked.status == "awaiting_approval" and not parked.escalated
+    (task.project / "upstream.txt").write_text("landed meanwhile\n")
+    _git(task.project, "add", "upstream.txt")
+    _git(task.project, "commit", "-m", "move base")
+    moved = _git(task.project, "rev-parse", "HEAD")
+    hand_back_rework(ledger, first.run_id, task, rebase=True, mechanical=True)
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": PiScript(files=[("done.txt", "fixed\n")]),
+            "review": PiScript(final_text=verdict_text("pass")),
+        }
+    )
+
+    outcome = await resume_rework(first.run_id, adapter, config, ledger, data_dir).run()
+
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert outcome.base_commit == moved and outcome.verify_results[0]["passed"]
+    calls = adapter.calls_for("implement")
+    if needs_repair:
+        (fix,) = calls
+        assert fix.model == task.models["fallback"] and fix.attempt == 2
+        assert fix.session_id == f"{first.run_id}-implement-2"
+        assert "integrated the base without conflicts" in fix.prompt
+        assert "### upstream-compat (exit 1)" in fix.prompt
+    else:
+        assert not calls
+    assert outcome.escalated is needs_repair
+    assert ledger.get_run(first.run_id)["escalated"] == int(needs_repair)
+    assert not ledger.events(first.run_id, types=("escalated",))
 
 
 @pytest.mark.parametrize("approved", [True, False])

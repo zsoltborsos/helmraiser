@@ -1643,11 +1643,24 @@ whole nested dictionaries.
   share preserves partial work in a commit and escalates. Helmraiser also escalates when
   the iterations run out. The fallback gets a fresh session, the failure history and
   half the iterations. If those also run out, the run fails with `verify_exhausted`.
-  After verify passes, a parsed review with findings triggers a half-size fix round on
-  the current implement model only if it has a severe finding, an `uncertain` or forced
-  verdict, or an explicitly unmet evidence check. `review_feedback_rounds` bounds these
-  rounds (default `1`); set it to `0` to disable review feedback. Only remaining severe
-  findings can trigger review-driven escalation once to a different fallback model.
+  After verify passes, a parsed review with findings ordinarily triggers a half-size fix
+  round on the current implement model only if it has a severe finding, an `uncertain`
+  or forced verdict, or an explicitly unmet evidence check. `review_feedback_rounds`
+  bounds these rounds (default `1`); set it to `0` to disable review feedback. Only
+  remaining severe findings can trigger the ordinary review escalation to a different
+  fallback model.
+- **Pool review fixes and rework.** For a run selected from the pool that has not yet
+  escalated, the first eligible feedback round goes to its fallback (if different) in
+  a fresh session with half the iterations, rounded up. The fallback fixes the findings
+  and simplifies the run's diff where behaviour is unchanged, then Helmraiser re-reviews.
+  Minor-only findings qualify by default; `fix_minor: false` keeps the ordinary triggers,
+  and `review_feedback_rounds: 0` disables feedback here too. The `escalated` event records
+  `reason: pool_review` and the summary says “escalated to fallback”. The run's `escalated`
+  flag prevents a second escalation for remaining severe findings. Already-escalated
+  runs and later configured rounds use ordinary feedback in the current session.
+  A pool run's rework note goes directly to its different fallback, continuing session 2
+  if it exists, without cutting the rework allowance. `retry --implement` still starts on
+  the pool model.
 - **Helmraiser's own commits.** Changes pi leaves uncommitted are committed as
   `helmraiser: iteration 2 of <task>` (also `review feedback …` and `partial work of …`).
   When most of the last 20 non-merge subjects at the run's base commit are Conventional
@@ -1754,7 +1767,8 @@ whole nested dictionaries.
     "control_share": 0.25,
     "fallback": "fallback-provider/model-c:high",
     "month_ahead": 0.10,
-    "window_max": 0.8
+    "window_max": 0.8,
+    "fix_minor": true
   }
   ```
 
@@ -1766,7 +1780,8 @@ whole nested dictionaries.
   readiness checks before routing; `pool.fallback` does not satisfy those checks.
   An active, unexpired experiment disables the pool for all tasks, even tasks with
   `experiment: false` and in previews that do not evaluate arms. The reviewer is
-  unchanged.
+  unchanged. `fix_minor` is an optional boolean (default `true`): it lets minor-only
+  findings trigger the first fallback feedback round.
 
   All entries must share one provider so they are paced against one subscription. That
   provider must not be held, and its month reading must have known usage and elapsed

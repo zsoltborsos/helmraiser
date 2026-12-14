@@ -439,6 +439,41 @@ def test_status_resuming_held_free_line_unchanged(ledger, data_dir, tmp_path, mo
     assert line == f"Resuming: back {spec.task_id} at verify"
 
 
+def test_reviewer_park_status(ledger, data_dir, tmp_project, monkeypatch):
+    now = 1_800_000_000.0
+    until = now + 1800
+    monkeypatch.setattr(monitor.time, "time", lambda: now)
+    monkeypatch.setenv("COLUMNS", "120")
+    task_id = seed_task(ledger, tmp_project)
+    seed_run(ledger, task_id, "parked-run", "resuming", started_at=now, stage="review")
+    ledger.hold_provider("prov", until, "review quota")
+    for held in (True, False):
+        if not held:
+            now = until
+        result = invoke("status", "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output)
+        (entry,) = payload["resuming"]
+        assert entry["stage"] == "review" and entry["run_id"] == "parked-run"
+        assert entry["held_by"] is None
+        assert payload["awaiting_count"] == payload["failed_24h_count"] == 0
+        if held:
+            assert entry["parked"] == {"provider": "prov", "until": until}
+            assert payload["held_providers"]["prov"]["until"] == until
+        else:
+            assert "parked" not in entry and payload["held_providers"] == {}
+        human = invoke("status", data_dir=data_dir)
+        assert human.exit_code == 0, human.output
+        lines = re.sub(r"\x1b\[[0-9;]*m", "", human.output).splitlines()
+        line = next(line for line in lines if line.startswith("Resuming:"))
+        expected = f"Resuming: parked-r {task_id} at review"
+        if held:
+            expected += (
+                f", waiting for prov quota until {datetime.fromtimestamp(until):%Y-%m-%d %H:%M}"
+            )
+        assert line == expected
+
+
 def _seed_provider_run(
     ledger: Ledger,
     project: Path,
@@ -1666,6 +1701,32 @@ class TestReport:
 
 
 class TestLog:
+    def test_reviewer_park_log(self, ledger, data_dir, tmp_project, monkeypatch):
+        monkeypatch.setenv("COLUMNS", "120")
+        task_id = seed_task(ledger, tmp_project)
+        run_id = seed_run(
+            ledger, task_id, "r-park", "resuming", started_at=time.time(), stage="review"
+        )
+        until = 1_800_000_000.0
+        parked = {"stage": "review", "provider": "prov", "until": until, "reason": "held"}
+        resumed = {"from": "park", "stage": "review"}
+        ledger.append_event(run_id, "helmraiser", "run_parked", parked, stage="review")
+        ledger.append_event(run_id, "helmraiser", "run_resume", resumed)
+        human = invoke("log", run_id, data_dir=data_dir)
+        assert human.exit_code == 0, human.output
+        park_line, resume_line = re.sub(r"\x1b\[[0-9;]*m", "", human.output).splitlines()
+        local = datetime.fromtimestamp(until).strftime("%Y-%m-%d %H:%M")
+        assert "run_parked" in park_line and park_line.endswith(
+            f"review: waiting for prov quota until {local} (held)"
+        )
+        assert "run_resume" in resume_line and resume_line.endswith('from="park", stage="review"')
+        result = invoke("log", run_id, "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        assert [json.loads(line)["payload"] for line in result.output.splitlines()] == [
+            parked,
+            resumed,
+        ]
+
     def test_dispatch_routing_timeline_and_jsonl(self, ledger, data_dir, tmp_project):
         task_id = seed_task(ledger, tmp_project)
         seed_run(ledger, task_id, "r-1", "landed", started_at=time.time(), ended_at=time.time())

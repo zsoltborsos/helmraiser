@@ -553,6 +553,11 @@ def _verify_hints(ledger: Ledger, run_id: str) -> list[str]:
     return list(dict.fromkeys(hint for result in results for hint in result.hints))
 
 
+def _quota_wait_text(parked: dict[str, Any]) -> str:
+    local = datetime.fromtimestamp(float(parked["until"])).strftime("%Y-%m-%d %H:%M")
+    return f"waiting for {parked['provider']} quota until {local}"
+
+
 def status(
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
@@ -686,8 +691,10 @@ def status(
         console.print("[bold]Running:[/bold] none")
     for run in payload["resuming"]:
         suffix = ""
+        if run.get("parked") is not None:
+            suffix += ", " + escape(_quota_wait_text(run["parked"]))
         if run["held_by"] is not None:
-            suffix = ", waiting: " + escape(held_task_text(run["task"], run["held_by"]))
+            suffix += ", waiting: " + escape(held_task_text(run["task"], run["held_by"]))
         console.print(
             f"[bold]Resuming:[/bold] {str(run['run_id'])[:8]} {run['task']} at {run['stage']}{suffix}",
             soft_wrap=True,
@@ -1164,6 +1171,8 @@ def summarize_payload(event_type: str, payload: dict[str, Any]) -> str:
             f"{str(payload.get('commit'))[:12]} was {payload.get('previous_status')}{reason}: "
             f"{payload.get('note')}"
         )
+    elif event_type == "run_parked":
+        text = f"{payload['stage']}: {_quota_wait_text(payload)} ({payload['reason']})"
     elif event_type == "iteration_start":
         text = f"n={payload.get('n')} attempt={payload.get('attempt')} model={payload.get('model')}"
     elif event_type == "verify_result":

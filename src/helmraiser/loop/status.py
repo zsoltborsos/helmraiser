@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -19,9 +20,10 @@ from helmraiser.ledger.db import (
     Ledger,
     ProjectScope,
     default_data_dir,
+    review_park,
 )
 from helmraiser.ledger.rundir import RunDir
-from helmraiser.loop import admission
+from helmraiser.loop import admission, blinding
 from helmraiser.loop.batch import batch_payload
 from helmraiser.loop.pairs import awaiting_pick_count, run_pair
 from helmraiser.loop.preflight_slot import active_check
@@ -98,6 +100,16 @@ def pair_field(ledger: Ledger, run_id: str) -> dict[str, Any]:
     keeps its shape."""
     pair = run_pair(ledger, run_id)
     return {"pair": pair} if pair is not None else {}
+
+
+def parked_review(
+    ledger: Ledger, run: Mapping[str, Any], holds: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any] | None:
+    """Present the review hold without revealing a blinded run's provider."""
+    parked = review_park(run, holds)
+    if parked is not None and blinding.blinded(ledger, str(run["run_id"])):
+        parked["provider"] = blinding.HIDDEN
+    return parked
 
 
 def ended_since(ledger: Ledger, status: str, cutoff: float) -> list[dict[str, Any]]:
@@ -317,6 +329,7 @@ def build_status(
     now = now if now is not None else time.time()
     config = config if config is not None else load_config()
     resume_holds = ledger.resume_holds(config=config)
+    held_providers = ledger.provider_holds(now)
     worker = worker_payload(data_dir)
     running: list[dict[str, Any]] = []
     resuming: list[dict[str, Any]] = []
@@ -339,6 +352,7 @@ def build_status(
             )
         if run["status"] == RESUMING_RUN_STATUS:
             task = ledger.get_task(run["task_id"])
+            parked = parked_review(ledger, run, held_providers)
             resuming.append(
                 {
                     "run_id": run["run_id"],
@@ -348,6 +362,7 @@ def build_status(
                     "title": task["title"] if task else None,
                     "stage": run["stage"],
                     "held_by": resume_holds.get(run["run_id"]),
+                    **({"parked": parked} if parked is not None else {}),
                     **history,
                     "origin": run_origin(str(run["run_id"]), data_dir),
                     **pair_field(ledger, str(run["run_id"])),
@@ -469,7 +484,7 @@ def build_status(
         "batches": build_batch_status(ledger, now, worker, decision.batch_skips),
         "caps_enforced": caps_enforced,
         "paused": ledger.is_paused(),
-        "held_providers": ledger.provider_holds(now),
+        "held_providers": held_providers,
         "worker": worker,
         "preflight_check": active_check(data_dir if data_dir is not None else default_data_dir()),
     }

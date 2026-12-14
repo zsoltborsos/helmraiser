@@ -674,6 +674,15 @@ class GovernedRun:
         except ValueError:
             return False
 
+    def _pool_fallback_hold(self, model: ModelSpec) -> str | None:
+        if not (self._pool_enabled() and self._is_pool_run()):
+            return None
+        name = provider(model.model)
+        hold = self.ledger.provider_holds(self.clock()).get(name)
+        if hold is None:
+            return None
+        return f"quota: {hold.get('detail') or f'{name} out of quota'}".strip()
+
     def _pool_fixes_minor(self) -> bool:
         try:
             settings = pool_settings(self.config)
@@ -1467,6 +1476,10 @@ class GovernedRun:
             session_id=self.implement_session_id,
         )
         try:
+            if self.implement_attempt == 2 and (
+                held := self._pool_fallback_hold(self.implement_model)
+            ):
+                raise _RoundAbandoned(held)
             self._start_services()
             commit = await self._iterate_review_fixes(prompt, limit)
         except (_RunFailed, _RoundAbandoned) as exc:
@@ -2175,6 +2188,8 @@ class GovernedRun:
             prompt = initial_prompt(task, plan, approved=plan_approved)
 
         while True:
+            if attempt == 2 and (held := self._pool_fallback_hold(model)):
+                raise _RunFailed("failed", held)
             escalation_reason: str | None = None
             session_id = session_id_for(self.run_id, "implement", attempt)
             self.implement_model = model

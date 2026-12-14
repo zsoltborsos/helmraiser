@@ -402,6 +402,50 @@ async def test_reviewer_park_resume_spent_rework_allowance(
     ]
 
 
+@pytest.mark.parametrize("feedback", [False, True])
+async def test_reviewer_park_held_fallback_does_not_park(
+    make_task, make_run, config, ledger, park_clock, feedback
+):
+    _set_review_pool(config)
+    task = make_task(max_iterations=1)
+    _set_pool_models(task)
+    until = park_clock.now + 900
+    reviewed = []
+
+    def hold_fallback(path):
+        reviewed.append(
+            subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
+        )
+        ledger.hold_provider("openai-codex", until, "fallback unavailable")
+
+    if feedback:
+        implement = PiScript(files=[("done.txt", "reviewed\n")])
+        review = PiScript(final_text=verdict_text("concerns", SEVERE), action=hold_fallback)
+    else:
+        ledger.hold_provider("openai-codex", until, "fallback unavailable")
+        implement = PiScript(files=[("wrong.txt", "fails verify\n")])
+        review = PiScript()
+    adapter = ScriptedPiAdapter({"implement": implement, "review": review})
+    run, _ = make_run(task, adapter, clock=park_clock, routing_decisions=_pool_decisions(task))
+    outcome = await run.run()
+
+    (call,) = adapter.calls_for("implement")
+    assert call.model == task.models["implement"]
+    assert ledger.events(run.run_id, types=("run_parked", "provider_held")) == []
+    assert ledger.provider_holds(park_clock.now)["openai-codex"]["until"] == until
+    if feedback:
+        assert outcome.status == "awaiting_approval" and outcome.head_commit == reviewed[0]
+        assert outcome.verdict["findings"] == SEVERE
+        assert len(adapter.calls_for("review")) == 1
+        (abandoned,) = ledger.events(run.run_id, types=("review_round_abandoned",))
+        assert abandoned["payload"] == {"round": 1, "reason": "quota: fallback unavailable"}
+    else:
+        assert (
+            outcome.status == "failed" and outcome.failure_reason == "quota: fallback unavailable"
+        )
+        assert adapter.calls_for("review") == []
+
+
 @pytest.fixture
 def cli_config(monkeypatch: pytest.MonkeyPatch) -> dict:
     config = configured_test_config()

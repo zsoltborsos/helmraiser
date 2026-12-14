@@ -12,7 +12,7 @@ from helmraiser.config import WORK_MODEL_ROLES, missing_models, models_not_confi
 from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.leeboard import HoldGate
 from helmraiser.loop.batch import batch_dir
-from helmraiser.loop.routing import overflow_setting, route_dispatch
+from helmraiser.loop.routing import overflow_setting, pool_settings, route_dispatch
 from helmraiser.loop.spend import (
     batch_stop_block,
     caps_enforcement,
@@ -79,7 +79,7 @@ class Decision:
 
 
 class _AdmissionInputs:
-    """Read provider holds and subscription usage lazily, once per pass."""
+    """Read shared dispatch and admission inputs lazily, once per pass."""
 
     def __init__(
         self,
@@ -95,6 +95,29 @@ class _AdmissionInputs:
         self._readings: dict[str, Any] | Exception | None = (
             dict(readings) if readings is not None else None
         )
+        self._experiment_active: bool | Exception | None = None
+        self._caps_enforced: bool | None = None
+
+    def experiment_active(self) -> bool:
+        if self._experiment_active is None:
+            try:
+                row = self.ledger.active_experiment() if self.ledger.experiments_available else None
+                self._experiment_active = row is not None and (
+                    row["end_at"] is None or self.now < float(row["end_at"])
+                )
+            except Exception as exc:
+                self._experiment_active = exc
+        if isinstance(self._experiment_active, Exception):
+            raise self._experiment_active
+        return self._experiment_active
+
+    def caps_enforced(self, *, for_pool: bool = False) -> bool:
+        if self._caps_enforced is not None:
+            return self._caps_enforced
+        enforced, _source = caps_enforcement(self.ledger, self.config)
+        if for_pool:
+            self._caps_enforced = enforced
+        return enforced
 
     def provider_holds(self) -> dict[str, dict[str, Any]]:
         if self._holds is None:
@@ -119,18 +142,31 @@ class _AdmissionInputs:
 
 
 def _dispatch_task(
-    task: TaskSpec, inputs: _AdmissionInputs
+    task: TaskSpec, inputs: _AdmissionInputs, *, no_caps: bool
 ) -> tuple[TaskSpec, list[dict[str, Any]]]:
     config = inputs.config
     routing = config.get("routing") or {}
+    try:
+        pool_enabled = pool_settings(config) is not None
+        pool_invalid = False
+    except ValueError:
+        # Dispatch owns the invalid-config decision; no pool inputs are needed for it.
+        pool_enabled, pool_invalid = False, True
     if (
         not any((routing.get(lever) or {}).get("enabled") for lever in ("plan", "implement"))
         and overflow_setting(config) is None
+        and not (pool_enabled or pool_invalid)
     ):
         return task, []
     held_providers = inputs.provider_holds()
     return route_dispatch(
-        task, config, inputs.readings(), inputs.now, held_providers=held_providers
+        task,
+        config,
+        inputs.readings(),
+        inputs.now,
+        held_providers=held_providers,
+        experiment_active=pool_enabled and inputs.experiment_active(),
+        caps_enforced=pool_enabled and not no_caps and inputs.caps_enforced(for_pool=True),
     )
 
 
@@ -196,8 +232,7 @@ def _check(
     if held is not None:
         name, hold = held
         return _provider_skip(task_id, name, hold)
-    enforced, _source = caps_enforcement(inputs.ledger, config)
-    if enforced and not no_caps:
+    if inputs.caps_enforced() and not no_caps:
         block = stop_block(inputs.readings(), config, task, inputs.now)
         if block is not None and str(block["reason"]).startswith("never_startable:"):
             return Skip(
@@ -262,7 +297,7 @@ def decide(
     """Find the first startable queue item and explain the items passed over.
 
     Survey walks one ordered queue and hold snapshot, even past a pause or selection.
-    Experiment evaluation can end an expired experiment; use ``forks=False`` to omit it.
+    Use ``forks=False`` to omit arm selection and expiry writes, but not pool gating.
     Foreground work requires the queued task's models before routing or applying arms.
     Routing, the experiment quota brake and caps share one set of usage readings.
     Supplied readings are reused instead of being fetched.
@@ -306,7 +341,7 @@ def decide(
             if skip is not None:
                 skip = _invalid_skip(task_id, parsed) or skip
             else:
-                effective, records = _dispatch_task(parsed, inputs)
+                effective, records = _dispatch_task(parsed, inputs, no_caps=no_caps)
                 candidate_fork: Fork | None = None
                 if forks:
                     from helmraiser.loop.experiments import fork_decision

@@ -15,7 +15,7 @@ from helmraiser.cli.commands import _held_rows, _held_text
 from helmraiser.config import SUBSCRIPTION_TEMPLATES, models_not_configured_message
 from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.leeboard import HoldGate
-from helmraiser.loop import admission, experiments
+from helmraiser.loop import admission, experiments, spend
 from helmraiser.loop.batch import snapshot_items
 from helmraiser.loop.experiments import Fork, RunArm
 from helmraiser.task.loader import TaskLoadError, render_task
@@ -551,6 +551,178 @@ def test_decide_experiment(ledger, tmp_project, config, monkeypatch, fixed_clock
         assert result.fork is (fork if forks else None)
 
 
+POOL_MODEL = "poolco/alpha:low"
+POOL_FALLBACK = "backupco/rescue:high"
+PROFILE_MODEL = "profileco/standard:high"
+PROFILE_FALLBACK = "legacyco/rescue:high"
+
+
+@pytest.fixture
+def admission_pool(config):
+    config["profiles"].update(
+        implement=PROFILE_MODEL, fallback=PROFILE_FALLBACK, review="reviewco/check:high"
+    )
+    block = config["routing"]["implement"]["pool"] = {
+        "enabled": True,
+        "entries": [{"model": POOL_MODEL, "weight": 1}],
+        "control_share": 0,
+        "fallback": POOL_FALLBACK,
+    }
+    return block
+
+
+def _implement_pool_queue(ledger, project, name="first", **overrides):
+    return queue_spec(
+        ledger, project, name, models={}, explicit_models=frozenset(), risk="normal", **overrides
+    )
+
+
+def _implement_pool_usage():
+    return {
+        "poolco": {
+            "month": {"fraction": 0.2, "resets_at": NOW + 15 * 86400, "source": "live"},
+            "5h": {"fraction": 0.1, "resets_at": NOW + 3600, "source": "live"},
+        }
+    }
+
+
+def test_decide_implement_pool_selection(ledger, tmp_project, config, admission_pool, monkeypatch):
+    task = _implement_pool_queue(ledger, tmp_project)
+    _implement_pool_queue(ledger, tmp_project, "second")
+    readings = _implement_pool_usage()
+    usage = Mock(return_value=readings)
+    live = Mock(return_value={})
+    monkeypatch.setattr(admission, "usage", usage)
+    monkeypatch.setattr(admission, "live_for", live)
+    args = ledger, config, ProjectScope()
+
+    selected = admission.decide(*args, readings=readings, now=NOW)
+    supplied = admission.decide(*args, readings=readings, now=NOW, forks=False, survey=True)
+    assert selected == supplied
+    usage.assert_not_called()
+    live.assert_not_called()
+    fetched = admission.decide(*args, now=NOW, forks=False, survey=True)
+    assert fetched == selected
+    live.assert_called_once_with(ledger, config, NOW)
+    usage.assert_called_once_with(ledger, config, NOW, live=live.return_value)
+    assert selected.next_task == ledger.get_task(task.task_id)
+    assert not selected.errors and not selected.skips
+    assert selected.task.models["implement"].render() == POOL_MODEL
+    assert selected.task.models["fallback"].render() == POOL_FALLBACK
+    assert selected.routing[0]["reason"] == "pool_selected"
+
+
+@pytest.mark.parametrize(("limit", "block_reason"), [(6, "usage"), (5, "never_startable")])
+def test_decide_implement_pool_caps(
+    ledger, tmp_project, config, admission_pool, monkeypatch, limit, block_reason
+):
+    task = _implement_pool_queue(ledger, tmp_project)
+    config["subscriptions"]["poolco"] = {
+        "stop_at": 0.9,
+        "monthly_limit_usd": {"alpha": limit, "beta": 100},
+    }
+    alternative = "poolco/beta:low"
+    admission_pool["entries"].append({"model": alternative, "weight": 0.00001})
+    readings = _implement_pool_usage()
+    probe = Mock(wraps=spend.stop_block)
+    monkeypatch.setattr(spend, "stop_block", probe)
+    monkeypatch.setattr(admission, "stop_block", probe)
+    args = ledger, config, ProjectScope()
+    opts = {"now": NOW, "readings": readings, "forks": False}
+
+    selected = admission.decide(*args, **opts)
+    assert selected.next_task == ledger.get_task(task.task_id)
+    assert not selected.errors and not selected.skips
+    assert selected.task.models["implement"].render() == alternative
+    assert selected.routing[0]["reason"] == "pool_selected"
+    assert selected.routing[0]["pool"]["skipped"] == [
+        {"model": POOL_MODEL, "why": f"{block_reason}:poolco:5h"}
+    ]
+    first, second, final = [call.args for call in probe.call_args_list]
+    assert first[0] is second[0] is final[0] and final[0] == readings
+    assert first[3] == second[3] == final[3] == NOW
+    assert second[2] is final[2] is selected.task
+
+    admission_pool["entries"].pop()
+    capped = admission.decide(*args, **opts)
+    assert capped.next_task == selected.next_task
+    assert not capped.skips and not capped.errors
+    assert capped.task.models["implement"].render() == PROFILE_MODEL
+    assert capped.routing[0]["reason"] == "pool_capped"
+
+    probe.reset_mock()
+    bypassed = admission.decide(*args, **opts, no_caps=True)
+    ledger.set_caps_switch("off")
+    uncapped = admission.decide(*args, **opts)
+    assert uncapped == bypassed
+    assert uncapped.routing[0]["reason"] == "pool_selected"
+    assert uncapped.task.models["implement"].render() == POOL_MODEL
+    probe.assert_not_called()
+
+    # Toggling caps after routing reads the switch must not make _check reject the selection.
+    def toggle_switch():
+        ledger.set_caps_switch("on")
+        return "off"
+
+    switch = Mock(side_effect=toggle_switch)
+    monkeypatch.setattr(ledger, "caps_switch", switch)
+    assert admission.decide(*args, **opts) == uncapped
+    switch.assert_called_once()
+    probe.assert_not_called()
+
+
+@pytest.mark.parametrize("end_at", [None, NOW + 1])
+def test_decide_implement_pool_experiment(
+    ledger, tmp_project, config, admission_pool, monkeypatch, end_at
+):
+    arms = {"A": {}, "B": {"models": {"implement": "armco/variant:high"}}}
+    experiment_id = ledger.start_experiment("admission-pool", arms, quota_brake=0.85, end_at=end_at)
+    first = _implement_pool_queue(ledger, tmp_project)
+    opted_out = _implement_pool_queue(ledger, tmp_project, "opted-out", experiment=False)
+    readings = {
+        **_implement_pool_usage(),
+        "openai-codex": {
+            "week": {"fraction": 0.1, "resets_at": NOW + 3600, "source": "live"},
+        },
+    }
+    lookup = Mock(wraps=ledger.active_experiment)
+    monkeypatch.setattr(ledger, "active_experiment", lookup)
+    args = ledger, config, ProjectScope()
+    opts = {"now": NOW, "readings": readings}
+
+    surveyed = admission.decide(*args, **opts, forks=False, survey=True)
+    lookup.assert_called_once()
+    selected = admission.decide(*args, **opts)
+    assert selected.fork is not None and selected.fork.paired and surveyed.fork is None
+    assert selected.next_task == surveyed.next_task == ledger.get_task(first.task_id)
+    assert selected.task.models == surveyed.task.models
+    assert selected.task.models["fallback"].render() == PROFILE_FALLBACK
+    assert selected.routing == surveyed.routing
+    assert selected.routing[0]["reason"] == "pool_experiment_active"
+    opted = admission.decide(*args, **opts, exclude={first.task_id})
+    assert opted.next_task == ledger.get_task(opted_out.task_id) and opted.fork is None
+    assert opted.routing[0]["reason"] == "pool_experiment_active"
+    assert all(not d.errors and not d.skips for d in (surveyed, selected, opted))
+
+    if end_at is not None:
+        expired_opts = {"now": end_at, "readings": readings}
+        preview = admission.decide(*args, **expired_opts, forks=False, survey=True)
+        assert preview.routing[0]["reason"] == "pool_selected"
+        assert ledger.experiment_by_id(experiment_id)["status"] == "active"
+        assert admission.decide(*args, **expired_opts) == preview
+        assert ledger.experiment_by_id(experiment_id)["end_reason"] == "end_at"
+
+    for value in ({"enabled": False}, None):
+        if value is None:
+            config["routing"]["implement"].pop("pool")
+        else:
+            config["routing"]["implement"]["pool"] = value
+        lookup.reset_mock()
+        preview = admission.decide(*args, **opts, forks=False, survey=True)
+        assert preview.routing == []
+        lookup.assert_not_called()
+
+
 @pytest.fixture
 def project_holder(ledger, second_project):
     holder = queue_spec(ledger, second_project, "holder", status="running")
@@ -721,7 +893,9 @@ def test_batch_job_queue_order(
     job = queue_batch(ledger, priority=priority, queued_at=NOW + batch_age)
     records = [{"lever": "test"}]
     fork = Fork(1, {"A": RunArm("A"), "B": RunArm("B")}, paired=False)
-    monkeypatch.setattr(admission, "_dispatch_task", lambda parsed, inputs: (parsed, records))
+    monkeypatch.setattr(
+        admission, "_dispatch_task", lambda parsed, inputs, *, no_caps: (parsed, records)
+    )
     monkeypatch.setattr(experiments, "fork_decision", lambda *args, readings: fork)
 
     result = admission.decide(ledger, config, ProjectScope(), batches=True)

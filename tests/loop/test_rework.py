@@ -9,7 +9,7 @@ from helmraiser.loop.prompts import review_feedback_prompt, rework_prompt
 from helmraiser.loop.runner import GovernedRun
 from helmraiser.storage.state import StateManager
 from tests.loop.test_evidence_review_merge import _git, verdict_text
-from tests.loop.test_review_feedback import _pool_decisions
+from tests.loop.test_review_feedback import SEVERE, _pool_decisions
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 
@@ -257,8 +257,9 @@ async def test_pool_review_fix_rework_uses_fallback(
     assert ledger.events(first.run_id, types=("escalated",)) == escalations
 
 
+@pytest.mark.parametrize("findings", [[], SEVERE], ids=["clean-review", "fresh-review-fix"])
 async def test_pool_review_fix_retry_implement_starts_on_primary(
-    make_task, make_run, ledger, data_dir, config
+    make_task, make_run, ledger, data_dir, config, findings
 ):
     task = make_task(verify=[("marker", "grep -q ready done.txt")], max_iterations=2)
     first_adapter = ScriptedPiAdapter(
@@ -275,22 +276,58 @@ async def test_pool_review_fix_retry_implement_starts_on_primary(
     assert ledger.hand_back(first.run_id, "implement")  # retry --implement with commits
     adapter = ScriptedPiAdapter(
         {
-            "implement": PiScript(files=[("done.txt", "ready on retry\n")]),
-            "review": PiScript(final_text=verdict_text("pass")),
+            "implement": [
+                PiScript(files=[("done.txt", "ready on retry\n")]),
+                PiScript(files=[("done.txt", "review fix ready\n")]),
+            ],
+            "review": [
+                PiScript(final_text=verdict_text("concerns" if findings else "pass", findings)),
+                PiScript(final_text=verdict_text("pass")),
+            ],
         }
     )
 
     outcome = await resume_rework(first.run_id, adapter, config, ledger, data_dir).run()
 
     assert outcome.status == "awaiting_approval", outcome.failure_reason
-    (retry,) = adapter.calls_for("implement")
+    if findings:
+        retry, fix = adapter.calls_for("implement")
+    else:
+        (retry,) = adapter.calls_for("implement")
     assert retry.model == task.models["implement"]
     assert retry.session_id == f"{first.run_id}-implement"
     assert "handed this run back to you after it ended failed (verify_exhausted)" in retry.prompt
     assert "### marker (exit 1)" in retry.prompt
     assert "Approver's rework note" not in retry.prompt
-    assert not outcome.escalated and ledger.get_run(first.run_id)["escalated"] == 0
-    assert ledger.events(first.run_id, types=("escalated",)) == escalations
+    if not findings:
+        assert not outcome.escalated and ledger.get_run(first.run_id)["escalated"] == 0
+        assert ledger.events(first.run_id, types=("escalated",)) == escalations
+        return
+
+    assert fix.model == task.models["fallback"] and fix.attempt == 2
+    assert fix.session_id not in {call.session_id for call in first_adapter.calls_for("implement")}
+    assert review_feedback_prompt(findings) in fix.prompt
+    assert outcome.escalated and outcome.review_rounds == 1
+    assert len(adapter.calls_for("review")) == 2 and outcome.verdict["verdict"] == "pass"
+    retry_escalations = ledger.events(first.run_id, types=("escalated",))
+    assert retry_escalations[:-1] == escalations
+    assert retry_escalations[-1]["payload"]["reason"] == "pool_review"
+
+    note = "Follow up on the fallback's review fix."
+    hand_back_rework(ledger, first.run_id, task, note)
+    rework_adapter = ScriptedPiAdapter(
+        {
+            "implement": PiScript(files=[("done.txt", "rework ready\n")]),
+            "review": PiScript(final_text=verdict_text("pass")),
+        }
+    )
+    reworked = await resume_rework(first.run_id, rework_adapter, config, ledger, data_dir).run()
+
+    assert reworked.status == "awaiting_approval", reworked.failure_reason
+    (rework,) = rework_adapter.calls_for("implement")
+    assert rework.session_id == fix.session_id and rework.model == fix.model
+    assert note in rework.prompt
+    assert ledger.events(first.run_id, types=("escalated",)) == retry_escalations
 
 
 @pytest.mark.parametrize("needs_repair", [False, True], ids=["verify-passes", "implement-handover"])

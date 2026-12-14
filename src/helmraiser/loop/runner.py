@@ -661,6 +661,17 @@ class GovernedRun:
             return False
         return settings is None or settings.fix_minor
 
+    def _pool_fallback_session_id(self, *, fresh: bool) -> str:
+        """Reuse the latest fallback session or pick an unused ID for review feedback."""
+        session_id = session_id_for(self.run_id, "implement", 2)
+        review_prefix = f"{self.run_id}-pool-review-"
+        for row in reversed(self.ledger.iterations(self.run_id)):
+            previous = str(row["session_id"])
+            if previous == session_id or previous.startswith(review_prefix):
+                # Retries can reach review again; each repair keeps its own transcript.
+                return f"{review_prefix}{self.iteration + 1}" if fresh else previous
+        return session_id
+
     def _pool_rework_fallback(self) -> ModelSpec | None:
         fallback = self.task.models.get("fallback")
         if (
@@ -1052,7 +1063,7 @@ class GovernedRun:
                 self.ledger.update_run(self.run_id, escalated=1)
                 self.implement_model = fallback
                 self.implement_attempt = 2
-                self.implement_session_id = session_id_for(self.run_id, "implement", 2)
+                self.implement_session_id = self._pool_fallback_session_id(fresh=True)
                 round_limit = math.ceil(self.task.budget.max_iterations / 2)
                 self._event(
                     "escalated",
@@ -2036,15 +2047,19 @@ class GovernedRun:
         model = task.models["implement"]
         fallback = task.models.get("fallback")
         rework_fallback = self._pool_rework_fallback()
+        fallback_session_id = None
         if rework_fallback is not None:
             # Use the fallback's session without cutting the rework's iteration allowance.
             attempt, model = 2, rework_fallback
+            fallback_session_id = self._pool_fallback_session_id(fresh=False)
             if not self.escalated:
                 self.escalated = True
                 self.ledger.update_run(self.run_id, escalated=1)
         elif self.scope_grant is not None and self.escalated and fallback is not None:
             # The fallback asked for the scope: continue after either decision in its session.
             attempt, model = 2, fallback
+            if self._is_pool_run():
+                fallback_session_id = self._pool_fallback_session_id(fresh=False)
             max_iterations = min(math.ceil(task.budget.max_iterations / 2), max_iterations)
         run_deadline = self.started_at + task.budget.max_minutes * 60
         first_model_start = implement_start if self.plan_ran else self.started_at
@@ -2064,7 +2079,7 @@ class GovernedRun:
 
         while True:
             escalation_reason: str | None = None
-            session_id = session_id_for(self.run_id, "implement", attempt)
+            session_id = fallback_session_id or session_id_for(self.run_id, "implement", attempt)
             self.implement_model = model
             self.implement_session_id = session_id
             self.implement_attempt = attempt

@@ -1651,16 +1651,17 @@ whole nested dictionaries.
   fallback model.
 - **Pool review fixes and rework.** For a run selected from the pool that has not yet
   escalated, the first eligible feedback round goes to its fallback (if different) in
-  a fresh session with half the iterations, rounded up. The fallback fixes the findings
-  and simplifies the run's diff where behaviour is unchanged, then Helmraiser re-reviews.
+  a fresh session with half the iterations, rounded up. If session 2 already has history
+  from before a retry, the fix gets a new session ID. The fallback fixes the findings and
+  simplifies the run's diff where behaviour is unchanged, then Helmraiser re-reviews.
   Minor-only findings qualify by default; `fix_minor: false` keeps the ordinary triggers,
   and `review_feedback_rounds: 0` disables feedback here too. The `escalated` event records
   `reason: pool_review` and the summary says “escalated to fallback”. The run's `escalated`
   flag prevents a second escalation for remaining severe findings. Already-escalated
   runs and later configured rounds use ordinary feedback in the current session.
-  A pool run's rework note goes directly to its different fallback, continuing session 2
-  if it exists, without cutting the rework allowance. `retry --implement` still starts on
-  the pool model.
+  A pool run's rework note goes directly to its different fallback, continuing its most
+  recent fallback session if one exists, without cutting the rework allowance.
+  `retry --implement` still starts on the pool model.
 - **Helmraiser's own commits.** Changes pi leaves uncommitted are committed as
   `helmraiser: iteration 2 of <task>` (also `review feedback …` and `partial work of …`).
   When most of the last 20 non-merge subjects at the run's base commit are Conventional
@@ -1999,11 +2000,14 @@ met; minor findings alone do not prevent a `pass`. A `pass` is downgraded when a
 check is not met or not assessed. A missing or malformed verdict, a failed review session,
 or a failed evidence step forces `uncertain`.
 
-Before policy is decided, a parsed review with findings triggers a fix/verify/evidence/review
-round only if there is a severe finding, an `uncertain` or forced verdict, or an explicitly
-unmet evidence check. An eligible round sends every finding, including minor ones, to the
-implementer. Minor findings from a review that does not trigger a round, including a
-passing review, stay in the recorded verdict for the approver if the run awaits approval.
+Before policy is decided, a parsed review with findings ordinarily triggers a
+fix/verify/evidence/review round only if there is a severe finding, an `uncertain` or forced
+verdict, or an explicitly unmet evidence check. The first fallback round for a pool run can
+also be triggered by minor-only findings (see the escalation ladder under
+[Model profiles and budgets](#model-profiles-and-budgets)). An eligible round sends every
+finding, including minor ones, to the model fixing them. Findings from a review that does
+not trigger a round, including a passing review, stay in the recorded verdict for the
+approver if the run awaits approval.
 `review_feedback_rounds` bounds the rounds; remaining severe findings may trigger the
 fallback. A round that cannot verify or exceeds the budget is rolled back to the reviewed commit.
 For findings that remain after the rounds, an uncertain verdict, or your own concerns, use
@@ -3568,12 +3572,13 @@ an in-run fix. Only a verify failure from worker-led integration
 adds verify feedback to that first prompt. Notes do not change declared paths or
 acceptance commands; the task file does. The reviewer gets every recorded rework
 note of the run, oldest first, under `## Owner's rework requests`, as amending
-the task brief and acceptance block. Approved plans remain available. If the run
-enters implement, it starts a fresh escalation ladder, followed by the fallback model
-only within the remaining allowance. Normal verify → evidence → review runs again on
-that path, and the same in-run fix rules apply after the new review. Success returns
-to merge approval, **even under the original `auto` policy**; only a subsequent
-`approve` performs delivery. Failure follows the usual failure path.
+the task brief and acceptance block. Approved plans remain available. If the run enters
+implement, it ordinarily starts a fresh escalation ladder, with the fallback used only
+within the remaining allowance. A pool run with a different fallback starts directly on
+that model (see [Model profiles and budgets](#model-profiles-and-budgets)). Normal
+verify → evidence → review runs again, and the same in-run fix rules apply after the new
+review. Success returns to merge approval, **even under the original `auto` policy**;
+only a subsequent `approve` performs delivery. Failure follows the usual failure path.
 
 For original task iteration cap `N`, each accepted request grants `A = min(2, N)` new
 iterations beyond those already used. This is **one shared cap** across primary,

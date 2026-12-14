@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.db import RESUMING_RUN_STATUS, Ledger
 from helmraiser.ledger.rundir import RunDir, restamp_summary
 from helmraiser.loop.pairs import auto_pick
 from helmraiser.loop.status import write_status
@@ -75,3 +75,54 @@ def settle_run(
         pass
     if publish:
         write_status(ledger, data_dir)
+
+
+def park_run(
+    ledger: Ledger,
+    run_id: str,
+    *,
+    state: StateManager | None,
+    data_dir: Path | None,
+    lock_topic: str | None,
+    head_commit: str | None,
+    active_minutes: float,
+    provider: str,
+    until: float,
+    reason: Literal["held", "quota"],
+) -> None:
+    """Hand review back to the worker without closing the run or asking for approval."""
+    try:
+        if not ledger.hand_back(run_id, "review"):
+            return
+        ledger.update_run(run_id, head_commit=head_commit)
+        if state is not None and state.get_run(run_id) is not None:
+            state.update_run_status(run_id, STATE_STATUS["awaiting_approval"])
+
+        rundir = RunDir(run_id, data_dir)
+        logger = rundir.event_logger()
+        for event_type, stage, payload in (
+            (
+                "run_end",
+                None,
+                {
+                    "status": RESUMING_RUN_STATUS,
+                    "failure_reason": None,
+                    "active_minutes": active_minutes,
+                },
+            ),
+            (
+                "run_parked",
+                "review",
+                {"stage": "review", "provider": provider, "until": until, "reason": reason},
+            ),
+        ):
+            ledger.append_event(run_id, "helmraiser", event_type, payload, stage=stage)
+            logger.log(event_type, agent_id=None, source="helmraiser", stage=stage, payload=payload)
+        try:
+            restamp_summary(rundir, RESUMING_RUN_STATUS)
+        except OSError:
+            pass
+    finally:
+        if state is not None and lock_topic is not None:
+            state.release_lock(run_id, lock_topic)
+    write_status(ledger, data_dir)

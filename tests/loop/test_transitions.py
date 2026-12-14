@@ -12,7 +12,7 @@ import pytest
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.budget import completed_active_minutes
 from helmraiser.loop.runner import run_record
-from helmraiser.loop.transitions import settle_run
+from helmraiser.loop.transitions import park_run, settle_run
 from helmraiser.storage.state import StateManager
 
 
@@ -206,6 +206,56 @@ def test_settle_run(
         assert f"- {options['summary_note']}" in summary
     status_json = json.loads(status_file.read_text(encoding="utf-8"))
     assert status_json["awaiting_count"] == (1 if status == "awaiting_approval" else 0)
+
+
+def test_reviewer_park_transition(ledger, data_dir, make_task, runtime_dir):
+    task = make_task()
+    run_id = str(uuid4())
+    _record_run(ledger, task, run_id, stage="review", started_at=1000.0)
+    state = StateManager(task.project / ".helmraiser" / "state.db")
+    state.create_run(run_id, task.id)
+    state.update_run_status(run_id, "running")
+    assert state.acquire_lock(run_id, task.id, os.getpid())
+    rundir = RunDir(run_id, data_dir).create()
+    rundir.summary_md.write_text("## Task — old\n\n- worktree: keep\n", encoding="utf-8")
+
+    park_run(
+        ledger,
+        run_id,
+        state=state,
+        data_dir=data_dir,
+        lock_topic=task.id,
+        head_commit="saved-head",
+        active_minutes=2.5,
+        provider="a",
+        until=4_000_000_000.0,
+        reason="quota",
+    )
+
+    run = ledger.get_run(run_id)
+    assert run["status"] == ledger.get_task(task.task_id)["status"] == "resuming"
+    assert run["stage"] == "review"
+    assert run["ended_at"] is run["failure_reason"] is None
+    assert run["head_commit"] == "saved-head"
+    assert state.get_run(run_id)["status"] == "succeeded"
+    assert state.get_lock(task.id) is None
+    assert ledger.pending_approval(run_id) is None
+    expected = [
+        ("run_end", None, {"status": "resuming", "failure_reason": None, "active_minutes": 2.5}),
+        (
+            "run_parked",
+            "review",
+            {"stage": "review", "provider": "a", "until": 4e9, "reason": "quota"},
+        ),
+    ]
+    events = ledger.events(run_id)
+    assert [(e["type"], e["stage"], e["payload"]) for e in events] == expected
+    mirrors = [json.loads(line) for line in rundir.events_jsonl.read_text().splitlines()]
+    assert [(e["event_type"], e["stage"], e["payload"]) for e in mirrors] == expected
+    assert completed_active_minutes(events, started_at=run["started_at"], ended_at=None) == 2.5
+    assert rundir.summary_md.read_text() == "## Task — resuming\n\n- worktree: keep\n"
+    status_json = json.loads((runtime_dir / "helmraiser" / "status.json").read_text())
+    assert status_json["awaiting_count"] == 0
 
 
 @pytest.mark.parametrize("existing", [False, True])

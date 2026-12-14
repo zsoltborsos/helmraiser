@@ -264,8 +264,8 @@ def _pool_pacing(
     if month.used >= month_limit:
         return "pool_month_ahead", diagnostics
     for name in ("week", "5h"):
-        window = windows.get(name)
-        if window is not None and window.used is not None and window.used >= settings.window_max:
+        short = windows.get(name)
+        if short is not None and short.used is not None and short.used >= settings.window_max:
             return f"pool_{name}_busy", diagnostics
     return None, diagnostics
 

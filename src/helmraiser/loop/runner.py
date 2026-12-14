@@ -44,6 +44,7 @@ from helmraiser.ledger.db import (
     IDLE_RUN_STATUSES,
     LIVE_RUN_STATUSES,
     NEW_RUN_STAGE,
+    RESUMING_RUN_STATUS,
     TERMINAL_RUN_STATUSES,
     Ledger,
 )
@@ -100,7 +101,7 @@ from helmraiser.loop.services import RunningService, ServiceError, start_service
 from helmraiser.loop.shell import SANDBOX_HOST, UNCONFINED_NOTE, Wrap, run_shell, tail_lines
 from helmraiser.loop.spend import provider
 from helmraiser.loop.status import write_status
-from helmraiser.loop.transitions import settle_run
+from helmraiser.loop.transitions import park_run, settle_run
 from helmraiser.loop.verify import VerifyResult, all_passed, last_verify_results, run_verify
 from helmraiser.pi.adapter import check_auth, session_id_for
 from helmraiser.pi.directives import (
@@ -336,6 +337,14 @@ class _RunFailed(Exception):
 
 class _ScopeRequested(Exception):
     """The implementer needs files outside ``paths``: the run parks for the owner."""
+
+
+class _RunParked(Exception):
+    def __init__(self, provider: str, until: float, reason: Literal["held", "quota"]) -> None:
+        super().__init__(provider, until, reason)
+        self.provider = provider
+        self.until = until
+        self.reason = reason
 
 
 _SCOPE_SEPARATOR = re.compile(r"\s+[—–-]\s+|\s*—\s*")
@@ -653,6 +662,12 @@ class GovernedRun:
                 return True
         return False
 
+    def _pool_enabled(self) -> bool:
+        try:
+            return pool_settings(self.config) is not None
+        except ValueError:
+            return False
+
     def _pool_fixes_minor(self) -> bool:
         try:
             settings = pool_settings(self.config)
@@ -794,6 +809,8 @@ class GovernedRun:
             else:
                 plan = await self._plan(wait_for_approval=False) if task.plan else None
                 status, reason = await self._finish_from_implement(plan, plan_approved=False)
+        except _RunParked as exc:
+            return self._close(RESUMING_RUN_STATUS, None, parked=exc)
         except _ScopeRequested:
             status, reason = "awaiting_approval", None
         except _RunFailed as exc:
@@ -983,6 +1000,8 @@ class GovernedRun:
                 )
             else:
                 status, reason = await self._finish_from_implement(plan, plan_approved=True)
+        except _RunParked as exc:
+            return self._close(RESUMING_RUN_STATUS, None, parked=exc)
         except _ScopeRequested:
             status, reason = "awaiting_approval", None
         except _RunFailed as exc:
@@ -2131,7 +2150,7 @@ class GovernedRun:
                     self._budget_exceeded(budget_kind)
                 if res.error_kind == "quota":
                     self._finish_iteration(n, agent_ok=False, cost=iteration_cost)
-                    exhausted_provider = self._hold_provider(model, res.error_message)
+                    exhausted_provider, _ = self._hold_provider(model, res.error_message)
                     fallback = task.models.get("fallback")
                     active_holds = self.ledger.provider_holds(self.clock())
                     if (
@@ -2612,7 +2631,7 @@ class GovernedRun:
         self._event("queue_paused", {"reason": reason, "error": res.error_message})
         raise _RunFailed("failed", _with_detail("pi_contract", res.error_message))
 
-    def _hold_provider(self, model: ModelSpec, detail: str | None) -> str:
+    def _hold_provider(self, model: ModelSpec, detail: str | None) -> tuple[str, float]:
         name = provider(model.render())
         until = self.clock() + PAUSE_SECONDS
         self.ledger.hold_provider(name, until, detail)
@@ -2620,7 +2639,7 @@ class GovernedRun:
             "provider_held",
             {"provider": name, "until": until, "detail": detail},
         )
-        return name
+        return name, until
 
     def _finish_iteration(
         self,
@@ -2690,6 +2709,14 @@ class GovernedRun:
         self._stage("review")
         self.ledger.update_run(self.run_id, status="reviewing")
         model = task.models["review"]
+        pool_enabled = self._pool_enabled()
+        if pool_enabled:
+            if self._abort_requested():
+                raise _RunFailed("aborted", "aborted: before review")
+            name = provider(model.model)
+            hold = self.ledger.provider_holds(self.clock()).get(name)
+            if hold is not None:
+                raise _RunParked(name, float(hold["until"]), "held")
         self.review_count += 1
         if self.review_count > 1 and self.rundir.review_md.is_file():
             self.rundir.review_round_md(self.review_count - 1).write_text(
@@ -2740,7 +2767,11 @@ class GovernedRun:
         )
         self._fail_on_broken_contract(res)
         if res.error_kind == "quota":
-            self._hold_provider(model, res.error_message)
+            name, until = self._hold_provider(model, res.error_message)
+            if pool_enabled:
+                if self._abort_requested():
+                    raise _RunFailed("aborted", "aborted: during review")
+                raise _RunParked(name, until, "quota")
             raise _RunFailed("failed", f"quota: {res.error_message or ''}".strip())
         if res.error_kind == "aborted":
             raise _RunFailed("aborted", _with_detail("aborted", res.error_message))
@@ -2848,34 +2879,41 @@ class GovernedRun:
 
     # ── step 10: close ──────────────────────────────────────────────────
 
-    def _close(self, status: str, reason: str | None) -> RunOutcome:
+    def _close(
+        self, status: str, reason: str | None, *, parked: _RunParked | None = None
+    ) -> RunOutcome:
         self._stop_services()
         active_minutes = max(0.0, self.clock() - self.started_at) / 60.0
         cumulative_minutes = self.guard.prior_minutes + active_minutes
         used_hosts: dict[str, None] = {}
-        for event in self.ledger.events(self.run_id, types=("host_batch",)):
-            host = event["payload"].get("host")
-            if isinstance(host, str) and host:
-                used_hosts[host] = None
-        if used_hosts and status != "awaiting_approval":
-            drop_remote_run(self.config, self.task.project, self.run_id, used_hosts, self._event)
-        self.ledger.update_run(self.run_id, head_commit=self.head_commit, stage=None)
-        pending_approval = (
-            self.pending_approval
-            if status == "awaiting_approval" and self.pending_approval in ("plan", "merge", "scope")
-            else None
-        )
-        settle_run(
-            self.ledger,
-            self.run_id,
-            status,
-            reason,
-            state=self.state,
-            data_dir=self.data_dir,
-            lock_topic=self.lock_topic if self.locked else None,
-            pending_approval=pending_approval,
-            active_minutes=active_minutes,
-        )
+        lock_topic = self.lock_topic if self.locked else None
+        if parked is None:
+            for event in self.ledger.events(self.run_id, types=("host_batch",)):
+                host = event["payload"].get("host")
+                if isinstance(host, str) and host:
+                    used_hosts[host] = None
+            if used_hosts and status != "awaiting_approval":
+                drop_remote_run(
+                    self.config, self.task.project, self.run_id, used_hosts, self._event
+                )
+            self.ledger.update_run(self.run_id, head_commit=self.head_commit, stage=None)
+            pending_approval = (
+                self.pending_approval
+                if status == "awaiting_approval"
+                and self.pending_approval in ("plan", "merge", "scope")
+                else None
+            )
+            settle_run(
+                self.ledger,
+                self.run_id,
+                status,
+                reason,
+                state=self.state,
+                data_dir=self.data_dir,
+                lock_topic=lock_topic,
+                pending_approval=pending_approval,
+                active_minutes=active_minutes,
+            )
         outcome = RunOutcome(
             run_id=self.run_id,
             status=status,
@@ -2902,6 +2940,20 @@ class GovernedRun:
             scope_request=self.scope_request if status == "awaiting_approval" else None,
         )
         self._write_summary(outcome)
+        if parked is not None:
+            park_run(
+                self.ledger,
+                self.run_id,
+                state=self.state,
+                data_dir=self.data_dir,
+                lock_topic=lock_topic,
+                head_commit=self.head_commit,
+                active_minutes=active_minutes,
+                provider=parked.provider,
+                until=parked.until,
+                reason=parked.reason,
+            )
+            return outcome
         # An owner can settle a parked run while this SSH cleanup is in progress.
         if used_hosts:
             prune_remote_runs(self.config, self.ledger, used_hosts, self._event)

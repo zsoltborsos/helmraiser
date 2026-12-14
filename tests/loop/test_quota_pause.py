@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
 import time
 from pathlib import Path
 
@@ -95,6 +96,102 @@ async def test_quota_without_cross_provider_fallback_fails(make_task, make_run, 
         clock.now + PAUSE_SECONDS
     )
     assert len(adapter.calls) == 1
+
+
+def _set_review_pool(config, *, enabled=True):
+    config["routing"]["implement"]["pool"] = {
+        "enabled": enabled,
+        "entries": [{"model": "opencode-go/implement:high", "weight": 1}],
+        "fallback": "openai-codex/fix:high",
+        "control_share": 0,
+    }
+
+
+def _review_quota():
+    return PiScript(ok=False, error_kind="quota", error_message="429 review quota")
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_reviewer_park_review_quota(make_task, make_run, ledger, config, enabled):
+    _set_review_pool(config, enabled=enabled)
+    clock = FakeClock(time.time())
+    task = make_task()
+    task.models["implement"] = ModelSpec.parse("opencode-go/implement:high")
+    adapter = ScriptedPiAdapter(
+        {
+            "implement": PiScript(files=[("done.txt", "ok\n")], action=lambda _: clock.advance(90)),
+            "review": _review_quota(),
+        }
+    )
+    run, _ = make_run(task, adapter, clock=clock)
+
+    outcome = await run.run()
+
+    row = ledger.get_run(run.run_id)
+    (held,) = ledger.events(run.run_id, types=("provider_held",))
+    until = clock.now + PAUSE_SECONDS
+    assert held["payload"] == {
+        "provider": "openai-codex",
+        "until": until,
+        "detail": "429 review quota",
+    }
+    parked = ledger.events(run.run_id, types=("run_parked",))
+    assert len(adapter.calls_for("review")) == 1
+    if enabled:
+        assert (
+            outcome.status == row["status"] == ledger.get_task(task.task_id)["status"] == "resuming"
+        )
+        assert outcome.failure_reason is row["failure_reason"] is row["ended_at"] is None
+        assert row["stage"] == "review" and outcome.pending_approval is None
+        assert row["head_commit"] == outcome.head_commit and outcome.head_commit
+        assert (Path(row["worktree_path"]) / "done.txt").read_text() == "ok\n"
+        assert (
+            subprocess.check_output(
+                ["git", "rev-parse", row["branch_name"]], cwd=task.project, text=True
+            ).strip()
+            == row["head_commit"]
+        )
+        assert parked[0]["payload"] == {
+            "stage": "review",
+            "provider": "openai-codex",
+            "until": until,
+            "reason": "quota",
+        }
+        (end,) = ledger.events(run.run_id, types=("run_end",))
+        assert end["payload"] == {
+            "status": "resuming",
+            "failure_reason": None,
+            "active_minutes": 1.5,
+        }
+        assert run.rundir.summary_md.read_text().splitlines()[0].endswith("— resuming")
+    else:
+        assert outcome.status == row["status"] == "failed"
+        assert outcome.failure_reason == "quota: 429 review quota"
+        assert not parked
+
+
+async def test_reviewer_park_already_held(make_task, make_run, ledger, config):
+    _set_review_pool(config)
+    clock = FakeClock(time.time())
+    until = clock.now + 900
+    ledger.hold_provider("openai-codex", until, "already held")
+    task = make_task()
+    task.models["implement"] = ModelSpec.parse("opencode-go/implement:high")
+    adapter = ScriptedPiAdapter({"implement": PiScript(files=[("done.txt", "ok\n")])})
+    run, _ = make_run(task, adapter, clock=clock)
+
+    assert (await run.run()).status == "resuming"
+    assert adapter.calls_for("review") == [] and run.review_count == 0
+    assert not run.rundir.review_directives_md.exists()
+    assert ledger.events(run.run_id, types=("provider_held",)) == []
+    (parked,) = ledger.events(run.run_id, types=("run_parked",))
+    assert parked["payload"] == {
+        "stage": "review",
+        "provider": "openai-codex",
+        "until": until,
+        "reason": "held",
+    }
+    assert ledger.provider_holds(clock.now)["openai-codex"]["until"] == until
 
 
 @pytest.fixture

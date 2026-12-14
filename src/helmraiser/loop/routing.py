@@ -362,7 +362,9 @@ def _choose_pool(
         if fallback is not None:
             models["fallback"] = fallback
         candidate = replace(task, models=models)
-        if caps_enforced and (block := spend.stop_block(usage_payload, config, candidate, now)):
+        if caps_enforced and (
+            (block := spend.stop_block(usage_payload, config, candidate, now)) is not None
+        ):
             skipped.append({"model": model.render(), "why": str(block["reason"])})
             continue
         usable.append((candidate, entry.weight))
@@ -382,14 +384,80 @@ def _choose_pool(
     return usable[-1][0], "pool_selected", False, skipped
 
 
+def _evaluate_pool(
+    task: TaskSpec,
+    settings: PoolSettings | ValueError,
+    usage_payload: dict[str, Any],
+    config: dict[str, Any],
+    now: float,
+    held_providers: Mapping[str, Any],
+    *,
+    experiment_active: bool,
+    caps_enforced: bool,
+) -> tuple[TaskSpec, dict[str, Any]]:
+    record: dict[str, Any] = {
+        "risk": task.risk,
+        "size": task.extra.get("size"),
+        "control": None,
+        "entry": None,
+        "skipped": [],
+        "windows": {},
+    }
+    if isinstance(settings, ValueError):
+        outcome = "pool_invalid_config"
+        record["error"] = str(settings)
+    elif experiment_active:
+        outcome = "pool_experiment_active"
+    elif task.risk == "high":
+        outcome = "pool_high_risk"
+    elif task.risk != "normal":
+        outcome = "pool_risk_unassessed"
+    else:
+        original_fallback = task.models.get("fallback")
+        fallback = (
+            original_fallback if "fallback" in (task.explicit_models or ()) else settings.fallback
+        )
+        if fallback is not None and fallback.model == task.models["review"].model:
+            outcome = "pool_fallback_is_reviewer"
+        elif settings.provider in held_providers:
+            outcome = "pool_provider_held"
+        else:
+            pacing_outcome, record["windows"] = _pool_pacing(settings, usage_payload, config, now)
+            if pacing_outcome is not None:
+                outcome = pacing_outcome
+            else:
+                task, outcome, record["control"], record["skipped"] = _choose_pool(
+                    task,
+                    settings,
+                    fallback,
+                    config,
+                    usage_payload,
+                    now,
+                    caps_enforced=caps_enforced,
+                )
+                if outcome == "pool_selected":
+                    record["entry"] = task.models["implement"].render()
+                    record["fallback"] = {
+                        "from": (
+                            original_fallback.render() if original_fallback is not None else None
+                        ),
+                        "to": fallback.render() if fallback is not None else None,
+                    }
+    record["outcome"] = outcome
+    return task, record
+
+
 def route_dispatch(
     task: TaskSpec,
     config: dict[str, Any],
     usage_payload: dict[str, Any],
     now: float,
     held_providers: Mapping[str, Any] | None = None,
+    *,
+    experiment_active: bool = False,
+    caps_enforced: bool = False,
 ) -> tuple[TaskSpec, list[dict[str, Any]]]:
-    """Preview paced fallback/plan choices and usage- or hold-triggered overflow.
+    """Preview pool, paced fallback/plan, and overflow choices for a fresh dispatch.
 
     Preserve task intent; record no events. Overflow is independent of the paced levers.
     """
@@ -397,7 +465,13 @@ def route_dispatch(
     plan_config = routing.get("plan") or {}
     implement_config = routing.get("implement") or {}
     overflow_text = overflow_setting(config)
-    if not plan_config.get("enabled") and not implement_config.get("enabled") and not overflow_text:
+    pool: PoolSettings | ValueError | None
+    try:
+        pool = pool_settings(config)
+    except ValueError as exc:
+        pool = exc
+    implement_routing = implement_config.get("enabled") or overflow_text or pool is not None
+    if not plan_config.get("enabled") and not implement_routing:
         return task, []
     headroom = calculate_headroom(usage_payload, config, now)
     decisions: list[dict[str, Any]] = []
@@ -429,7 +503,7 @@ def route_dispatch(
                 "headroom": {subscription: figures},
             }
         )
-    if implement_config.get("enabled") or overflow_text:
+    if implement_routing:
         profiles = profile_models(task.project, config)
         default = profiles.get("implement")
         candidate = profiles.get("fallback")
@@ -437,11 +511,14 @@ def route_dispatch(
         overflow = ModelSpec.parse(overflow_text) if overflow_text else None
         outcome = None
         trigger = None
+        pool_record = None
         subscriptions = {
             spend.provider(model.model) if model else "unknown" for model in (default, candidate)
         }
         if overflow is not None:
             subscriptions.add(spend.provider(overflow.model))
+        if isinstance(pool, PoolSettings):
+            subscriptions.add(pool.provider)
         figures = {
             name: headroom.get(name, {"has_headroom": False}) for name in sorted(subscriptions)
         }
@@ -450,25 +527,48 @@ def route_dispatch(
             reason = "unknown_implement_provenance"
         elif "implement" in task.explicit_models:
             reason = "explicit_implement"
-        elif default is None or candidate is None or current is None:
+        elif (
+            default is None
+            or current is None
+            or (candidate is None if pool is None else task.models.get("review") is None)
+        ):
             reason = "missing_profile"
         else:
-            outcome, trigger = (
-                _overflow_outcome(
-                    overflow,
-                    default,
-                    task.models.get("review"),
-                    figures,
+            pool_outcome = None
+            if pool is not None:
+                task, pool_record = _evaluate_pool(
+                    task,
+                    pool,
+                    usage_payload,
                     config,
+                    now,
                     held_providers or {},
+                    experiment_active=experiment_active,
+                    caps_enforced=caps_enforced,
                 )
-                if overflow is not None
-                else ("no_implement_trigger", None)
+                pool_outcome = pool_record["outcome"]
+
+            pool_final = pool_outcome in ("pool_selected", "pool_control")
+            suppress_overflow = pool_final or pool_outcome in (
+                "pool_high_risk",
+                "pool_risk_unassessed",
             )
-            reason = outcome
+            if overflow is not None:
+                if suppress_overflow or candidate is None:
+                    outcome = pool_outcome
+                else:
+                    outcome, trigger = _overflow_outcome(
+                        overflow,
+                        default,
+                        task.models.get("review"),
+                        figures,
+                        config,
+                        held_providers or {},
+                    )
+            reason = outcome or "no_implement_trigger"
             if overflow is not None and outcome == "implement_overflow":
                 task = replace(task, models={**task.models, "implement": overflow})
-            elif implement_config.get("enabled"):
+            elif not pool_final and candidate is not None and implement_config.get("enabled"):
                 fallback_headroom = figures[spend.provider(candidate.model)]
                 implement_headroom = figures[spend.provider(default.model)]
                 threshold = _number(implement_config.get("codex_headroom"))
@@ -497,6 +597,10 @@ def route_dispatch(
                         reason = "already_fallback"
                     else:
                         task = replace(task, models={**task.models, "implement": candidate})
+            if pool_outcome is not None and (
+                pool_final or task.models["implement"].render() == original_model
+            ):
+                reason = pool_outcome
         decision = {
             "lever": "implement",
             "from": original_model,
@@ -510,6 +614,8 @@ def route_dispatch(
                 "outcome": outcome if outcome is not None else reason,
                 "trigger": trigger,
             }
+        if pool_record is not None:
+            decision["pool"] = pool_record
         decisions.append(decision)
     return task, decisions
 

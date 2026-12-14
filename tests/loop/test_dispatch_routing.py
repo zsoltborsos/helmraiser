@@ -18,15 +18,9 @@ from helmraiser.cli.supervisor import SupervisorResult
 from helmraiser.config import DEFAULT_CONFIG, SUBSCRIPTION_TEMPLATES
 from helmraiser.ledger.db import ProjectScope
 from helmraiser.loop import admission
-from helmraiser.loop.routing import (
-    _choose_pool,
-    format_dispatch_decision,
-    pool_settings,
-    route_dispatch,
-)
+from helmraiser.loop.routing import format_dispatch_decision, route_dispatch
 from helmraiser.loop.runner import GovernedRun
 from helmraiser.task.loader import parse_task
-from helmraiser.task.model import ModelSpec
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 WEEK = 7 * 86400
@@ -1168,12 +1162,11 @@ def _pool_readings(*, month=0.2, week=None, five_hours=None):
 def test_implement_pool_choice_thinking(dispatch_task, config, implement_pool, size, effort):
     implement_pool["entries"][0]["hard_thinking"] = "high"
     task = dispatch_task(risk="normal", **({"size": size} if size else {}))
-    settings = pool_settings(config)
-    effective, outcome, control, skipped = _choose_pool(
-        task, settings, settings.fallback, config, {}, NOW, caps_enforced=False
-    )
-    assert (outcome, control, skipped) == ("pool_selected", False, [])
-    assert effective.models["implement"].render() == "poolco/alpha:" + effort
+    effective, (decision,) = route_dispatch(task, config, _pool_readings(), NOW)
+    pool = decision["pool"]
+    assert (pool["outcome"], pool["control"], pool["skipped"]) == ("pool_selected", False, [])
+    assert effective.models["implement"].render() == pool["entry"] == "poolco/alpha:" + effort
+    assert pool["size"] == size
     assert effective.models["fallback"].render() == POOL_FALLBACK
     assert effective.models["review"] is task.models["review"]
     assert task.models["implement"].render() == PROFILE
@@ -1187,12 +1180,10 @@ def test_implement_pool_choice_filters(dispatch_task, config, implement_pool):
         {"model": POOL_BETA, "weight": 0.00001},
     ]
     task = dispatch_task(risk="normal", models={"review": "poolco/alpha:medium"})
-    settings = pool_settings(config)
-    effective, outcome, control, skipped = _choose_pool(
-        task, settings, settings.fallback, config, {}, NOW, caps_enforced=False
-    )
-    assert (outcome, control) == ("pool_selected", False)
-    assert skipped == [
+    effective, (decision,) = route_dispatch(task, config, _pool_readings(), NOW)
+    pool = decision["pool"]
+    assert (pool["outcome"], pool["control"]) == ("pool_selected", False)
+    assert pool["skipped"] == [
         {"model": POOL_ALPHA, "why": "reviewer_equal"},
         {"model": "poolco/alpha:high", "why": "reviewer_equal"},
     ]
@@ -1222,16 +1213,394 @@ def test_implement_pool_choice_caps(
         implement_pool["entries"].append({"model": POOL_BETA, "weight": 0.00001})
     # Use a fixed draw that picks alpha whenever it is usable.
     task = replace(dispatch_task(risk="normal"), project=Path("/pool-fixed"), id="sample-0")
-    settings = pool_settings(config)
     readings = _pool_readings(five_hours=0.1)
-    effective, outcome, control, skipped = _choose_pool(
-        task, settings, settings.fallback, config, readings, NOW, caps_enforced=True
+    effective, (decision,) = route_dispatch(task, config, readings, NOW, caps_enforced=True)
+    pool = decision["pool"]
+    assert (pool["outcome"], pool["control"]) == (
+        "pool_selected" if survivor else "pool_capped",
+        False,
     )
-    assert (outcome, control) == ("pool_selected" if survivor else "pool_capped", False)
-    assert skipped == [{"model": POOL_ALPHA, "why": reason}]
+    assert pool["skipped"] == [{"model": POOL_ALPHA, "why": reason}]
     assert effective.models["implement"].render() == (POOL_BETA if survivor else PROFILE)
-    uncapped, outcome, _, skipped = _choose_pool(
-        task, settings, ModelSpec.parse(POOL_FALLBACK), config, readings, NOW, caps_enforced=False
-    )
-    assert (outcome, skipped) == ("pool_selected", [])
+    uncapped, (decision,) = route_dispatch(task, config, readings, NOW, caps_enforced=False)
+    assert (decision["reason"], decision["pool"]["skipped"]) == ("pool_selected", [])
     assert uncapped.models["implement"].render() == POOL_ALPHA
+
+
+@pytest.mark.parametrize(
+    (
+        "risk",
+        "pool_overrides",
+        "models",
+        "experiment",
+        "held",
+        "month",
+        "week",
+        "five_hours",
+        "outcome",
+        "control",
+    ),
+    [
+        ("high", {"entries": []}, {}, True, True, None, None, None, "invalid_config", None),
+        ("high", {}, {}, True, True, None, None, None, "experiment_active", None),
+        (
+            "high",
+            {"fallback": "reviewco/check:low"},
+            {},
+            False,
+            True,
+            None,
+            None,
+            None,
+            "high_risk",
+            None,
+        ),
+        (
+            None,
+            {"fallback": "reviewco/check:low"},
+            {},
+            False,
+            True,
+            None,
+            None,
+            None,
+            "risk_unassessed",
+            None,
+        ),
+        (
+            "normal",
+            {"fallback": "reviewco/check:low"},
+            {},
+            False,
+            True,
+            None,
+            None,
+            None,
+            "fallback_is_reviewer",
+            None,
+        ),
+        (
+            "normal",
+            {},
+            {"fallback": "reviewco/check:low"},
+            False,
+            True,
+            None,
+            None,
+            None,
+            "fallback_is_reviewer",
+            None,
+        ),
+        ("normal", {}, {}, False, True, None, None, None, "provider_held", None),
+        ("normal", {}, {}, False, False, None, 0.8, 0.8, "no_month_reading", None),
+        ("normal", {}, {}, False, False, 0.9, 0.8, 0.8, "month_ahead", None),
+        ("normal", {"control_share": 0.25}, {}, False, False, 0.2, 0.8, 0.8, "week_busy", None),
+        ("normal", {"control_share": 0.25}, {}, False, False, 0.2, 0.1, 0.8, "5h_busy", None),
+        (
+            "normal",
+            {"control_share": 0.25},
+            {"review": "poolco/alpha:high"},
+            False,
+            False,
+            0.2,
+            None,
+            None,
+            "control",
+            True,
+        ),
+        (
+            "normal",
+            {},
+            {"review": "poolco/alpha:high"},
+            False,
+            False,
+            0.2,
+            None,
+            None,
+            "reviewer_equal",
+            False,
+        ),
+        ("normal", {}, {}, False, False, 0.2, None, 0.1, "capped", False),
+        ("normal", {}, {}, False, False, 0.2, None, None, "selected", False),
+        (
+            "normal",
+            {"fallback": "reviewco/check:low"},
+            {"fallback": "ownco/own:low"},
+            False,
+            False,
+            0.2,
+            None,
+            None,
+            "selected",
+            False,
+        ),
+    ],
+)
+def test_implement_pool_outcomes(
+    dispatch_task,
+    config,
+    implement_pool,
+    risk,
+    pool_overrides,
+    models,
+    experiment,
+    held,
+    month,
+    week,
+    five_hours,
+    outcome,
+    control,
+):
+    implement_pool.update(pool_overrides)
+    task = replace(
+        dispatch_task(size="S", models=models, **({"risk": risk} if risk else {})),
+        project=Path("/pool-fixed"),
+        id="sample-1",
+    )
+    if outcome == "capped":
+        config["subscriptions"]["poolco"] = {"stop_at": 0.9, "monthly_limit_usd": {"alpha": 6}}
+    effective, (decision,) = route_dispatch(
+        task,
+        config,
+        _pool_readings(month=month, week=week, five_hours=five_hours),
+        NOW,
+        {"poolco": {"until": NOW + 3600}} if held else None,
+        experiment_active=experiment,
+        caps_enforced=outcome == "capped",
+    )
+    pool = decision["pool"]
+    assert decision["lever"] == "implement"
+    assert decision["reason"] == pool["outcome"] == "pool_" + outcome
+    assert (pool["control"], pool["risk"], pool["size"]) == (control, risk, "S")
+    assert decision["from"] == PROFILE
+    assert decision["to"] == (POOL_ALPHA if outcome == "selected" else PROFILE)
+    assert pool["entry"] == (POOL_ALPHA if outcome == "selected" else None)
+    if outcome == "selected":
+        fallback = models.get("fallback", POOL_FALLBACK)
+        assert pool["fallback"] == {
+            "from": models.get("fallback", PROFILE_FALLBACK),
+            "to": fallback,
+        }
+        assert effective.models["fallback"].render() == fallback
+        assert effective.models["review"] == task.models["review"]
+    else:
+        assert "fallback" not in pool
+        assert effective is task
+    if outcome == "invalid_config":
+        assert "entries" in pool["error"]
+    else:
+        assert "error" not in pool
+        assert "poolco" in decision["headroom"]
+    if outcome in {"reviewer_equal", "capped"}:
+        assert pool["skipped"] == [
+            {
+                "model": POOL_ALPHA,
+                "why": "reviewer_equal" if outcome == "reviewer_equal" else "usage:poolco:5h",
+            }
+        ]
+    else:
+        assert pool["skipped"] == []
+    if outcome in {
+        "invalid_config",
+        "experiment_active",
+        "high_risk",
+        "risk_unassessed",
+        "fallback_is_reviewer",
+        "provider_held",
+    }:
+        assert pool["windows"] == {}
+    else:
+        assert set(pool["windows"]) == {
+            name
+            for name, used in (("month", month), ("week", week), ("5h", five_hours))
+            if used is not None
+        }
+
+
+@pytest.mark.parametrize(
+    ("guard", "reason"),
+    [
+        ("provenance", "unknown_implement_provenance"),
+        ("explicit", "explicit_implement"),
+        ("profile", "missing_profile"),
+        ("review", "missing_profile"),
+    ],
+)
+def test_implement_pool_precedence(dispatch_task, config, implement_pool, guard, reason):
+    task = dispatch_task(
+        risk="normal", **({"models": {"implement": "ownco/own:low"}} if guard == "explicit" else {})
+    )
+    implement_pool["entries"] = []
+    if guard == "provenance":
+        task = replace(task, explicit_models=None)
+    elif guard == "profile":
+        del config["profiles"]["implement"]
+    elif guard == "review":
+        task = replace(
+            task, models={role: model for role, model in task.models.items() if role != "review"}
+        )
+    effective, (decision,) = route_dispatch(
+        task, config, _pool_readings(), NOW, experiment_active=True
+    )
+    assert effective is task
+    assert decision["reason"] == reason
+    assert "pool" not in decision
+
+
+def test_implement_pool_needs_no_fallback_profile(dispatch_task, config, implement_pool):
+    del config["profiles"]["fallback"]
+    task = dispatch_task(risk="normal")
+    effective, (decision,) = route_dispatch(task, config, _pool_readings(), NOW)
+    assert decision["reason"] == "pool_selected"
+    assert decision["pool"]["fallback"] == {"from": None, "to": POOL_FALLBACK}
+    assert effective.models["fallback"].render() == POOL_FALLBACK
+    config["routing"]["implement"].update(enabled=True, overflow="overflowco/other:low")
+    effective, (decision,) = route_dispatch(task, config, {}, NOW, {"profileco": {}})
+    assert effective is task
+    assert decision["reason"] == "pool_no_month_reading"
+
+
+@pytest.mark.parametrize(
+    (
+        "risk",
+        "month",
+        "control",
+        "profile_used",
+        "held",
+        "overflow_enabled",
+        "paced",
+        "pool_outcome",
+        "reason",
+    ),
+    [
+        ("normal", 0.2, 0.25, 0.95, True, True, True, "pool_control", "pool_control"),
+        ("normal", 0.2, 0, 0.95, True, True, True, "pool_selected", "pool_selected"),
+        ("high", 0.2, 0, 0.95, False, True, False, "pool_high_risk", "pool_high_risk"),
+        (None, 0.2, 0, 0.95, False, True, False, "pool_risk_unassessed", "pool_risk_unassessed"),
+        ("high", 0.2, 0, 0.95, False, True, True, "pool_high_risk", "implement_no_headroom"),
+        (None, 0.2, 0, 0.2, True, True, True, "pool_risk_unassessed", "large_task_headroom"),
+        ("normal", None, 0, 0.95, False, True, True, "pool_no_month_reading", "implement_overflow"),
+        (
+            "normal",
+            None,
+            0,
+            0.95,
+            False,
+            False,
+            True,
+            "pool_no_month_reading",
+            "implement_no_headroom",
+        ),
+        ("normal", None, 0, 0.2, False, True, True, "pool_no_month_reading", "large_task_headroom"),
+        (
+            "normal",
+            None,
+            0,
+            0.2,
+            False,
+            True,
+            False,
+            "pool_no_month_reading",
+            "pool_no_month_reading",
+        ),
+    ],
+)
+def test_implement_pool_legacy_levers(
+    dispatch_task,
+    config,
+    implement_pool,
+    risk,
+    month,
+    control,
+    profile_used,
+    held,
+    overflow_enabled,
+    paced,
+    pool_outcome,
+    reason,
+):
+    implement_pool["control_share"] = control
+    overflow = "overflowco/other:low"
+    config["routing"]["implement"].update(
+        enabled=paced, overflow=overflow if overflow_enabled else None
+    )
+    task = replace(
+        dispatch_task(size="L", **({"risk": risk} if risk else {})),
+        project=Path("/pool-fixed"),
+        id="sample-1",
+    )
+    readings = _pool_readings(month=month)
+    readings.update(
+        {
+            name: {"week": {"fraction": used, "resets_at": NOW + WEEK / 2, "source": "live"}}
+            for name, used in (("profileco", profile_used), ("legacyco", 0.2), ("overflowco", 0.2))
+        }
+    )
+    holds = {"profileco": {}} if held else {}
+    effective, (decision,) = route_dispatch(task, config, readings, NOW, holds)
+    assert decision["pool"]["outcome"] == pool_outcome
+    assert decision["reason"] == reason
+    assert effective.models["implement"].render() == {
+        "pool_selected": POOL_ALPHA,
+        "implement_overflow": overflow,
+        "implement_no_headroom": PROFILE_FALLBACK,
+        "large_task_headroom": PROFILE_FALLBACK,
+    }.get(reason, PROFILE)
+    if pool_outcome in {"pool_control", "pool_selected", "pool_high_risk", "pool_risk_unassessed"}:
+        assert decision["overflow"] == {"model": overflow, "outcome": pool_outcome, "trigger": None}
+    if risk != "normal":
+        implement_pool["enabled"] = False
+        legacy, (decision,) = route_dispatch(task, config, readings, NOW, holds)
+        assert decision["reason"] == "implement_overflow"
+        assert legacy.models["implement"].render() == overflow
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_implement_pool_disabled(dispatch_task, config, ledger, monkeypatch, disabled):
+    implement = config["routing"]["implement"]
+    _configure_overflow(config)
+    task = dispatch_task(risk="normal")
+    readings = _readings(codex=0.95)
+    legacy = route_dispatch(task, config, readings, NOW)
+    if disabled:
+        implement["pool"] = {"enabled": False, "entries": None}
+    assert route_dispatch(task, config, readings, NOW) == legacy
+    assert "pool" not in legacy[1][0]
+    implement.pop("overflow")
+
+    def refuse(*args, **kwargs):
+        pytest.fail("pool off with no other lever must not read usage")
+
+    monkeypatch.setattr(admission, "live_for", refuse)
+    monkeypatch.setattr(admission, "usage", refuse)
+    decision = admission.decide(ledger, config, ProjectScope(), no_caps=True, forks=False)
+    assert (decision.task, decision.routing) == (task, [])
+
+
+def test_implement_pool_stable_draw(dispatch_task, config, implement_pool):
+    # Include two efforts of the same model so weights apply to entries, not model IDs.
+    beta = "poolco/alpha:medium"
+    implement_pool.update(
+        control_share=0.25,
+        entries=[
+            {"model": POOL_ALPHA, "weight": 1.7e308 / 3},
+            {"model": beta, "weight": 1.7e308},
+        ],
+    )
+    task = replace(dispatch_task(risk="normal"), project=Path("/pool-fixed"))
+    readings = _pool_readings()
+
+    def draw(id_):
+        effective, (decision,) = route_dispatch(replace(task, id=id_), config, readings, NOW)
+        return decision["reason"], effective.models["implement"].render()
+
+    for id_, expected in [
+        ("sample-1", ("pool_control", PROFILE)),
+        ("sample-4", ("pool_selected", POOL_ALPHA)),
+        ("sample-0", ("pool_selected", beta)),
+    ]:
+        assert draw(id_) == draw(id_) == expected
+    choices = [draw(f"sample-{n}")[1] for n in range(600)]
+    control = choices.count(PROFILE)
+    assert control / len(choices) == pytest.approx(0.25, abs=0.06)
+    assert choices.count(POOL_ALPHA) / (len(choices) - control) == pytest.approx(0.25, abs=0.06)

@@ -273,12 +273,27 @@ async def test_pool_review_fix_retry_implement_starts_on_primary(
     assert failed.head_commit != failed.base_commit and failed.escalated
     escalations = ledger.events(first.run_id, types=("escalated",))
     assert len(escalations) == 1
+
+    # ScriptedPiAdapter does not persist pi's timestamped session files.
+    sessions = first.rundir.sessions
+    fallback_id = f"{first.run_id}-implement-2"
+    assert first_adapter.calls_for("implement")[-1].session_id == fallback_id
+    primary = sessions / f"2026-09-23T10-00-00-000Z_{first.run_id}-implement.jsonl"
+    previous = sessions / f"2026-09-23T10-01-00-000Z_{fallback_id}.jsonl"
+    repair = sessions / f"2026-09-23T10-02-00-000Z_{fallback_id}.jsonl"
+    primary.write_text("primary history\n")
+    previous.write_text("failed fallback history\n")
+
+    def start_repair(_cwd):
+        assert not list(sessions.glob(f"*_{fallback_id}.jsonl"))
+        repair.write_text("review fix history\n")
+
     assert ledger.hand_back(first.run_id, "implement")  # retry --implement with commits
     adapter = ScriptedPiAdapter(
         {
             "implement": [
                 PiScript(files=[("done.txt", "ready on retry\n")]),
-                PiScript(files=[("done.txt", "review fix ready\n")]),
+                PiScript(files=[("done.txt", "review fix ready\n")], action=start_repair),
             ],
             "review": [
                 PiScript(final_text=verdict_text("concerns" if findings else "pass", findings)),
@@ -299,13 +314,18 @@ async def test_pool_review_fix_retry_implement_starts_on_primary(
     assert "handed this run back to you after it ended failed (verify_exhausted)" in retry.prompt
     assert "### marker (exit 1)" in retry.prompt
     assert "Approver's rework note" not in retry.prompt
+    assert primary.read_text() == "primary history\n"
     if not findings:
+        assert previous.read_text() == "failed fallback history\n"
         assert not outcome.escalated and ledger.get_run(first.run_id)["escalated"] == 0
         assert ledger.events(first.run_id, types=("escalated",)) == escalations
         return
 
     assert fix.model == task.models["fallback"] and fix.attempt == 2
-    assert fix.session_id not in {call.session_id for call in first_adapter.calls_for("implement")}
+    assert fix.session_id == fallback_id and fix.session_dir == sessions
+    archive = first.rundir.path / f"sessions-before-iteration-{outcome.iterations}"
+    assert (archive / previous.name).read_text() == "failed fallback history\n"
+    assert ledger.iterations(first.run_id)[-1]["session_id"] == fallback_id
     assert review_feedback_prompt(findings) in fix.prompt
     assert outcome.escalated and outcome.review_rounds == 1
     assert len(adapter.calls_for("review")) == 2 and outcome.verdict["verdict"] == "pass"
@@ -326,6 +346,7 @@ async def test_pool_review_fix_retry_implement_starts_on_primary(
     assert reworked.status == "awaiting_approval", reworked.failure_reason
     (rework,) = rework_adapter.calls_for("implement")
     assert rework.session_id == fix.session_id and rework.model == fix.model
+    assert rework.session_dir == sessions and repair.read_text() == "review fix history\n"
     assert note in rework.prompt
     assert ledger.events(first.run_id, types=("escalated",)) == retry_escalations
 

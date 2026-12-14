@@ -1651,16 +1651,18 @@ whole nested dictionaries.
   fallback model.
 - **Pool review fixes and rework.** For a run selected from the pool that has not yet
   escalated, the first eligible feedback round goes to its fallback (if different) in
-  a fresh session with half the iterations, rounded up. If session 2 already has history
-  from before a retry, the fix gets a new session ID. The fallback fixes the findings and
-  simplifies the run's diff where behaviour is unchanged, then Helmraiser re-reviews.
+  a fresh session (`<run>-implement-2`) with half the iterations, rounded up. If a prior
+  escalation used session 2 before `retry --implement`, Helmraiser moves its transcript
+  to `<run-dir>/sessions-before-iteration-<n>/` before starting the fix under the same ID.
+  The fallback fixes the findings and simplifies the run's diff where behaviour is
+  unchanged, then Helmraiser re-reviews.
   Minor-only findings qualify by default; `fix_minor: false` keeps the ordinary triggers,
   and `review_feedback_rounds: 0` disables feedback here too. The `escalated` event records
   `reason: pool_review` and the summary says “escalated to fallback”. The run's `escalated`
   flag prevents a second escalation for remaining severe findings. Already-escalated
   runs and later configured rounds use ordinary feedback in the current session.
-  A pool run's rework note goes directly to its different fallback, continuing its most
-  recent fallback session if one exists, without cutting the rework allowance.
+  A pool run's rework note goes directly to its different fallback, continuing session 2
+  if it exists or starting it fresh, without cutting the rework allowance.
   `retry --implement` still starts on the pool model.
 - **Helmraiser's own commits.** Changes pi leaves uncommitted are committed as
   `helmraiser: iteration 2 of <task>` (also `review feedback …` and `partial work of …`).

@@ -9,6 +9,7 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.loop import runner
 from helmraiser.loop.prompts import review_feedback_prompt
 from helmraiser.loop.report import build_report, render_report
+from helmraiser.loop.routing import pool_settings
 from helmraiser.pi.protocol import Usage
 from tests.loop.test_evidence_review_merge import EVIDENCE, SHOTS_MET, verdict_text
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
@@ -45,6 +46,22 @@ def test_review_feedback_prompt_requires_every_finding(findings, sections):
 
 def test_review_feedback_prompt_without_findings():
     assert review_feedback_prompt([]) == FEEDBACK_OPENING
+
+
+def test_pool_review_fix_config():
+    pool = {
+        "enabled": True,
+        "entries": [{"model": "pool-provider/model", "weight": 1}],
+        "fallback": "fallback-provider/model",
+    }
+    config = {"routing": {"implement": {"pool": pool}}}
+    assert pool_settings(config).fix_minor is True
+    pool["fix_minor"] = False
+    assert pool_settings(config).fix_minor is False
+    for invalid in ("true", 1, None):
+        pool["fix_minor"] = invalid
+        with pytest.raises(ValueError, match=r"pool\.fix_minor must be a boolean"):
+            pool_settings(config)
 
 
 async def test_severe_review_gets_fix_round_and_second_review(

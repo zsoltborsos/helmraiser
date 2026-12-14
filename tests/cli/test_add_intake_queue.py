@@ -199,6 +199,33 @@ def test_complete_intake_needs_no_models(tmp_project, data_dir, isolated_config,
     assert "approved_at" in stamp and "model" not in stamp
 
 
+@pytest.mark.parametrize("as_json", [False, True])
+def test_risk_flag_intake_output(tmp_project, data_dir, monkeypatch, as_json):
+    monkeypatch.setenv("COLUMNS", "120")
+    path = write_task(tmp_project, DRAFT)
+    proposal = (
+        "```yaml\npolicy: review\nverify: ['true']\n"
+        "risk: normal\nrisk_reason: Ordinary widget change.\n```"
+    )
+    use_adapter(monkeypatch, ScriptedPiAdapter({"intake": PiScript(final_text=proposal)}))
+
+    result = invoke(
+        "intake", str(path), "--yes", *(["--json"] if as_json else []), data_dir=data_dir
+    )
+
+    assert result.exit_code == 0, result.output
+    summary = "risk: normal (Ordinary widget change.)"
+    if as_json:
+        notes = json.loads(result.output)["notes"]
+        assert [note for note in notes if note.startswith("risk:")] == [summary]
+    else:
+        output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+        assert output.count(summary) == 1
+    fm = parse_frontmatter(path.read_text())["frontmatter"]
+    assert fm["risk"] == "normal"
+    assert fm["risk_reason"] == "Ordinary widget change."
+
+
 class TestParseProposal:
     @pytest.mark.parametrize("language", ["yaml", "yml"])
     @pytest.mark.parametrize("closing", ["```", " \t``` \t", "```\n"])
@@ -554,6 +581,36 @@ class TestIntakeProportionateAcceptance:
     def current_block(prompt: str) -> dict:
         section = prompt.split("## Current acceptance block\n\n", 1)[1]
         return yaml.safe_load(section.split("```yaml\n", 1)[1].split("```", 1)[0])
+
+    def test_risk_flag_prompt(self, tmp_project: Path):
+        reason = "Changes locking."
+        text = DRAFT.format(project=tmp_project).replace(
+            "status: draft\n", f"status: draft\nrisk: high\nrisk_reason: {reason}\n"
+        )
+        spec = parse_task(text, tmp_project / "t.md", {})
+        prompt = build_intake_prompt(spec, {})
+        answer_format = prompt.split("## Answer format\n\n", 1)[1]
+        keys = answer_format.split("with keys\n", 1)[1].splitlines()[0]
+        assert "`risk`, `risk_reason`" in keys
+        for guidance in (
+            "Use `risk: high` for",
+            "authentication and permissions",
+            "payments",
+            "data migration or deletion",
+            "concurrency and locking",
+            "security",
+            "secrets and sandboxing",
+            "Use `normal` otherwise",
+            "when unsure, use `high`",
+            "Owner-maintained project notes may name further high-risk areas; those count as `high` too",
+            "one short `risk_reason` sentence naming the category or saying why the task is ordinary",
+            "Name no project, host or person in the reason",
+            "Preserve an existing `risk` and `risk_reason`",
+        ):
+            assert guidance in answer_format
+        current = self.current_block(prompt)
+        assert current["risk"] == "high"
+        assert current["risk_reason"] == reason
 
     @pytest.mark.parametrize(
         ("budget_fm", "explicit", "expected"),

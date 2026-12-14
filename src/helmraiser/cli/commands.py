@@ -833,7 +833,7 @@ def _batch_summary(
     stopped: bool = False,
     held: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    statuses = ("landed", "awaiting_approval", "failed", "aborted")
+    statuses: tuple[str, ...] = ("landed", "awaiting_approval", "failed", "aborted")
     if any(item["status"] == "resuming" for item in outcomes):
         statuses += ("resuming",)
     entries = []

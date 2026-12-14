@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from rich.errors import MarkupError
 from typer.testing import CliRunner
 
 from helmraiser.cli import app, commands
@@ -224,6 +225,43 @@ def test_risk_flag_intake_output(tmp_project, data_dir, monkeypatch, as_json):
     fm = parse_frontmatter(path.read_text())["frontmatter"]
     assert fm["risk"] == "normal"
     assert fm["risk_reason"] == "Ordinary widget change."
+
+
+@pytest.mark.parametrize(
+    "as_json",
+    [
+        True,
+        pytest.param(
+            False,
+            marks=pytest.mark.xfail(
+                raises=MarkupError,
+                strict=True,
+                reason="Intake's human note renderer interprets reasons as Rich markup",
+            ),
+        ),
+    ],
+)
+def test_risk_flag_literal_owner_reason(tmp_project, data_dir, monkeypatch, as_json):
+    monkeypatch.setenv("COLUMNS", "120")
+    reason = "Mentions [tool.ruff] and a literal [/tag]."
+    text = COMPLETE.replace(
+        "status: draft\n", f"status: draft\nrisk: high\nrisk_reason: '{reason}'\n"
+    )
+    path = write_task(tmp_project, text)
+    use_adapter(monkeypatch, ScriptedPiAdapter({}))
+    args = ["intake", str(path), "--yes", "--data-dir", str(data_dir)]
+    if as_json:
+        args.append("--json")
+
+    result = runner.invoke(app, args, catch_exceptions=False)
+
+    assert result.exit_code == 0, result.output
+    summary = f"risk: high ({reason})"
+    if as_json:
+        assert summary in json.loads(result.output)["notes"]
+    else:
+        output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+        assert summary in output
 
 
 class TestParseProposal:

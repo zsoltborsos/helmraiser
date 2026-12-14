@@ -205,9 +205,8 @@ PAIR_PICKS = frozenset({"X", "Y", "tie"})
 PAIR_DECISIONS = frozenset({"judged", "failure", "tie"})
 TERMINAL_RUN_STATUSES = frozenset({"landed", "failed", "aborted"})
 PARKED_RUN_STATUSES = frozenset({"awaiting_approval"})
-# A run handed back to the worker (plan approved, or ``helmraiser retry``). It has no
-# process; its ``stage`` is where the worker resumes it: ``start``, ``implement`` or
-# ``verify``.
+# A run handed back to the worker (plan approved, retry, or reviewer quota hold).
+# It has no process; its ``stage`` is where the worker resumes it.
 RESUMING_RUN_STATUS = "resuming"
 # The stage of a pair's second run, which the claim of the first records as ``resuming``:
 # it has not started, and the worker runs it as a fresh pipeline run, not a resume.
@@ -232,6 +231,19 @@ RUN_STATUSES = frozenset(
 LIVE_RUN_STATUSES = RUN_STATUSES - TERMINAL_RUN_STATUSES - IDLE_RUN_STATUSES
 # A task with two nonterminal runs (a pair) shows the first of these that either has.
 _TASK_STATUS_PRECEDENCE = ("running", RESUMING_RUN_STATUS, "awaiting_approval")
+
+
+def review_park(
+    run: Mapping[str, Any], holds: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any] | None:
+    """The active quota hold that keeps this review from resuming, if any."""
+    from helmraiser.loop.spend import provider
+
+    if run["status"] == RESUMING_RUN_STATUS and run["stage"] == "review" and run["model_review"]:
+        name = provider(run["model_review"])
+        if name in holds:
+            return {"provider": name, "until": float(holds[name]["until"])}
+    return None
 
 
 def pair_loser(pair: Mapping[str, Any], runs: Mapping[str, Mapping[str, Any]]) -> str | None:
@@ -1537,7 +1549,8 @@ class Ledger:
         """The oldest ``resuming`` run ``work`` would resume next.
 
         At limit 1 a run waits while another is neither terminal nor resuming.
-        Higher limits allow safe siblings using the candidate's existing slot."""
+        Higher limits allow safe siblings using the candidate's existing slot.
+        A review waits for its recorded reviewer's provider hold to clear."""
         from helmraiser.ledger.scheduling import project_hold
 
         config = load_config() if config is None else config
@@ -1551,9 +1564,16 @@ class Ledger:
             sql += scope_sql
             params.extend(scope_params)
         sql += " ORDER BY r.started_at ASC"
+        holds = None
         for row in self._get_conn().execute(sql, params).fetchall():
             if row["run_id"] in exclude:
                 continue
+            run = dict(row)
+            if run["stage"] == "review":
+                if holds is None:
+                    holds = self.provider_holds(time.time(), prune_expired=False)
+                if review_park(run, holds) is not None:
+                    continue
             task = self.get_task(row["task_id"])
             if (
                 task
@@ -1566,7 +1586,7 @@ class Ledger:
                 )
                 is None
             ):
-                return dict(row)
+                return run
         return None
 
     def claim_resumable(
@@ -2324,23 +2344,36 @@ class Ledger:
         with self._write() as conn:
             self._set_state(conn, f"provider_hold:{provider}", value)
 
-    def provider_holds(self, now: float) -> dict[str, dict[str, Any]]:
-        """Active provider holds, dropping expired entries as they are read."""
+    @staticmethod
+    def _read_provider_holds(
+        conn: sqlite3.Connection, now: float
+    ) -> tuple[dict[str, dict[str, Any]], list[str]]:
+        rows = conn.execute(
+            "SELECT key, value FROM queue_state WHERE key LIKE 'provider_hold:%' ORDER BY key"
+        ).fetchall()
+        holds: dict[str, dict[str, Any]] = {}
+        expired: list[str] = []
+        for row in rows:
+            value = json.loads(str(row["value"]))
+            until = float(value["until"])
+            if until <= now:
+                expired.append(str(row["key"]))
+                continue
+            holds[str(row["key"]).split(":", 1)[1]] = {
+                "until": until,
+                "detail": value.get("detail"),
+            }
+        return holds, expired
+
+    def provider_holds(
+        self, now: float, *, prune_expired: bool = True
+    ) -> dict[str, dict[str, Any]]:
+        """Active provider holds; pass ``prune_expired=False`` for a read-only lookup."""
+        if not prune_expired:
+            holds, _ = self._read_provider_holds(self._get_conn(), now)
+            return holds
         with self._write() as conn:
-            rows = conn.execute(
-                "SELECT key, value FROM queue_state WHERE key LIKE 'provider_hold:%' ORDER BY key"
-            ).fetchall()
-            holds: dict[str, dict[str, Any]] = {}
-            expired: list[str] = []
-            for row in rows:
-                value = json.loads(str(row["value"]))
-                if float(value["until"]) <= now:
-                    expired.append(str(row["key"]))
-                    continue
-                holds[str(row["key"]).split(":", 1)[1]] = {
-                    "until": float(value["until"]),
-                    "detail": value.get("detail"),
-                }
+            holds, expired = self._read_provider_holds(conn, now)
             if expired:
                 conn.executemany(
                     "DELETE FROM queue_state WHERE key = ?", [(key,) for key in expired]

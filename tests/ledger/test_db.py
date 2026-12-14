@@ -2196,6 +2196,32 @@ class TestNextQueued:
 
 
 class TestResumable:
+    @pytest.mark.parametrize("release", ["expiry", "queue-resume"])
+    def test_reviewer_park_resumable(self, ledger, tmp_path, monkeypatch, release):
+        now = 1000.0
+        until = now + 1800
+        monkeypatch.setattr("helmraiser.ledger.db.time.time", lambda: now)
+        for started, stage in enumerate(("review", "verify"), start=1):
+            project = tmp_path / stage
+            spec = make_spec(project)
+            key = ledger.upsert_task(spec, render_task(spec))
+            ledger.create_run({**run_row(stage, key, str(project)), "started_at": started})
+            assert ledger.hand_back(stage, stage)
+        ledger.hold_provider("a", until, "quota")
+
+        assert ledger.next_resumable(config={})["run_id"] == "verify"
+        assert not ledger.claim_resumable("review", checked=True, config={})
+        if release == "expiry":
+            now = until
+        else:
+            ledger.resume_queue()
+        assert ledger.next_resumable(config={})["run_id"] == "review"
+        assert ledger.claim_resumable("review", checked=True, config={})
+        assert ledger.get_run("review")["status"] == "running"
+        if release == "expiry":
+            # Neither selection nor checked claim prunes the expired hold.
+            assert ledger.provider_holds(until - 1, prune_expired=False)["a"]["until"] == until
+
     def test_resuming_held_by_running_sibling_limit_one(self, ledger, tmp_path):
         for n, (run_id, status) in enumerate((("back", "resuming"), ("sibling", "running"))):
             spec = make_spec(tmp_path, run_id, status=status)

@@ -4,10 +4,10 @@
     "intake": {"model": "openai-codex/gpt-6.2-sol", "thinking": "high"},
     "plan": {"model": "openai-codex/gpt-6.2-sol", "thinking": "high"},
     "implement": {"model": "openai-codex/gpt-6.2-sol", "thinking": "high"},
-    "fallback": {"model": "openai-codex/gpt-6.2-astra", "thinking": "xhigh"},
-    "review": {"model": "openai-codex/gpt-6.2-astra", "thinking": "xhigh"},
+    "fallback": {"model": "openai-codex/gpt-6.3-astra", "thinking": "xhigh"},
+    "review": {"model": "openai-codex/gpt-6.3-astra", "thinking": "xhigh"},
     "scout": {"model": "opencode-go/deepseek-v4.1-flash", "thinking": "high"},
-    "judge": {"model": "openai-codex/gpt-6.2-astra", "thinking": "high"}
+    "judge": {"model": "openai-codex/gpt-6.3-astra", "thinking": "high"}
   },
   "routing": {
     "scout": {"model": "openai-codex/gpt-6.2-sol:high"}

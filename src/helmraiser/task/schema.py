@@ -15,6 +15,7 @@ from helmraiser.task.model import (
     STEP_SANDBOXES,
     TaskSpec,
     parse_depends_on,
+    parse_risk,
 )
 from helmraiser.task.paths import parse_paths, srt_protected_errors
 from helmraiser.task.project import load_project_defaults
@@ -63,6 +64,10 @@ def validate_task(task: TaskSpec) -> list[str]:
         errors.append(f"status must be one of {', '.join(STATUSES)}")
     if task.policy is not None and task.policy not in POLICIES:
         errors.append(f"policy must be one of {', '.join(POLICIES)}")
+    try:
+        parse_risk(task.risk, task.risk_reason)
+    except ValueError as exc:
+        errors.append(str(exc))
     if not isinstance(task.plan, bool):
         errors.append("plan must be a boolean")
     if not isinstance(task.experiment, bool):

@@ -298,3 +298,14 @@ def test_depends_on_constructed_invalid(tmp_path, dependencies):
 
 def test_depends_on_unknown_valid(tmp_path):
     assert validate_task(make_spec(tmp_path, depends_on=("unknown-task",))) == []
+
+
+def test_risk_flag_constructed_validation(tmp_path: Path):
+    spec = make_spec(tmp_path)
+    assert validate_task(spec) == []
+    assert validate_task(replace(spec, risk="normal")) == []
+    assert validate_task(replace(spec, risk="low")) == ["risk must be 'high' or 'normal'"]
+    assert validate_task(replace(spec, risk_reason="Ordinary.")) == ["risk_reason requires risk"]
+    assert validate_task(replace(spec, risk="high", risk_reason="  ")) == [
+        "risk_reason must be a non-empty string"
+    ]

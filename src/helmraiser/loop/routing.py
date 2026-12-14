@@ -480,34 +480,7 @@ def route_dispatch(
         return task, []
     headroom = calculate_headroom(usage_payload, config, now)
     decisions: list[dict[str, Any]] = []
-    if plan_config.get("enabled"):
-        model = task.models.get("plan")
-        subscription = spend.provider(model.model) if model else "unknown"
-        figures = headroom.get(subscription, {"has_headroom": False})
-        original = task.plan
-        if task.policy == "approve-plan-first":
-            reason = "policy_plan"
-        elif task.plan_explicit:
-            reason = "explicit_plan"
-        elif task.plan is True:
-            reason = "already_planned"
-        elif task.plan is False and figures["has_headroom"]:
-            task = replace(task, plan=True)
-            reason = "plan_headroom"
-        elif task.plan is False and _under_max_used(figures, plan_config.get("max_used")):
-            task = replace(task, plan=True)
-            reason = "plan_under_max_used"
-        else:
-            reason = "no_plan_headroom"
-        decisions.append(
-            {
-                "lever": "plan",
-                "from": original,
-                "to": task.plan,
-                "reason": reason,
-                "headroom": {subscription: figures},
-            }
-        )
+    pool_record = None
     if implement_routing:
         profiles = profile_models(task.project, config)
         default = profiles.get("implement")
@@ -516,7 +489,6 @@ def route_dispatch(
         overflow = ModelSpec.parse(overflow_text) if overflow_text else None
         outcome = None
         trigger = None
-        pool_record = None
         subscriptions = {
             spend.provider(model.model) if model else "unknown" for model in (default, candidate)
         }
@@ -622,6 +594,44 @@ def route_dispatch(
         if pool_record is not None:
             decision["pool"] = pool_record
         decisions.append(decision)
+    if plan_config.get("enabled"):
+        model = task.models.get("plan")
+        subscription = spend.provider(model.model) if model else "unknown"
+        plan_figures = headroom.get(subscription, {"has_headroom": False})
+        original = task.plan
+        if task.policy == "approve-plan-first":
+            reason = "policy_plan"
+        elif task.plan_explicit:
+            reason = "explicit_plan"
+        elif task.plan is True:
+            reason = "already_planned"
+        elif task.plan is False and plan_figures["has_headroom"]:
+            reason = "plan_headroom"
+        elif task.plan is False and _under_max_used(plan_figures, plan_config.get("max_used")):
+            reason = "plan_under_max_used"
+        else:
+            reason = "no_plan_headroom"
+        if reason in ("plan_headroom", "plan_under_max_used"):
+            effective_model = model or task.models.get("implement")
+            if (
+                pool_record is not None
+                and pool_record["outcome"] == "pool_selected"
+                and effective_model is not None
+                and spend.provider(effective_model.model) in (held_providers or {})
+            ):
+                reason = "plan_provider_held"
+            else:
+                task = replace(task, plan=True)
+        decisions.insert(
+            0,
+            {
+                "lever": "plan",
+                "from": original,
+                "to": task.plan,
+                "reason": reason,
+                "headroom": {subscription: plan_figures},
+            },
+        )
     return task, decisions
 
 

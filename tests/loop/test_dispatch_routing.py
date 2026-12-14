@@ -1157,6 +1157,35 @@ def _pool_readings(*, month=0.2, week=None, five_hours=None):
 
 
 @pytest.mark.parametrize(
+    ("used", "remaining", "trigger"),
+    [(0.2, 0.5, "plan_headroom"), (0.3, 0.95, "plan_under_max_used")],
+)
+def test_reviewer_park_automatic_plan(
+    dispatch_task, config, implement_pool, used, remaining, trigger
+):
+    config["routing"]["plan"] = {"enabled": True, "max_used": 0.7}
+    readings = _pool_readings() | {
+        "openai-codex": {
+            "week": {"fraction": used, "resets_at": NOW + WEEK * remaining, "source": "live"}
+        }
+    }
+    task = dispatch_task(risk="normal", models={"plan": CODEX})
+    holds = {"openai-codex": {"until": NOW + 900}}
+    for candidate, held, outcome, expected in (
+        (task, holds, "pool_selected", "plan_provider_held"),
+        (task, {}, "pool_selected", trigger),
+        (replace(task, risk="high"), holds, "pool_high_risk", trigger),
+    ):
+        effective, (plan, implement) = route_dispatch(candidate, config, readings, NOW, held)
+        assert (plan["lever"], implement["lever"]) == ("plan", "implement")
+        assert implement["pool"]["outcome"] == outcome
+        assert plan["reason"] == expected
+        assert plan["from"] is candidate.plan is False
+        assert plan["to"] is effective.plan is (expected == trigger)
+        assert candidate.models["implement"].render() == PROFILE
+
+
+@pytest.mark.parametrize(
     ("size", "effort"), [("S", "low"), ("M", "high"), ("L", "high"), (None, "high")]
 )
 def test_implement_pool_choice_thinking(dispatch_task, config, implement_pool, size, effort):

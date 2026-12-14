@@ -1742,6 +1742,71 @@ whole nested dictionaries.
   `overflow_no_headroom`, `overflow_held`, `overflow_same_provider`, `invalid_overflow`,
   `review_held` and `reviewer_equal`; explicit implementers and the existing provenance
   and profile guards still win.
+- **Implementer pool (opt-in).** Set `routing.implement.pool` to a block like this:
+
+  ```json
+  {
+    "enabled": true,
+    "entries": [
+      {"model": "pool-provider/model-a:low", "weight": 1, "hard_thinking": "high"},
+      {"model": "pool-provider/model-b:medium", "weight": 3}
+    ],
+    "control_share": 0.25,
+    "fallback": "fallback-provider/model-c:high",
+    "month_ahead": 0.10,
+    "window_max": 0.8
+  }
+  ```
+
+  An absent block or `enabled: false` leaves routing unchanged. The pool is independent
+  of `routing.implement.enabled`. It needs the implement profile and effective reviewer,
+  not a fallback profile, and only tasks with `risk: normal` and no explicit implementer
+  are eligible. An active, unexpired experiment disables the pool for all tasks, even
+  tasks with `experiment: false` and in previews that do not evaluate arms. The reviewer
+  is unchanged.
+
+  All entries must share one provider so they are paced against one subscription. That
+  provider must not be held, and its month reading must have known usage and elapsed
+  fractions. Usage must be strictly below `target × elapsed + month_ahead` (default
+  `0.10`, or 10 percentage points), or, during `routing.ramp_hours`, strictly below
+  `target` itself. The target is clamped to the subscription's `stop_at`, as above.
+  Reported week and 5 h windows with known usage must each be strictly below
+  `window_max` (default `0.8`). Missing short windows do not prevent selection.
+
+  Helmraiser hashes the full task ID with SHA-256 so the worker, the claiming process,
+  and previews make the same draw without sharing random state. A `control_share`
+  fraction (default `0.25`, from 0 inclusive to 1 exclusive) stays on the implement
+  profile without consulting overflow or the paced fallback triggers. The remaining
+  fraction draws from usable entries in order, in proportion to their positive weights.
+  Entries may name the same model at different thinking levels. `hard_thinking` replaces
+  an entry's thinking level for `M`, `L`, or missing size, but not for `S`.
+  A selected entry uses the pool's required `fallback` unless the task explicitly sets
+  `models.fallback`. An effective fallback matching the reviewer rules out the pool;
+  entries matching the reviewer are skipped. Both comparisons ignore thinking level.
+  With caps enforced, entries that would hit `stop_at` (including never-startable
+  entries) are skipped using the same candidate roles, readings and time as admission.
+  Weights are applied only to the remaining entries.
+
+  Pool routing adds a `pool` object to the single `lever: implement` routing event,
+  not a second event. After the existing provenance, explicit implementer and missing
+  profile guards, the pool checks these outcomes in order:
+
+  1. `pool_invalid_config`, `pool_experiment_active`, `pool_high_risk`,
+     `pool_risk_unassessed`, `pool_fallback_is_reviewer`, `pool_provider_held`.
+  2. `pool_no_month_reading`, `pool_month_ahead`, `pool_week_busy`, `pool_5h_busy`.
+  3. `pool_control`, `pool_reviewer_equal` (all entries match the reviewer),
+     `pool_capped` (all remaining entries hit caps), or `pool_selected`.
+
+  The object includes `outcome`, `risk`, `size`, `control` (null before a draw), the
+  rendered `entry` (null when not selected), `skipped` entries with `model` and `why`,
+  and pacing `windows` with `used`, `elapsed`, `target`, `in_ramp`, and `limit` once
+  pacing is checked. `error` explains invalid config; a selection records the fallback
+  change as `fallback: {from, to}`, even if an explicit fallback stays the same.
+  The pool provider is also included in the event's regular `headroom` figures.
+  Selection and control bypass the other implement levers. High-risk and unassessed
+  outcomes bypass overflow but can still use either paced fallback trigger. Other
+  outcomes fall through to the usual levers: if one changes the implementer, the
+  top-level `reason` names that lever, while `pool.outcome` still explains the pool.
 
 ### Spend and caps
 

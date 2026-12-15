@@ -242,6 +242,17 @@ def test_implement_pool_settings():
     assert pool_settings(_pool_config(control_share=0)).control_share == 0
 
 
+def test_implement_pool_sizes_settings():
+    assert pool_settings(_pool_config()).sizes == ("S",)
+    assert pool_settings(_pool_config(sizes=["S", "M"])).sizes == ("S", "M")
+
+
+@pytest.mark.parametrize("sizes", ["S", [], ["XL"], ["s"], ["S", "S"], None, [["S"]]])
+def test_implement_pool_sizes_invalid(sizes):
+    with pytest.raises(ValueError, match=r"pool\.sizes"):
+        pool_settings(_pool_config(sizes=sizes))
+
+
 @pytest.mark.parametrize(
     ("block", "field"),
     [

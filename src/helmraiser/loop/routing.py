@@ -160,6 +160,7 @@ class PoolSettings:
     control_share: float
     month_ahead: float
     window_max: float
+    sizes: tuple[str, ...]
     fix_minor: bool = True
 
 
@@ -200,6 +201,14 @@ def pool_settings(config: dict[str, Any]) -> PoolSettings | None:
     fix_minor = block.get("fix_minor", True)
     if not isinstance(fix_minor, bool):
         raise ValueError("pool.fix_minor must be a boolean")
+    raw_sizes = block.get("sizes", ["S"])
+    if (
+        not isinstance(raw_sizes, list)
+        or not raw_sizes
+        or any(not isinstance(size, str) or size not in ("S", "M", "L") for size in raw_sizes)
+        or len(set(raw_sizes)) != len(raw_sizes)
+    ):
+        raise ValueError("pool.sizes must be a non-empty list of unique sizes (S, M, L)")
     raw_entries = block.get("entries")
     if not isinstance(raw_entries, list) or not raw_entries:
         raise ValueError("pool.entries must be a non-empty list")
@@ -232,6 +241,7 @@ def pool_settings(config: dict[str, Any]) -> PoolSettings | None:
         control_share,
         _pool_number(block.get("month_ahead", 0.10), "pool.month_ahead"),
         _pool_number(block.get("window_max", 0.8), "pool.window_max"),
+        sizes=tuple(raw_sizes),
         fix_minor=fix_minor,
     )
 

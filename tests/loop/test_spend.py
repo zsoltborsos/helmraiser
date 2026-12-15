@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import time
+from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any
 
@@ -14,9 +15,11 @@ from helmraiser.loop.spend import (
     SUBSCRIPTION_WINDOWS,
     WINDOWS,
     batch_stop_block,
+    cost_entries,
     never_startable,
     never_startable_text,
     provider,
+    run_cost_by_provider,
     spend_by_provider,
     spend_entries,
     stop_block,
@@ -117,6 +120,48 @@ def test_live_remainder_uses_open_iteration_provider(ledger, make_task):
         (now - 30, "opencode-go", 0.0),
         (now - 30, "opencode-go", 0.75),
     ]
+
+
+def test_pool_grouping_run_cost_by_provider(ledger, make_task):
+    now = 2_000_000_000.0
+    task = make_task()
+    ledger.upsert_task(task, "snapshot")
+    ledger.create_run(
+        {
+            "run_id": "finished",
+            "task_id": task.task_id,
+            "project": str(task.project),
+            "status": "landed",
+            "policy": "review",
+            "isolation": "none",
+            "model_implement": "opencode-go/implement",
+            "model_review": "openai-codex/review",
+            "model_plan": "other/plan",
+            "plan_cost_usd": 0.30,
+            "pi_version": "0.87.1",
+            "cost_usd": 2.00,
+            "started_at": now - 100,
+            "ended_at": now,
+        }
+    )
+    with ledger._get_conn() as conn:
+        conn.executemany(
+            "INSERT INTO iterations (run_id,n,session_id,model,started_at,ended_at,cost_usd) "
+            "VALUES ('finished',?,'s',?,?,?,?)",
+            [
+                (1, "opencode-go/implement", now - 90, now - 80, 0.80),
+                (2, "openai-codex/fallback", now - 70, now - 60, 0.40),
+            ],
+        )
+
+    run = ledger.get_run("finished")
+    split = run_cost_by_provider(ledger, run)
+    assert split == pytest.approx({"opencode-go": 0.80, "openai-codex": 0.90, "other": 0.30})
+    assert sum(split.values()) == pytest.approx(run["cost_usd"])
+    entry_totals = defaultdict(float)
+    for _, model, cost in cost_entries(ledger, now - 200):
+        entry_totals[provider(model)] += cost
+    assert split == pytest.approx(entry_totals)
 
 
 # ── Subscription usage meter ──────────────────────────────────────────

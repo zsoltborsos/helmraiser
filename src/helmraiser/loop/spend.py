@@ -32,6 +32,25 @@ def provider(model: str) -> str:
     return model.split("/", 1)[0]
 
 
+def run_cost_by_provider(ledger: Ledger, run: dict[str, Any]) -> dict[str, float]:
+    """Split a whole run's cost across its iteration, plan, and review providers."""
+    costs: dict[str, float] = defaultdict(float)
+    iteration_total = 0.0
+    for iteration in ledger.iterations(str(run["run_id"])):
+        cost = float(iteration["cost_usd"] or 0.0)
+        costs[provider(str(iteration["model"]))] += cost
+        iteration_total += cost
+
+    plan_cost = 0.0
+    if run["model_plan"] is not None:
+        plan_cost = float(run["plan_cost_usd"] or 0.0)
+        costs[provider(str(run["model_plan"]))] += plan_cost
+    costs[provider(str(run["model_review"]))] += (
+        float(run["cost_usd"] or 0.0) - iteration_total - plan_cost
+    )
+    return dict(costs)
+
+
 def cost_entries(
     ledger: Ledger, since: float, hidden: Collection[str] = ()
 ) -> list[tuple[float, str, float]]:
@@ -353,7 +372,7 @@ def short_provider(name: str) -> str:
     return SHORT_PROVIDERS.get(name, name)
 
 
-def _ordered(names: Any) -> list[str]:
+def ordered_providers(names: Collection[str]) -> list[str]:
     known = [name for name in PROVIDER_ORDER if name in names]
     return known + sorted(n for n in names if n not in known)
 
@@ -363,7 +382,7 @@ def usage_summary(
 ) -> str:
     """Compact subscription usage, optionally with elapsed time and headroom."""
     parts = []
-    for name in _ordered(usage_payload):
+    for name in ordered_providers(usage_payload):
         windows = usage_payload[name]
         window_parts = []
         for window in SUBSCRIPTION_WINDOWS:

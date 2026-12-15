@@ -18,6 +18,7 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.leeboard import find_lb, lb_environment, leeboard_identity
 from helmraiser.loop import spend
+from helmraiser.loop.budget import PAUSE_SECONDS
 from helmraiser.loop.preflight import classify_preflight_step as classify_preflight_step
 from helmraiser.loop.preflight import create_throwaway_worktree, remove_throwaway_worktree
 from helmraiser.loop.preflight import failed_scout_preflight as failed_scout_preflight
@@ -796,6 +797,12 @@ def execute_scout(
         usage = _usage_dict(result.usage.tokens_in, result.usage.tokens_out, result.usage.cost_usd)
         raw_tail = "\n".join(result.final_text.splitlines()[-40:])
         if not result.ok:
+            if result.error_kind == "quota":
+                ledger.hold_provider(
+                    spend.provider(model.render()),
+                    time.time() + PAUSE_SECONDS,
+                    result.error_message,
+                )
             raise ScoutError(result.error_message or result.error_kind or "pi scout failed")
         candidates = parse_candidates(result.final_text, defaults.scout_exclude, rejected=rejected)
 

@@ -7,6 +7,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
@@ -772,6 +773,50 @@ def test_scout_fallback_force_still_requires_usable_model(
     assert f"no headroom: {scout['fallback']}" in error
     assert Ledger(data_dir / "helmraiser.db").list_scouts() == []
     assert fake_pi.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("message", "quota"),
+    [("quota exhausted for this billing period", True), ("upstream disconnected", False)],
+)
+def test_scout_fallback_session_failure_holds_only_on_quota(
+    scout_fallback_config,
+    tmp_project,
+    tmp_path,
+    fake_pi,
+    scout_srt_log,
+    monkeypatch,
+    message,
+    quota,
+):
+    from helmraiser.loop import scout as scout_module
+    from helmraiser.loop.budget import PAUSE_SECONDS
+
+    scout, fractions = scout_fallback_config
+    fractions["openai-codex"] = 0.90
+    fixed_now = time.time()
+    monkeypatch.setattr(scout_module, "time", SimpleNamespace(time=lambda: fixed_now))
+    data_dir = tmp_path / "data"
+    fake_pi.write_script(
+        {"sessions": {"*-scout": {"stop_reason": "error", "error_message": message}}}
+    )
+
+    result = run_scout(tmp_project, data_dir)
+
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.output)["error"] == message
+    (call,) = fake_pi.calls()
+    assert call["argv"][call["argv"].index("--model") + 1] == scout["fallback"]
+    ledger = Ledger(data_dir / "helmraiser.db")
+    (row,) = ledger.list_scouts()
+    assert (row["outcome"], row["model"], row["error"]) == ("failed", scout["fallback"], message)
+    holds = ledger.provider_holds(fixed_now)
+    if quota:
+        assert holds == {
+            "opencode-go": {"until": fixed_now + PAUSE_SECONDS, "detail": message, "manual": False}
+        }
+    else:
+        assert holds == {}
 
 
 class TestScoutCommand:

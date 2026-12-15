@@ -17,6 +17,7 @@ from typing import Any, Protocol, Required, TypedDict
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.leeboard import find_lb, lb_environment, leeboard_identity
+from helmraiser.loop import spend
 from helmraiser.loop.preflight import classify_preflight_step as classify_preflight_step
 from helmraiser.loop.preflight import create_throwaway_worktree, remove_throwaway_worktree
 from helmraiser.loop.preflight import failed_scout_preflight as failed_scout_preflight
@@ -30,6 +31,7 @@ from helmraiser.loop.scout_state import draft_rows as draft_rows
 from helmraiser.loop.scout_state import head_commit as head_commit
 from helmraiser.loop.scout_state import scout_due_at as scout_due_at
 from helmraiser.loop.scout_state import scout_gate as scout_gate
+from helmraiser.loop.scout_state import select_scout_model
 from helmraiser.pi.adapter import session_id_for
 from helmraiser.pi.directives import render_scout_directives
 from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest
@@ -720,7 +722,7 @@ def execute_scout(
     current_time = time.time() if now is None else now
     limit = effective_scout_limit(requested, config)
     if not force and not gate_checked:
-        scout_gate(
+        model_text = scout_gate(
             repo,
             ledger,
             config,
@@ -729,8 +731,11 @@ def execute_scout(
             lens=lens,
             automatic=automatic,
         )
-    scout_config = _routing_scout(config)
-    model = ModelSpec.parse(str(scout_config.get("model")))
+    else:
+        live = spend.live_for(ledger, config, current_time, refresh=force)
+        usage_payload = spend.usage(ledger, config, current_time, live=live)
+        model_text = select_scout_model(ledger, config, current_time, usage_payload)
+    model = ModelSpec.parse(model_text)
     commit = head_commit(repo)
     scout_id = scout_id or resolve_run_id(None)
     rundir = RunDir(scout_id, data_dir).create()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -710,6 +711,67 @@ def test_missing_scout_model(cli_config, tmp_project, tmp_path, fake_pi, args):
     }
     assert not base.exists()
     assert not fake_pi.calls()
+
+
+@pytest.fixture
+def scout_fallback_config(cli_config, tmp_project, monkeypatch):
+    cli_config["routing"]["scout"].update(
+        enabled=True,
+        focus_projects=[str(tmp_project)],
+        fallback="opencode-go/scout-backup:medium",
+    )
+    cli_config["subscriptions"]["opencode-go"] = {"live": False}
+    fractions = {"openai-codex": 0.10, "opencode-go": 0.10}
+    monkeypatch.setattr(
+        spend,
+        "live_for",
+        lambda ledger, config, now, *, refresh: {
+            provider: {"week": {"fraction": fraction, "resets_at": now + spend.WEEK_SECONDS / 2}}
+            for provider, fraction in fractions.items()
+        },
+    )
+    return cli_config["routing"]["scout"], fractions
+
+
+@pytest.mark.parametrize("primary", ["usable", "held", "exhausted"])
+def test_scout_fallback_selects_and_records_model(
+    scout_fallback_config, tmp_project, tmp_path, fake_pi, scout_srt_log, primary
+):
+    scout, fractions = scout_fallback_config
+    data_dir = tmp_path / "data"
+    ledger = Ledger(data_dir / "helmraiser.db")
+    if primary == "held":
+        ledger.hold_provider("openai-codex", time.time() + 3600, "maintenance", manual=True)
+    elif primary == "exhausted":
+        fractions["openai-codex"] = 0.90
+    fake_pi.write_script({"sessions": {"*-scout": {"text": "[]"}}})
+    expected = scout["model"] if primary == "usable" else scout["fallback"]
+
+    result = run_scout(tmp_project, data_dir)
+
+    assert result.exit_code == 0, result.output
+    (call,) = fake_pi.calls()
+    assert call["argv"][call["argv"].index("--model") + 1] == expected
+    (row,) = ledger.list_scouts()
+    assert row["model"] == expected
+
+
+def test_scout_fallback_force_still_requires_usable_model(
+    scout_fallback_config, tmp_project, tmp_path, fake_pi, scout_srt_log
+):
+    scout, fractions = scout_fallback_config
+    fractions.update({"openai-codex": 0.90, "opencode-go": 0.90})
+    data_dir = tmp_path / "data"
+    fake_pi.write_script({"sessions": {"*-scout": {"text": "[]"}}})
+
+    result = run_scout(tmp_project, data_dir, "--force")
+
+    assert result.exit_code == 1, result.output
+    error = json.loads(result.output)["error"]
+    assert f"no headroom: {scout['model']}" in error
+    assert f"no headroom: {scout['fallback']}" in error
+    assert Ledger(data_dir / "helmraiser.db").list_scouts() == []
+    assert fake_pi.calls() == []
 
 
 class TestScoutCommand:

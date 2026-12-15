@@ -1763,6 +1763,7 @@ whole nested dictionaries.
   ```json
   {
     "enabled": true,
+    "sizes": ["S"],
     "entries": [
       {"model": "pool-provider/model-a:low", "weight": 1, "hard_thinking": "high"},
       {"model": "pool-provider/model-b:medium", "weight": 3}
@@ -1776,11 +1777,14 @@ whole nested dictionaries.
   ```
 
   An absent block or `enabled: false` leaves routing unchanged. The pool is independent
-  of `routing.implement.enabled`. Only tasks with `risk: normal` and no explicit
-  implementer are eligible. Pool selection itself needs the implement profile and
-  effective reviewer, not a fallback profile. However, `helmraiser work` and
-  `helmraiser worker start` still require a resolved fallback role in their model
-  readiness checks before routing; `pool.fallback` does not satisfy those checks.
+  of `routing.implement.enabled`. Only tasks with `risk: normal`, no explicit
+  implementer, and a size listed in `sizes` are eligible. `sizes` is an optional
+  non-empty list of distinct, case-sensitive values (`S`, `M`, or `L`) and defaults
+  to `["S"]`. An unsized task is never eligible. Pool selection itself needs the
+  implement profile and effective reviewer, not a fallback profile. However,
+  `helmraiser work` and `helmraiser worker start` still require a resolved fallback
+  role in their model readiness checks before routing; `pool.fallback` does not
+  satisfy those checks.
   An active, unexpired experiment disables the pool for all tasks, even tasks with
   `experiment: false` and in previews that do not evaluate arms. The reviewer is
   unchanged. A `pool_selected` task can start while the reviewer’s provider is held;
@@ -1809,7 +1813,8 @@ whole nested dictionaries.
   profile without consulting overflow or the paced fallback triggers. The remaining
   fraction draws from usable entries in order, in proportion to their positive weights.
   Entries may name the same model at different thinking levels. `hard_thinking` replaces
-  an entry's thinking level for `M`, `L`, or missing size, but not for `S`.
+  an entry's thinking level only for eligible `M` and `L` tasks, so it is never used
+  with the default `sizes`.
   A selected entry uses the pool's required `fallback` unless the task explicitly sets
   `models.fallback`. An effective fallback matching the reviewer rules out the pool;
   entries matching the reviewer are skipped. Both comparisons ignore thinking level.
@@ -1822,7 +1827,8 @@ whole nested dictionaries.
   profile guards, the pool checks these outcomes in order:
 
   1. `pool_invalid_config`, `pool_experiment_active`, `pool_high_risk`,
-     `pool_risk_unassessed`, `pool_fallback_is_reviewer`, `pool_provider_held`.
+     `pool_risk_unassessed`, `pool_size_excluded`, `pool_fallback_is_reviewer`,
+     `pool_provider_held`.
   2. `pool_no_month_reading`, `pool_month_ahead`, `pool_week_busy`, `pool_5h_busy`.
   3. `pool_control`, `pool_reviewer_equal` (all entries match the reviewer),
      `pool_capped` (all remaining entries hit caps), or `pool_selected`.

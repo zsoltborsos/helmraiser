@@ -769,6 +769,25 @@ def test_work_skips_held_provider_and_runs_next_provider(
     assert "opencode-go" in batch["summary"]["held_providers"]
 
 
+def test_manual_hold_skips_implement_provider(
+    tmp_project: Path, data_dir: Path, fake_pi: FakePi, cli_config: dict
+):
+    models = {"implement": "opencode-go/implement", "review": "openai-codex/check"}
+    task_id = _queue_task(tmp_project, data_dir, models=models)
+    ledger = Ledger(data_dir / "helmraiser.db")
+    until = time.time() + 600
+    ledger.hold_provider("opencode-go", until, "saving for eval", manual=True)
+
+    result = runner.invoke(app, ["work", "--once", "--json", "--data-dir", str(data_dir)])
+
+    assert result.exit_code == 0, result.output
+    skipped, batch = [json.loads(line) for line in result.output.strip().splitlines()]
+    assert skipped == {"skipped": task_id, "reason": "quota:opencode-go", "until": until}
+    assert batch["summary"]["skipped_task_ids"] == [task_id]
+    assert ledger.get_task(task_id)["status"] == "queued"
+    assert fake_pi.calls() == []
+
+
 def test_work_skips_task_whose_review_provider_is_held(
     tmp_project: Path, data_dir: Path, fake_pi: FakePi, cli_config: dict
 ):

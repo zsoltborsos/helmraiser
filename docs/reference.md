@@ -2537,7 +2537,7 @@ failures as `host_drop_failed` events.
 | `helmraiser doctor --exposure [repo]` | Emits 12 stable component/probe rows (pi session, command, setup and service container × loopback, `~/.ssh` and SSH agent), or one JSON object. Loopback is a listener on a random host `127.0.0.1` (and `::1`) port, tried directly, through every proxy in the component's environment (HTTP `CONNECT`, forwarded `GET`, SOCKS5) and, from the container, through `host.docker.internal` and its gateway. Each row carries a positive control (`control: ok\|failed\|n/a`, `[control …]` in text): an allowed listener, a readable token file, or the same probe run on the host; a failed control makes the row `error`, never `blocked`. Exit 0 means every available target was blocked; 1 means exposed/error; 2 means evidence is incomplete because srt or Docker was skipped. An absent host SSH agent is a neutral skip. |
 | `helmraiser status` | Queue depth, running runs, runs waiting for the worker to resume them, awaiting approvals, held tasks with their holder runs or unmet-dependency reasons, failures and landings in the last 24 h (`--json`: `failed` and `landed` lists, by when the run ended), provider spend and subscription routing headroom. It refreshes `status.json` only when its content changes |
 | `helmraiser stats [--since 24h\|7d\|30d\|90d\|all] [--project PATH] [--json]` | Read-only dashboard outcome, quality, cost, latency, scout funnel and weekly aggregates |
-| `helmraiser report [--since 24h\|7d\|30d] [--models [--by model\|setup]]` | Morning report in markdown: Landed, Awaiting your approval, Failed, Cost; `--models` appends a per-implement-model table, or per model setup with `--by setup` |
+| `helmraiser report [--since 24h\|7d\|30d] [--models [--by model\|setup\|pool]] [--json]` | Morning report: Landed, Awaiting your approval, Failed, Cost; `--models` appends a table grouped by implement model, whole setup, or implement model, task size, risk and pool control |
 | `helmraiser preflight <repo> [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
 | `helmraiser ledger compact [--no-vacuum] [--no-run-files] [--json] [--data-dir PATH]` | Manually slims stored pi tool results and vacuums the ledger with the worker stopped (see [Compacting the ledger](#compacting-the-ledger)) |
@@ -2779,6 +2779,49 @@ cycles), `severe_first_review` (first review had a severe finding),
 `cost_per_landed`, `tokens_per_run` (in + out), and
 `opencode_go_share_per_landed` — the fraction of the opencode-go monthly
 allowance the model's iteration costs used, per landed run.
+
+#### Pool grouping
+
+`helmraiser report --since 7d --models --by pool` compares implementers on tasks
+of the same size and risk, with control runs in separate rows. Add `--json` for
+machine-readable rows under `"models"`. Only runs that **started** in the window
+count. Each row groups by `(model, size, risk, control)` and rows with the most
+runs appear first.
+
+`size` and `risk` come from the frontmatter in the run directory's `task.md`.
+If that snapshot can't be read, the report uses the ledger's task snapshot;
+it never reads the live task file. A readable run snapshot takes precedence
+even when a field is missing. `control` is true only if a recorded `routing`
+event has `lever: implement` and `pool.outcome: pool_control`. All other runs
+are false, including pool-selected runs and runs whose implementer was decided
+outside the pool. Use `helmraiser log` to see the specific routing outcomes.
+
+| Column | Meaning |
+|--------|---------|
+| `model` | Recorded implement model, including its thinking suffix. Unpicked pairs with different recorded models use `hidden` as above. |
+| `size` | Recorded task size, or `-` if missing. |
+| `risk` | `high`, `normal`, or `not assessed` if neither was recorded. |
+| `control` | Whether the implement routing event recorded `pool_control`. |
+| `runs` | Number of runs in the group. |
+| `landed` | Runs that landed. |
+| `failed` | Failed or aborted runs, excluding deliberate rejections. |
+| `review_rounds` | Runs with automated review feedback, counted once per run. |
+| `escalated` | Runs marked as escalated, including pool fix rounds recorded as escalations. |
+| `escalation_reasons` | Counts of recorded escalation events by reason. `pool_review` marks a pool fix round on the fallback model rather than a regular escalation. |
+| `severe_first_review` | Runs with a severe finding in the first review. |
+| `reworks` | Total owner rework requests after a run reached approval, separate from automated review feedback. |
+| `avg_active_minutes` | Mean completed active time of ended runs, or `null` if none ended. Uses `run_start`, `run_resume` and `run_end` events to exclude time waiting for approval or a held provider. Unlike this measure, `avg_minutes` in the other groupings is elapsed wall time. Historical runs without usable segment events fall back to elapsed time. |
+| `cost_usd` | Whole-run cost of all runs in the group. |
+| `cost_per_landed` | Group cost divided by the number of landed runs, or `null` if none landed. |
+| `cost_per_landed_by_provider` | Cost on each provider across all runs in the group (including failures and unfinished runs), divided by the number of landed runs, or `null` if none landed. |
+
+The provider split charges iterations (including fallback iterations) to the
+models that ran them, plan cost to the recorded plan model, and the remainder
+to the recorded review model. Blinded runs' spend is attributed to `hidden`
+without revealing provider names. JSON keeps full provider names and rounds
+dollar amounts to four decimal places. Markdown uses short provider labels and
+two decimals for the split (e.g. `go=0.41, codex=0.88`), or `-` when there is no
+split.
 
 ### Comparing runs
 

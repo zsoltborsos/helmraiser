@@ -202,7 +202,7 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
 
   Decided 2026-12-15 from a blind replay: pool models matched the implement profile on small tasks
   but not on medium or large ones, so the pool takes small tasks only; and an owner command holds a
-  subscription by hand. Queued: `pool-sizes` (pool `sizes`, default small only),
+  subscription by hand. Landed 2026-12-15: `pool-sizes` (pool `sizes`, default small only) and
   `manual-provider-hold` (`caps hold` / `caps release`).
 
   Then: set `risk` in the helmraiser-tasks skill, enable the pool on the owner's word, and judge it
@@ -215,7 +215,7 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
   First candidate: findings still listed in the last review of landed runs (115 from 71 of 154 runs in 14
   days), which nothing tracks. Next: package security alerts. Failed CI is too rare to be worth a check.
   Decided 2026-12-15: scouts move to a Go model, with a fallback model while Go is held or out of
-  headroom (queued: `scout-fallback-model`); after that, the leftover-findings check as a routine job on
+  headroom (landed 2026-12-15: `scout-fallback-model`, `routing.scout.fallback`); after that, the leftover-findings check as a routine job on
   Go with a fallback, reporting only open, unrecorded findings.
 - **Decide the second machine's slot count** with the load review on 20 December. Three heavy batches at once made timing-sensitive tests fail there (such as `test_retry_uses_remaining_timeout`).
 - **Measure `land` integration on the large monorepo** (landed 2026-12-12, `land-integrates-moved-base`). Compare `rework --rebase` rounds and approval-to-landed time with the week from 2026-12-07 (22 rounds for 33 tasks), then decide on batching several approved PRs into one CI run, skipping CI for docs-only base moves, or path leases at dispatch.

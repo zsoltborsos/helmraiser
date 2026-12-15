@@ -269,7 +269,8 @@ def test_unknown():
 
 @pytest.mark.parametrize("lens", ["state", "docs", "tests", "guardrails"])
 @pytest.mark.parametrize("failed", [False, True])
-def test_execution(tmp_project, tmp_path, monkeypatch, available_headroom, lens, failed):
+@pytest.mark.usefixtures("available_headroom")
+def test_execution(tmp_project, tmp_path, monkeypatch, lens, failed):
     import json
     from pathlib import Path
 

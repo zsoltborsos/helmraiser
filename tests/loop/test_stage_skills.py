@@ -12,8 +12,10 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.loop.scout import execute_scout
 from helmraiser.pi import skills
 from helmraiser.pi.adapter import PiJsonAdapter
-from tests.cli.test_scout_requests import available_headroom  # noqa: F401
-from tests.cli.test_scout_requests import config_for
+from tests.cli.test_scout_requests import (
+    available_headroom,  # noqa: F401
+    config_for,
+)
 from tests.loop.test_evidence_review_merge import verdict_text
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
@@ -82,9 +84,8 @@ async def test_run_stages_get_their_stage_skills(make_task, make_run, tmp_projec
 
 
 @pytest.mark.parametrize("folder", [True, False])
-def test_scout_session_gets_scout_skills(
-    tmp_project, tmp_path, monkeypatch, available_headroom, folder
-):
+@pytest.mark.usefixtures("available_headroom")
+def test_scout_session_gets_scout_skills(tmp_project, tmp_path, monkeypatch, folder):
     own = commit_project_skill(tmp_project)
     if folder:
         scout_skill = skill(skills.SKILLS_ROOT / "scout", "codebase-design")

@@ -17,8 +17,10 @@ from helmraiser.task.loader import load_task
 from helmraiser.task.model import TaskSpec, VerifyStep
 from helmraiser.utils.markdown import parse_frontmatter
 from tests.cli.test_scout_drafts import candidate
-from tests.cli.test_scout_requests import available_headroom  # noqa: F401
-from tests.cli.test_scout_requests import config_for
+from tests.cli.test_scout_requests import (
+    available_headroom,  # noqa: F401
+    config_for,
+)
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 pytestmark = pytest.mark.usefixtures("available_headroom")

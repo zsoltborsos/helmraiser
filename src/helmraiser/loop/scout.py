@@ -25,14 +25,13 @@ from helmraiser.loop.preflight import failed_scout_preflight as failed_scout_pre
 from helmraiser.loop.preflight import normalize_scout_preflight as normalize_scout_preflight
 from helmraiser.loop.scout_state import DROP_CLASSES as DROP_CLASSES
 from helmraiser.loop.scout_state import ScoutError as ScoutError
-from helmraiser.loop.scout_state import _routing_scout
+from helmraiser.loop.scout_state import _routing_scout, select_scout_model
 from helmraiser.loop.scout_state import configured_focus_projects as configured_focus_projects
 from helmraiser.loop.scout_state import configured_paused_projects as configured_paused_projects
 from helmraiser.loop.scout_state import draft_rows as draft_rows
 from helmraiser.loop.scout_state import head_commit as head_commit
 from helmraiser.loop.scout_state import scout_due_at as scout_due_at
 from helmraiser.loop.scout_state import scout_gate as scout_gate
-from helmraiser.loop.scout_state import select_scout_model
 from helmraiser.pi.adapter import session_id_for
 from helmraiser.pi.directives import render_scout_directives
 from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest

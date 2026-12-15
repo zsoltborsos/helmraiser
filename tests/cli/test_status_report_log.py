@@ -439,23 +439,26 @@ def test_status_resuming_held_free_line_unchanged(ledger, data_dir, tmp_path, mo
     assert line == f"Resuming: back {spec.task_id} at verify"
 
 
-def test_reviewer_park_batch_totals_count_only_latest_outcome_per_run():
+@pytest.mark.parametrize("plan_approval", [False, True])
+def test_reviewer_park_batch_totals_preserve_nonparked_segments(plan_approval):
     first, second = "sameprefix-first", "sameprefix-second"
+    approval = ((second, "awaiting_approval", 1, 3),) if plan_approval else ()
     outcomes = [
         {"run_id": run_id, "status": status, "cost_usd": cost, "minutes": minutes}
         for run_id, status, cost, minutes in (
             (first, "resuming", 1, 2),
             (first, "resuming", 3, 5),
-            (second, "landed", 2.5, 4),
+            *approval,
+            (second, "landed", 2 if plan_approval else 2.5, 4),
             (first, "awaiting_approval", 4, 6),
         )
     ]
     summary = commands._batch_summary(outcomes, set())
-    assert summary["total_cost_usd"] == 6.5
-    assert summary["total_minutes"] == 10
+    assert summary["total_cost_usd"] == (6 if plan_approval else 6.5)
+    assert summary["total_minutes"] == (13 if plan_approval else 10)
     assert summary["counts"] == {
         "resuming": 2,
-        "awaiting_approval": 1,
+        "awaiting_approval": 2 if plan_approval else 1,
         "landed": 1,
         "failed": 0,
         "aborted": 0,

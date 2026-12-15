@@ -614,8 +614,8 @@ class GovernedRun:
             run_id=run_id,
             **overrides,
         )
-        if row["stage"] == "review" or run._pool_enabled():
-            # Any continuation that can park must use the reviewer the ledger checks.
+        if row["stage"] == "review":
+            # A parked review resumes with the reviewer whose provider it waited for.
             run.task = replace(
                 run.task,
                 models={**run.task.models, "review": ModelSpec.parse(row["model_review"])},
@@ -1256,7 +1256,7 @@ class GovernedRun:
         assert self.worktree is not None
         self._stage("verify")
         # Before the services: a run they fail keeps its work and resumes here, not at start.
-        self._commit_retry_work()
+        self._commit_retry_work(force_untracked=review_feedback)
         self._start_services()
         if not self._verify_existing_head():
             failed = ", ".join(r.name for r in self.last_results if not r.passed)
@@ -3024,6 +3024,8 @@ class GovernedRun:
         )
         if parked is not None:
             self._write_summary(outcome)
+            # The reviewer may have changed on an earlier, non-review resume.
+            self.ledger.update_run(self.run_id, model_review=self.task.models["review"].render())
             # An abort during service shutdown must win before the ledger hand-back.
             if not self._abort_requested():
                 park_run(
@@ -3230,9 +3232,10 @@ class GovernedRun:
             raise _RunFailed("failed", "commit_failed")
         return self._git("rev-parse", "HEAD").stdout.strip()
 
-    def _commit_retry_work(self) -> None:
-        """Commit what the failed run left uncommitted: the branch is what gets reviewed."""
-        if self._git_state()[1] and not self._commit_all(
+    def _commit_retry_work(self, *, force_untracked: bool = False) -> None:
+        """Commit pending edits before verify: the branch is what gets reviewed."""
+        changes = self._uncommitted_changes() if force_untracked else self._git_state()[1]
+        if changes and not self._commit_all(
             self._commit_message(f"uncommitted work of {self.task.id} (retry)")
         ):
             raise _RunFailed("failed", "commit_failed")

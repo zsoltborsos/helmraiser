@@ -850,14 +850,22 @@ def _batch_summary(
         if outcome["status"] == "failed" and outcome.get("failure_reason"):
             entry["failure_reason"] = outcome["failure_reason"]
         entries.append(entry)
-    # A parked run can return several cumulative outcomes in the same batch.
-    latest = {item["run_id"]: item for item in outcomes}
+    last_index = {item["run_id"]: i for i, item in enumerate(outcomes)}
+    # Costs are cumulative. Minutes can be per-segment, except that a later outcome
+    # already includes the minutes of a parked segment of the same run.
+    minutes = sum(
+        float(item["minutes"])
+        for i, item in enumerate(outcomes)
+        if item["status"] != "resuming" or i == last_index[item["run_id"]]
+    )
     summary = {
         "counts": {
             status: sum(item["status"] == status for item in outcomes) for status in statuses
         },
-        "total_cost_usd": round(sum(float(item["cost_usd"]) for item in latest.values()), 4),
-        "total_minutes": round(sum(float(item["minutes"]) for item in latest.values()), 1),
+        "total_cost_usd": round(
+            sum(float(outcomes[i]["cost_usd"]) for i in last_index.values()), 4
+        ),
+        "total_minutes": round(minutes, 1),
         "runs": entries,
         "skipped_task_ids": sorted(excluded_task_ids),
         "held": held or [],

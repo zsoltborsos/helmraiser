@@ -279,21 +279,24 @@ def _set_pool_models(task):
     task.models["fallback"] = ModelSpec.parse("openai-codex/fix:high")
 
 
-def _inherit_reviewer(task, config, ledger):
-    source = task.source_path.read_text()
-    snapshot = source.replace(f"  review: {task.models['review'].render()}\n", "")
-    assert snapshot != source
+def _inherit_models(task, config, ledger, *roles):
+    snapshot = task.source_path.read_text()
+    for role in roles:
+        model = task.models[role].render()
+        line = f"  {role}: {model}\n"
+        assert line in snapshot
+        snapshot = snapshot.replace(line, "")
+        config["profiles"][role] = model
     task.source_path.write_text(snapshot)
-    config["profiles"]["review"] = task.models["review"].render()
     ledger.upsert_task(task, snapshot)
 
 
-async def test_reviewer_park_keeps_recorded_reviewer_after_plan_approval(
+async def test_reviewer_park_records_new_reviewer_after_plan_approval(
     make_task, make_run, config, ledger, park_clock
 ):
     _set_review_pool(config)
     task = make_task(policy="approve-plan-first")
-    _inherit_reviewer(task, config, ledger)
+    _inherit_models(task, config, ledger, "implement", "review")
     planner = ScriptedPiAdapter({"plan": PiScript(final_text="# Plan\nFix the widget.")})
     run, _ = make_run(task, planner, clock=park_clock)
     assert (await run.run()).pending_approval == "plan"
@@ -301,22 +304,30 @@ async def test_reviewer_park_keeps_recorded_reviewer_after_plan_approval(
     assert ledger.decide_approval(approval["id"], "approved")
     assert ledger.hand_back(run.run_id, "implement")
 
-    config["profiles"]["review"] = "otherco/new-reviewer:low"
+    assert ledger.get_run(run.run_id)["model_review"] == task.models["review"].render()
+    # The new implementer is the old reviewer; pinning it here would produce self-review.
+    config["profiles"]["implement"] = task.models["review"].render()
+    new_reviewer = ModelSpec.parse("otherco/new-reviewer:low")
+    config["profiles"]["review"] = new_reviewer.render()
     worker = ScriptedPiAdapter(
         {"implement": PiScript(files=[("done.txt", "ok\n")]), "review": _review_quota()}
     )
     assert (await _resume(run, worker, park_clock).run()).status == "resuming"
-    assert ledger.get_run(run.run_id)["model_review"] == task.models["review"].render()
+    (implement,) = worker.calls_for("implement")
+    assert implement.model == task.models["review"]
+    assert ledger.get_run(run.run_id)["model_review"] == new_reviewer.render()
     (park,) = ledger.events(run.run_id, types=("run_parked",))
-    assert park["payload"]["provider"] == "openai-codex"
+    assert park["payload"]["provider"] == "otherco"
     _expire_review_hold(run, park_clock)
 
+    config["profiles"]["review"] = "thirdco/different-reviewer:high"
     reviewer = ScriptedPiAdapter({"review": PiScript(final_text=verdict_text("pass"))})
     outcome = await _resume(run, reviewer, park_clock).run()
     assert outcome.pending_approval == "merge"
     (before,) = worker.calls_for("review")
     (after,) = reviewer.calls
-    assert before.model == after.model == task.models["review"]
+    assert before.model == after.model == new_reviewer
+    assert before.model.model != implement.model.model
 
 
 @pytest.mark.parametrize("evidence_state", ["saved", "missing", "failed"])
@@ -336,7 +347,7 @@ async def test_reviewer_park_resume_review_inputs(
         ],
     )
     # Dispatch with an inherited reviewer so today's profile would change it on resume.
-    _inherit_reviewer(task, config, ledger)
+    _inherit_models(task, config, ledger, "review")
     adapter = ScriptedPiAdapter(
         {
             "implement": PiScript(files=[("done.txt", "ok\n")], action=lambda _: clock.advance(60)),
@@ -387,12 +398,14 @@ async def test_reviewer_park_resume_review_inputs(
         assert outcome.evidence_results == parked.evidence_results
 
 
-@pytest.mark.parametrize("committed", [True, False])
+@pytest.mark.parametrize("change", ["committed", "dirty", "untracked"])
 async def test_reviewer_park_reverifies_changed_worktree(
-    make_task, make_run, config, ledger, park_clock, committed
+    make_task, make_run, config, ledger, park_clock, change
 ):
     _set_review_pool(config)
-    task = make_task(verify=[("marker", "cat done.txt")])
+    task = make_task(
+        verify=[("marker", "if test -f added.txt; then cat added.txt; else cat done.txt; fi")]
+    )
     adapter = ScriptedPiAdapter(
         {
             "implement": PiScript(files=[("done.txt", "original-marker\n")]),
@@ -403,8 +416,17 @@ async def test_reviewer_park_reverifies_changed_worktree(
     parked = await run.run()
     assert parked.status == "resuming" and parked.head_commit
     worktree = Path(parked.worktree_path)
-    (worktree / "done.txt").write_text("changed-marker\n")
-    if committed:
+    if change == "untracked":
+        subprocess.run(
+            ["git", "config", "--local", "status.showUntrackedFiles", "no"],
+            cwd=worktree,
+            check=True,
+        )
+        (worktree / "added.txt").write_text("changed-marker\n")
+        assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=worktree)
+    else:
+        (worktree / "done.txt").write_text("changed-marker\n")
+    if change == "committed":
         subprocess.run(["git", "commit", "-am", "edit while parked"], cwd=worktree, check=True)
         head = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=worktree, text=True
@@ -417,8 +439,13 @@ async def test_reviewer_park_reverifies_changed_worktree(
 
     assert outcome.status == "awaiting_approval", outcome.failure_reason
     assert outcome.head_commit != parked.head_commit
-    if committed:
+    if change == "committed":
         assert outcome.head_commit == head
+    elif change == "untracked":
+        assert (
+            subprocess.check_output(["git", "show", "HEAD:added.txt"], cwd=worktree, text=True)
+            == "changed-marker\n"
+        )
     (resume,) = ledger.events(run.run_id, types=("run_resume",))
     assert (resume["payload"]["from"], resume["payload"]["stage"]) == ("park", "verify")
     verify = ledger.events(run.run_id, types=("verify_result",))[-1]

@@ -12,6 +12,7 @@ from typer.testing import CliRunner
 
 from helmraiser.cli import app, scout_commands
 from helmraiser.ledger.db import Ledger
+from helmraiser.loop import spend
 from helmraiser.loop.scout import (
     ScoutError,
     _leeboard_brief,
@@ -668,7 +669,15 @@ class TestScoutContract:
 @pytest.fixture
 def cli_config(monkeypatch: pytest.MonkeyPatch, configured_config: dict) -> dict:
     config = configured_config
+    config["subscriptions"]["openai-codex"] = {"live": False}
     monkeypatch.setattr(scout_commands, "load_config", lambda: config)
+    monkeypatch.setattr(
+        spend,
+        "live_for",
+        lambda ledger, config, now, *, refresh: {
+            "openai-codex": {"week": {"fraction": 0.10, "resets_at": now + spend.WEEK_SECONDS / 2}}
+        },
+    )
     return config
 
 

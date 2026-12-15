@@ -670,3 +670,159 @@ def test_default_table_unchanged(rows: list[dict]) -> None:
 def test_setup_table_rejects_an_unknown_grouping() -> None:
     with pytest.raises(ValueError, match="by must be one of"):
         render_models_section([], by="nope")
+
+
+def test_pool_grouping_splits_rows_and_shares_metrics(
+    ledger: Ledger, data_dir: Path, config: dict
+) -> None:
+    task_id = seed_task(ledger)
+    reviewer = "openai-codex/review"
+    normal = "---\nsize: M\nrisk: normal\n---\n"
+    assert ledger.set_task_snapshot(task_id, normal)
+
+    for run_id, status, cost, iteration_cost, wall, active in (
+        ("selected", "landed", 1.29, 0.41, 60, 6),
+        ("landed", "landed", 1.01, 0.30, 12, 12),
+        ("failed", "failed", 0.35, 0.10, 3, 3),
+    ):
+        seed_run(
+            ledger,
+            task_id,
+            run_id,
+            model=GO_MODEL,
+            model_review=reviewer,
+            status=status,
+            started_at=NOW - (wall + 5) * 60,
+            ended_at=NOW - 5 * 60,
+            cost=cost,
+            escalated=int(run_id == "selected"),
+        )
+        seed_iteration(ledger, run_id, 1, model=GO_MODEL, verify_passed=True, cost=iteration_cost)
+        RunDir(run_id, data_dir).create().task_md.write_text(normal, encoding="utf-8")
+        ledger.append_event(run_id, "loop", "run_start", {})
+        if run_id == "selected":
+            ledger.append_event(run_id, "loop", "run_end", {"active_minutes": 4})
+            ledger.append_event(run_id, "loop", "run_resume", {"from": "rework"})
+            active -= 4
+        ledger.append_event(run_id, "loop", "run_end", {"active_minutes": active})
+
+    # The task was edited after the initial runs. Only a run with no task.md uses this edit.
+    assert ledger.set_task_snapshot(task_id, "---\nsize: S\nrisk: normal\n---\n")
+    for run_id, status, snapshot, end, cost in (
+        ("control", "landed", normal, NOW - 300, 0.0),
+        ("high", "failed", "---\nsize: M\nrisk: high\n---\n", NOW, 0.2),
+        ("small", "awaiting_approval", None, None, 0.0),
+        ("unassessed", "failed", "---\ntitle: Unassessed\n---\n", NOW - 300, 0.0),
+        ("running", "running", normal, None, 0.0),
+        ("old", "landed", normal, NOW - 300, 5.0),
+    ):
+        seed_run(
+            ledger,
+            task_id,
+            run_id,
+            model=GO_MODEL,
+            model_review=reviewer,
+            status=status,
+            started_at=NOW - (SEVEN_DAYS + 1 if run_id == "old" else 600),
+            ended_at=end,
+            cost=cost,
+            failure_reason="rejected" if run_id == "unassessed" else None,
+        )
+        if snapshot is not None:
+            RunDir(run_id, data_dir).create().task_md.write_text(snapshot, encoding="utf-8")
+    for run_id, lever, outcome in (
+        ("selected", "implement", "pool_selected"),
+        ("control", "implement", "pool_control"),
+        ("high", "plan", "pool_control"),
+    ):
+        ledger.append_event(
+            run_id,
+            "loop",
+            "routing",
+            {"lever": lever, "from": GO_MODEL, "to": GO_MODEL, "pool": {"outcome": outcome}},
+        )
+    ledger.append_event("running", "loop", "run_end", {"active_minutes": 99})
+    ledger.append_event("running", "loop", "run_resume", {})
+    ledger.append_event("selected", "loop", "rework_requested", {"round": 1})
+    ledger.append_event("running", "loop", "rework_requested", {"round": 1})
+    ledger.append_event("selected", "review", "review_feedback", {"round": 1})
+    ledger.append_event("selected", "review", "review_feedback", {"round": 2})
+    ledger.append_event("selected", "loop", "escalated", {"reason": "pool_review"})
+    RunDir("selected", data_dir).review_round_md(1).write_text(
+        "Look again.\n\n```json\n"
+        '{"verdict": "concerns", "findings": [{"severity": "severe", '
+        '"file": "src/x.py", "line": 3, "note": "wrong"}], "evidence_checks": []}\n'
+        "```\n",
+        encoding="utf-8",
+    )
+
+    pool = build_model_report(ledger, data_dir, SEVEN_DAYS, config, now=NOW, by="pool")
+    assert [(r["model"], r["size"], r["risk"], r["control"], r["runs"]) for r in pool] == [
+        (GO_MODEL, "M", "normal", False, 4),
+        (GO_MODEL, "-", "not assessed", False, 1),
+        (GO_MODEL, "M", "high", False, 1),
+        (GO_MODEL, "M", "normal", True, 1),
+        (GO_MODEL, "S", "normal", False, 1),
+    ]
+    selected, unassessed, high, control, small = pool
+    assert selected["landed"] == 2
+    assert selected["failed"] == 1
+    assert selected["review_rounds"] == 1  # counts runs, not feedback events
+    assert selected["escalated"] == 1
+    assert selected["escalation_reasons"] == {"pool_review": 1}
+    assert selected["severe_first_review"] == 1
+    assert selected["reworks"] == 2
+    assert selected["avg_active_minutes"] == 7.0
+    assert selected["cost_usd"] == pytest.approx(2.65)
+    assert selected["cost_per_landed"] == pytest.approx(1.325)
+    assert selected["cost_per_landed_by_provider"] == pytest.approx(
+        {"opencode-go": 0.405, "openai-codex": 0.92}
+    )
+    assert unassessed["failed"] == 0  # deliberate rejection
+    assert high["cost_usd"] == 0.2
+    assert high["cost_per_landed"] is None
+    assert high["cost_per_landed_by_provider"] is None
+    assert control["avg_active_minutes"] == 5.0  # historical run without segment events
+    assert small["avg_active_minutes"] is None
+
+    default = build_model_report(ledger, data_dir, SEVEN_DAYS, config, now=NOW)
+    assert default == build_model_report(ledger, data_dir, SEVEN_DAYS, config, now=NOW, by="model")
+    assert len(default) == 1
+    assert tuple(default[0]) == MODELS_COLUMNS
+    assert default[0]["runs"] == 8
+    assert default[0]["avg_minutes"] == 15.8
+    (setup,) = build_model_report(ledger, data_dir, SEVEN_DAYS, config, now=NOW, by="setup")
+    assert tuple(setup) == ("model", "setup", *MODELS_COLUMNS[1:])
+    assert {key: setup[key] for key in MODELS_COLUMNS} == default[0]
+
+
+def test_pool_grouping_blinds_unpicked_pair(ledger: Ledger, data_dir: Path, config: dict) -> None:
+    task_id = seed_task(ledger)
+    assert ledger.set_task_snapshot(task_id, "---\nsize: M\nrisk: normal\n---\n")
+    experiment = ledger.start_experiment("trial", {"A": {}, "B": {}}, quota_brake=0.85)
+    pair_id = ledger.create_pair(experiment, task_id, "A", "B")
+    for run_id, model, status, cost in (
+        ("run-x", GO_MODEL, "landed", 0.4),
+        ("run-y", "openai-codex/implement", "failed", 0.6),
+    ):
+        seed_run(
+            ledger,
+            task_id,
+            run_id,
+            model=model,
+            status=status,
+            started_at=NOW - 600,
+            ended_at=NOW - 300,
+            cost=cost,
+        )
+        seed_iteration(ledger, run_id, 1, model=model, verify_passed=True, cost=cost)
+    with ledger._write() as conn:
+        conn.execute(
+            "UPDATE pairs SET run_x = ?, run_y = ? WHERE id = ?", ("run-x", "run-y", pair_id)
+        )
+
+    (row,) = build_model_report(ledger, data_dir, SEVEN_DAYS, config, now=NOW, by="pool")
+    assert row["model"] == "hidden"
+    assert row["runs"] == 2
+    assert row["landed"] == 1
+    assert row["cost_per_landed_by_provider"] == {"hidden": 1.0}

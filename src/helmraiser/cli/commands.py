@@ -649,14 +649,15 @@ def queue_resume(
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
-    """Resume dispatch and clear provider holds."""
+    """Resume dispatch and clear automatic provider holds."""
     ledger = _ledger(data_dir)
     ledger.resume_queue()
     write_status(ledger, _data_dir(data_dir))
     if as_json:
-        typer.echo(json.dumps({"paused": None, "held_providers": {}}))
+        holds = ledger.provider_holds(datetime.now(UTC).timestamp(), prune_expired=False)
+        typer.echo(json.dumps({"paused": None, "held_providers": holds}))
     else:
-        typer.echo("queue resumed; provider holds cleared")
+        typer.echo("queue resumed; automatic provider holds cleared")
 
 
 # Full task ids start with "-" (the project slug of an absolute path), so they must not

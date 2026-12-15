@@ -121,6 +121,23 @@ def test_queue_resume_clears_pause_and_holds(cli_env, data_dir):
     assert snapshot["held_providers"] == {}
 
 
+def test_manual_hold_remains_in_queue_resume_response_and_snapshot(cli_env, data_dir):
+    ledger = Ledger(data_dir / "helmraiser.db")
+    until = time.time() + 3600
+    ledger.pause_queue("maintenance")
+    ledger.hold_provider("openai-codex", until, "weekly limit")
+    ledger.hold_provider("opencode-go", until, "saving for eval", manual=True)
+    expected = {"opencode-go": {"until": until, "detail": "saving for eval", "manual": True}}
+
+    assert invoke_json("queue", "resume", data_dir=data_dir) == {
+        "paused": None,
+        "held_providers": expected,
+    }
+    snapshot = read_status(cli_env)
+    assert snapshot["paused"] is None
+    assert snapshot["held_providers"] == expected
+
+
 def test_alternate_data_dir_preserves_runtime_snapshot(cli_env, data_dir, tmp_path):
     invoke_json("queue", "pause", "--reason", "runtime", data_dir=data_dir)
     previous = file_state(cli_env)

@@ -3,6 +3,7 @@ import pytest
 from helmraiser.loop.scout import build_scout_prompt
 from helmraiser.loop.scout_lenses import lens_text
 from helmraiser.pi.directives import render_scout_directives
+from tests.cli.test_scout_requests import available_headroom  # noqa: F401
 
 BASE = '# Helmraiser scout id — read-only task discovery\n\nScout project repo in the detached worktree at tree. This is strictly\nread-only: never modify, create, or delete files. Propose only code or documentation\nwork that can be verified by local commands. Do not propose host, cloud, provider,\ndeployment, credential, or external-service work. Do not reopen recorded owner\ndecisions. Do not propose work touching these excluded path prefixes: (none).\n\nReturn only one strict JSON list, with no Markdown fence or prose. Every object must\nhave exactly these keys: "id", "title", "why", "evidence", "files", "change",\n"verify_hints", "size", "needs_owner_ruling", and "ruling_question". Evidence is\na non-empty list of relative "file:line" strings; files is a non-empty list of\nrelative paths; size is "S", "M", or "L". Set needs_owner_ruling true and provide\na non-empty ruling_question whenever the work requires an owner decision.\n\nverify_hints is a list of non-empty strings or objects. Each object requires a\nnon-empty string command (run is a synonym); optional keys are timeout (positive\ninteger), red_on_base (boolean), red_output (non-empty string), and purpose (string).\nUnknown hint-object keys are ignored. For a probe that must fail before the change,\nset red_on_base: true and red_output to a non-empty literal failure marker.\n\n- Keep each evidence entry exactly "file:line"; name the symbol at that line in "why" (for example "DiaryExcerpt in src/api.py"), so the finding survives small line shifts.\n- Make "change" name every edit the verify hints check, and nothing the code contradicts; read the code before stating how it behaves.\n- A candidate that only changes tests never asks to edit production code; prove a test can fail with a mutation check outside the worktree instead.\n- Put findings that touch the same file into one candidate.\n- When a candidate removes information from logs, errors or other output, its "change" also says what must remain (for example fixed labels, counts, durations or class names).\n'
 TEXTS = {
@@ -268,7 +269,7 @@ def test_unknown():
 
 @pytest.mark.parametrize("lens", ["state", "docs", "tests", "guardrails"])
 @pytest.mark.parametrize("failed", [False, True])
-def test_execution(tmp_project, tmp_path, monkeypatch, lens, failed):
+def test_execution(tmp_project, tmp_path, monkeypatch, available_headroom, lens, failed):
     import json
     from pathlib import Path
 

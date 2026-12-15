@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,9 +13,10 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from helmraiser.cli.commands import EXIT_VALIDATION, _fail
 from helmraiser.config import load_config
 from helmraiser.ledger.db import Ledger, default_data_dir, default_db_path
-from helmraiser.loop.spend import WINDOWS, caps_payload, subscription_warnings
+from helmraiser.loop.spend import WINDOWS, caps_payload, subscription_warnings, subscriptions
 from helmraiser.loop.status import write_status
 
 console = Console()
@@ -144,3 +146,70 @@ def caps_reset(
 ) -> None:
     """Clear the switch and use configured enforcement."""
     _set_switch(None, as_json, data_dir)
+
+
+def _require_subscription(provider: str, config: dict[str, Any], *, as_json: bool) -> None:
+    names = sorted(subscriptions(config))
+    if provider not in names:
+        configured = (
+            f"configured subscriptions: {', '.join(names)}"
+            if names
+            else "no subscriptions configured"
+        )
+        _fail(
+            f"unknown subscription: {provider}; {configured}", as_json=as_json, code=EXIT_VALIDATION
+        )
+
+
+def _resolve_hold_until(
+    ledger: Ledger, config: dict[str, Any], provider: str, when: str, now: float
+) -> float:
+    if when == "reset":
+        windows = caps_payload(ledger, config, now)["usage"].get(provider) or {}
+        resets_at = (windows.get("week") or {}).get("resets_at")
+        if resets_at is None:
+            raise ValueError(f"weekly reset for {provider} is unknown; give an explicit --until")
+        until = float(resets_at)
+    else:
+        try:
+            if duration := re.fullmatch(r"([0-9]+)([mhd])", when):
+                amount, unit = duration.groups()
+                until = now + int(amount) * {"m": 60, "h": 3600, "d": 86400}[unit]
+            else:
+                timestamp = datetime.fromisoformat(when)
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=UTC)
+                until = timestamp.timestamp()
+        except (ValueError, OverflowError, OSError) as exc:
+            raise ValueError(
+                "invalid --until; use a duration (e.g. 90m, 12h, 3d), an ISO-8601 time, or reset"
+            ) from exc
+    if not now < until <= now + 31 * 86400:
+        raise ValueError("--until must be in the future and no more than 31 days ahead")
+    return until
+
+
+@caps_app.command("hold")
+def caps_hold(
+    provider: str = typer.Argument(..., help="Configured subscription name"),
+    until: str = typer.Option("reset", "--until", help="Duration, ISO-8601 time, or weekly reset"),
+    reason: str | None = typer.Option(None, "--reason", help="Why the subscription is held"),
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+    data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
+) -> None:
+    """Hold a subscription until a chosen time."""
+    config = load_config()
+    _require_subscription(provider, config, as_json=as_json)
+    ledger = _ledger(data_dir)
+    try:
+        deadline = _resolve_hold_until(ledger, config, provider, until, time.time())
+    except (ValueError, OverflowError) as exc:
+        _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+    ledger.hold_provider(provider, deadline, reason, manual=True)
+    write_status(ledger, Path(ledger.db_path).parent)
+    if as_json:
+        typer.echo(
+            json.dumps({"provider": provider, "until": deadline, "reason": reason, "manual": True})
+        )
+    else:
+        typer.echo(f"{provider} held until {datetime.fromtimestamp(deadline):%Y-%m-%d %H:%M}")

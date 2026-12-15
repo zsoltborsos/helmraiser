@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from typer.testing import CliRunner
 from helmraiser.cli import app, caps_commands
 from helmraiser.config import DEFAULT_CONFIG, SUBSCRIPTION_TEMPLATES
 from helmraiser.ledger.db import Ledger
+from helmraiser.loop import spend
 from tests.ledger.test_db import make_spec
 
 runner = CliRunner()
@@ -309,3 +311,103 @@ def test_caps_refresh_forces_a_live_refresh(monkeypatch, data_dir):
     invoke(data_dir)
 
     assert seen == [True, False]
+
+
+@pytest.fixture
+def hold_now(monkeypatch):
+    now = datetime(2026, 12, 15, 9, tzinfo=UTC).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now)
+    return now
+
+
+@pytest.mark.parametrize(
+    ("when", "seconds"),
+    [
+        ("90m", 90 * 60),
+        ("12h", 12 * 3600),
+        ("3d", 3 * 86400),
+        ("31d", 31 * 86400),
+        ("2026-12-17T09:30:00", 2 * 86400 + 1800),
+        ("2026-12-17T12:30:00+03:00", 2 * 86400 + 1800),
+    ],
+)
+def test_manual_hold_explicit_until(data_dir, hold_now, monkeypatch, when, seconds):
+    def unexpected_usage(*args, **kwargs):
+        pytest.fail("an explicit deadline must not require caps usage")
+
+    monkeypatch.setattr(caps_commands, "caps_payload", unexpected_usage)
+    provider = "opencode-go"
+    reason = "Save [bold] for eval"
+    until = hold_now + seconds
+    args = ("hold", provider, "--until", when, "--reason", reason)
+    result = invoke(data_dir, *args, "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {
+        "provider": provider,
+        "until": until,
+        "reason": reason,
+        "manual": True,
+    }
+    expected = {provider: {"until": until, "detail": reason, "manual": True}}
+    assert Ledger(data_dir / "helmraiser.db").provider_holds(hold_now) == expected
+    snapshot = json.loads((data_dir / "status.json").read_text())
+    assert snapshot["held_providers"] == expected
+
+    human = invoke(data_dir, *args)
+    assert human.exit_code == 0, human.output
+    assert (
+        human.output.strip()
+        == f"{provider} held until {datetime.fromtimestamp(until):%Y-%m-%d %H:%M}"
+    )
+
+
+def test_manual_hold_defaults_to_week_reset(data_dir, hold_now, monkeypatch):
+    provider = "openai-codex"
+    until = hold_now + 3 * 86400
+    live = {
+        provider: {
+            "5h": {"fraction": 0.2, "resets_at": hold_now + 3600},
+            "week": {"fraction": 0.8, "resets_at": until},
+        }
+    }
+    monkeypatch.setattr(spend, "live_for", lambda *a, **kw: live)
+    caps = invoke(data_dir, "--json")
+    assert caps.exit_code == 0, caps.output
+    assert json.loads(caps.output)["usage"][provider]["week"]["resets_at"] == until
+
+    result = invoke(data_dir, "hold", provider, "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {
+        "provider": provider,
+        "until": until,
+        "reason": None,
+        "manual": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("provider", "when", "diagnostic"),
+    [
+        ("unknown", "1h", "configured subscriptions: openai-codex, opencode-go"),
+        ("openai-codex", "2026-12-14T09:00:00Z", "must be in the future"),
+        ("openai-codex", "32d", "no more than 31 days ahead"),
+        ("openai-codex", "soon", "invalid --until"),
+        ("openai-codex", "9" * 320 + "d", "invalid --until"),
+        (
+            "openai-codex",
+            "reset",
+            "weekly reset for openai-codex is unknown; give an explicit --until",
+        ),
+    ],
+)
+def test_manual_hold_rejects_invalid_input(
+    data_dir, hold_now, monkeypatch, provider, when, diagnostic
+):
+    live = {"openai-codex": {"5h": {"fraction": 0.2, "resets_at": hold_now + 3600}}}
+    monkeypatch.setattr(spend, "live_for", lambda *a, **kw: live)
+    result = invoke(data_dir, "hold", provider, "--until", when, "--json")
+    assert result.exit_code == 2, result.output
+    assert diagnostic in json.loads(result.output)["error"]
+    if provider == "unknown":
+        assert not (data_dir / "helmraiser.db").exists()
+    assert Ledger(data_dir / "helmraiser.db").provider_holds(hold_now) == {}

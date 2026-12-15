@@ -2533,7 +2533,7 @@ class TestQueueState:
         ledger.hold_provider("opencode-go", now + 60, "429 quota")
         ledger.hold_provider("expired", now - 1, None)
         assert ledger.provider_holds(now) == {
-            "opencode-go": {"until": now + 60, "detail": "429 quota"}
+            "opencode-go": {"until": now + 60, "detail": "429 quota", "manual": False}
         }
         ledger.clear_provider_hold("opencode-go")
         assert ledger.provider_holds(now) == {}
@@ -2545,6 +2545,62 @@ class TestQueueState:
         ledger.resume_queue()
         assert ledger.is_paused() is None
         assert ledger.provider_holds(now) == {}
+
+    def test_manual_hold_round_trips_and_legacy_hold_is_automatic(self, ledger: Ledger):
+        now = time.time()
+        until = now + 60
+        ledger.hold_provider("opencode-go", until, "saving for eval", manual=True)
+        with closing(sqlite3.connect(ledger.db_path, isolation_level=None)) as conn:
+            conn.execute(
+                "INSERT INTO queue_state (key, value) VALUES (?, ?)",
+                ("provider_hold:legacy", json.dumps({"until": until, "detail": "quota"})),
+            )
+        assert ledger.provider_holds(now) == {
+            "legacy": {"until": until, "detail": "quota", "manual": False},
+            "opencode-go": {"until": until, "detail": "saving for eval", "manual": True},
+        }
+
+    def test_manual_hold_survives_shorter_automatic_hold(
+        self, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+    ):
+        now = 1_800_000_000.0
+        monkeypatch.setattr(time, "time", lambda: now)
+        until = now + 60
+        ledger.hold_provider("opencode-go", until, "saving for eval", manual=True)
+        ledger.hold_provider("opencode-go", until - 1, "short quota")
+        assert ledger.provider_holds(now) == {
+            "opencode-go": {"until": until, "detail": "saving for eval", "manual": True}
+        }
+        ledger.hold_provider("opencode-go", until + 1, "long quota")
+        assert ledger.provider_holds(now) == {
+            "opencode-go": {"until": until + 1, "detail": "long quota", "manual": False}
+        }
+
+    def test_manual_hold_survives_queue_resume(self, ledger: Ledger):
+        now = time.time()
+        until = now + 60
+        ledger.pause_queue("maintenance")
+        ledger.set_caps_switch("off")
+        ledger.hold_provider("openai-codex", until, "quota")
+        ledger.hold_provider("opencode-go", until, None, manual=True)
+        ledger.resume_queue()
+        assert ledger.is_paused() is None
+        assert ledger.provider_holds(now) == {
+            "opencode-go": {"until": until, "detail": None, "manual": True}
+        }
+        assert ledger.caps_switch() == "off"
+
+    def test_manual_hold_expiry_prunes_row(self, ledger: Ledger):
+        until = time.time() + 60
+        ledger.hold_provider("opencode-go", until, None, manual=True)
+        assert ledger.provider_holds(until, prune_expired=False) == {}
+        with closing(sqlite3.connect(ledger.db_path)) as conn:
+            query = "SELECT value FROM queue_state WHERE key = 'provider_hold:opencode-go'"
+            row = conn.execute(query).fetchone()
+            assert row is not None
+            assert json.loads(row[0]) == {"until": until, "detail": None, "manual": True}
+            assert ledger.provider_holds(until) == {}
+            assert conn.execute(query).fetchone() is None
 
     def test_caps_switch(self, ledger: Ledger):
         assert ledger.caps_switch() is None

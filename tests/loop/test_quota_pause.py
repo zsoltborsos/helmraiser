@@ -71,6 +71,7 @@ async def test_quota_escalates_to_fallback_on_another_provider(make_task, make_r
         "opencode-go": {
             "until": clock.now + PAUSE_SECONDS,
             "detail": "429 rate limit hit",
+            "manual": False,
         }
     }
     implement_calls = adapter.calls_for("implement")

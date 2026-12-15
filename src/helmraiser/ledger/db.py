@@ -2334,15 +2334,34 @@ class Ledger:
 
     def resume_queue(self) -> None:
         with self._write() as conn:
-            conn.execute(
-                "DELETE FROM queue_state "
-                "WHERE key IN ('paused_until', 'pause_reason') OR key LIKE 'provider_hold:%'"
+            conn.execute("DELETE FROM queue_state WHERE key IN ('paused_until', 'pause_reason')")
+            rows = conn.execute(
+                "SELECT key, value FROM queue_state WHERE key GLOB 'provider_hold:*'"
+            ).fetchall()
+            conn.executemany(
+                "DELETE FROM queue_state WHERE key = ?",
+                [
+                    (row["key"],)
+                    for row in rows
+                    if json.loads(row["value"]).get("manual") is not True
+                ],
             )
 
-    def hold_provider(self, provider: str, until: float, detail: str | None) -> None:
-        value = json.dumps({"until": float(until), "detail": detail})
+    def hold_provider(
+        self, provider: str, until: float, detail: str | None, *, manual: bool = False
+    ) -> None:
+        key = f"provider_hold:{provider}"
+        value: dict[str, Any] = {"until": float(until), "detail": detail}
         with self._write() as conn:
-            self._set_state(conn, f"provider_hold:{provider}", value)
+            if manual:
+                value["manual"] = True
+            else:
+                raw = self._get_state(conn, key)
+                if raw is not None:
+                    old = json.loads(raw)
+                    if old.get("manual") is True and float(old["until"]) > max(time.time(), until):
+                        return
+            self._set_state(conn, key, json.dumps(value))
 
     @staticmethod
     def _read_provider_holds(
@@ -2362,6 +2381,7 @@ class Ledger:
             holds[str(row["key"]).split(":", 1)[1]] = {
                 "until": until,
                 "detail": value.get("detail"),
+                "manual": value.get("manual") is True,
             }
         return holds, expired
 

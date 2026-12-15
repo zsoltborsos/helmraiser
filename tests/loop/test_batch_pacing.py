@@ -189,7 +189,7 @@ async def test_usage_limit_holds_provider_and_leaves_item_for_resume(ledger, tmp
     job = ledger.get_batch_job(job_id)
     assert job["pause_reason"] == "quota:example" and job["pause_kind"] == "quota"
     assert ledger.provider_holds(NOW) == {
-        "example": {"until": NOW + PAUSE_SECONDS, "detail": message}
+        "example": {"until": NOW + PAUSE_SECONDS, "detail": message, "manual": False}
     }
     assert ledger.is_paused() is None
 

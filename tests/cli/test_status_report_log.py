@@ -877,7 +877,7 @@ class TestStatus:
         assert written["caps_enforced"] is True
         assert written["paused"]["reason"] == "maintenance"
         assert written["held_providers"] == {
-            "opencode-go": {"until": now + 300, "detail": "429 quota"}
+            "opencode-go": {"until": now + 300, "detail": "429 quota", "manual": False}
         }
         (running,) = written["running"]
         assert running == {
@@ -1245,7 +1245,9 @@ class TestStatus:
 
         status = build_status(ledger, now=now, data_dir=data_dir, config=configured_config)
 
-        assert status["held_providers"] == {"a": {"until": until, "detail": "quota"}}
+        assert status["held_providers"] == {
+            "a": {"until": until, "detail": "quota", "manual": False}
+        }
         (skip,) = status["held"]
         assert (skip["task_id"], skip["kind"], skip["until"]) == (task.task_id, "provider", until)
 

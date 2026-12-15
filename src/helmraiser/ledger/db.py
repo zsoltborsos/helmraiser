@@ -2401,11 +2401,15 @@ class Ledger:
             return holds
 
     def clear_provider_hold(self, provider: str) -> bool:
+        """Remove the provider's row, returning whether its hold was still active."""
+        key = f"provider_hold:{provider}"
         with self._write() as conn:
-            cursor = conn.execute(
-                "DELETE FROM queue_state WHERE key = ?", (f"provider_hold:{provider}",)
-            )
-            return cursor.rowcount == 1
+            raw = self._get_state(conn, key)
+            if raw is None:
+                return False
+            active = float(json.loads(raw)["until"]) > time.time()
+            conn.execute("DELETE FROM queue_state WHERE key = ?", (key,))
+            return active
 
     def is_paused(self) -> dict[str, Any] | None:
         """``{"reason", "until"}`` while paused, else None."""

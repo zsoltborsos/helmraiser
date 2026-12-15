@@ -1893,7 +1893,7 @@ and is safe to repeat.
 
 `hold --json` returns `{provider, until, reason, manual}`, with a Unix timestamp in seconds,
 `reason` set to `null` if omitted, and `manual` set to `true`. `release --json` returns
-`{provider, released}`, with `released` set to `false` if there was no hold.
+`{provider, released}`, with `released` set to `false` if there was no active hold.
 
 ### Stage skill folders
 

@@ -440,6 +440,20 @@ def test_manual_hold_release_absent(data_dir):
     assert human.output.strip() == "opencode-go had no hold"
 
 
+@pytest.mark.parametrize("manual", [True, False])
+def test_manual_hold_release_expired_without_pruning(data_dir, hold_now, manual):
+    ledger = Ledger(data_dir / "helmraiser.db")
+    until = hold_now - 1
+    ledger.hold_provider("opencode-go", until, "expired", manual=manual)
+
+    result = invoke(data_dir, "release", "opencode-go", "--json")
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"provider": "opencode-go", "released": False}
+    # A read from before the deadline would still see the row if release only ignored it.
+    assert ledger.provider_holds(until - 1, prune_expired=False) == {}
+
+
 def test_manual_hold_release_unknown_provider(data_dir):
     result = invoke(data_dir, "release", "unknown", "--json")
     assert result.exit_code == 2, result.output

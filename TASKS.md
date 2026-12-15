@@ -195,10 +195,10 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
   regardless of size, with one in four on Sol as a control group. Sol makes the review fixes.
   Landed 2026-12-14: `risk` and `risk_reason` on tasks, proposed by intake (`task-risk-flag`); the pool itself,
   off by default (`implement-model-pool`); review findings and rework notes on pool runs go to Sol
-  (`pool-review-fixes-by-fallback`).
-  Queued in order, each depending on the one before:
-  - `hold-finished-runs-for-reviewer`: pool runs wait for the reviewer's quota instead of failing.
-  - `report-implementers-by-size-and-risk`: results per model, effort, size and risk.
+  (`pool-review-fixes-by-fallback`). Landed 2026-12-15: pool runs wait at review for the
+  reviewer's quota instead of failing, and pool tasks start while only the reviewer is held
+  (`hold-finished-runs-for-reviewer`).
+  Queued: `report-implementers-by-size-and-risk`: results per model, effort, size and risk.
 
   Then: set `risk` in the helmraiser-tasks skill, enable the pool on the owner's word, and judge it
   on Codex cost and time per landed task. Later: let a Codex implementer or an escalation wait out a

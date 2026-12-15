@@ -162,7 +162,9 @@ _Avoid_: Force land, mark done
 
 **Resuming**:
 The status of a run handed back to the worker by a plan or scope approval, a decline, a rework or a
-retry, until the worker picks it up.
+retry, until the worker picks it up. With the implementer pool enabled, a run that reaches review
+while its reviewer's provider is under a **Provider hold** also waits as resuming, at stage
+`review`, until the hold ends; no owner action is needed.
 _Avoid_: Handed back, requeued
 
 **Reject**:

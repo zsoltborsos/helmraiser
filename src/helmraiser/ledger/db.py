@@ -2400,9 +2400,12 @@ class Ledger:
                 )
             return holds
 
-    def clear_provider_hold(self, provider: str) -> None:
+    def clear_provider_hold(self, provider: str) -> bool:
         with self._write() as conn:
-            conn.execute("DELETE FROM queue_state WHERE key = ?", (f"provider_hold:{provider}",))
+            cursor = conn.execute(
+                "DELETE FROM queue_state WHERE key = ?", (f"provider_hold:{provider}",)
+            )
+            return cursor.rowcount == 1
 
     def is_paused(self) -> dict[str, Any] | None:
         """``{"reason", "until"}`` while paused, else None."""

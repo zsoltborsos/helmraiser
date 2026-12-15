@@ -1,4 +1,4 @@
-"""Inspect and control subscription usage warnings and ``stop_at`` enforcement."""
+"""Inspect subscription usage and control cap enforcement and provider holds."""
 
 from __future__ import annotations
 
@@ -213,3 +213,23 @@ def caps_hold(
         )
     else:
         typer.echo(f"{provider} held until {datetime.fromtimestamp(deadline):%Y-%m-%d %H:%M}")
+
+
+@caps_app.command("release")
+def caps_release(
+    provider: str = typer.Argument(..., help="Configured subscription name"),
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+    data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
+) -> None:
+    """Release a subscription's manual or automatic hold."""
+    _require_subscription(provider, load_config(), as_json=as_json)
+    ledger = _ledger(data_dir)
+    released = ledger.clear_provider_hold(provider)
+    if released:
+        write_status(ledger, Path(ledger.db_path).parent)
+    if as_json:
+        typer.echo(json.dumps({"provider": provider, "released": released}))
+    elif released:
+        typer.echo(f"{provider} hold released")
+    else:
+        typer.echo(f"{provider} had no hold")

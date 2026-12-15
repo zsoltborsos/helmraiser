@@ -411,3 +411,39 @@ def test_manual_hold_rejects_invalid_input(
     if provider == "unknown":
         assert not (data_dir / "helmraiser.db").exists()
     assert Ledger(data_dir / "helmraiser.db").provider_holds(hold_now) == {}
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_manual_hold_release(data_dir, hold_now, manual):
+    ledger = Ledger(data_dir / "helmraiser.db")
+    until = hold_now + 3600
+    ledger.set_caps_switch("off")
+    ledger.hold_provider("opencode-go", until, "release me", manual=manual)
+    ledger.hold_provider("openai-codex", until, "keep me", manual=True)
+
+    result = invoke(data_dir, "release", "opencode-go", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"provider": "opencode-go", "released": True}
+    expected = {"openai-codex": {"until": until, "detail": "keep me", "manual": True}}
+    assert ledger.provider_holds(hold_now) == expected
+    assert ledger.caps_switch() == "off"
+    snapshot = json.loads((data_dir / "status.json").read_text())
+    assert snapshot["held_providers"] == expected
+
+
+def test_manual_hold_release_absent(data_dir):
+    result = invoke(data_dir, "release", "opencode-go", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"provider": "opencode-go", "released": False}
+    human = invoke(data_dir, "release", "opencode-go")
+    assert human.exit_code == 0, human.output
+    assert human.output.strip() == "opencode-go had no hold"
+
+
+def test_manual_hold_release_unknown_provider(data_dir):
+    result = invoke(data_dir, "release", "unknown", "--json")
+    assert result.exit_code == 2, result.output
+    message = json.loads(result.output)["error"]
+    assert "unknown subscription: unknown" in message
+    assert "configured subscriptions: openai-codex, opencode-go" in message
+    assert not (data_dir / "helmraiser.db").exists()

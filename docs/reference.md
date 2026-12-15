@@ -1869,6 +1869,32 @@ matters when a subscription sets `stop_at`. All forms support `--json`.
   surveys. The implementer directives are in `src/helmraiser/pi/directives.py` and include
   the optional [Leeboard brief](#leeboard-optional).
 
+#### Manual provider holds
+
+```bash
+helmraiser caps hold <provider> [--until <when>] [--reason <text>] [--json] [--data-dir <path>]
+helmraiser caps release <provider> [--json] [--data-dir <path>]
+```
+
+Use an exact name from `subscriptions`, such as `opencode-go`. Both commands accept
+`--json` for machine-readable output and `--data-dir` to select the ledger. `--until`
+accepts a duration (`90m`, `12h`, `3d`), an ISO-8601 timestamp (UTC if no zone is given),
+or `reset` (the default). `reset` uses the `week` window's `resets_at` from the same
+subscription usage reading shown by `helmraiser caps`. If the weekly reset is unknown,
+the command exits 2 and asks for an explicit `--until`. The deadline must be in the future
+and at most 31 days ahead.
+
+Manual holds act like automatic quota holds for admission, implementer pool selection,
+reviewer parking, and status; neither command changes cap enforcement. A manual hold
+survives `helmraiser queue resume` and an automatic write with an earlier deadline. An
+automatic write with the same or a later deadline replaces the manual hold. Holds expire
+at their deadline. `caps release` removes either kind of hold for the named subscription
+and is safe to repeat.
+
+`hold --json` returns `{provider, until, reason, manual}`, with a Unix timestamp in seconds,
+`reason` set to `null` if omitted, and `manual` set to `true`. `release --json` returns
+`{provider, released}`, with `released` set to `false` if there was no hold.
+
 ### Stage skill folders
 
 By default every worker pi session loads the skills pi discovers itself. A stage folder
@@ -2559,9 +2585,10 @@ failures as `host_drop_failed` events.
 | `helmraiser diff <ref> [X\|Y] [--json]` | A run's diff against its base commit, by run or by task and pair label (see [`wait`, `show` and `diff` by task](#wait-show-and-diff-by-task)) |
 | `helmraiser pick-packet <task> [--out PATH] [--json]` | Writes the file a judge reads to pick between a pair's runs (see [The pick packet](#the-pick-packet)) |
 | `helmraiser attach <run> [--stage implement\|review\|plan] [--exec] [--reveal]` | Prints the `pi --session-dir … --session …` command that opens the run's pi session; `--exec` runs it. Refused for a run of an unpicked pair without `--reveal` |
-| `helmraiser queue list\|next\|pause\|resume` | Inspect and control dispatch; `pause --minutes N` auto-resumes, and `resume` also clears provider holds |
+| `helmraiser queue list\|next\|pause\|resume` | Inspect and control dispatch; `pause --minutes N` auto-resumes, and `resume` also clears automatic provider holds, not manual ones |
 | `helmraiser queue remove <task>` | Take one `queued` task out of the queue by full task id (`<project-slug>:<id>`) or a unique bare id; it returns to `draft`, the file is untouched, and `intake` queues it again |
-| `helmraiser caps [on\|off\|reset]` | Show subscription usage, elapsed window share, routing headroom and dollar spend, or control enforcement |
+| `helmraiser caps [on\|off\|reset]` | Show subscription usage, elapsed window share, routing headroom and dollar spend, or control cap enforcement |
+| `helmraiser caps hold <provider> [--until <when>] [--reason <text>]` / `helmraiser caps release <provider>` | Set a manual subscription hold or remove a manual or automatic hold (see [Manual provider holds](#manual-provider-holds)) |
 | `helmraiser worker start [--project P]… [--max N] [--max-parallel N] [--no-caps] [--no-notify]` | Starts `work --watch --json` with those options in the background, detached from the terminal; stdout and stderr go to `<data-dir>/worker.log`. The pid, start time, argv, log path, project scope (`projects`: the `--project` values or `null` for all; `exclude_projects`: from config when no `--project` is given) and `max_parallel_runs` are recorded in `<data-dir>/worker.json`. Refuses a second start while a worker is running |
 | `helmraiser worker status` | `running`, `exited` or `none` for the background worker, with pid, start time, argv, log path, its runs against its limit (`runs: 1 of 2` and one line per run's project) and the last 5 log lines |
 | `helmraiser worker stop` | Writes the stop request the worker honours; it starts no new children, lets running children finish, then prints the batch summary and exits. A no-op (exit 0) without a running worker |
@@ -3109,7 +3136,7 @@ The `status.json` object has these fields:
 | `batches` | object | `queued_count`, `running_count`, `paused_count`, `active`, and `recent`. `active` lists queued, running and paused [batch job objects](#manage-and-read-jobs) in queue order, each with `wait_reason`. For queued jobs the reason is the admission skip if any, otherwise `queue paused`, then `slots busy` if a running worker's slots are full, otherwise `null`. It is `null` on running and paused jobs. `recent` lists jobs that ended in the last 24 hours, newest first, without `wait_reason`. Without batch tables the counts are zero and the lists are empty |
 | `caps_enforced` | boolean | Whether `stop_at` enforcement is active: the `helmraiser caps on` / `off` switch, otherwise on |
 | `paused` | `null` or `{reason, until}` | Queue pause state; `until` is a Unix timestamp or `null` |
-| `held_providers` | object | Provider → `{until, detail}` for active provider holds; expired holds are omitted |
+| `held_providers` | object | Provider → `{until, detail, manual}` for active provider holds; `manual` is a boolean, `until` is Unix seconds, and `detail` is the reason or `null`. Expired holds are omitted |
 | `preflight_check` | object or `null` | Live check in this data directory: `pid`, `process_start_token`, `repo` (repository root), and `started_at` (Unix seconds). An absent or stale record yields `null` |
 | `worker` | object | The background worker: its `worker.json` record (`pid`, `started_at`, `argv`, `log`, `projects`, `exclude_projects`, `max_parallel_runs`) with `state` `running` or `exited`, or `{"state": "none", "leeboard_holds": []}` without a record. A running worker also has `children`: one `{pid, project, run_id, kind, started_at}` per child in flight (`kind` is `run`, `scout`, or `batch`; scout children also have `scout_id`; batch children also have `job_id`, with `project` set to `batch:<job_id>` and `run_id` set to `null`; `run_id` is available for fresh runs after registration via their task lock and child PID, and for selected resumptions), and `errors`: one `{project, stage, error, since, retry_at}` per project whose work currently fails (`stage` is `reconcile`, `task`, `start`, `run` or `scout`; `since` and `retry_at` are Unix timestamps). A running worker also has `skips: [{task_id, reason}]` for all current scheduler skip reasons (invalid tasks, quota, caps and optional [Leeboard holds](#leeboard-optional)), not skip history. The record also carries `code` (`{commit, snapshot}`: the commit of the code snapshot the worker runs, and its directory), `restarted` (`{at, from, to}`, the last restart on new code, commit hashes) after one, and `exit` (`{at, reason, error}`) once the worker has ended: `reason` is `stopped`, `max_runs`, or `error` with `error` saying why |
 
@@ -3356,10 +3383,13 @@ There is no cap on repeated parks. If the worker detects an abort before handing
 run back, including one requested during service shutdown, it ends the run as `aborted`.
 
 The worker or next `work` pass can pick up the same run, worktree and recorded reviewer
-when the 30-minute hold expires or `helmraiser queue resume` clears it. No other reviewer
-substitutes. The run continues from the saved review inputs, or from verify if an evidence
-result is missing or duplicate step names make the saved results ambiguous. It also resumes
-from verify if the worktree's HEAD changed while parked or it has uncommitted changes. The time spent waiting does not count against the run's active budget.
+when the automatic 30-minute hold expires or `helmraiser queue resume` clears it. A manual
+hold lasts until its deadline or until `helmraiser caps release <provider>` removes it;
+`queue resume` does not clear it. No other reviewer substitutes. The run continues from the
+saved review inputs, or from verify if an evidence result is missing or duplicate step names
+make the saved results ambiguous. It also resumes from verify if the worktree's HEAD changed
+while parked or it has uncommitted changes. The time spent waiting does not count against the
+run's active budget.
 The parked run still occupies a project slot: with the default `max_runs_per_project: 1`
 the project's queue stays held until the run can continue.
 

@@ -1664,6 +1664,88 @@ class TestReport:
         assert result.exit_code == 2
         assert "--by must be one of model, setup" in result.output
 
+    def test_report_pool_grouping_markdown_and_json(self, ledger, data_dir, tmp_project):
+        task_id = seed_task(ledger, tmp_project)
+        now = time.time()
+        model = "opencode-go/glm-5.3-flash:medium"
+        run_id = seed_run(
+            ledger,
+            task_id,
+            "r-pool",
+            "landed",
+            started_at=now - 600,
+            ended_at=now - 300,
+            cost=1.29009,
+            model=model,
+        )
+        ledger.update_run(run_id, model_review="openai-codex/review")
+        RunDir(run_id, data_dir).create().task_md.write_text(
+            "---\nsize: M\nrisk: normal\n---\n", encoding="utf-8"
+        )
+        ledger.append_event(
+            run_id, "loop", "routing", {"lever": "implement", "pool": {"outcome": "pool_selected"}}
+        )
+        ledger.start_iteration(run_id, 1, "pool-implement", model)
+        ledger.finish_iteration(
+            run_id,
+            1,
+            agent_ok=True,
+            commit_sha="abc",
+            verify_passed=True,
+            verify_results=[],
+            cost_usd=0.41006,
+        )
+
+        args = ("report", "--since", "7d", "--models", "--by", "pool")
+        result = invoke(*args, data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        assert "# Models" in result.output
+        assert (
+            "| model | size | risk | control | runs | landed | failed | review_rounds | "
+            "escalated | escalation_reasons | severe_first_review | reworks | avg_active_minutes | "
+            "cost_usd | cost_per_landed | cost_per_landed_by_provider |"
+        ) in result.output
+        assert (
+            f"| {model} | M | normal | false | 1 | 1 | 0 | 0 | 0 | - | 0 | 0 | 5.0 | "
+            "1.2901 | 1.2901 | go=0.41, codex=0.88 |"
+        ) in result.output
+
+        result = invoke(*args, "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        (row,) = json.loads(result.output)["models"]
+        assert list(row) == [
+            "model",
+            "size",
+            "risk",
+            "control",
+            "runs",
+            "landed",
+            "failed",
+            "review_rounds",
+            "escalated",
+            "escalation_reasons",
+            "severe_first_review",
+            "reworks",
+            "avg_active_minutes",
+            "cost_usd",
+            "cost_per_landed",
+            "cost_per_landed_by_provider",
+        ]
+        assert row["model"] == model
+        assert row["control"] is False
+        assert row["cost_usd"] == row["cost_per_landed"] == 1.2901
+        assert row["cost_per_landed_by_provider"] == {"opencode-go": 0.4101, "openai-codex": 0.88}
+
+    @pytest.mark.parametrize("extra", [[], ["--json"]])
+    def test_report_pool_grouping_validation(self, data_dir, extra):
+        result = invoke("report", "--by", "pool", *extra, data_dir=data_dir)
+        assert result.exit_code == 2
+        assert "--by needs --models" in result.output
+
+        result = invoke("report", "--models", "--by", "nope", *extra, data_dir=data_dir)
+        assert result.exit_code == 2
+        assert "--by must be one of model, setup, pool" in result.output
+
     def test_report_shows_subscription_usage_warning(
         self, ledger, data_dir, tmp_project, subscription_config
     ):

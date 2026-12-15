@@ -833,8 +833,9 @@ def report(
         "model",
         "--by",
         help=(
-            "With --models, group by implement model (model) or by the whole "
-            "model setup: plan, implement, fallback and review (setup)"
+            "With --models, group by implement model (model), whole model setup "
+            "(setup: plan, implement, fallback and review), or implement model, task size, "
+            "risk and pool control (pool)"
         ),
     ),
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),

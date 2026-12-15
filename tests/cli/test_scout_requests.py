@@ -889,7 +889,9 @@ def test_request_lenses_and_cancellation(tmp_project, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("lens", ["docs", "tests", "guardrails"])
-def test_child_resolves_requested_lens(tmp_project, tmp_path, monkeypatch, lens):
+def test_child_resolves_requested_lens(
+    tmp_project, tmp_path, monkeypatch, available_headroom, lens
+):
     from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
     config = config_for(tmp_project)

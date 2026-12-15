@@ -575,7 +575,14 @@ def admission_pool(config):
 
 def _implement_pool_queue(ledger, project, name="first", **overrides):
     return queue_spec(
-        ledger, project, name, models={}, explicit_models=frozenset(), risk="normal", **overrides
+        ledger,
+        project,
+        name,
+        models={},
+        explicit_models=frozenset(),
+        risk="normal",
+        extra={"size": "S"},
+        **overrides,
     )
 
 
@@ -603,7 +610,12 @@ def _implement_pool_usage():
 )
 def test_reviewer_park_admission(ledger, tmp_project, config, admission_pool, case, blocked_by):
     name = "first"
-    options = {"risk": "normal", "models": {}, "explicit_models": frozenset()}
+    options = {
+        "risk": "normal",
+        "models": {},
+        "explicit_models": frozenset(),
+        "extra": {"size": "S"},
+    }
     if case == "control":
         admission_pool["control_share"] = 0.5
         name = next(

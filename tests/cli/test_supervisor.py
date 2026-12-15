@@ -26,7 +26,7 @@ from typer.testing import CliRunner
 import helmraiser
 from helmraiser import config as config_module
 from helmraiser import leeboard
-from helmraiser.cli import app, commands, supervisor, worker_commands
+from helmraiser.cli import app, commands, scout_commands, supervisor, worker_commands
 from helmraiser.cli.supervisor import (
     NO_RUN_BACKOFF_S,
     PROJECT_ERROR_BACKOFF_S,
@@ -37,8 +37,9 @@ from helmraiser.cli.supervisor import (
 from helmraiser.cli.worker_commands import update_record
 from helmraiser.config import save_config
 from helmraiser.ledger.db import Ledger, ProjectScope
-from helmraiser.loop import admission
+from helmraiser.loop import admission, spend
 from helmraiser.loop.batch import snapshot_items
+from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.storage.state import StateManager
 from helmraiser.task.loader import render_task
 from helmraiser.task.model import PRIORITY_RANK
@@ -870,6 +871,72 @@ class TestScoutSupervisor:
             paused_projects=[],
         )
         return config
+
+    def test_scout_fallback_automatic_start_with_held_primary(
+        self, ledger, data_dir, harness, tmp_project, monkeypatch, fake_pi
+    ):
+        config = self.config(tmp_project)
+        fallback = "opencode-go/scout-backup:medium"
+        config["routing"]["scout"]["fallback"] = fallback
+        config["subscriptions"] = {
+            name: {"live": False} for name in ("openai-codex", "opencode-go")
+        }
+        start = time.time()
+        ledger.hold_provider("openai-codex", start + 3600, "quota")
+        monkeypatch.setattr(
+            spend,
+            "live_for",
+            lambda ledger, config, now, *, refresh: {
+                name: {"week": {"fraction": 0.10, "resets_at": now + spend.WEEK_SECONDS / 2}}
+                for name in config["subscriptions"]
+            },
+        )
+        monkeypatch.setattr(scout_commands, "load_config", lambda: config)
+        monkeypatch.setattr(
+            scout_commands,
+            "get_scout_adapter",
+            lambda *args: PiJsonAdapter(pi_bin=str(fake_pi.bin)),
+        )
+        fake_pi.write_script({"sessions": {"*-scout": {"text": "[]"}}})
+
+        def spawn_scout(project, output, scout_id, request_id, lens):
+            argv = commands._scout_child_argv(
+                project, data_dir=data_dir, scout_id=scout_id, request_id=request_id, lens=lens
+            )
+
+            def finish():
+                result = runner.invoke(app, argv[3:], catch_exceptions=False)
+                output.write_text(result.output, encoding="utf-8")
+                return result.exit_code
+
+            child = FakeChild(harness, 1000 + len(harness.children), finish, project)
+            harness.children.append(child)
+            return child
+
+        stop_file = data_dir / "worker.stop"
+        harness.hooks[6] = lambda: stop_file.write_text("stop\n")
+        supervise(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            poll_s=1,
+            scout_config=config,
+            spawn_scout=spawn_scout,
+            wall_clock=lambda: start + harness.clock(),
+        )
+
+        (child,) = harness.children
+        assert child.code == 0
+        (row,) = ledger.list_scouts()
+        assert (row["project"], row["outcome"], row["request_id"], row["model"]) == (
+            str(tmp_project),
+            "succeeded",
+            None,
+            fallback,
+        )
+        (call,) = fake_pi.calls()
+        assert call["argv"][call["argv"].index("--model") + 1] == fallback
 
     def test_scout_uses_spare_slot_and_emits_events_and_notice(
         self,

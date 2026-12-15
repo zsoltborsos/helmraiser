@@ -107,7 +107,7 @@ Slices, in order (1, 3 and 4 interactive; 2, 5 and 6 may run as Helmraiser tasks
 
 ## Batch jobs (agreed 2026-12-10, after the admission tasks)
 
-Requested by the Mandy eval session (Leeboard request 2e25) for LLM-judge and labelling
+Requested by another project's eval session for LLM-judge and labelling
 passes on the subscriptions: a few hundred calls now, about 1,300 per full eval pass.
 Owner decisions from the grilling session:
 
@@ -171,7 +171,7 @@ stays the queue process. Owner decisions from the grilling session:
   host. Files steps write into the host worktree are not brought back.
 - A missing or dropped host never fails a run: the batch reruns locally and a
   `host_fallback` event says why. A real step failure on the host is a normal failure.
-- The host account has no sudo. Rollout: Helmraiser first, then Mandy; done when a real task's batches ran remotely and a mid-run fallback was shown.
+- The host account has no sudo. Rollout: Helmraiser first, then a large monorepo; done when a real task's batches ran remotely and a mid-run fallback was shown.
 
 All four tasks landed 2026-12-13 (`hosts-registry-and-check`, `host-exec-runs-step-batches`,
 `remote-step-batches-client`, `remote-steps-in-runner`). Deviation proposed to the owner
@@ -183,22 +183,27 @@ another machine (full suite 6.5 min there, 9.7 min locally); `show-host-log-pref
 there, and its evidence fell back to local when the batch's SSH connection was dropped on
 purpose. The host-only stall of `test_concurrent_code_syncs` was the test hook's `mkdir`
 claim, which uutils coreutils does not make atomic; the hook now claims with `set -C`.
-Accepted on Mandy the same day: `ci-runner-per-runner-settings` and
-`ci-runner-ubuntu-setup` ran verify and evidence on the host (Poetry setup 13 s, services 3 s).
+Accepted on a large monorepo the same day: two of its tasks ran verify and evidence on the host
+(Poetry setup 13 s, services 3 s).
 Remaining: on 2026-12-20 review that machine's load log, then keep or change its 4 slots.
 
 ## Next
 
 - **Implementer pool on OpenCode Go** (agreed 2026-12-14). Use the monthly Go allowance instead of
   letting it expire, and keep working when one subscription runs out. Codex Astra always reviews.
-  High-risk and unassessed tasks stay on Codex; other tasks go to a weighted pool of Go models
-  regardless of size, with one in four on Sol as a control group. Sol makes the review fixes.
+  High-risk and unassessed tasks stay on Codex; other tasks go to a weighted pool of Go models,
+  with one in four on Sol as a control group. Sol makes the review fixes.
   Landed 2026-12-14: `risk` and `risk_reason` on tasks, proposed by intake (`task-risk-flag`); the pool itself,
   off by default (`implement-model-pool`); review findings and rework notes on pool runs go to Sol
   (`pool-review-fixes-by-fallback`). Landed 2026-12-15: pool runs wait at review for the
   reviewer's quota instead of failing, and pool tasks start while only the reviewer is held
   (`hold-finished-runs-for-reviewer`); `report --models --by pool` shows results per implement
   model, size, risk and control group (`report-implementers-by-size-and-risk`).
+
+  Decided 2026-12-15 from a blind replay: pool models matched the implement profile on small tasks
+  but not on medium or large ones, so the pool takes small tasks only; and an owner command holds a
+  subscription by hand. Queued: `pool-sizes` (pool `sizes`, default small only),
+  `manual-provider-hold` (`caps hold` / `caps release`).
 
   Then: set `risk` in the helmraiser-tasks skill, enable the pool on the owner's word, and judge it
   on Codex cost and time per landed task. Later: let a Codex implementer or an escalation wait out a
@@ -208,10 +213,12 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
 - **Routine checks on OpenCode Go** (trial started 2026-12-14, `~/.helmraiser/eval/go-routine-1/NOTES.md`).
   A script finds the items, a Go model checks each against the code, and only confirmed ones become drafts.
   First candidate: findings still listed in the last review of landed runs (115 from 71 of 154 runs in 14
-  days), which nothing tracks. Next: package security alerts. Also decide from the trial whether scouts
-  move from Sol to Go. Failed CI is too rare to be worth a check.
+  days), which nothing tracks. Next: package security alerts. Failed CI is too rare to be worth a check.
+  Decided 2026-12-15: scouts move to a Go model, with a fallback model while Go is held or out of
+  headroom (queued: `scout-fallback-model`); after that, the leftover-findings check as a routine job on
+  Go with a fallback, reporting only open, unrecorded findings.
 - **Decide the second machine's slot count** with the load review on 20 December. Three heavy batches at once made timing-sensitive tests fail there (such as `test_retry_uses_remaining_timeout`).
-- **Measure `land` integration on Mandy** (landed 2026-12-12, `land-integrates-moved-base`). Compare `rework --rebase` rounds and approval-to-landed time with the week from 2026-12-07 (22 rounds for 33 tasks), then decide on batching several approved PRs into one CI run, skipping CI for docs-only base moves, or path leases at dispatch.
+- **Measure `land` integration on the large monorepo** (landed 2026-12-12, `land-integrates-moved-base`). Compare `rework --rebase` rounds and approval-to-landed time with the week from 2026-12-07 (22 rounds for 33 tasks), then decide on batching several approved PRs into one CI run, skipping CI for docs-only base moves, or path leases at dispatch.
 - **Done 2026-11-30: review model decided.** Replay (`~/.helmraiser/eval/experiment-replay-1/NOTES.md`):
   on the 32 experiment runs `astra:xhigh` found 71% of 26 confirmed defects, `sol:xhigh`
   54%, at 3.6x the cost. Live review is now `gpt-6.2-astra:xhigh` (Sol implements).
@@ -224,7 +231,7 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
   survivor and `retry` the task. Treat `quota:` and provider-error failures as retryable for
   pairs: hold the pair unpicked and re-arm the failed run when the hold lifts.
 - **The quota brake wastes replay tasks.** At the brake a task runs unpaired; in an eval data
-  dir that run counts for nothing (KosmoSenti payments-fake-packs, 2026-12-01). Let an
+  dir that run counts for nothing (seen 2026-12-01). Let an
   experiment choose to pause instead of running unpaired.
 - **Missing `srt` failed every run within a second** (2026-12-01, after a mise Node upgrade).
   New claims were refused ("isolation process unavailable"), but runs already claimed failed
@@ -262,7 +269,7 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
   steps that edit only a temporary copy), so the warnings that remain are worth reading.
   Scorecard: `~/.helmraiser/eval/scout-tests-1/NOTES.md`.
 
-- **A run whose child dies leaves its waiter hanging until reconcile** (KosmoSenti report,
+- **A run whose child dies leaves its waiter hanging until reconcile** (reported
   2026-11-28). On 2026-11-28 an `omarchy-update` slowed fsyncs on the btrfs home volume.
   It locked the ledger 15:53–15:58 UTC, and pair arm 700d82f0 then died on an event
   write. The worker died on the same lock, and the run showed `running` for 90 minutes,
@@ -298,7 +305,7 @@ Remaining: on 2026-12-20 review that machine's load log, then keep or change its
   `test_only_line_delimited_fences_complete_a_block` requires that strictness today.
   Accepting a final unclosed block when its JSON parses would avoid such false
   uncertains.
-- **An abandoned review-fix round throws its fix away** (Mandy run 745531e1, 2026-12-11).
+- **An abandoned review-fix round throws its fix away** (seen 2026-12-11).
   The review found 1 severe and 2 minor issues; the fix commit was good, but the following
   verify failed on one load-flaky timing test in an untouched file. The round ended
   `verify_exhausted`, and `_abandon_review_round` (`loop/runner.py`) ran `git reset --hard`

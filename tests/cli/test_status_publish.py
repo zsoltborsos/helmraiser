@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 from helmraiser.cli import app, monitor
 from helmraiser.config import SUBSCRIPTION_TEMPLATES, save_config
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop import live_usage
+from helmraiser.loop import live_usage, spend
 from helmraiser.loop import status as status_module
 from tests.cli.test_add_intake_queue import COMPLETE, use_adapter, write_task
 from tests.cli.test_approve_reject import queue_and_run
@@ -201,8 +201,17 @@ def test_drafts_settings_publish_lens(cli_env, data_dir):
 
 @pytest.mark.usefixtures("srt_log")
 def test_scout_publishes_drafts_and_recent_outcome(
-    cli_env, data_dir, tmp_project, fake_pi, monkeypatch
+    cli_env, data_dir, tmp_project, fake_pi, monkeypatch, configured_config
 ):
+    configured_config["subscriptions"]["openai-codex"] = {"live": False}
+    save_config(configured_config)
+    monkeypatch.setattr(
+        spend,
+        "live_for",
+        lambda ledger, config, now, *, refresh: {
+            "openai-codex": {"week": {"fraction": 0.10, "resets_at": now + spend.WEEK_SECONDS / 2}}
+        },
+    )
     fake_pi.write_script(
         {
             "sessions": {

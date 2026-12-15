@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -548,6 +549,48 @@ def test_child_safety_gate_race_keeps_request_pending_without_failed_scout(
     assert ledger.list_scout_requests()[0]["id"] == request["id"]
     assert ledger.list_scouts() == []
     assert instance.errors == {}
+
+
+def test_scout_fallback_recheck_keeps_request_pending(
+    tmp_project, tmp_path, monkeypatch, available_headroom, fake_pi
+):
+    ledger = Ledger(tmp_path / "helmraiser.db")
+    ledger.request_scouts([tmp_project], lens="docs")
+    (request,) = ledger.list_scout_requests()
+    config = config_for(tmp_project)
+    monkeypatch.setattr(scout_commands, "load_config", lambda: config)
+    fake_pi.write_script({"sessions": {"*-scout": {"text": "[]"}}})
+
+    def get_adapter(*args):
+        with Ledger(ledger.db_path) as other:
+            other.hold_provider("openai-codex", time.time() + 3600, "maintenance", manual=True)
+        return PiJsonAdapter(pi_bin=str(fake_pi.bin))
+
+    monkeypatch.setattr(scout_commands, "get_scout_adapter", get_adapter)
+
+    result = runner.invoke(
+        app,
+        [
+            "scout",
+            str(tmp_project),
+            "--request-id",
+            str(request["id"]),
+            "--data-dir",
+            str(tmp_path),
+            "--json",
+        ],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.output) == {
+        "error": f"scout subscription is held: {config['routing']['scout']['model']}",
+        "scout_waiting": True,
+        "lens": "docs",
+    }
+    assert ledger.list_scout_requests() == [request]
+    assert ledger.list_scouts() == []
+    assert fake_pi.calls() == []
 
 
 @pytest.mark.parametrize("worker_dies", [False, True])

@@ -336,7 +336,9 @@ def scout(
     lens: str | None = typer.Option(None, "--lens", help="Scout method (default: state)"),
     maximum: int | None = typer.Option(None, "--max", help="Maximum drafts to write"),
     force: bool = typer.Option(
-        False, "--force", help="Bypass all start gates, including the queue pause"
+        False,
+        "--force",
+        help="Bypass project and queue gates, including queue pause; still requires a usable model",
     ),
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
@@ -399,22 +401,29 @@ def scout(
                     raise typer.Exit(code=EXIT_ERROR) from None
                 raise
         adapter = get_scout_adapter(config, root)
-        outcome = execute_scout(
-            root,
-            ledger,
-            config,
-            base,
-            adapter,
-            _intake_callback(config, base),
-            _acceptance_callback(config, base),
-            requested=requested,
-            force=force,
-            gate_checked=True,
-            automatic=automatic,
-            scout_id=scout_id,
-            request_id=request_id,
-            lens=lens,
-        )
+        intake = _intake_callback(config, base)
+        acceptance = _acceptance_callback(config, base)
+        try:
+            outcome = execute_scout(
+                root,
+                ledger,
+                config,
+                base,
+                adapter,
+                intake,
+                acceptance,
+                requested=requested,
+                force=force,
+                gate_checked=True,
+                automatic=automatic,
+                scout_id=scout_id,
+                request_id=request_id,
+                lens=lens,
+            )
+        except ScoutError as exc:
+            if request_id is not None and exc.wait_reason == "no headroom":
+                raise ScoutRequestUnavailable(str(exc), wait_reason=exc.wait_reason) from exc
+            raise
     except ScoutRequestUnavailable as exc:
         # A cancellation, competing child, or safety gate won the race; no model was called.
         if as_json:

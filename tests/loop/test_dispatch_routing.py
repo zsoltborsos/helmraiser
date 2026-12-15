@@ -1169,7 +1169,7 @@ def test_reviewer_park_automatic_plan(
             "week": {"fraction": used, "resets_at": NOW + WEEK * remaining, "source": "live"}
         }
     }
-    task = dispatch_task(risk="normal", models={"plan": CODEX})
+    task = dispatch_task(risk="normal", size="S", models={"plan": CODEX})
     holds = {"openai-codex": {"until": NOW + 900}}
     for candidate, held, outcome, expected in (
         (task, holds, "pool_selected", "plan_provider_held"),
@@ -1189,6 +1189,7 @@ def test_reviewer_park_automatic_plan(
     ("size", "effort"), [("S", "low"), ("M", "high"), ("L", "high"), (None, "high")]
 )
 def test_implement_pool_choice_thinking(dispatch_task, config, implement_pool, size, effort):
+    implement_pool["sizes"] = ["S", "M", "L"]
     implement_pool["entries"][0]["hard_thinking"] = "high"
     task = dispatch_task(risk="normal", **({"size": size} if size else {}))
     effective, (decision,) = route_dispatch(task, config, _pool_readings(), NOW)
@@ -1208,7 +1209,7 @@ def test_implement_pool_choice_filters(dispatch_task, config, implement_pool):
         {"model": "poolco/alpha:high", "weight": 20},
         {"model": POOL_BETA, "weight": 0.00001},
     ]
-    task = dispatch_task(risk="normal", models={"review": "poolco/alpha:medium"})
+    task = dispatch_task(risk="normal", size="S", models={"review": "poolco/alpha:medium"})
     effective, (decision,) = route_dispatch(task, config, _pool_readings(), NOW)
     pool = decision["pool"]
     assert (pool["outcome"], pool["control"]) == ("pool_selected", False)
@@ -1241,7 +1242,9 @@ def test_implement_pool_choice_caps(
     if survivor:
         implement_pool["entries"].append({"model": POOL_BETA, "weight": 0.00001})
     # Use a fixed draw that picks alpha whenever it is usable.
-    task = replace(dispatch_task(risk="normal"), project=Path("/pool-fixed"), id="sample-0")
+    task = replace(
+        dispatch_task(risk="normal", size="S"), project=Path("/pool-fixed"), id="sample-0"
+    )
     readings = _pool_readings(five_hours=0.1)
     effective, (decision,) = route_dispatch(task, config, readings, NOW, caps_enforced=True)
     pool = decision["pool"]
@@ -1478,7 +1481,7 @@ def test_implement_pool_precedence(dispatch_task, config, implement_pool, guard,
 
 def test_implement_pool_needs_no_fallback_profile(dispatch_task, config, implement_pool):
     del config["profiles"]["fallback"]
-    task = dispatch_task(risk="normal")
+    task = dispatch_task(risk="normal", size="S")
     effective, (decision,) = route_dispatch(task, config, _pool_readings(), NOW)
     assert decision["reason"] == "pool_selected"
     assert decision["pool"]["fallback"] == {"from": None, "to": POOL_FALLBACK}
@@ -1548,6 +1551,7 @@ def test_implement_pool_legacy_levers(
     pool_outcome,
     reason,
 ):
+    implement_pool["sizes"] = ["S", "M", "L"]
     implement_pool["control_share"] = control
     overflow = "overflowco/other:low"
     config["routing"]["implement"].update(
@@ -1616,7 +1620,7 @@ def test_implement_pool_stable_draw(dispatch_task, config, implement_pool):
             {"model": beta, "weight": 1.7e308},
         ],
     )
-    task = replace(dispatch_task(risk="normal"), project=Path("/pool-fixed"))
+    task = replace(dispatch_task(risk="normal", size="S"), project=Path("/pool-fixed"))
     readings = _pool_readings()
 
     def draw(id_):
@@ -1641,7 +1645,7 @@ async def test_implement_pool_resume_restores_fallback(
 ):
     if same_implement:
         config["profiles"]["implement"] = POOL_ALPHA
-    original = dispatch_task(risk="normal", policy="approve-plan-first")
+    original = dispatch_task(risk="normal", size="S", policy="approve-plan-first")
     snapshot = original.source_path.read_text()
     task, decisions = route_dispatch(original, config, _pool_readings(), NOW)
     (decision,) = decisions

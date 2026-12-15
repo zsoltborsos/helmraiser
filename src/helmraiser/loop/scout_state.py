@@ -152,6 +152,35 @@ def scout_due_at(
     )
 
 
+def select_scout_model(
+    ledger: Ledger, config: dict[str, Any], now: float, usage: dict[str, Any]
+) -> str:
+    """Return the first usable scout model, or explain why none can start."""
+    scout = _routing_scout(config)
+    candidates = [str(scout.get("model") or "").strip()]
+    fallback = scout.get("fallback")
+    if isinstance(fallback, str) and (fallback := fallback.strip()):
+        candidates.append(fallback)
+
+    subscriptions = spend.subscriptions(config)
+    holds = ledger.provider_holds(now, prune_expired=False)
+    headroom = calculate_headroom(usage, config, now)
+    reasons = []
+    for model in candidates:
+        provider = spend.provider(model)
+        if not model or provider not in subscriptions:
+            reasons.append(
+                f"scout subscription is not configured: {model or 'routing.scout.model (unset)'}"
+            )
+        elif provider in holds:
+            reasons.append(f"scout subscription is held: {model}")
+        elif not headroom.get(provider, {}).get("has_headroom"):
+            reasons.append(f"scout subscription has no headroom: {model}")
+        else:
+            return model
+    raise ScoutError("; ".join(reasons), wait_reason="no headroom")
+
+
 def scout_gate(
     repo: Path,
     ledger: Ledger,
@@ -162,11 +191,14 @@ def scout_gate(
     ignore_enabled_and_cooldown: bool = False,
     lens: str = "state",
     automatic: bool = False,
-) -> None:
-    """Raise ``ScoutError`` unless a scout may start for ``repo`` now. ``refresh=False``
-    reads live usage from its cache (the worker checks every tick and must not call the
-    usage APIs that often); a scout itself checks again with a fresh reading. Requested
-    scouts may skip only the enabled and unchanged-HEAD/cooldown checks."""
+) -> str:
+    """Return an eligible model if a scout may start for ``repo`` now, otherwise raise.
+
+    ``refresh=False`` reads live usage from its cache (the worker checks every tick
+    and must not call the usage APIs that often); a scout itself checks again with a
+    fresh reading. Requested scouts may skip only the enabled and
+    unchanged-HEAD/cooldown checks.
+    """
     from helmraiser.loop.scout_lenses import lens_text, scout_lens_settings
 
     lens_text(lens)
@@ -207,18 +239,6 @@ def scout_gate(
     if not ignore_enabled_and_cooldown:
         if scout_due_at(resolved, ledger, config, lens=lens) > now:
             raise ScoutError("repository HEAD is unchanged and scout cooldown has not elapsed")
-    model = str(scout.get("model") or "").strip()
-    subscription = spend.provider(model)
-    subscriptions = spend.subscriptions(config)
-    if not model or subscription not in subscriptions:
-        raise ScoutError(
-            f"scout subscription is not configured: {subscription or 'unknown'}",
-            wait_reason="no headroom",
-        )
     live = spend.live_for(ledger, config, now, refresh=refresh)
     usage = spend.usage(ledger, config, now, live=live)
-    headroom = calculate_headroom(usage, config, now).get(subscription)
-    if not headroom or not headroom.get("has_headroom"):
-        raise ScoutError(
-            f"scout subscription has no headroom: {subscription}", wait_reason="no headroom"
-        )
+    return select_scout_model(ledger, config, now, usage)

@@ -2266,6 +2266,9 @@ class _FakeLedger:
     def list_scouts(self, project: str | None = None) -> list[dict[str, object]]:
         return self.scouts
 
+    def provider_holds(self, now: float, *, prune_expired: bool = True) -> dict:
+        return {}
+
 
 def _gate_config(repo: Path) -> dict[str, object]:
     return {
@@ -2345,6 +2348,42 @@ class TestScoutSupervisorGateHeadroomAndDrafts:
         self._headroom(monkeypatch, False)
         with pytest.raises(ScoutError, match="no headroom: openai-codex"):
             scout_gate(tmp_project, _FakeLedger(0), _gate_config(tmp_project), 0.0)
+
+    @pytest.mark.parametrize("fallback_reason", [None, "no headroom", "not configured"])
+    def test_scout_fallback_gate_reports_unusable_models(
+        self, tmp_project, tmp_path, monkeypatch, fallback_reason
+    ):
+        from helmraiser.loop import scout_state
+
+        now = 10_000.0
+        ledger = Ledger(tmp_path / "data" / "helmraiser.db")
+        ledger.hold_provider("openai-codex", now + 60, "quota")
+        config = _gate_config(tmp_project)
+        scout = config["routing"]["scout"]
+        fallback = "opencode-go/scout-backup:medium"
+        if fallback_reason is not None:
+            scout["fallback"] = fallback
+        if fallback_reason == "no headroom":
+            config["subscriptions"]["opencode-go"] = {}
+        monkeypatch.setattr(
+            scout_state,
+            "calculate_headroom",
+            lambda *args: {
+                "openai-codex": {"has_headroom": True},
+                "opencode-go": {"has_headroom": fallback_reason != "no headroom"},
+            },
+        )
+
+        with pytest.raises(scout_state.ScoutError) as error:
+            scout_state.scout_gate(tmp_project, ledger, config, now)
+
+        assert error.value.wait_reason == "no headroom"
+        reasons = [f"scout subscription is held: {scout['model']}"]
+        if fallback_reason == "no headroom":
+            reasons.append(f"scout subscription has no headroom: {fallback}")
+        elif fallback_reason == "not configured":
+            reasons.append(f"scout subscription is not configured: {fallback}")
+        assert str(error.value) == "; ".join(reasons)
 
     def test_pending_drafts_at_the_cap_refuse(
         self, tmp_project: Path, monkeypatch: pytest.MonkeyPatch

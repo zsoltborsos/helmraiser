@@ -1251,6 +1251,33 @@ class TestStatus:
         (skip,) = status["held"]
         assert (skip["task_id"], skip["kind"], skip["until"]) == (task.task_id, "provider", until)
 
+    def test_manual_hold_in_text_and_json(self, ledger, data_dir, monkeypatch):
+        monkeypatch.setenv("COLUMNS", "120")
+        now = time.time()
+        until = now + 3600
+        reason = "saving [bold]for eval[/bold] :warning:"
+        ledger.hold_provider("openai-codex", until, "429 quota")
+        ledger.hold_provider("opencode-go", until, reason, manual=True)
+        ledger.hold_provider("other", until, None, manual=True)
+
+        result = invoke("status", "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["held_providers"] == {
+            "openai-codex": {"until": until, "detail": "429 quota", "manual": False},
+            "opencode-go": {"until": until, "detail": reason, "manual": True},
+            "other": {"until": until, "detail": None, "manual": True},
+        }
+
+        human = invoke("status", data_dir=data_dir)
+        assert human.exit_code == 0, human.output
+        lines = re.sub(r"\x1b\[[0-9;]*m", "", human.stdout).splitlines()
+        local = datetime.fromtimestamp(until).strftime("%Y-%m-%d %H:%M")
+        assert [line for line in lines if line.startswith("Provider held:")] == [
+            f"Provider held: openai-codex until {local}",
+            f"Provider held: opencode-go until {local} (manual: {reason})",
+            f"Provider held: other until {local} (manual)",
+        ]
+
     def test_status_never_startable_hold_can_differ_from_projection_list(
         self, ledger, data_dir, tmp_project, configured_config, monkeypatch
     ):

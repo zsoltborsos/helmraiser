@@ -641,7 +641,16 @@ def status(
         )
     for name, hold in payload["held_providers"].items():
         local = datetime.fromtimestamp(float(hold["until"])).strftime("%Y-%m-%d %H:%M")
-        console.print(f"[yellow]Provider held:[/yellow] {name} until {local}", soft_wrap=True)
+        manual = hold.get("manual") is True
+        suffix = ""
+        if manual:
+            detail = hold["detail"]
+            suffix = f" (manual: {escape(detail)})" if detail else " (manual)"
+        console.print(
+            f"[yellow]Provider held:[/yellow] {name} until {local}{suffix}",
+            soft_wrap=True,
+            emoji=not manual,
+        )
     for line in subscription_warnings(load_config(), payload["usage"]):
         console.print(f"[yellow]{line}[/yellow]", soft_wrap=True)
     worker = payload["worker"]

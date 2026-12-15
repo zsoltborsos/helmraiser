@@ -607,6 +607,8 @@ Or start with placeholders:
 These are placeholders, not usable IDs: replace them with actual `provider/model`
 IDs. The review model must differ from the implement model. The `scout` profile
 serves implementation surveys; `routing.scout.model` configures task discovery.
+`routing.scout.fallback` is an optional second `provider/id[:thinking]` string;
+see [Scout drafts](#scout-drafts) for how scouts pick a model.
 See [Model profiles and budgets](#model-profiles-and-budgets) for the full defaults.
 
 Run `helmraiser doctor` to check readiness. It reports a `pi auth: <profile>` row for
@@ -854,7 +856,7 @@ A global zero cooldown is valid; per-lens cooldowns must be positive.
 
 **`routing.scout.enabled` is not a global automatic veto:** an explicit per-lens
 `auto` (config or ledger) can enable automation even with `routing.scout.enabled=false`.
-Use queue pause to stop all starts. Direct `scout` checks `routing.scout.enabled`
+Use queue pause to stop worker starts. Direct `scout` checks `routing.scout.enabled`
 unless forced; requests bypass enablement and cooldown. There is one pending request per `(project, lens)`.
 Cancellation without `--lens` cancels every pending lens for each project;
 `--cancel --lens NAME` cancels only that lens. Requested scouts already bypass
@@ -871,10 +873,18 @@ session. Without `--force`, scouting must be enabled; the repository must be a f
 project and not paused; the global queue must not be paused; the project must have no
 queued task or non-terminal run (including one running, resuming, or awaiting approval);
 pending drafts must be below `max_pending_drafts`; HEAD must have changed since the
-latest successful scout for the selected lens or its `cooldown_hours` must have elapsed; and the scout model's
-subscription must have routing headroom. `--force` bypasses every start gate, including
-the global queue pause, but not output validation or the per-run cap. `--max` must be
+latest successful scout for the selected lens or its `cooldown_hours` must have elapsed.
+`--force` bypasses those project and queue gates, including the global queue pause,
+but not model eligibility, output validation, or the per-run cap. `--max` must be
 positive, defaults to `max_drafts_per_run`, and is capped by it.
+
+Scouts use `routing.scout.model` if usable, otherwise `routing.scout.fallback` if set
+and usable. A model's provider must be a configured subscription with routing headroom
+and no active provider hold in the ledger, manual or automatic. If neither model is
+usable, the scout cannot start and the error names each configured model and why it
+was rejected. Pending requests show `no headroom`. The scout's ledger row records the
+model actually used. A quota failure holds that model's provider for 30 minutes and
+fails the current scout without retrying it.
 
 `helmraiser drafts request <repo> [<repo>…] [--lens NAME] [--json]` asks the background worker to scout
 specific focus projects. Every argument is normalized to its git root. Validation is
@@ -885,7 +895,7 @@ if routing configuration changed after they were made.
 
 A requested scout bypasses only `routing.scout.enabled` and the unchanged-HEAD/cooldown
 gate. It still waits for a queue pause, queued or unfinished project work, the pending
-draft cap, scout-subscription headroom, and a shared `max_parallel_runs` worker slot.
+draft cap, an eligible scout model, and a shared `max_parallel_runs` worker slot.
 Requests run oldest first. The scout child consumes its request atomically with creating
 its ledger record; a worker crash before spawning leaves the request pending. A request
 remains consumed if its scout fails; the failed attempt appears in status rather than
@@ -1614,6 +1624,9 @@ whole nested dictionaries.
 }
 ```
 
+- **Scout fallback.** `routing.scout.fallback` is an optional `provider/id[:thinking]`
+  string with no default. It is tried only when `routing.scout.model` is unusable.
+
 - **Implement transport.** `pi_rpc_implement` (default `false`) runs implement-stage
   pi sessions over RPC when enabled; steering is not yet available.
 
@@ -1707,8 +1720,9 @@ whole nested dictionaries.
   the subscription's `stop_at`. During the final `routing.ramp_hours` (24 by default),
   headroom is instead `target − used`. A subscription has headroom only when every
   reported window is strictly greater than `routing.margin` (0.02 by default); missing
-  or incomplete readings fail closed. Manual and worker-driven scouting use this
-  headroom as a start gate. When `routing.scout.enabled` is true, `work --watch` uses
+  or incomplete readings fail closed. Manual and worker-driven scouts use this
+  headroom test when choosing the first eligible model, primary then fallback.
+  When `routing.scout.enabled` is true, `work --watch` uses
   spare child slots to scout idle `focus_projects` in worker scope, excluding
   `paused_projects`, while respecting `max_pending_drafts`, `cooldown_hours`, and the
   recorded HEAD.
@@ -3171,10 +3185,11 @@ The `scouts` object also includes `lenses` as described above; its activity fiel
 `focus_projects` includes configured projects even when they are also in
 `paused_projects`; consumers subtract the latter when offering new requests. Pending
 requests are oldest first. `wait_reason` is `queue paused`, `project busy`, `draft cap`,
-`no headroom`, `slots busy`, or `null` when the request can start on the next worker
-tick. `running` includes both ledger scouts and a newly spawned child before it creates
-its ledger row. `recent` contains requested and automatic scouts that ended during the
-last 24 hours, newest first. Human status prints one `Scout pending:` or `Scout running:`
+`no headroom` (neither scout model is usable), `slots busy`, or `null` when the request
+can start on the next worker tick. `running` includes both ledger scouts and a newly
+spawned child before it creates its ledger row. `recent` contains requested and automatic
+scouts that ended during the last 24 hours, newest first. Human status prints one
+`Scout pending:` or `Scout running:`
 line per active scout and does not print recent scouts. `recent[].drafts` counts drafts
 written by that scout, not currently pending drafts.
 

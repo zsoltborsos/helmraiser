@@ -1157,6 +1157,45 @@ def _pool_readings(*, month=0.2, week=None, five_hours=None):
 
 
 @pytest.mark.parametrize(
+    ("sizes", "size", "risk", "outcome", "model"),
+    [
+        (None, "S", "normal", "pool_selected", POOL_ALPHA),
+        (None, "M", "normal", "pool_size_excluded", PROFILE),
+        (None, "L", "normal", "pool_size_excluded", PROFILE),
+        (None, None, "normal", "pool_size_excluded", PROFILE),
+        (["S", "M"], "M", "normal", "pool_selected", POOL_ALPHA),
+        (["S", "M"], "L", "normal", "pool_size_excluded", PROFILE),
+        (None, "M", "high", "pool_high_risk", PROFILE),
+    ],
+)
+def test_implement_pool_sizes_dispatch(
+    dispatch_task, config, implement_pool, sizes, size, risk, outcome, model
+):
+    if sizes is not None:
+        implement_pool["sizes"] = sizes
+    task = dispatch_task(risk=risk, **({"size": size} if size is not None else {}))
+    effective, (decision,) = route_dispatch(task, config, _pool_readings(), NOW)
+    pool = decision["pool"]
+    assert decision["reason"] == pool["outcome"] == outcome
+    assert pool["size"] == size
+    assert effective.models["implement"].render() == model
+    if outcome == "pool_size_excluded":
+        assert effective is task
+        assert pool["entry"] is None
+        assert pool["windows"] == {}
+
+
+def test_implement_pool_sizes_invalid_config(dispatch_task, config, implement_pool):
+    implement_pool["sizes"] = []
+    task = dispatch_task(risk="normal", size="S")
+    effective, (decision,) = route_dispatch(task, config, _pool_readings(), NOW)
+    pool = decision["pool"]
+    assert effective is task
+    assert decision["reason"] == pool["outcome"] == "pool_invalid_config"
+    assert "pool.sizes" in pool["error"]
+
+
+@pytest.mark.parametrize(
     ("used", "remaining", "trigger"),
     [(0.2, 0.5, "plan_headroom"), (0.3, 0.95, "plan_under_max_used")],
 )
@@ -1194,10 +1233,20 @@ def test_implement_pool_choice_thinking(dispatch_task, config, implement_pool, s
     task = dispatch_task(risk="normal", **({"size": size} if size else {}))
     effective, (decision,) = route_dispatch(task, config, _pool_readings(), NOW)
     pool = decision["pool"]
-    assert (pool["outcome"], pool["control"], pool["skipped"]) == ("pool_selected", False, [])
-    assert effective.models["implement"].render() == pool["entry"] == "poolco/alpha:" + effort
+    if size is None:
+        assert (pool["outcome"], pool["control"], pool["skipped"]) == (
+            "pool_size_excluded",
+            None,
+            [],
+        )
+        assert pool["entry"] is None
+        assert effective.models["implement"].render() == PROFILE
+        assert effective.models["fallback"].render() == PROFILE_FALLBACK
+    else:
+        assert (pool["outcome"], pool["control"], pool["skipped"]) == ("pool_selected", False, [])
+        assert effective.models["implement"].render() == pool["entry"] == "poolco/alpha:" + effort
+        assert effective.models["fallback"].render() == POOL_FALLBACK
     assert pool["size"] == size
-    assert effective.models["fallback"].render() == POOL_FALLBACK
     assert effective.models["review"] is task.models["review"]
     assert task.models["implement"].render() == PROFILE
     assert task.models["fallback"].render() == PROFILE_FALLBACK

@@ -427,6 +427,8 @@ def _evaluate_pool(
         outcome = "pool_high_risk"
     elif task.risk != "normal":
         outcome = "pool_risk_unassessed"
+    elif task.extra.get("size") not in settings.sizes:
+        outcome = "pool_size_excluded"
     else:
         original_fallback = task.models.get("fallback")
         fallback = (

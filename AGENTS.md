@@ -9,6 +9,15 @@ Name Helmraiser concepts in code, docs, directives and output with the words in
 Current state and next moves: [CURRENT_STATE.md](CURRENT_STATE.md) and [TASKS.md](TASKS.md).
 Update them in the commit that lands a slice.
 
+`TASKS.md`, `CURRENT_STATE.md` and `docs/known-issues.md` carry a `<!-- state-files: 1 -->`
+line and fixed fields, so tools can read them. A task is a heading that starts with its ID,
+with `Status` (`next`, `doing`, `blocked` or `waiting`), `Updated` (`YYYY-MM-DD`), an
+optional one-sentence `Summary`, then `**Evidence:**` and `**Acceptance:**`; give a new task
+the `Next free ID` and raise that line. An issue has `Status`, `Severity`, `Discovered` and
+`Updated`, and stays after it is fixed. `CURRENT_STATE.md` keeps its `As of:` line and a
+`## Summary` of at most 15 lines current. Long designs and measurements go in
+`docs/design/`, linked from the task.
+
 ## Layout (`src/helmraiser/`)
 
 | Path | Role |

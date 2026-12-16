@@ -1,0 +1,231 @@
+# Helmraiser — Known Issues
+<!-- state-files: 1 -->
+
+Every issue found in Helmraiser, kept after it is fixed. Gaps that are part of how a feature
+works today are listed in [CURRENT_STATE.md](../CURRENT_STATE.md), "Known gaps"; planned work
+is in [TASKS.md](../TASKS.md). Give a new issue the next number after the highest below.
+
+## KI-1 — A provider failure in one arm decides an experiment pair
+- **Status:** open
+- **Severity:** medium
+- **Discovered:** 2026-12-01
+- **Updated:** 2026-12-16
+- **Summary:** When one of two compared runs fails on a provider outage or quota, the other wins by default and the pair cannot be rerun.
+
+An arm that fails on the provider (a Codex usage limit, "servers overloaded") makes the other
+arm a failure win, and a picked pair cannot be retried. The workaround was to abort the live
+survivor and `retry` the task. Proposed: treat `quota:` and provider-error failures as
+retryable for pairs, holding the pair unpicked and re-arming the failed run when the hold
+lifts.
+
+## KI-2 — A missing `srt` fails every claimed run within a second
+- **Status:** open
+- **Severity:** medium
+- **Discovered:** 2026-12-01
+- **Updated:** 2026-12-16
+- **Summary:** If the sandbox tool disappears (for example after a Node upgrade), runs fail at once and the queue keeps cycling.
+
+New claims were refused, but runs already claimed failed at start and the queue kept
+cycling. `helmraiser doctor` already reports process isolation as unavailable without `srt`;
+nothing pauses the queue. Proposed: pause the queue with a clear hold when isolation is
+unavailable.
+
+## KI-3 — Small CLI gaps met in an eval replay
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-01
+- **Updated:** 2026-12-16
+
+`abort` has no `--data-dir` (work around with `HELMRAISER_DATA_DIR`), and `clean` left the
+worktrees of fresh failed or aborted eval runs.
+
+## KI-4 — A rebase rework can bring a merge commit onto main
+- **Status:** accepted, base merges into a PR branch are now by design
+- **Severity:** medium
+- **Discovered:** 2026-11-30
+- **Updated:** 2026-12-16
+- **Summary:** A run asked to rebase merged instead, and the merge commit reached another project's main branch.
+
+Landing one `delivery: pr` run moves main, so every other run of that repo awaiting landing
+needs a rebase. One `rework --rebase` with a note ran `git merge main` despite the prompt's
+"no git merge", and approval did not flatten it. Since 2026-12-12 `land` integrates a moved
+base itself with a merge commit when no file changed on both sides, and a mechanical
+`rework --rebase` of a published PR merges the base, to keep the PR's history. A merge
+commit reaching main through a PR is therefore expected.
+
+## KI-5 — Intake warns falsely on mutation checks
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-11-30
+- **Updated:** 2026-12-16
+
+On all four drafts of a tests-lens scout batch, intake flagged a step that locates the
+mutation site with `ast.parse` as a "structure check", and a step that mutates a throwaway
+copy of a production file as "runs <file>, which is outside paths". Neither applies when the
+step edits only a copy outside the worktree. Proposed: teach both heuristics to skip
+`red_on_base` mutation checks (or steps that edit only a temporary copy).
+
+## KI-6 — A run whose process dies leaves its waiter hanging until reconcile
+- **Status:** open
+- **Severity:** medium
+- **Discovered:** 2026-11-28
+- **Updated:** 2026-12-16
+- **Summary:** If a run's process dies, anyone waiting on that run is not told until the worker restarts.
+
+A system update slowed fsyncs and locked the ledger for five minutes; a pair arm died on an
+event write and the worker died on the same lock. The run showed `running` for 90 minutes,
+until the next `worker start` reconciled it as orphaned. The worker now survives a busy
+ledger and commits without fsync. Still open: (a) `wait` polls the run row only, so it does
+not notice that the run's process and the worker are gone; (b) `retry` refuses an orphaned
+run (`failed`, reason `orphaned`) even when it made no commits, so a pair arm lost this way
+cannot be re-armed.
+
+## KI-7 — The reviewer passes style and consistency slips
+- **Status:** open
+- **Severity:** medium
+- **Discovered:** 2026-11-25
+- **Updated:** 2026-12-16
+- **Summary:** The automatic review missed small but real problems that a person's review then caught.
+
+Two runs on another project passed review with no findings. A coordinator spec and standards
+review then found four real issues that needed rework: a misaligned `--help` line, help text
+missing a new option value, top-level fake-timer hooks leaking into unrelated tests, and
+output built by regex-patching serialized text. Ideas: give the review prompt the
+repository's conventions file, and have it check new lines against their neighbours and
+help text against new flags and values. These cases are in the review replay's held-out
+Standards set ([review replay](design/review-replay.md)); measure there before changing the
+directive.
+
+## KI-8 — Intake's related-test detection over-adds
+- **Status:** fixed, on main (checked 2026-12-16)
+- **Severity:** low
+- **Discovered:** 2026-11-25
+- **Updated:** 2026-12-16
+
+For a change to one TypeScript command file, `intake --yes` added 10–15 test files that only
+share imports of widely used modules (an entry module, a test helpers file), so sibling tasks
+overlap and cannot run in parallel. Detection now counts only tests that import a declared
+source file directly or share its name in the same package root
+(`related_tests_outside_scope` in `task/structural.py`); it does not follow shared helpers.
+
+## KI-9 — `worker stop` then `worker start` can leave no worker
+- **Status:** open
+- **Severity:** medium
+- **Discovered:** 2026-11-25
+- **Updated:** 2026-12-16
+
+`worker stop` only writes the stop file and returns; a `worker start` right after it fails
+"already running" while the old worker still lives, and that worker then exits on the stop
+file. Once this left no worker for 46 minutes. Proposed: `worker restart` (or `stop --wait`)
+that waits for the exit, then starts. A code change on main already restarts the worker by
+itself.
+
+## KI-10 — An abandoned review-fix round throws its fix away
+- **Status:** open
+- **Severity:** medium
+- **Discovered:** 2026-12-11
+- **Updated:** 2026-12-16
+- **Summary:** A good fix for review findings was discarded because an unrelated flaky test failed, and nothing said so.
+
+The review found 1 severe and 2 minor issues; the fix commit was good, but the following
+verify failed on one load-flaky timing test in an untouched file. The round ended
+`verify_exhausted`, and `_abandon_review_round` (`loop/runner.py`) ran `git reset --hard` to
+the reviewed commit, so the fix survived only in the reflog. The run then awaited approval
+with "concerns", and nothing said the findings had been fixed and rolled back. Proposed, in
+order, not yet decided with the owner: (c) the approval summary and `show --json` name the
+abandoned round, its fix commit and the failing step; (b) keep the fix under a ref
+(`refs/helmraiser/<run>/round-<n>`) so `rework` can name it; (a) maybe an opt-in per-step
+`retries: 1`, so a failing suite step runs once more before it counts.
+
+## KI-11 — `test_retry_uses_remaining_timeout` is timing-flaky
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-11-30
+- **Updated:** 2026-12-16
+- **Summary:** A test of how a timed-out step is retried sometimes fails when the machine is busy.
+
+`tests/loop/test_shell.py::test_retry_uses_remaining_timeout` asserts a timed-out retry
+finishes within 1.5 s. It failed once in a 40-minute full suite on a loaded machine
+(2026-11-30, replays and scouts running) and once more in a full run on 2026-12-09, where
+the fake srt saw 1 call, not 2; it passed 5 of 5 alone. A 0.6 s fake-srt delay against a 1 s
+timeout leaves no margin under load.
+
+## KI-12 — A full-suite failure in an intake check left no name
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-13
+- **Updated:** 2026-12-16
+
+The suite failed once and passed twice on the same commit. The task sent pytest's output to
+its evidence file, which an intake check deletes, so the failing test is unknown. Such a step
+should print its failures.
+
+## KI-13 — A flaky test of the Leeboard-unavailable warning
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-11-25
+- **Updated:** 2026-12-16
+
+`test_leeboard_supervisor_unavailable_warn_streak[timeout]`
+(`tests/cli/test_leeboard_hold_skip.py`) gives a fake `lb` a 0.2 s timeout against a 1 s
+sleep and expects one warning. In one 22-minute full suite it saw none; it passes alone.
+Find what makes the timeout path skip the warning under load.
+
+## KI-14 — A malformed queued task breaks `status` and `next`
+- **Status:** open
+- **Severity:** medium
+- **Discovered:** 2026-12-11
+- **Updated:** 2026-12-16
+
+`ledger.held_tasks` runs before admission's per-task error handling, and dependency checks
+parse each queued snapshot. A malformed snapshot (for example a YAML `.inf` verify timeout,
+which raises `OverflowError`) makes `status`, `next` and status.json writes fail instead of
+reporting that one task.
+
+## KI-15 — A worker rebase overwrites an ignored file the base starts tracking
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-11
+- **Updated:** 2026-12-16
+
+A worker-run rebase or merge, mechanical or not, overwrites an ignored file in the worktree
+when the moved base starts tracking that path.
+
+## KI-16 — An untracked file can pass verify without being in the reviewed commit
+- **Status:** open
+- **Severity:** medium
+- **Discovered:** 2026-12-11
+- **Updated:** 2026-12-16
+
+The implement loop has no clean-tree gate, so in a repo with
+`status.showUntrackedFiles=no` an untracked file the implementer leaves behind can pass
+verify without being in the reviewed commit. The mechanical rebase path checks with
+`--untracked-files=normal`, but its fallback to implement does not.
+
+## KI-17 — A service failure after a mechanical rebase spends the rework
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-11
+- **Updated:** 2026-12-16
+
+If service startup fails after a mechanical rebase, the ledger keeps the old base and the
+rework request is spent. Recover with `retry --adopt-base`.
+
+## KI-18 — A batch child's output cleanup can end the worker
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-11
+- **Updated:** 2026-12-16
+
+`Supervisor._finish_batch` unlinks the child's output before settling it, so an `OSError`
+there (the `worker-children` directory replaced or unwritable while the child runs) ends the
+worker without settling the job. Make that cleanup best-effort, as `_start_batch` does.
+
+## KI-19 — Scout spend is not counted in the caps
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-10
+- **Updated:** 2026-12-16
+
+Scout spend is stored on `scouts` rows but not counted in the caps spend totals
+(`loop/spend.py` reads runs and iterations only).

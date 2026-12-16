@@ -19,5 +19,8 @@
 
 - [Sandboxed verify design](architecture/sandboxed-verify.md): historical design
   discussion; the reference describes current behavior.
-- [Glossary](../GLOSSARY.md), [current state](../CURRENT_STATE.md) and
-  [planned work](../TASKS.md).
+- Feature designs and their measurements: [live experiments](design/experiments.md),
+  [batch jobs](design/batch-jobs.md), [remote hosts](design/remote-hosts.md),
+  [review replay](design/review-replay.md) and [implementer pool](design/implementer-pool.md).
+- [Glossary](../GLOSSARY.md), [current state](../CURRENT_STATE.md),
+  [planned work](../TASKS.md) and [known issues](known-issues.md).

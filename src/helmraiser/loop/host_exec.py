@@ -487,6 +487,16 @@ def fetch(run_id: str, root: Path, out: BinaryIO) -> int:
     return 0
 
 
+def _drop_git_error(exc: subprocess.CalledProcessError, mirror: Path, worktree: Path) -> str:
+    command = " ".join(exc.cmd[4:6])  # _git's argv after the -C <mirror> option.
+    message = f"git {command} failed (exit {exc.returncode})"
+    stderr = (
+        (exc.stderr or "").replace(str(mirror), "<mirror>").replace(str(worktree), "<worktree>")
+    )
+    detail = "; ".join(line.strip() for line in stderr.splitlines() if line.strip())
+    return f"{message}: {detail}" if detail else message
+
+
 def drop(project: str, run_id: str, root: Path) -> int:
     """Remove this run's host state without removing its project mirror."""
     try:
@@ -505,6 +515,8 @@ def drop(project: str, run_id: str, root: Path) -> int:
         rundir = RunDir(run_id, data_dir=root)
         if rundir.path.exists():
             shutil.rmtree(rundir.path)
+    except subprocess.CalledProcessError as exc:
+        return _command_error("drop", _drop_git_error(exc, mirror, worktree))
     except (OSError, SubprocessError) as exc:
         return _command_error("drop", exc)
     return 0

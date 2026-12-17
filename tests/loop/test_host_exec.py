@@ -766,6 +766,23 @@ def test_drop_does_not_delete_an_unregistered_worktree(mirror, fake_docker, caps
     assert "host-exec drop:" in capsys.readouterr().err
 
 
+def test_host_drop_recovery_unregistered_error(mirror, fake_docker, monkeypatch, capsys):
+    monkeypatch.setenv("LC_ALL", "C")
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    worktree.mkdir(parents=True)
+    marker = worktree / "keep"
+    marker.touch()
+    rundir = root / "runs" / RUN_ID
+    rundir.mkdir(parents=True)
+
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 1
+    assert worktree.is_dir() and marker.is_file() and rundir.is_dir()
+    (line,) = capsys.readouterr().err.splitlines()
+    assert line.startswith("host-exec drop: git worktree remove failed (exit 128):")
+    assert "is not a working tree" in line
+
+
 @contextmanager
 def batch_process(
     root: Path,

@@ -42,6 +42,7 @@ _HOST_ERRORS = (
     subprocess.SubprocessError,
 )
 _EXECUTABLES: dict[tuple[str, str], Path] = {}
+DROP_REASON_LIMIT = 600
 
 
 class StepSetup(TypedDict):
@@ -294,11 +295,11 @@ def _run_batch_command(
                     proc.wait()
 
 
-def _failure_reason(status: int, stderr: str) -> str:
+def _failure_reason(status: int, stderr: str, *, limit: int = 240) -> str:
     detail = next((line.strip() for line in reversed(stderr.splitlines()) if line.strip()), "")
     if status == 255:
-        return f"unreachable: {detail or 'SSH exit 255'}"[:240]
-    return (detail or f"exit {status}")[:240]
+        return f"unreachable: {detail or 'SSH exit 255'}"[:limit]
+    return (detail or f"exit {status}")[:limit]
 
 
 def _decode_results(
@@ -450,11 +451,11 @@ def _push_mirror(host: hosts.Host, batch: StepBatch) -> None:
         push([f"{pattern}:{pattern}" for pattern in batch.remote_refs], prune=True)
 
 
-def _short_reason(error: Exception) -> str:
+def _short_reason(error: Exception, *, limit: int = 240) -> str:
     if isinstance(error, subprocess.TimeoutExpired):
         return f"host command timed out after {error.timeout:g} seconds"
     message = str(error).strip()
-    return message.splitlines()[0][:240] if message else "host operation failed"
+    return message.splitlines()[0][:limit] if message else "host operation failed"
 
 
 def run_remote_batch(
@@ -547,12 +548,19 @@ def run_remote_batch(
     return results
 
 
+class _DropRefused(RuntimeError):
+    """The host-exec drop command ran and reported failure."""
+
+
 def _drop_on_host(host: hosts.Host, key: str, run_id: str) -> None:
     executable, _ = _host_executable(host)
     command = _host_exec_command(host, executable, "drop", key, run_id)
     result = hosts.run_remote(host, command, timeout=120)
     if result.returncode:
-        raise RuntimeError(_failure_reason(result.returncode, result.stderr))
+        reason = _failure_reason(result.returncode, result.stderr, limit=DROP_REASON_LIMIT)
+        if result.returncode in (1, 2):
+            raise _DropRefused(reason)
+        raise RuntimeError(reason)
 
 
 def _named_hosts(
@@ -605,7 +613,7 @@ def drop_remote_run(
         try:
             _drop_on_host(host, key, run_id)
         except _HOST_ERRORS as exc:
-            failed(host.name, _short_reason(exc))
+            failed(host.name, _short_reason(exc, limit=DROP_REASON_LIMIT))
 
 
 def _list_directories(host: hosts.Host, pattern: str, *, parents: bool = False) -> list[str]:
@@ -684,6 +692,7 @@ def prune_remote_runs(
                         try:
                             _drop_on_host(host, key, run_id)
                         except _HOST_ERRORS as exc:
-                            failed(name, f"drop run {run_id}: {_short_reason(exc)}")
+                            detail = _short_reason(exc, limit=DROP_REASON_LIMIT)
+                            failed(name, f"drop run {run_id}: {detail}"[:DROP_REASON_LIMIT])
             except (*_HOST_ERRORS, sqlite3.Error) as exc:
                 failed(name, f"prune run {run_id}: {_short_reason(exc)}")

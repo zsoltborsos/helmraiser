@@ -1094,6 +1094,54 @@ def test_prune_remote_runs_drops_finished_and_unknown_runs(remote_host, make_tas
     assert remote.mirror.is_dir()
 
 
+@pytest.fixture
+def stray_remote_worktree(remote_host, ledger):
+    remote = remote_host
+    remote.data_dir = ledger.db_path.parent
+    assert remote.run(), remote.events  # Mirror, run directory and local run lock.
+    _git(remote.mirror, "worktree", "remove", "--force", str(remote.worktree))
+    remote.worktree.mkdir(parents=True)
+    (remote.worktree / "keep").touch()
+    remote.events.clear()
+    remote.ssh_log.write_text("")
+    return remote
+
+
+def test_host_drop_recovery_prune_reports_git_error(stray_remote_worktree, ledger, monkeypatch):
+    monkeypatch.setenv("LC_ALL", "C")
+    remote = stray_remote_worktree
+    run_id = remote.batch.run_id
+    remote_steps.prune_remote_runs(remote.config, ledger, [remote.host.name], remote.on_event)
+
+    ((event, payload),) = remote.events
+    assert event == "host_drop_failed" and payload["host"] == remote.host.name
+    assert payload["reason"].startswith(
+        f"drop run {run_id}: host-exec drop: git worktree remove failed (exit 128):"
+    )
+    assert "is not a working tree" in payload["reason"]
+    assert (remote.worktree / "keep").is_file()
+    assert (remote.host.root / "runs" / run_id).is_dir()
+
+
+def test_host_drop_recovery_prune_keeps_long_reason(stray_remote_worktree, ledger, monkeypatch):
+    remote = stray_remote_worktree
+    run_remote = hosts.run_remote
+    detail = "host-exec drop: " + "x" * 250 + "useful detail" + "x" * 650 + "discarded tail"
+
+    def refuse_drop(host, command, **kwargs):
+        if shlex.split(command)[1:3] == ["host-exec", "drop"]:
+            return subprocess.CompletedProcess([], 1, "", f"{detail}\n")
+        return run_remote(host, command, **kwargs)
+
+    monkeypatch.setattr(hosts, "run_remote", refuse_drop)
+    remote_steps.prune_remote_runs(remote.config, ledger, [remote.host.name], remote.on_event)
+
+    ((event, payload),) = remote.events
+    assert event == "host_drop_failed" and payload["host"] == remote.host.name
+    assert "useful detail" in payload["reason"]
+    assert payload["reason"] == f"drop run {remote.batch.run_id}: {detail}"[:600]
+
+
 @pytest.mark.parametrize("orphan", [False, True], ids=["empty-runs", "no-worktree"])
 def test_prune_handles_unmatched_globs_under_a_strict_login_shell(
     remote_host, ledger, monkeypatch, orphan

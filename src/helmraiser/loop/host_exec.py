@@ -497,6 +497,61 @@ def _drop_git_error(exc: subprocess.CalledProcessError, mirror: Path, worktree: 
     return f"{message}: {detail}" if detail else message
 
 
+def _drop_directory_exists(root: Path, path: Path) -> bool:
+    directory = root
+    for part in path.relative_to(root).parts:
+        directory /= part
+        try:
+            mode = directory.lstat().st_mode
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(mode):
+            raise OSError(f"refusing to drop through a non-directory: {directory}")
+    return True
+
+
+def _is_drop_leftover(mirror: Path, worktree: Path) -> bool:
+    with suppress(subprocess.CalledProcessError):
+        listing = _git(mirror, "worktree", "list", "--porcelain", "-z")
+        if f"worktree {worktree}" in listing.split("\0"):
+            return True
+
+    # Git may already have removed the admin entry. The backlink can outlive it.
+    gitfile = worktree / ".git"
+    try:
+        if not stat.S_ISREG(gitfile.lstat().st_mode):
+            return False
+        with gitfile.open(encoding="utf-8") as fh:
+            line = fh.readline().rstrip("\r\n")
+        prefix = "gitdir: "
+        if not line.startswith(prefix) or not line[len(prefix) :]:
+            return False
+        target = (worktree / line[len(prefix) :]).resolve()
+        admin_root = mirror / "worktrees"
+        return admin_root in target.parents
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _make_writable_and_remove(path: Path) -> None:
+    pending = [path]
+    while pending:
+        entry = pending.pop()
+        mode = entry.lstat().st_mode
+        if not stat.S_ISDIR(mode):  # Never chmod files or follow links out of the tree.
+            continue
+        permissions = stat.S_IMODE(mode)
+        if permissions & stat.S_IRWXU != stat.S_IRWXU:
+            entry.chmod(permissions | stat.S_IRWXU)
+        pending.extend(entry.iterdir())
+
+    def on_error(_function: Callable[..., Any], refused_path: str, exc: BaseException) -> None:
+        detail = exc.strerror if isinstance(exc, OSError) else None
+        raise OSError(f"{detail or exc}: {refused_path}") from exc
+
+    shutil.rmtree(path, onexc=on_error)
+
+
 def _remove_drop_worktree(mirror: Path, worktree: Path) -> None:
     try:
         _git(mirror, "worktree", "remove", "--force", str(worktree))
@@ -505,7 +560,12 @@ def _remove_drop_worktree(mirror: Path, worktree: Path) -> None:
         pass
     with suppress(subprocess.CalledProcessError):  # An unlocked worktree makes this fail.
         _git(mirror, "worktree", "unlock", str(worktree))
-    _git(mirror, "worktree", "remove", "--force", "--force", str(worktree))
+    try:
+        _git(mirror, "worktree", "remove", "--force", "--force", str(worktree))
+    except subprocess.CalledProcessError:
+        if not _is_drop_leftover(mirror, worktree):
+            raise
+        _make_writable_and_remove(worktree)
 
 
 def drop(project: str, run_id: str, root: Path) -> int:
@@ -517,17 +577,18 @@ def drop(project: str, run_id: str, root: Path) -> int:
     _stop_batch_services(run_id)
     mirror, worktree = _paths(root, project, run_id)
     try:
+        worktree_exists = _drop_directory_exists(root, worktree)
         if mirror.is_dir():
-            if worktree.exists():
+            if worktree_exists:
                 _remove_drop_worktree(mirror, worktree)
             _git(mirror, "worktree", "prune", "--expire", "now")
-        elif worktree.exists():
+        elif worktree_exists:
             shutil.rmtree(worktree)
         rundir = RunDir(run_id, data_dir=root)
-        if rundir.path.exists():
-            shutil.rmtree(rundir.path)
+        if _drop_directory_exists(root, rundir.path):
+            _make_writable_and_remove(rundir.path)
     except subprocess.CalledProcessError as exc:
         return _command_error("drop", _drop_git_error(exc, mirror, worktree))
     except (OSError, SubprocessError) as exc:
-        return _command_error("drop", exc)
+        return _command_error("drop", "; ".join(str(exc).splitlines()))
     return 0

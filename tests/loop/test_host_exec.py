@@ -6,7 +6,9 @@ import io
 import json
 import os
 import shlex
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -729,6 +731,59 @@ def test_host_drop_recovery_locked(mirror, batch_request, fake_docker):
     assert f"worktree {worktree}" not in git(mirror, "worktree", "list", "--porcelain")
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can delete from mode 0500 directories")
+def test_host_drop_recovery_unwritable_directories(mirror, batch_request, fake_docker):
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    rundir = root / "runs" / RUN_ID
+    assert host_exec.run_batch(batch_request, root, [].append) == 0
+    protected = [worktree, worktree / "read-only", rundir / "read-only"]
+    for directory in protected[1:]:
+        directory.mkdir()
+        (directory / "file").touch()
+
+    try:
+        # Keep .git intact even if Git tries to unlink it before the protected file.
+        for directory in protected:
+            directory.chmod(0o500)
+        with pytest.raises(subprocess.CalledProcessError):
+            git(mirror, "worktree", "remove", "--force", str(worktree))
+        assert worktree.is_dir() and (worktree / ".git").is_file()
+
+        assert host_exec.drop(PROJECT, RUN_ID, root) == 0
+        assert not worktree.exists() and not rundir.exists()
+        assert f"worktree {worktree}" not in git(mirror, "worktree", "list", "--porcelain")
+    finally:
+        for directory in protected:
+            if directory.is_dir():
+                directory.chmod(0o700)
+
+
+def test_host_drop_recovery_half_removed_keeps_symlink_target_mode(
+    mirror, batch_request, fake_docker, tmp_path
+):
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    rundir = root / "runs" / RUN_ID
+    assert host_exec.run_batch(batch_request, root, [].append) == 0
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = worktree / "link"
+    link.symlink_to(outside, target_is_directory=True)
+    admin = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+    shutil.rmtree(admin)
+    assert (worktree / ".git").is_file()
+    assert f"worktree {worktree}" not in git(mirror, "worktree", "list", "--porcelain")
+
+    outside.chmod(0o500)
+    try:
+        assert host_exec.drop(PROJECT, RUN_ID, root) == 0
+        assert not worktree.exists() and not link.is_symlink() and not rundir.exists()
+        assert outside.is_dir() and stat.S_IMODE(outside.stat().st_mode) == 0o500
+    finally:
+        outside.chmod(0o700)
+
+
 def test_drop_service_free_run_without_docker(mirror, batch_request):
     # The suite's guard docker always fails, just like an unavailable daemon.
     root = mirror.parent.parent
@@ -794,6 +849,56 @@ def test_host_drop_recovery_unregistered_error(mirror, fake_docker, monkeypatch,
     (line,) = capsys.readouterr().err.splitlines()
     assert line.startswith("host-exec drop: git worktree remove failed (exit 128):")
     assert "is not a working tree" in line
+
+
+def test_host_drop_recovery_external_gitdir_is_refused(mirror, fake_docker, tmp_path):
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    worktree.mkdir(parents=True)
+    marker = worktree / "keep"
+    marker.touch()
+    rundir = root / "runs" / RUN_ID
+    rundir.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    gitfile = worktree / ".git"
+    gitfile.write_text(f"gitdir: {outside}\n")
+
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 1
+    assert gitfile.is_file() and marker.is_file() and outside.is_dir() and rundir.is_dir()
+
+
+def test_host_drop_recovery_gitfile_symlink_is_refused(mirror, fake_docker, tmp_path):
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    worktree.mkdir(parents=True)
+    pointer = tmp_path / "pointer"
+    pointer.write_text(f"gitdir: {mirror / 'worktrees' / RUN_ID}\n")
+    gitfile = worktree / ".git"
+    gitfile.symlink_to(pointer)
+    rundir = root / "runs" / RUN_ID
+    rundir.mkdir(parents=True)
+
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 1
+    assert gitfile.is_symlink() and pointer.is_file() and rundir.is_dir()
+
+
+def test_host_drop_recovery_symlinked_worktree_parent_is_refused(tmp_path, fake_docker, capsys):
+    outside = tmp_path / "outside"
+    target = outside / RUN_ID
+    target.mkdir(parents=True)
+    marker = target / "keep"
+    marker.touch()
+    parent = tmp_path / "worktrees" / PROJECT
+    parent.parent.mkdir()
+    parent.symlink_to(outside, target_is_directory=True)
+    rundir = tmp_path / "runs" / RUN_ID
+    rundir.mkdir(parents=True)
+
+    assert host_exec.drop(PROJECT, RUN_ID, tmp_path) == 1
+    assert marker.is_file() and parent.is_symlink() and rundir.is_dir()
+    (line,) = capsys.readouterr().err.splitlines()
+    assert line.startswith("host-exec drop:") and str(parent) in line
 
 
 @contextmanager

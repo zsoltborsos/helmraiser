@@ -460,6 +460,10 @@ class RemoteRun:
     def mirror(self):
         return self.host.root / "repos" / f"{remote_steps.project_key(self.batch.project)}.git"
 
+    @property
+    def drop_attempts(self):
+        return self.data_dir / "hosts" / self.host.name / f"drop-{self.batch.run_id}.json"
+
     def on_event(self, kind, payload):
         self.events.append((kind, payload))
 
@@ -1140,6 +1144,107 @@ def test_host_drop_recovery_prune_keeps_long_reason(stray_remote_worktree, ledge
     assert event == "host_drop_failed" and payload["host"] == remote.host.name
     assert "useful detail" in payload["reason"]
     assert payload["reason"] == f"drop run {remote.batch.run_id}: {detail}"[:600]
+
+
+def test_host_drop_recovery_prune_abandons_and_retries(stray_remote_worktree, ledger):
+    remote = stray_remote_worktree
+    run_id, host = remote.batch.run_id, remote.host.name
+    for n in range(1, 6):
+        remote.events.clear()
+        remote_steps.prune_remote_runs(remote.config, ledger, [host], remote.on_event)
+
+        abandoned = n == 5
+        assert json.loads(remote.drop_attempts.read_text()) == {
+            "attempts": n,
+            "abandoned": abandoned,
+        }
+        event, payload = remote.events[0]
+        assert event == "host_drop_failed" and payload["host"] == host
+        assert payload["reason"].startswith(f"drop run {run_id}: ")
+        assert remote.events[1:] == (
+            [
+                (
+                    "host_drop_abandoned",
+                    {"host": host, "run_id": run_id, "attempts": 5, "reason": payload["reason"]},
+                )
+            ]
+            if abandoned
+            else []
+        )
+
+    remote.events.clear()
+    remote.ssh_log.write_text("")
+    remote_steps.prune_remote_runs(remote.config, ledger, [host], remote.on_event)
+
+    assert not remote.events
+    (ssh_call,) = [json.loads(line) for line in remote.ssh_log.read_text().splitlines()]
+    argv = shlex.split(ssh_call[-1])
+    assert argv[:2] == ["sh", "-c"] and "/runs/*" in argv[2]
+
+    remote.drop_attempts.unlink()
+    remote.ssh_log.write_text("")
+    remote_steps.prune_remote_runs(remote.config, ledger, [host], remote.on_event)
+
+    assert [event for event, _ in remote.events] == ["host_drop_failed"]
+    assert json.loads(remote.drop_attempts.read_text()) == {"attempts": 1, "abandoned": False}
+    commands = [
+        shlex.split(json.loads(line)[-1]) for line in remote.ssh_log.read_text().splitlines()
+    ]
+    assert any(argv[1:3] == ["host-exec", "drop"] and argv[4] == run_id for argv in commands)
+
+
+def test_host_drop_recovery_prune_transport_does_not_count(
+    stray_remote_worktree, ledger, monkeypatch
+):
+    remote = stray_remote_worktree
+    run_remote = hosts.run_remote
+    drop_calls = []
+
+    def unable_to_drop(host, command, **kwargs):
+        if shlex.split(command)[1:3] == ["host-exec", "drop"]:
+            drop_calls.append(command)
+            return subprocess.CompletedProcess([], 255, "", "Connection refused")
+        return run_remote(host, command, **kwargs)
+
+    monkeypatch.setattr(hosts, "run_remote", unable_to_drop)
+    for _ in range(6):
+        remote_steps.prune_remote_runs(remote.config, ledger, [remote.host.name], remote.on_event)
+
+    assert len(drop_calls) == 6
+    assert (
+        remote.events
+        == [
+            (
+                "host_drop_failed",
+                {
+                    "host": remote.host.name,
+                    "reason": f"drop run {remote.batch.run_id}: unreachable: Connection refused",
+                },
+            )
+        ]
+        * 6
+    )
+    assert not remote.drop_attempts.exists()
+
+
+def test_host_drop_recovery_prune_success_clears_attempts(stray_remote_worktree, ledger, make_task):
+    remote = stray_remote_worktree
+    run_id = remote.batch.run_id
+    ledger.create_run(run_record(make_task(), run_id, pi_version="0.87.1", started_at=1000.0))
+    ledger.update_run(run_id, status="failed")
+    for _ in range(2):
+        remote_steps.prune_remote_runs(remote.config, ledger, [remote.host.name], remote.on_event)
+
+    assert [event for event, _ in remote.events] == ["host_drop_failed"] * 2
+    assert json.loads(remote.drop_attempts.read_text()) == {"attempts": 2, "abandoned": False}
+    (remote.worktree / "keep").unlink()
+    remote.worktree.rmdir()
+    remote.events.clear()
+    remote_steps.prune_remote_runs(remote.config, ledger, [remote.host.name], remote.on_event)
+
+    assert not (remote.host.root / "runs" / run_id).exists()
+    assert not remote.drop_attempts.exists()
+    assert not remote.events
 
 
 @pytest.mark.parametrize("orphan", [False, True], ids=["empty-runs", "no-worktree"])

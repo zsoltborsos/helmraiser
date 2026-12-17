@@ -43,6 +43,7 @@ _HOST_ERRORS = (
 )
 _EXECUTABLES: dict[tuple[str, str], Path] = {}
 DROP_REASON_LIMIT = 600
+DROP_ATTEMPT_LIMIT = 5
 
 
 class StepSetup(TypedDict):
@@ -649,6 +650,32 @@ def _prunable_keys(host: hosts.Host, ledger: Ledger, run_id: str) -> list[str]:
     return keys or ["orphan"]
 
 
+def _read_drop_attempts(path: Path) -> tuple[int, bool]:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 0, False
+    if isinstance(state, dict):
+        attempts, abandoned = state.get("attempts"), state.get("abandoned")
+        if type(attempts) is int and attempts >= 0 and isinstance(abandoned, bool):
+            return attempts, abandoned
+    raise ValueError(f"invalid drop attempts file: {path}")
+
+
+def _write_drop_attempts(path: Path, attempts: int, abandoned: bool) -> None:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, encoding="utf-8", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump({"attempts": attempts, "abandoned": abandoned}, stream)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def prune_remote_runs(
     config: Mapping[str, Any],
     ledger: Ledger,
@@ -678,21 +705,49 @@ def prune_remote_runs(
             except ValueError:
                 continue
             try:
-                if (
-                    ledger.get_run(run_id) is None
-                    and not _run_lock_path(host, data_dir, run_id).exists()
-                ):
+                lock_path = _run_lock_path(host, data_dir, run_id)
+                if ledger.get_run(run_id) is None and not lock_path.exists():
                     continue
                 with _open_run_lock(host, data_dir, run_id) as lock:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
                         continue  # Busy batch or another pruner; don't wait for it.
-                    for key in _prunable_keys(host, ledger, run_id):
+                    attempts_path = lock_path.with_name(f"drop-{run_id}.json")
+                    attempts, abandoned = _read_drop_attempts(attempts_path)
+                    if abandoned:
+                        continue
+                    keys = _prunable_keys(host, ledger, run_id)
+                    if not keys:
+                        continue
+
+                    all_succeeded = True
+                    last_refusal = None
+                    for key in keys:
                         try:
                             _drop_on_host(host, key, run_id)
                         except _HOST_ERRORS as exc:
+                            all_succeeded = False
                             detail = _short_reason(exc, limit=DROP_REASON_LIMIT)
-                            failed(name, f"drop run {run_id}: {detail}"[:DROP_REASON_LIMIT])
+                            reason = f"drop run {run_id}: {detail}"[:DROP_REASON_LIMIT]
+                            failed(name, reason)
+                            if isinstance(exc, _DropRefused):
+                                last_refusal = reason
+                    if last_refusal is not None:
+                        attempts += 1  # Count once per pass, even if several keys were refused.
+                        abandoned = attempts >= DROP_ATTEMPT_LIMIT
+                        _write_drop_attempts(attempts_path, attempts, abandoned)
+                        if abandoned:
+                            on_event(
+                                "host_drop_abandoned",
+                                {
+                                    "host": name,
+                                    "run_id": run_id,
+                                    "attempts": attempts,
+                                    "reason": last_refusal,
+                                },
+                            )
+                    elif all_succeeded:
+                        attempts_path.unlink(missing_ok=True)
             except (*_HOST_ERRORS, sqlite3.Error) as exc:
                 failed(name, f"prune run {run_id}: {_short_reason(exc)}")

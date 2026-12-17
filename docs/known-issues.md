@@ -229,3 +229,19 @@ worker without settling the job. Make that cleanup best-effort, as `_start_batch
 
 Scout spend is stored on `scouts` rows but not counted in the caps spend totals
 (`loop/spend.py` reads runs and iterations only).
+
+## KI-20 — A failed worktree drop on a host is retried after every run
+- **Status:** open, fix planned (T-20)
+- **Severity:** low
+- **Discovered:** 2026-12-17
+- **Updated:** 2026-12-17
+- **Summary:** One leftover worktree on the remote host cannot be removed; every later run that used the host tries again, logs a failure, and the real git error is lost.
+
+`prune_remote_runs` (`loop/remote_steps.py`) runs at the end of every run that used a host
+and keeps any run directory that has a lock file but no ledger row. `host_exec.drop` stops at
+`git worktree remove --force` before it removes the run directory, so the same run is listed
+and retried every time (82 `host_drop_failed` events from 2026-12-14 to 2026-12-17, one
+worktree). The host prints `str(CalledProcessError)` without `stderr`, and the client cuts
+the reason to 240 characters inside the worktree path, so even the exit status is lost.
+Likely causes are a locked worktree (one `--force` does not remove one) or files the
+command cannot delete; not confirmed. The stuck run also has no ledger row.

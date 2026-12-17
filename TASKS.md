@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-17
+Next free ID: T-28
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -161,6 +161,120 @@ Omarchy panel on real runs.
 
 **Acceptance:** each action has been used once on a real run and worked, or its failure is a
 known issue.
+
+## Runtime review follow-ups
+
+From the December runtime review: findings and decisions are in
+[docs/design/runtime-review.md](docs/design/runtime-review.md).
+
+### T-17 Stats that show what happened
+- Status: next
+- Updated: 2026-12-17
+- Summary: `stats` counts rejected experiment arms as failures and shows only totals; it should break review, cost, reworks and host use down.
+
+**Evidence:** 62 of 76 "failed" runs in 30 days were rejected pair arms; the review loop's
+growth was only visible from hand-written ledger queries.
+
+**Acceptance:** the breakdowns listed under "Stats" in the design, in `--json` and text.
+
+### T-18 Rework tripwire
+- Status: next
+- Updated: 2026-12-17
+- Summary: After a second rework, Helmraiser suggests rethinking the task instead of reworking again.
+
+**Evidence:** cost climbed most on tasks reworked three or more times, often because the
+task was wrong.
+
+**Acceptance:** after a run's second coordinator rework, its next step says to rethink or
+rewrite the task, and `stats` counts such runs.
+
+### T-19 Calibrate review severity
+- Status: doing
+- Updated: 2026-12-17
+- Summary: Measure whether the reviewer over-calls severe findings, then change its effort or wording.
+
+**Evidence:** about a third of runs ending with a severe finding were approved unchanged;
+first-review pass fell as the reviewer moved to `xhigh`.
+
+**Acceptance:** a replay on the current reviewer (`xhigh`, `high`, tighter severity wording)
+is recorded in [docs/design/review-replay.md](docs/design/review-replay.md), and the review
+profile or directive follows from it.
+
+### T-20 Recover a failed worktree drop on a host
+- Status: next
+- Updated: 2026-12-17
+
+**Evidence:** [KI-20](docs/known-issues.md).
+
+**Acceptance:** a failed drop records git's error, tries unlocking and a harder removal, and
+stops retrying after a bounded number of attempts with a recorded event.
+
+### T-21 Opt projects into remote verify and evidence separately
+- Status: next
+- Updated: 2026-12-17
+
+**Evidence:** short evidence steps take about 5 s on the host and under 1 s locally.
+
+**Acceptance:** `remote_projects` can enable verify and evidence separately; today's
+setting keeps meaning both.
+
+### T-22 Run checks and rebase verify on a host
+- Status: next
+- Updated: 2026-12-17
+- Summary: Use the remote host for intake checks, preflight and mechanical-rebase verify too.
+
+**Evidence:** the host was idle most of the time while these ran locally.
+
+**Acceptance:** `intake --check`, `preflight` and mechanical-rebase verify run on an
+opted-in host with the same local fallback as a run's batches.
+
+### T-23 Add related tests above the cap
+- Status: next
+- Updated: 2026-12-17
+
+**Evidence:** in 23 of the 24 runs whose requested tests detection would have found, it
+found more than 20 candidates and so added none.
+
+**Acceptance:** above the cap intake adds the 20 most relevant tests, direct importers
+first, and warns that it cut the list.
+
+### T-24 Files that change together
+- Status: next
+- Updated: 2026-12-17
+
+**Evidence:** hash-pin and citation-pin files make up about a quarter of scope requests.
+
+**Acceptance:** a project can declare co-change rules that intake applies to a task's
+paths; rules marked warn-only only warn.
+
+### T-25 Idle-time maintenance scouts
+- Status: next
+- Updated: 2026-12-17
+- Summary: Run maintenance scouts on a project when nothing has happened on it for hours.
+
+**Evidence:** scout-drafted tasks pass first review 89% of the time against 66%; projects
+sit idle for long stretches.
+
+**Acceptance:** the idle rule, caps and switch under "Idle-time maintenance" in the design,
+with a notification for each project's first three idle scouts.
+
+### T-26 Cleanup and housekeeping lenses
+- Status: next
+- Updated: 2026-12-17
+
+**Evidence:** code cleanup and state-file upkeep are not covered by any lens.
+
+**Acceptance:** lenses `cleanup` and `housekeeping` as in the design; housekeeping drafts
+carry the state files in scope and a format check.
+
+### T-27 Maintenance stats and draft drop reasons
+- Status: next
+- Updated: 2026-12-17
+
+**Evidence:** the idle-maintenance trial needs per-lens results to decide whether to widen.
+
+**Acceptance:** the per-lens and per-project figures under "Stats" of idle-time maintenance
+in the design, and `drafts drop --reason`.
 
 ## Experiments and evaluation
 

@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-29
+Next free ID: T-30
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -188,19 +188,6 @@ task was wrong.
 **Acceptance:** after a run's second coordinator rework, its next step says to rethink or
 rewrite the task, and `stats` counts such runs.
 
-### T-19 Calibrate review severity
-- Status: doing
-- Updated: 2026-12-17
-- Summary: Measure whether the reviewer over-calls severe findings, then change its effort or wording.
-
-**Evidence:** about a third of runs ending with a severe finding were approved unchanged;
-first-review pass fell as the reviewer moved to `xhigh`.
-
-**Acceptance:** done for effort and wording: the replay is recorded in
-[docs/design/review-replay.md](docs/design/review-replay.md); the profile stays at `xhigh` and
-no wording tested so far improves on it. Remaining: the owner decides whether approving a run
-with severe findings should require a recorded reason.
-
 ### T-20 Recover a failed worktree drop on a host
 - Status: next
 - Updated: 2026-12-17
@@ -242,6 +229,19 @@ prints no wait notice, so it looks hung.
 configurable) that the worker still counts as slots; `intake --check` reports a wait with the
 holder's project, task and start time (text and `--json`), and `--no-wait` fails fast with
 that notice.
+
+### T-29 Require a reason to approve over severe findings
+- Status: next
+- Updated: 2026-12-17
+- Summary: Approving a run whose last review still lists a severe finding needs a written reason, kept in the ledger and counted by `stats`.
+
+**Evidence:** in the severity replay, nearly all severe findings were real, and five real defects
+were approved over them with no recorded reason. Changing the reviewer's wording lowered its
+recall instead (see [docs/design/review-replay.md](docs/design/review-replay.md)).
+
+**Acceptance:** `approve`, `land` and `pick` refuse a run whose last review has a severe finding
+unless `--note` is given; the note is stored with the approval, shown by `show`, and `stats`
+counts approvals over severe findings, with and without a note.
 
 ### T-23 Add related tests above the cap
 - Status: next

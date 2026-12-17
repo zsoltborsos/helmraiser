@@ -64,3 +64,24 @@ These are its results so far. They feed the evaluation-pack task in
   written from. Grow the held-out Standards cases before testing another Standards prompt.
 - **A second review by an OpenCode Go model adds little** (2026-12-15): five Go setups added
   one real, minor finding to what the Codex reviewer reported on 22 changes.
+
+## Severity calibration (2026-12-17)
+
+Question from the [runtime review](runtime-review.md): does the reviewer over-call severe
+findings? Cases: runs approved while their last review still listed a severe finding, plus
+the held-out misses above. Reviewer `openai-codex/gpt-6.3-astra`, variant `v1-noskills`.
+
+- **The findings were real.** A blind audit called 44 of 45 such severe findings real. About
+  two-thirds of those approvals were reasonable merges anyway (the defect needed a race, a
+  failure inside error handling, odd input, or the letter of the brief); five were real
+  defects approved without a note.
+- **Effort:** `:high` found 0 of 14 held-out misses against 10 of 24 for `:xhigh`, at about
+  60% of the cost; it makes fewer severe calls by doing less. The profile stays at `:xhigh`.
+- **A tighter severe definition** (acceptance, data, security, ordinary use) changed nothing:
+  over-calls cite the brief, which that wording keeps severe.
+- **A rare-case rule** (a race, a second failure during error handling, malformed input or
+  one more matcher wording is minor, even when the brief asks for it) cut wrongly-severe
+  calls on clean cases from 0.93 to 0.27 per case but halved held-out recall (10/24 to 5/24)
+  and passed two of the five approved real defects. Not adopted.
+- The review prompt does not carry the task's `risk`, so a risk-dependent severity rule
+  cannot work until it does.

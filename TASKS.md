@@ -196,9 +196,10 @@ rewrite the task, and `stats` counts such runs.
 **Evidence:** about a third of runs ending with a severe finding were approved unchanged;
 first-review pass fell as the reviewer moved to `xhigh`.
 
-**Acceptance:** a replay on the current reviewer (`xhigh`, `high`, tighter severity wording)
-is recorded in [docs/design/review-replay.md](docs/design/review-replay.md), and the review
-profile or directive follows from it.
+**Acceptance:** done for effort and wording: the replay is recorded in
+[docs/design/review-replay.md](docs/design/review-replay.md); the profile stays at `xhigh` and
+no wording tested so far improves on it. Remaining: the owner decides whether approving a run
+with severe findings should require a recorded reason.
 
 ### T-20 Recover a failed worktree drop on a host
 - Status: next

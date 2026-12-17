@@ -2569,11 +2569,26 @@ On close, Helmraiser tries to drop the run's worktree and run directory from eac
 where it recorded a completed batch, unless the run is awaiting approval. Closing a
 run also prunes finished and unknown run directories and their worktrees on those
 hosts, retaining queued, live, resuming and awaiting-approval runs. Pruning leaves runs
-dispatched from another data dir alone and skips a busy batch. If a retry requests the same host while its old worktree is being dropped,
-its batch waits for the drop to finish before using the host.
-Runs finished by CLI approval or rejection can therefore be pruned on a later close
-that uses the same host. Cleanup leaves mirrors and local outputs in place and records
-failures as `host_drop_failed` events.
+dispatched from another data dir alone and skips a busy batch. If a retry requests the
+same host while its old worktree is being dropped, its batch waits for the drop to finish
+before using the host. Runs finished by CLI approval or rejection can therefore be pruned
+on a later close that uses the same host. Cleanup leaves mirrors and local outputs in place.
+
+With a mirror, the host first tries `git worktree remove --force`. If that fails, it tries
+to unlock the worktree and retries with `--force --force`. As a last resort it repairs owner
+permissions on directories and removes the tree directly, but only if the host's mirror
+still lists that worktree or the worktree's `.git` file points into that mirror's worktree
+metadata. It removes the run directory only after the worktree is gone.
+
+Look for `host_drop_failed` in `helmraiser log` for the run doing the cleanup. A Git failure
+includes Git's exit status and diagnostic. Pruning counts passes in which the host refuses
+a drop in the local `<data dir>/hosts/<host>/drop-<run id>.json` file. Transport failures do
+not count, and a successful prune clears the file. After five refusals, Helmraiser records
+one `host_drop_abandoned` naming the host and leftover run, then skips that run on later
+prunes. Delete its JSON file to let a later prune retry the drop.
+
+The host runs the same Helmraiser commit as the local process. A cleanup fix reaches the
+host the next time the updated local process syncs code for a batch or a drop.
 
 ## Monitoring
 

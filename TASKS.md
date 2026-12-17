@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-28
+Next free ID: T-29
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -227,6 +227,20 @@ setting keeps meaning both.
 
 **Acceptance:** `intake --check`, `preflight` and mechanical-rebase verify run on an
 opted-in host with the same local fallback as a run's batches.
+
+### T-28 Run preflight checks in parallel across projects
+- Status: next
+- Updated: 2026-12-17
+- Summary: Intake checks wait on one lock for the whole machine, so on a busy day queueing in one project waits an hour behind another project's checks.
+
+**Evidence:** on 2026-12-17 five checks from two projects queued behind one full-suite
+check; one waited over an hour while machine load stayed near 2 on 8 cores. `intake --check`
+prints no wait notice, so it looks hung.
+
+**Acceptance:** checks take a per-project lock plus a machine-wide cap (default 2,
+configurable) that the worker still counts as slots; `intake --check` reports a wait with the
+holder's project, task and start time (text and `--json`), and `--no-wait` fails fast with
+that notice.
 
 ### T-23 Add related tests above the cap
 - Status: next

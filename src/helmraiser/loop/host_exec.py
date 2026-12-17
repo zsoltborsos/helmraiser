@@ -497,6 +497,17 @@ def _drop_git_error(exc: subprocess.CalledProcessError, mirror: Path, worktree: 
     return f"{message}: {detail}" if detail else message
 
 
+def _remove_drop_worktree(mirror: Path, worktree: Path) -> None:
+    try:
+        _git(mirror, "worktree", "remove", "--force", str(worktree))
+        return
+    except subprocess.CalledProcessError:
+        pass
+    with suppress(subprocess.CalledProcessError):  # An unlocked worktree makes this fail.
+        _git(mirror, "worktree", "unlock", str(worktree))
+    _git(mirror, "worktree", "remove", "--force", "--force", str(worktree))
+
+
 def drop(project: str, run_id: str, root: Path) -> int:
     """Remove this run's host state without removing its project mirror."""
     try:
@@ -508,7 +519,7 @@ def drop(project: str, run_id: str, root: Path) -> int:
     try:
         if mirror.is_dir():
             if worktree.exists():
-                _git(mirror, "worktree", "remove", "--force", str(worktree))
+                _remove_drop_worktree(mirror, worktree)
             _git(mirror, "worktree", "prune", "--expire", "now")
         elif worktree.exists():
             shutil.rmtree(worktree)

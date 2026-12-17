@@ -716,6 +716,19 @@ def test_drop_is_idempotent(mirror, batch_request, fake_docker):
     assert set(fake_docker.containers()) == {other_container}
 
 
+def test_host_drop_recovery_locked(mirror, batch_request, fake_docker):
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    rundir = root / "runs" / RUN_ID
+    assert host_exec.run_batch(batch_request, root, [].append) == 0
+    git(mirror, "worktree", "lock", str(worktree))
+
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 0
+    assert not worktree.exists() and not rundir.exists()
+    assert mirror.is_dir()
+    assert f"worktree {worktree}" not in git(mirror, "worktree", "list", "--porcelain")
+
+
 def test_drop_service_free_run_without_docker(mirror, batch_request):
     # The suite's guard docker always fails, just like an unavailable daemon.
     root = mirror.parent.parent

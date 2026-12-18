@@ -17,6 +17,8 @@ from helmraiser.cli import app, monitor
 from helmraiser.config import DEFAULT_CONFIG
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop.prompts import REBASE_NOTE
+from helmraiser.loop.stats import build_stats
 from helmraiser.task.loader import parse_task
 
 runner = CliRunner()
@@ -68,6 +70,8 @@ SHOW_KEYS = {
     "ended_at",
     "pending_approval",
     "rework_rounds",
+    "coordinator_reworks",
+    "rethink_task",
     "landed_outside",
     "review",
     "warnings",
@@ -206,6 +210,8 @@ def test_a_fresh_failed_run_reports_its_state_and_limits(
         "ended_at": "2027-01-15T07:00:00+00:00",
         "pending_approval": None,
         "rework_rounds": 0,
+        "coordinator_reworks": 0,
+        "rethink_task": False,
         "landed_outside": None,
         "last_land": None,
         "review": None,
@@ -548,6 +554,65 @@ def test_a_rework_adds_its_extras_to_the_cost_and_minutes_limits(
         "cost_usd": {"used": 0.0, "limit": 6.0},
         "minutes": {"used": 0.0, "limit": 60.0},
     }
+
+
+FEEDBACK = {"note": "Fix the widget"}
+REBASE_ONLY = {"note": REBASE_NOTE, "rebase": True, "mechanical": True}
+REBASE_WITH_FEEDBACK = {"note": "Fix the widget after rebasing", "rebase": True}
+
+
+@pytest.mark.parametrize(
+    "requests,pending,count,rethink",
+    [
+        ([], "merge", 0, False),
+        ([FEEDBACK], "merge", 1, False),
+        ([FEEDBACK, FEEDBACK], "merge", 2, True),
+        ([REBASE_ONLY, REBASE_ONLY, FEEDBACK], "merge", 1, False),
+        ([REBASE_ONLY], "merge", 0, False),
+        ([REBASE_WITH_FEEDBACK, FEEDBACK], "merge", 2, True),
+        ([FEEDBACK, FEEDBACK], "plan", 2, True),
+        ([FEEDBACK, FEEDBACK], None, 2, True),
+    ],
+)
+def test_rework_tripwire_show(ledger, data_dir, tmp_path, requests, pending, count, rethink):
+    seed(
+        ledger, data_dir, tmp_path / "project", status="awaiting_approval" if pending else "failed"
+    )
+    if pending:
+        ledger.record_approval(RUN_ID, pending, "pending")
+    for round_n, request in enumerate(requests, 1):
+        ledger.append_event(
+            RUN_ID,
+            "helmraiser",
+            "rework_requested",
+            {
+                "round": round_n,
+                "findings": [],
+                "iterations_before": round_n,
+                "iteration_allowance": 2,
+                "extra_cost_usd": 2.0,
+                "extra_minutes": 20.0,
+                **request,
+            },
+        )
+
+    result = show(RUN_ID, "--json", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["rework_rounds"] == len(requests)
+    assert payload["coordinator_reworks"] == count
+    assert payload["rethink_task"] is rethink
+    if requests == [FEEDBACK, FEEDBACK] and pending == "merge":
+        stats = build_stats(ledger, "all", config=copy.deepcopy(DEFAULT_CONFIG), now=NOW)
+        assert stats["reworks"]["tripwire"]["runs"] == 1
+
+    result = show(RUN_ID, data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert (f"coordinator_reworks: {count}" in lines) == bool(requests)
+    assert any(line.startswith("next: reworked 2 times with feedback:") for line in lines) == (
+        rethink and pending == "merge"
+    )
 
 
 def test_a_running_run_counts_its_current_segment_of_minutes(

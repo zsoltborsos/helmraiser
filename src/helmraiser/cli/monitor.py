@@ -57,6 +57,7 @@ from helmraiser.loop.model_report import REPORT_GROUPINGS, build_model_report, r
 from helmraiser.loop.packet import DiffUnavailable, run_diff
 from helmraiser.loop.reconcile import find_phantom_runs, orphaned_services
 from helmraiser.loop.report import build_report, parse_since, pending_scope_request, render_report
+from helmraiser.loop.reworks import REWORK_TRIPWIRE, coordinator_reworks, rethink_hint
 from helmraiser.loop.routing import format_dispatch_decision
 from helmraiser.loop.services import docker_ready, labelled_containers
 from helmraiser.loop.spend import subscription_warnings, usage_summary
@@ -1342,6 +1343,7 @@ def build_show(
         else {}
     )
     reworks = ledger.reworks(run_id)
+    count = coordinator_reworks(reworks)
     budget, warning = _snapshot_budget(ledger, row, data_dir)
 
     iterations_used = len(ledger.iterations(run_id))
@@ -1397,6 +1399,8 @@ def build_show(
         "ended_at": _iso(row["ended_at"]),
         "pending_approval": pending["kind"] if pending else None,
         "rework_rounds": len(reworks),
+        "coordinator_reworks": count,
+        "rethink_task": count >= REWORK_TRIPWIRE,
         "landed_outside": (
             {"commit": outside[-1]["payload"]["commit"], "note": outside[-1]["payload"]["note"]}
             if outside
@@ -1480,6 +1484,11 @@ def _print_show(data: dict[str, Any]) -> None:
         typer.echo(f"hosts: {line}")
     if data["rework_rounds"]:
         typer.echo(f"rework_rounds: {data['rework_rounds']}")
+        typer.echo(f"coordinator_reworks: {data['coordinator_reworks']}")
+    if data["pending_approval"] == "merge":
+        hint = rethink_hint(data["run_id"], data["coordinator_reworks"])
+        if hint is not None:
+            typer.echo(f"next: {hint}")
     if data["landed_outside"]:
         landed = data["landed_outside"]
         typer.echo(f"landed_outside: {landed['commit']} {' '.join(str(landed['note']).split())}")

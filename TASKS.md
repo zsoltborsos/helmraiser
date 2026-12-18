@@ -167,18 +167,6 @@ known issue.
 From the December runtime review: findings and decisions are in
 [docs/design/runtime-review.md](docs/design/runtime-review.md).
 
-### T-17 Stats that show what happened
-- Status: doing
-- Updated: 2026-12-18
-- Summary: `stats` counts rejected experiment arms as failures and shows only totals; it should break review, cost, reworks and host use down.
-
-**Evidence:** 62 of 76 "failed" runs in 30 days were rejected pair arms; the review loop's
-growth was only visible from hand-written ledger queries.
-
-**Acceptance:** the breakdowns listed under "Stats" in the design, in `--json` and text. Landed:
-rejected pair arms counted apart, the review breakdown, review cost and the weekly review trend.
-Remaining: reworks, scope requests and remote-host use.
-
 ### T-18 Rework tripwire
 - Status: next
 - Updated: 2026-12-17

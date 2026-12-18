@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-18 (main @ fb1cb29)
+As of: 2026-12-18 (main @ 71d9c2c)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -61,7 +61,7 @@ The bar widget runs `drafts list --json` only on the first status with drafts, w
 
 `loop/intake.py` `prepare` and `queue` hold intake's logic (proposal, related-test augmentation, scope notes, acceptance check, save); the `intake` command parses options and prints. Check-only never opens the ledger.
 
-`helmraiser stats --json` provides read-only window/project outcome, quality, failure, cost, latency, scout-funnel and weekly aggregates, with scout acceptance/scope fingerprints and cooldown scheduling errors isolated per project. Rejected arms of decided experiment pairs count as `pair_rejected`, not failures, and are left out of everything but cost. A `review` section gives rounds per run, first-review pass by project and review model, and review sessions and cost by trigger (first, feedback, rework, rebase, other); `cost.review_usd` names review spend and the weekly rows carry the review trend. The text output prints every section.
+`helmraiser stats --json` provides read-only window/project outcome, quality, failure, cost, latency, scout-funnel and weekly aggregates, with scout acceptance/scope fingerprints and cooldown scheduling errors isolated per project. Rejected arms of decided experiment pairs count as `pair_rejected`, not failures, and are left out of everything but cost. A `review` section gives rounds per run, first-review pass by project and review model, and review sessions and cost by trigger (first, feedback, rework, rebase, other); `cost.review_usd` names review spend and the weekly rows carry the review trend. Further sections count runs by coordinator reworks (with cost, and runs at or past the rethink tripwire), scope requests by stage and outcome, and remote-host batches, fallbacks, durations, peak busy slots and drop failures. The text output prints every section.
 
 `helmraiser eval review|report` (`loop/eval_review.py`) replays past review stages from their stored prompts at the verified reviewed commit (withholding evidence files written after that review) under seven reviewer variants (baseline, no skills, curated skills, Spec plus Standards, both, and a review procedure on the single or Spec reviewer), optionally repeated (`--repeat`) or on another review model (`--review-model`), judges findings blind against labelled cases and reports recall (mean and spread across reps), severity, clean-case findings, reading effort and cost; nothing in the live loop changes. `helmraiser eval implement` (`loop/eval_implement.py`) queues a past experiment's tasks again in a separate eval data dir, each on a local `helmraiser-replay/<name>/<id>` branch at the base commit its pair started from, so a live experiment there compares implementation setups on known tasks.
 

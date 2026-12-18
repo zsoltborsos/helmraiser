@@ -446,6 +446,30 @@ def build_stats(
             return "failed"
         return "queued" if ever_queued(d) else "pending"
 
+    def draft_funnel(
+        ds: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        outcomes: Counter[str] = Counter()
+        dropped_by_class = dict.fromkeys((*DROP_CLASSES, "unclassified"), 0)
+        queued_drafts = []
+        for d in ds:
+            result = outcome(d)
+            outcomes[result] += 1
+            if result == "dropped":
+                frontmatter = parse_frontmatter(d["snapshot"]).get("frontmatter") or {}
+                classification = draft_drop_class(frontmatter)
+                dropped_by_class[classification or "unclassified"] += 1
+            if ever_queued(d):
+                queued_drafts.append(d)
+        return (
+            {
+                **{k: outcomes[k] for k in ("pending", "queued", "landed", "dropped")},
+                "failed_drafts": outcomes["failed"],
+                "dropped_by_class": dropped_by_class,
+            },
+            queued_drafts,
+        )
+
     grid = []
     for proj in sorted(projects):
         scheduling_error = None
@@ -459,17 +483,9 @@ def build_stats(
             cohort = [s for s in selected_scouts if s["project"] == proj and s["lens"] == lens]
             last = max(full, key=lambda s: (s["started_at"], s["id"]), default=None)
             ds = [d for s in cohort for d in by_scout[s["id"]]]
-            outcomes = Counter(outcome(d) for d in ds)
-            dropped_by_class = dict.fromkeys((*DROP_CLASSES, "unclassified"), 0)
-            for d in ds:
-                if outcome(d) == "dropped":
-                    frontmatter = parse_frontmatter(d["snapshot"]).get("frontmatter") or {}
-                    classification = draft_drop_class(frontmatter)
-                    dropped_by_class[classification or "unclassified"] += 1
+            outcomes, queued_drafts = draft_funnel(ds)
             hashes: Counter[str] = Counter()
-            for d in ds:
-                if not ever_queued(d):
-                    continue
+            for d in queued_drafts:
                 baseline = d["acceptance_scope_sha256"]
                 hashes[
                     (
@@ -503,9 +519,7 @@ def build_stats(
                     "running": sum(s["outcome"] not in {"succeeded", "failed"} for s in cohort),
                     "drafts_written": len(ds),
                     "cost_usd": sum(s["cost_usd"] for s in cohort),
-                    **{k: outcomes[k] for k in ("pending", "queued", "landed", "dropped")},
-                    "failed_drafts": outcomes["failed"],
-                    "dropped_by_class": dropped_by_class,
+                    **outcomes,
                     **{"queued_" + k: hashes[k] for k in ("unchanged", "changed", "unknown")},
                     "last_scout_ended_at": _iso(last["ended_at"]) if last else None,
                     "last_scout_ok": last["outcome"] == "succeeded" if last else None,

@@ -5,16 +5,43 @@ from datetime import UTC, datetime
 
 import pytest
 
+from helmraiser.ledger.db import Ledger
 from helmraiser.loop import stats
 from helmraiser.loop.scout import draft_acceptance_scope_hash
 from helmraiser.loop.scout_lenses import LENSES
 from tests.cli.test_status_report_log import seed_run
+from tests.ledger.test_db import make_v11_ledger
 
 NOW = datetime(2026, 1, 5, 12, tzinfo=UTC).timestamp()
 
 
 def build(ledger, **kwargs):
     return stats.build_stats(ledger, config={}, now=NOW, **kwargs)
+
+
+@pytest.fixture
+def experiment(ledger):
+    return ledger.start_experiment("stats", {"A": {}, "B": {}}, quota_brake=0.8)
+
+
+def _pick_pair(ledger, experiment, task_id, run_x, run_y, pick="X", decided_by="judged"):
+    pair_id = ledger.create_pair(experiment, task_id, "A", "B")
+    with ledger._write() as conn:
+        conn.execute("UPDATE pairs SET run_x=?, run_y=? WHERE id=?", (run_x, run_y, pair_id))
+    ledger.set_pair_pick(pair_id, pick, decided_by=decided_by)
+
+
+def _iteration(ledger, run_id, cost):
+    ledger.start_iteration(run_id, 1, "impl-session", "prov/impl")
+    ledger.finish_iteration(
+        run_id,
+        1,
+        agent_ok=True,
+        commit_sha=None,
+        verify_passed=True,
+        verify_results=[],
+        cost_usd=cost,
+    )
 
 
 def test_empty(ledger):
@@ -70,6 +97,7 @@ def test_outcomes_cost_failures(ledger, make_task):
         "aborted": 1,
         "active": 1,
         "awaiting_approval": 1,
+        "pair_rejected": 0,
     }
     assert data["quality"] == {
         "first_time_right": {"count": 0, "rate": 0.0},
@@ -86,8 +114,143 @@ def test_outcomes_cost_failures(ledger, make_task):
         "implement_usd": 0,
         "other_usd": 0,
         "per_landed_usd": 3.5,
+        "pair_rejected_usd": 0.0,
     }
     assert build(ledger, project="/elsewhere")["runs"]["overall"]["landed"] == 0
+
+
+@pytest.mark.parametrize(("pick", "decided_by"), [("X", "judged"), ("tie", "tie")])
+def test_stats_breakdown_pair_rejections(
+    ledger, make_task, experiment, monkeypatch, pick, decided_by
+):
+    task = make_task(task_id="picked").task_id
+    seed_run(ledger, task, "winner", "landed", started_at=NOW - 100, verdict="pass")
+    seed_run(
+        ledger,
+        task,
+        "loser",
+        "failed",
+        started_at=NOW - 2 * 86400,
+        failure_reason="rejected",
+        cost=8,
+        verdict="concerns",
+    )
+    _pick_pair(ledger, experiment, task, "winner", "loser", pick, decided_by)
+    _iteration(ledger, "winner", 0.25)
+    _iteration(ledger, "loser", 3)
+    ledger.update_run("loser", plan_cost_usd=2)
+    monkeypatch.setattr("helmraiser.ledger.db.time.time", lambda: NOW - 60)
+    ledger.append_event("loser", "helmraiser", "scope_requested", {})
+    ledger.append_event("loser", "helmraiser", "run_end", {"status": "awaiting_approval"})
+    monkeypatch.setattr("helmraiser.ledger.db.time.time", lambda: NOW)
+    ledger.record_approval("loser", "merge", "rework")
+    ledger.record_approval("winner", "merge", "approve")
+
+    failed_task = make_task(task_id="failure-pick").task_id
+    seed_run(ledger, failed_task, "survivor", "awaiting_approval", started_at=NOW - 90)
+    seed_run(
+        ledger,
+        failed_task,
+        "budget",
+        "failed",
+        started_at=NOW - 120,
+        failure_reason="budget:iterations",
+    )
+    _pick_pair(ledger, experiment, failed_task, "budget", "survivor", "Y", "failure")
+    plain = make_task(task_id="unpaired").task_id
+    seed_run(ledger, plain, "plain", "failed", started_at=NOW - 60, failure_reason="rejected")
+    ledger.update_run("plain", project="/elsewhere")
+    ledger.append_event("plain", "helmraiser", "scope_requested", {})
+
+    data = build(ledger)
+    counts = {
+        "landed": 1,
+        "failed": 2,
+        "aborted": 0,
+        "awaiting_approval": 1,
+        "active": 0,
+        "pair_rejected": 1,
+    }
+    assert data["runs"] == {
+        "overall": counts,
+        "by_project": [
+            {
+                "project": "/elsewhere",
+                "landed": 0,
+                "failed": 1,
+                "aborted": 0,
+                "awaiting_approval": 0,
+                "active": 0,
+                "pair_rejected": 0,
+            },
+            {"project": "/repo", **counts, "failed": 1},
+        ],
+    }
+    assert data["failures"] == {
+        "budget": {"count": 1, "run_ids": ["budget"]},
+        "rejected": {"count": 1, "run_ids": ["plain"]},
+    }
+    assert data["quality"] == {
+        "first_time_right": {"count": 1, "rate": 1.0},
+        "rework_rate": 0.0,
+        "scope_request_rate": 0.25,
+        "retried_tasks": 1,
+        "review_verdicts": {"pass": 1, "concerns": 0, "uncertain": 0, "none": 3},
+    }
+    assert data["latency"]["approval_wait_minutes"]["merge"] == {"median": None, "p90": None}
+    assert data["cost"]["total_usd"] == 10
+    assert data["cost"]["pair_rejected_usd"] == 8
+    assert data["cost"]["plan_usd"] == 2
+    assert data["cost"]["implement_usd"] == 3.25
+    assert build(ledger, since="24h")["quality"]["first_time_right"] == {"count": 1, "rate": 1.0}
+    assert [(w["failed"], w["pair_rejected"]) for w in data["weekly"]] == [(0, 1), (2, 0)]
+
+
+def test_stats_breakdown_pair_draft_outcomes(ledger, make_task, experiment, tmp_project):
+    project = str(tmp_project)
+    ledger.create_scout(
+        {
+            "id": "scout",
+            "project": project,
+            "model": "fake",
+            "started_at": NOW - 100,
+            "report_path": "unused",
+            "drafts_written": [],
+        }
+    )
+    for status, winner_start, loser_start in [
+        ("landed", NOW - 40, NOW - 50),
+        ("awaiting_approval", NOW - 30, NOW - 20),
+    ]:
+        task = make_task(task_id=status).task_id
+        ledger.create_scout_draft(task, "scout", {})
+        winner = seed_run(ledger, task, f"won-{status}", status, started_at=winner_start)
+        loser = seed_run(
+            ledger,
+            task,
+            f"lost-{status}",
+            "failed",
+            started_at=loser_start,
+            failure_reason="rejected",
+        )
+        for run_id in (winner, loser):
+            ledger.update_run(run_id, project=project)
+        _pick_pair(ledger, experiment, task, winner, loser)
+    data = build(ledger, project=project)
+    row = next(r for r in data["scouts"] if r["lens"] == "state")
+    assert row["landed"] == row["queued"] == 1
+    assert row["failed_drafts"] == 0
+    assert data["runs"]["overall"]["pair_rejected"] == 2
+
+
+def test_stats_breakdown_without_experiment_tables(tmp_path):
+    db_path = tmp_path / "helmraiser.db"
+    make_v11_ledger(db_path)
+    with Ledger(db_path, read_only=True) as ledger:
+        data = build(ledger, since="all")
+        assert ledger.schema_version == 11
+    assert data["runs"]["overall"]["awaiting_approval"] == 1
+    assert data["runs"]["overall"]["pair_rejected"] == 0
 
 
 @pytest.mark.parametrize("exclusion", [None, "iterations", "rework", "scope", "event", "earlier"])

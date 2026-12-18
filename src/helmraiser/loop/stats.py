@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from helmraiser.config import load_config
-from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.db import Ledger, pair_loser
 from helmraiser.loop.scout import (
     DROP_CLASSES,
     ScoutError,
@@ -47,11 +47,16 @@ def _distribution(values: list[float]) -> dict[str, float | None]:
     return {"median": percentile(0.5), "p90": percentile(0.9)}
 
 
-def _counts(rows: list[dict[str, Any]]) -> dict[str, int]:
-    result = dict.fromkeys(("landed", "failed", "aborted", "awaiting_approval", "active"), 0)
+def _counts(rows: list[dict[str, Any]], pair_rejected: set[str]) -> dict[str, int]:
+    result = dict.fromkeys(
+        ("landed", "failed", "aborted", "awaiting_approval", "active", "pair_rejected"), 0
+    )
     for row in rows:
-        status = row["status"]
-        result[status if status in result else "active"] += 1
+        if row["run_id"] in pair_rejected:
+            result["pair_rejected"] += 1
+        else:
+            status = row["status"]
+            result[status if status in result else "active"] += 1
     return result
 
 
@@ -77,7 +82,17 @@ def build_stats(
         detail = ledger.stats_history(project)
         drafts = ledger.stats_drafts(project)
         settings = scout_lens_settings(config, ledger)
-    runs = [r for r in history if cutoff <= r["started_at"] <= now]
+    by_id = {r["run_id"]: r for r in history}
+    pair_rejected: set[str] = set()
+    for pair in detail["pairs"]:
+        loser = pair_loser(pair, by_id)
+        if loser is not None and loser in by_id:
+            row = by_id[loser]
+            if row["status"] == "failed" and row["failure_reason"] == "rejected":
+                pair_rejected.add(loser)
+    window_runs = [r for r in history if cutoff <= r["started_at"] <= now]
+    runs = [r for r in window_runs if r["run_id"] not in pair_rejected]
+    history = [r for r in history if r["run_id"] not in pair_rejected]
     selected_scouts = [s for s in scouts if cutoff <= s["started_at"] <= now]
     approvals: dict[str, list[dict[str, Any]]] = defaultdict(list)
     events: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -117,7 +132,7 @@ def build_stats(
         and r["run_id"] not in scope | rework
     }
     ids = {r["run_id"] for r in runs}
-    counts = _counts(runs)
+    counts = _counts(window_runs, pair_rejected)
     failures: dict[str, Any] = {}
     for row in sorted(runs, key=lambda r: (r["started_at"], r["run_id"]), reverse=True):
         if row["status"] not in {"failed", "aborted"}:
@@ -158,9 +173,10 @@ def build_stats(
                 used.add(decision["id"])
                 if decision["kind"] in waits:
                     waits[decision["kind"]].append((decision["decided_at"] - event["ts"]) / 60)
-    total = sum(r["cost_usd"] for r in runs)
-    plan = sum(r["plan_cost_usd"] for r in runs)
-    implement = sum(iterations.get(r["run_id"], {}).get("cost", 0) for r in runs)
+    total = sum(r["cost_usd"] for r in window_runs)
+    plan = sum(r["plan_cost_usd"] for r in window_runs)
+    implement = sum(iterations.get(r["run_id"], {}).get("cost", 0) for r in window_runs)
+    rejected_cost = sum((r["cost_usd"] for r in window_runs if r["run_id"] in pair_rejected), 0.0)
     focus = {str(p) for p in configured_focus_projects(config)}
     projects = {project} if project is not None else focus | {s["project"] for s in scouts}
     by_scout: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -261,21 +277,25 @@ def build_stats(
         cutoff
         if seconds is not None
         else min(
-            [r["started_at"] for r in runs] + [s["started_at"] for s in selected_scouts] + [now]
+            [r["started_at"] for r in window_runs]
+            + [s["started_at"] for s in selected_scouts]
+            + [now]
         )
     )
     week = max(monday(start), monday(now) - timedelta(weeks=25))
     weekly = []
     while week <= monday(now):
-        end = (week + timedelta(weeks=1)).timestamp()
-        wr = [r for r in runs if week.timestamp() <= r["started_at"] < end]
-        ws = [s for s in selected_scouts if week.timestamp() <= s["started_at"] < end]
+        start_ts, end = week.timestamp(), (week + timedelta(weeks=1)).timestamp()
+        cohort_runs = [r for r in window_runs if start_ts <= r["started_at"] < end]
+        wr = [r for r in cohort_runs if r["run_id"] not in pair_rejected]
+        ws = [s for s in selected_scouts if start_ts <= s["started_at"] < end]
         wd = [d for s in ws for d in by_scout[s["id"]]]
         weekly.append(
             {
                 "week": week.strftime("%G-W%V"),
                 "landed": sum(r["status"] == "landed" for r in wr),
                 "failed": sum(r["status"] == "failed" for r in wr),
+                "pair_rejected": len(cohort_runs) - len(wr),
                 "first_time_right_rate": _rate(
                     sum(r["run_id"] in ftr for r in wr), sum(r["status"] == "landed" for r in wr)
                 ),
@@ -295,8 +315,11 @@ def build_stats(
         "runs": {
             "overall": counts,
             "by_project": [
-                {"project": p, **_counts([r for r in runs if r["project"] == p])}
-                for p in sorted({r["project"] for r in runs})
+                {
+                    "project": p,
+                    **_counts([r for r in window_runs if r["project"] == p], pair_rejected),
+                }
+                for p in sorted({r["project"] for r in window_runs})
             ],
         },
         "quality": {
@@ -313,6 +336,7 @@ def build_stats(
             "implement_usd": implement,
             "other_usd": max(0, total - plan - implement),
             "per_landed_usd": total / counts["landed"] if counts["landed"] else None,
+            "pair_rejected_usd": rejected_cost,
         },
         "latency": {
             "active_minutes": _distribution(active),

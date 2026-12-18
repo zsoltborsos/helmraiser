@@ -1181,7 +1181,16 @@ class Ledger:
         )
         for event in events:
             event["payload"] = json.loads(event["payload"])
-        return {"approvals": approvals, "events": events}
+        pairs = (
+            self._stats_rows(
+                "SELECT p.run_x, p.run_y, p.pick FROM pairs p "
+                "JOIN runs r ON r.run_id = p.run_x WHERE 1=1",
+                project,
+            )
+            if self.experiments_available
+            else []
+        )
+        return {"approvals": approvals, "events": events, "pairs": pairs}
 
     def stats_drafts(self, project: str | None = None) -> list[dict[str, Any]]:
         return self._stats_rows(

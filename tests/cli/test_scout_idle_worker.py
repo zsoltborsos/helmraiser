@@ -8,7 +8,7 @@ from helmraiser.cli import supervisor
 from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.loop import scout_state
 from tests.cli.test_scout_requests import config_for
-from tests.cli.test_supervisor import Harness, events, make_supervisor, supervise
+from tests.cli.test_supervisor import FakeChild, Harness, events, make_supervisor, supervise
 from tests.ledger.test_db import make_spec
 
 
@@ -268,3 +268,98 @@ def test_scout_idle_worker_invalid_settings_report_once_and_serve_request(
     assert [(s["request_id"], s["idle"]) for s in harness.scout_spawned] == [(request_id, False)]
     assert ledger.get_scout(harness.scout_spawned[0]["scout_id"])["outcome"] == "succeeded"
     assert ledger.head_observation(str(repo)) is None
+
+
+@pytest.mark.parametrize("recorded,retry_starts", [(False, 1), (True, 0)])
+def test_scout_idle_worker_no_outcome_releases_only_unrecorded_window(
+    tmp_path, harness, heads, recorded, retry_starts
+):
+    repo = tmp_path / "project"
+    project = str(repo)
+    ledger = harness.ledger
+    ledger.observe_head(project, "head-1", 96000.0)
+    alerts = []
+
+    def spawn(project, output, scout_id, request_id, lens, *, idle):
+        assert idle is True
+        if recorded:
+            ledger.create_scout(
+                {
+                    "id": scout_id,
+                    "project": project,
+                    "lens": lens,
+                    "model": "p/m",
+                    "started_at": harness.now,
+                    "head_commit": "head-1",
+                    "report_path": "/report",
+                }
+            )
+        return FakeChild(harness, 1000, lambda: 1, project)
+
+    worker = idle_worker(harness, idle_config(repo), spawn_scout=spawn, alert=alerts.append)
+    assert worker._fill() == 1
+    [mark] = ledger.idle_scout_marks()
+    scout_id = mark["scout_id"]
+    scout = ledger.get_scout(scout_id)
+    assert (scout["outcome"] if scout else None) == ("running" if recorded else None)
+    harness.now = 100005.0
+    assert worker._reap() is True
+    assert ledger.idle_scout_marks() == ([mark] if recorded else [])
+    scout = ledger.get_scout(scout_id)
+    assert (scout["outcome"], scout["error"]) == ("failed", "scout exited (1)")
+    report = ledger.db_path.parent / "runs" / scout_id / "scout.md"
+    assert "## Failure\n\nscout exited (1)\n" in report.read_text()
+    assert worker.errors == {
+        project: {
+            "project": project,
+            "stage": "scout",
+            "error": "scout exited (1)",
+            "since": 100005.0,
+            "retry_at": 100305.0,
+        }
+    }
+    assert alerts == ["project: scout exited (1)"]
+
+    worker.spawn_scout = harness.spawn_scout
+    assert worker._fill() == 0  # Still in project error backoff.
+    harness.now = 100306.0
+    assert worker._fill() == retry_starts
+    assert [s["lens"] for s in harness.scout_spawned] == (["docs"] if retry_starts else [])
+
+
+@pytest.mark.parametrize("failed,next_lens", [(False, "tests"), (True, "docs")])
+def test_scout_idle_worker_window_and_rotation_after_reported_outcome(
+    tmp_path, harness, heads, failed, next_lens
+):
+    repo = tmp_path / "project"
+    project = str(repo)
+    ledger = harness.ledger
+    ledger.observe_head(project, "head-1", 96000.0)
+    if failed:
+        harness.scout_fail.add(project)
+    alerts = []
+    worker = idle_worker(harness, idle_config(repo), alert=alerts.append)
+
+    assert worker._fill() == 1
+    [mark] = ledger.idle_scout_marks()
+    harness.now = 100005.0
+    assert worker._reap() is True
+    scout = ledger.get_scout(mark["scout_id"])
+    assert (scout["outcome"], scout["ended_at"]) == ("failed" if failed else "succeeded", 100005.0)
+    if failed:
+        assert alerts == ["project: model failed"]
+        assert worker.errors[project]["stage"] == "scout"
+        assert worker.errors[project]["error"] == "model failed"
+
+    harness.now = 100306.0
+    assert worker._fill() == 0
+    harness.now = 300000.0
+    assert worker._fill() == 0  # The recorded window, not backoff, cooldown or the rolling cap.
+    assert ledger.idle_scout_marks() == [mark]
+
+    heads[repo] = "head-2"
+    assert worker._fill() == 0
+    assert ledger.head_observation(project) == {"head": "head-2", "since": 300000.0}
+    harness.now = 303601.0
+    assert worker._fill() == 1
+    assert [s["lens"] for s in harness.scout_spawned] == ["docs", next_lens]

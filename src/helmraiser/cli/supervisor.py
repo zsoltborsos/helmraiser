@@ -1464,6 +1464,12 @@ class Supervisor:
                     encoding="utf-8",
                 )
             if scout is None:
+                # The child never recorded a scout, so it did not spend the idle window.
+                if any(
+                    mark["scout_id"] == child.scout_id
+                    for mark in self.ledger.idle_scout_marks(child.project)
+                ):
+                    self.ledger.clear_idle_scout(child.scout_id)
                 scout_config = (self.scout_config or {}).get("routing", {}).get("scout", {})
                 try:
                     self.ledger.create_scout(

@@ -46,6 +46,17 @@ def _iteration(ledger, run_id, cost):
     )
 
 
+def _review_message(ledger, run_id, session_id, cost, *, stage="review", event_type="message_end"):
+    ledger.append_event(
+        run_id,
+        "pi",
+        event_type,
+        {"message": {"usage": {"cost": {"total": cost}}}},
+        stage=stage,
+        session_id=session_id,
+    )
+
+
 def test_empty(ledger):
     data = build(ledger)
     assert set(data) == {
@@ -114,6 +125,7 @@ def test_outcomes_cost_failures(ledger, make_task):
         "total_usd": 3.5,
         "plan_usd": 9,
         "implement_usd": 0,
+        "review_usd": 0.0,
         "other_usd": 0,
         "per_landed_usd": 3.5,
         "pair_rejected_usd": 0.0,
@@ -415,13 +427,57 @@ def test_draft_queue_then_dequeue_without_run(
     assert row["queued_" + hash_kind] == 1
 
 
-def test_bulk_query_count(ledger, make_task):
+def test_stats_breakdown_review_cost(ledger, make_task):
+    task = make_task().task_id
+    for rid, started_at, cost in [
+        ("current", NOW - 10, 12),
+        ("old", NOW - 86400 - 1, 3),
+        ("other-project", NOW - 10, 0.5),
+        ("future", NOW + 1, 4),
+    ]:
+        seed_run(ledger, task, rid, "landed", started_at=started_at, cost=cost)
+    ledger.update_run("current", plan_cost_usd=2)
+    _iteration(ledger, "current", 3)
+    ledger.update_run("other-project", project="/other")
+    _review_message(ledger, "current", "s", 0.50)
+    _review_message(ledger, "current", "s", 0.75)
+    _review_message(ledger, "current", "s", 10, stage="implement")
+    _review_message(ledger, "current", "s", 20, event_type="message")
+    _review_message(ledger, "old", "s", 2)
+    _review_message(ledger, "other-project", "s", 1)
+    _review_message(ledger, "future", "s", 3)
+
+    cost = build(ledger, since="24h", project="/repo")["cost"]
+    assert cost == {
+        "total_usd": 12,
+        "plan_usd": 2,
+        "implement_usd": 3,
+        "review_usd": 1.25,
+        "other_usd": 5.75,
+        "per_landed_usd": 12,
+        "pair_rejected_usd": 0.0,
+    }
+    assert build(ledger, since="24h")["cost"]["review_usd"] == 2.25
+    assert build(ledger, since="all", project="/repo")["cost"]["review_usd"] == 3.25
+    assert build(ledger, since="24h", project="/other")["cost"]["other_usd"] == 0
+
+
+def test_bulk_query_count(ledger, make_task, experiment):
     task = make_task()
     conn = ledger._get_conn()
 
     def populate(start, stop):
         for i in range(start, stop):
             seed_run(ledger, task.task_id, str(i), "landed", started_at=NOW - 100)
+            _review_message(ledger, str(i), "s", 0.25)
+            ledger.append_event(
+                str(i),
+                "helmraiser",
+                "review_verdict",
+                {"verdict": "pass"},
+                stage="review",
+                session_id="s",
+            )
         with ledger._write() as db:
             db.executemany(
                 "INSERT INTO run_events(run_id,ts,source,type,payload) VALUES (?,?,'pi','message',?)",
@@ -441,6 +497,15 @@ def test_bulk_query_count(ledger, make_task):
         return len(queries), data
 
     populate(0, 10)
+    seed_run(
+        ledger,
+        task.task_id,
+        "rejected",
+        "failed",
+        started_at=NOW - 100,
+        failure_reason="rejected",
+    )
+    _pick_pair(ledger, experiment, task.task_id, "0", "rejected")
     small, _ = count()
     populate(10, 2000)
     large, data = count()

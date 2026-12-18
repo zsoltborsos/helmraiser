@@ -80,6 +80,9 @@ def build_stats(
         scouts = ledger.list_scouts(project=project)
         iterations = {r["run_id"]: r for r in ledger.stats_iterations(project)}
         detail = ledger.stats_history(project)
+        review_cost_rows = ledger.stats_session_costs(
+            project, cutoff if seconds is not None else None
+        )
         drafts = ledger.stats_drafts(project)
         settings = scout_lens_settings(config, ledger)
     by_id = {r["run_id"]: r for r in history}
@@ -177,6 +180,11 @@ def build_stats(
     plan = sum(r["plan_cost_usd"] for r in window_runs)
     implement = sum(iterations.get(r["run_id"], {}).get("cost", 0) for r in window_runs)
     rejected_cost = sum((r["cost_usd"] for r in window_runs if r["run_id"] in pair_rejected), 0.0)
+    session_costs: dict[str, dict[str | None, float]] = defaultdict(dict)
+    for row in review_cost_rows:
+        session_costs[row["run_id"]][row["session_id"]] = row["cost_usd"]
+    review_costs = {rid: sum(costs.values(), 0.0) for rid, costs in session_costs.items()}
+    review_cost = sum((review_costs.get(r["run_id"], 0.0) for r in window_runs), 0.0)
     focus = {str(p) for p in configured_focus_projects(config)}
     projects = {project} if project is not None else focus | {s["project"] for s in scouts}
     by_scout: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -334,7 +342,8 @@ def build_stats(
             "total_usd": total,
             "plan_usd": plan,
             "implement_usd": implement,
-            "other_usd": max(0, total - plan - implement),
+            "review_usd": review_cost,
+            "other_usd": max(0, total - plan - implement - review_cost),
             "per_landed_usd": total / counts["landed"] if counts["landed"] else None,
             "pair_rejected_usd": rejected_cost,
         },

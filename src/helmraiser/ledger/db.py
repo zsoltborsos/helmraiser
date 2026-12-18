@@ -1170,6 +1170,23 @@ class Ledger:
             sql += " AND r.project = ?"
         return [dict(row) for row in self._get_conn().execute(sql + suffix, params)]
 
+    def stats_session_costs(self, project: str | None, since: float | None) -> list[dict[str, Any]]:
+        sql = (
+            "SELECT e.run_id, e.session_id, "
+            "COALESCE(SUM(json_extract(e.payload, '$.message.usage.cost.total')), 0.0) AS cost_usd "
+            "FROM run_events e JOIN runs r ON r.run_id = e.run_id "
+            "WHERE e.type IN ('message_end') AND e.stage = 'review'"
+        )
+        params: list[Any] = []
+        if project is not None:
+            sql += " AND r.project = ?"
+            params.append(project)
+        if since is not None:
+            sql += " AND r.started_at >= ?"
+            params.append(since)
+        sql += " GROUP BY e.run_id, e.session_id"
+        return [dict(row) for row in self._get_conn().execute(sql, params)]
+
     def stats_history(self, project: str | None = None) -> dict[str, list[dict[str, Any]]]:
         approvals = self._stats_rows(
             "SELECT a.* FROM approvals a JOIN runs r ON r.run_id=a.run_id WHERE 1=1", project

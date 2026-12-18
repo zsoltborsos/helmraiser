@@ -1298,3 +1298,48 @@ def test_stats_breakdown_render_empty(ledger):
         line.split() == ["2026-W01", "0", "0", "0", "-", "-", "-"] for line in output.splitlines()
     )
     assert output.endswith("Scout cohorts: 0; weekly buckets: 2")
+
+
+def test_stats_sections_render_populated(ledger, make_task, monkeypatch):
+    run = seed_run(ledger, make_task().task_id, "run", "landed", started_at=NOW - 100, cost=3)
+    monkeypatch.setattr("helmraiser.ledger.db.time.time", lambda: NOW - 10)
+    for payload in (
+        {"note": "First fix"},
+        {"note": "Second fix"},
+        {"rebase": True, "mechanical": True},
+    ):
+        ledger.append_event(run, "helmraiser", "rework_requested", payload)
+    ledger.append_event(run, "helmraiser", "scope_requested", {}, stage="plan")
+    ledger.record_approval(run, "scope", "approved")
+    ledger.append_event(
+        run, "helmraiser", "host_batch", {"host": "alpha", "kind": "verify", "seconds": 6}
+    )
+    ledger.append_event(
+        run,
+        "helmraiser",
+        "host_fallback",
+        {"host": "alpha", "kind": "evidence", "reason": "unreachable: timeout"},
+    )
+    ledger.append_event(run, "helmraiser", "host_drop_failed", {"host": "alpha", "reason": "busy"})
+
+    output = stats.render_stats(build(ledger))
+    headings = ("Review:", "Reworks:", "Scope requests:", "Remote hosts:", "Failures:")
+    offsets = [output.index(heading) for heading in headings]
+    assert offsets == sorted(offsets)
+    assert "0=0 ($0.00), 1=0 ($0.00), 2=1 ($3.00), 3+=0 ($0.00)" in output
+    assert "rebase-only runs=1; tripwire (>=2) runs=1" in output
+    assert "Scope requests: total=1" in output
+    assert "  plan: requested=1, approved=1, declined=0, rejected=0, pending=0, unknown=0" in output
+    assert "Remote hosts: remote=1, fallback-local=1, peak busy slots=1, drop failures=1" in output
+    assert "  alpha: batches=1, seconds total=6.00, peak busy slots=1, drop failures=1" in output
+    assert "  fallback reasons: unreachable=1" in output
+
+
+def test_stats_sections_render_empty(ledger):
+    output = stats.render_stats(build(ledger))
+    assert (
+        "Reworks: coordinator reworks per run: 0=0 ($0.00), 1=0 ($0.00), 2=0 ($0.00), 3+=0 ($0.00); "
+        "rebase-only runs=0; tripwire (>=2) runs=0" in output
+    )
+    assert "Scope requests: total=0" in output
+    assert "Remote hosts: remote=0, fallback-local=0, peak busy slots=0, drop failures=0" in output

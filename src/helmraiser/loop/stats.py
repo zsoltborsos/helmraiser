@@ -677,6 +677,49 @@ def _render_review(review: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _render_reworks(reworks: dict[str, Any]) -> list[str]:
+    buckets = ", ".join(
+        f"{count}={row['runs']} ({_money(row['cost_usd'])})"
+        for count, row in reworks["by_count"].items()
+    )
+    tripwire = reworks["tripwire"]
+    return [
+        f"Reworks: coordinator reworks per run: {buckets}; "
+        f"rebase-only runs={reworks['rebase_only']['runs']}; "
+        f"tripwire (>={tripwire['threshold']}) runs={tripwire['runs']}"
+    ]
+
+
+def _render_scope_requests(scope: dict[str, Any]) -> list[str]:
+    lines = [f"Scope requests: total={scope['total']}"]
+    if scope["total"]:
+        by_stage = scope["by_stage"]
+        for stage in (*_SCOPE_STAGES, *sorted(by_stage.keys() - _SCOPE_STAGES)):
+            row = by_stage[stage]
+            outcomes = ", ".join(f"{decision}={row[decision]}" for decision in _SCOPE_OUTCOMES)
+            lines.append(f"  {stage}: requested={row['requests']}, {outcomes}")
+    return lines
+
+
+def _render_remote_hosts(remote: dict[str, Any]) -> list[str]:
+    batches = remote["batches"]
+    lines = [
+        f"Remote hosts: remote={batches['remote']}, fallback-local={batches['fallback_local']}, "
+        f"peak busy slots={remote['peak_busy_slots']}, drop failures={remote['drop_failures']}"
+    ]
+    if batches["remote"] or batches["fallback_local"] or remote["drop_failures"]:
+        for row in remote["by_host"]:
+            lines.append(
+                f"  {row['host']}: batches={row['batches']}, seconds total={_decimal(row['seconds_total'])}, "
+                f"peak busy slots={row['peak_busy_slots']}, drop failures={row['drop_failures']}"
+            )
+        reasons = ", ".join(
+            f"{reason}={n}" for reason, n in sorted(remote["fallbacks"]["by_reason"].items())
+        )
+        lines.append(f"  fallback reasons: {reasons or 'none'}")
+    return lines
+
+
 def _render_failures(failures: dict[str, Any]) -> list[str]:
     if not failures:
         return ["Failures: none"]
@@ -730,6 +773,9 @@ def render_stats(data: dict[str, Any]) -> str:
             *_render_cost(data["cost"]),
             *projects,
             *_render_review(data["review"]),
+            *_render_reworks(data["reworks"]),
+            *_render_scope_requests(data["scope_requests"]),
+            *_render_remote_hosts(data["remote_hosts"]),
             *_render_failures(data["failures"]),
             *_render_quality(data["quality"], data["runs"]["overall"]["landed"]),
             *_render_latency(data["latency"]),

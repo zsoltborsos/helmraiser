@@ -1434,9 +1434,24 @@ class Supervisor:
             f"scout finished {child.project} lens={child.lens} (pid {child.process.pid}, exit {exit_code}, "
             f"{finished['outcome'] or 'no outcome'}): {len(drafts)} draft(s)",
         )
-        if drafts:
-            self.alert(f"{len(drafts)} drafts for {Path(child.project).name} — helmraiser drafts")
         succeeded = exit_code == 0 and outcome is not None and outcome.get("outcome") == "succeeded"
+        first_three = None
+        if succeeded:
+            first_three = next(
+                (
+                    n
+                    for n, mark in enumerate(self.ledger.idle_scout_marks(child.project)[:3], 1)
+                    if mark["scout_id"] == child.scout_id
+                ),
+                None,
+            )
+        if first_three is not None:
+            self.alert(
+                f"idle scout {Path(child.project).name} ({child.lens}, {first_three} of first 3): "
+                f"{len(drafts)} draft(s) — helmraiser drafts"
+            )
+        elif drafts:
+            self.alert(f"{len(drafts)} drafts for {Path(child.project).name} — helmraiser drafts")
         if succeeded:
             self._clear_error(child.project, "scout")
             return

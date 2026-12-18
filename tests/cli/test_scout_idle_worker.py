@@ -363,3 +363,41 @@ def test_scout_idle_worker_window_and_rotation_after_reported_outcome(
     harness.now = 303601.0
     assert worker._fill() == 1
     assert [s["lens"] for s in harness.scout_spawned] == ["docs", next_lens]
+    if failed:
+        harness.scout_fail.remove(project)
+        harness.now += harness.duration
+        assert worker._reap() is True
+        assert alerts == [
+            "project: model failed",
+            "idle scout project (docs, 2 of first 3): 0 draft(s) — helmraiser drafts",
+        ]
+
+
+def test_scout_idle_worker_notifications(tmp_path, harness):
+    first, second = tmp_path / "first", tmp_path / "second"
+    alerts = []
+    worker = idle_worker(harness, idle_config(first, second), alert=alerts.append)
+    for index, (repo, lens, drafts) in enumerate(
+        [
+            (first, "docs", 0),
+            (second, "docs", 1),
+            (first, "tests", 2),
+            (first, "docs", 1),
+            (first, "tests", 3),
+        ]
+    ):
+        project = str(repo)
+        harness.ledger.observe_head(project, f"head-{index}", harness.now - 4000)
+        harness.scout_drafts[project] = drafts
+        assert worker._start_scout(project, None, lens, idle=True) is True
+        harness.now += harness.duration
+        assert worker._reap() is True
+        harness.now += 86400  # The notice counts all retained marks, not just today's.
+
+    assert alerts == [
+        "idle scout first (docs, 1 of first 3): 0 draft(s) — helmraiser drafts",
+        "idle scout second (docs, 1 of first 3): 1 draft(s) — helmraiser drafts",
+        "idle scout first (tests, 2 of first 3): 2 draft(s) — helmraiser drafts",
+        "idle scout first (docs, 3 of first 3): 1 draft(s) — helmraiser drafts",
+        "3 drafts for first — helmraiser drafts",
+    ]

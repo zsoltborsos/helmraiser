@@ -764,11 +764,12 @@ leaves the file and ledger unchanged.
 Both `--check` and `--check --yes` reuse a passing result less than 24 hours old when
 the project, base commit, ordered steps, project defaults used by the check, ordered verify
 hosts and their registered endpoints, Helmraiser package tree, and inputs to `expected red`
-classification match. The check
-uses the resolved setup write roots and worktree directory for this comparison. When running
-from a code snapshot, intake uses that snapshot's package tree, not the source checkout's
-HEAD. Intake skips caching when it cannot identify the package tree, read the host
-configuration or resolve stable setup write roots. A local fallback does not write a cache
+classification match. With a verify host, the `[remote] refs` patterns and the names and
+object IDs of all matching local refs must also match. The check uses the resolved setup
+write roots and worktree directory for this comparison. When running from a code snapshot,
+intake uses that snapshot's package tree, not the source checkout's HEAD. Intake skips
+caching when it cannot identify the package tree, read the host configuration, enumerate
+the refs to sync or resolve stable setup write roots. A local fallback does not write a cache
 entry unless its reason starts with `ineligible:`; in that case the batch would also run
 locally in a governed run. Use `--check --recheck` to force a fresh check. On a hit, human
 output shows the check time and base commit; JSON reports them as `check.reused.created_at`

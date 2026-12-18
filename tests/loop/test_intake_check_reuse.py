@@ -583,6 +583,86 @@ def test_remote_checks_replaced_endpoint_cannot_reuse_pass(
     assert len(preflight.calls) == 2
 
 
+@pytest.mark.parametrize("change", ["patterns", "add", "move", "delete", "rename"])
+def test_remote_checks_reuse_tracks_synced_refs(
+    draft, data_dir, preflight, verify_opt_in, tmp_project, change
+):
+    config = tmp_project / ".helmraiser" / "project.toml"
+    config.parent.mkdir()
+    config.write_text('[remote]\nrefs = ["refs/remotes/origin/release/*"]\n')
+    ref = "refs/remotes/origin/release/stable/v1"
+    head = git(tmp_project, "rev-parse", "HEAD")
+    if change != "add":
+        git(tmp_project, "update-ref", ref, head)
+    preflight.host = LAB_PLACEMENT
+    assert check(draft, data_dir)["check"]["host"] == LAB_PLACEMENT
+    git(tmp_project, "update-ref", "refs/remotes/origin/unrelated", head)
+    assert "reused" in check(draft, data_dir)["check"]
+
+    if change == "patterns":
+        # No matching tags: the configured patterns themselves must still affect reuse.
+        config.write_text('[remote]\nrefs = ["refs/remotes/origin/release/*", "refs/tags/*"]\n')
+    elif change == "add":
+        git(tmp_project, "update-ref", ref, head)
+    elif change == "move":
+        tip = git(tmp_project, "commit-tree", "HEAD^{tree}", "-p", head, "-m", "Release")
+        git(tmp_project, "update-ref", ref, tip)
+    else:
+        git(tmp_project, "update-ref", "-d", ref)
+        if change == "rename":
+            git(tmp_project, "update-ref", f"{ref}-renamed", head)
+    assert git(tmp_project, "rev-parse", "HEAD") == head
+
+    preflight.exit_code = 1
+    queued = invoke(draft, data_dir, "--check", "--yes", "--json")
+    assert queued.exit_code == 2, queued.output
+    assert json.loads(queued.output)["check"]["summary"] == "fail(1)"
+    assert len(preflight.calls) == 2
+    assert not (data_dir / "helmraiser.db").exists()
+
+
+def test_remote_checks_ref_change_during_preflight_does_not_publish(
+    draft, data_dir, preflight, verify_opt_in, tmp_project, monkeypatch
+):
+    config = tmp_project / ".helmraiser" / "project.toml"
+    config.parent.mkdir()
+    config.write_text('[remote]\nrefs = ["refs/tags/*"]\n')
+    preflight.host = LAB_PLACEMENT
+
+    def run(repo, steps, **kwargs):
+        payload = preflight.run(repo, steps, **kwargs)
+        git(repo, "update-ref", "refs/tags/release", "HEAD")
+        return payload
+
+    monkeypatch.setattr(intake, "run_preflight_steps", run)
+    assert check(draft, data_dir)["check"]["summary"] == "green"
+    assert not (data_dir / "intake-checks").exists()
+
+
+def test_remote_checks_unreadable_refs_bypass_reuse_only_for_verify_hosts(
+    draft, data_dir, preflight, verify_opt_in, tmp_project, monkeypatch
+):
+    config = tmp_project / ".helmraiser" / "project.toml"
+    config.parent.mkdir()
+    config.write_text('[remote]\nrefs = ["refs/tags/*"]\n')
+    preflight.host = LAB_PLACEMENT
+    check(draft, data_dir)
+    run = subprocess.run
+
+    def refuse_refs(args, *rest, **kwargs):
+        if args[:2] == ["git", "for-each-ref"]:
+            raise subprocess.CalledProcessError(1, args)
+        return run(args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", refuse_refs)
+    assert "reused" not in check(draft, data_dir)["check"]
+    verify_opt_in.clear()
+    preflight.host = None
+    assert "reused" not in check(draft, data_dir)["check"]
+    assert "reused" in check(draft, data_dir)["check"]
+    assert len(preflight.calls) == 3
+
+
 def test_remote_checks_malformed_hosts_bypass_cache(draft, data_dir, preflight, configured_config):
     check(draft, data_dir)
     (entry,) = (data_dir / "intake-checks").glob("*.json")

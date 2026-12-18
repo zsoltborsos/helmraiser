@@ -38,6 +38,7 @@ from helmraiser.loop.preflight import (
 )
 from helmraiser.loop.redact import MIN_SECRET_LENGTH, redact_output, step_environment_values
 from helmraiser.loop.services import HOST
+from helmraiser.loop.shell import tail_lines
 from helmraiser.loop.spend import caps_enforcement, never_startable, never_startable_text
 from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest
@@ -465,9 +466,12 @@ def _preflight_candidate_files(spec: TaskSpec) -> tuple[str, ...]:
     return tuple(files)
 
 
-def _redact_remote_service_values(output: str, services: tuple[ServiceSpec, ...]) -> str:
-    """Match the host's rendered provides templates without needing its published ports."""
-    matches: dict[str, str] = {}
+def _redact_remote_output(
+    output: str, secrets: dict[str, str], services: tuple[ServiceSpec, ...]
+) -> str:
+    """Redact env and service values together: either can contain the other."""
+    # The host doesn't return its ports. Keep every matching value per template.
+    matches = {value: name for name, value in secrets.items() if len(value) >= MIN_SECRET_LENGTH}
     for service in services:
         for name, template in service.provides.items():
             parts = []
@@ -487,7 +491,7 @@ def _redact_remote_service_values(output: str, services: tuple[ServiceSpec, ...]
                         matches[value] = name
     for value in sorted(matches, key=len, reverse=True):
         output = output.replace(value, f"<redacted:{matches[value]}>")
-    return output
+    return redact_output(output, {})  # Also mask passwords in URLs.
 
 
 @dataclass(frozen=True)
@@ -522,14 +526,20 @@ class AcceptanceCheck:
         remote = bool((self.payload.get("host") or {}).get("name"))
         feedback = []
         for index, step, check in failed:
-            output = step["tail"]
             if remote and defaults.services:
-                # Redact before truncating: the display tail may already have split a value.
-                output = self.payload["commands"][index].get("output", output).rstrip()
-                output = _redact_remote_service_values(output, defaults.services)
+                command = self.payload["commands"][index]
+                tail = command.get("tail") or ""
+                # Redact before truncating a possibly multiline value, then restore
+                # any diagnostic the classifier appended to the display tail.
+                redacted = _redact_remote_output(
+                    command.get("output") or tail, secrets, defaults.services
+                )
+                diagnostic = step["tail"].removeprefix(tail)
+                output = tail_lines(redacted, len(tail.splitlines())) + diagnostic
+            else:
+                output = redact_output(step["tail"], secrets)
             feedback.append(
-                f"Step: {step['name']}\nCommand: {check.run}\n"
-                f"Output:\n{redact_output(output, secrets)[-2000:]}"
+                f"Step: {step['name']}\nCommand: {check.run}\nOutput:\n{output[-2000:]}"
             )
         return "\n\n".join(feedback)
 
@@ -585,6 +595,23 @@ def _acceptance_commit(project: Path, ref: str) -> str:
         check=True,
         timeout=10,
     ).stdout.strip()
+
+
+def _acceptance_remote_ref_tips(project: Path, patterns: tuple[str, ...]) -> str:
+    # A push refspec's '*' spans slashes, unlike a for-each-ref glob. The validated
+    # patterns end in '/*', so use their directory prefixes to include nested refs.
+    prefixes = [pattern.removesuffix("*") for pattern in patterns]
+    refs = subprocess.run(
+        ["git", "for-each-ref", "--sort=refname", "--format=%(refname) %(objectname)", *prefixes],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    if refs.stderr:  # Git can warn and skip a broken ref while exiting successfully.
+        raise ValueError("could not reliably enumerate remote refs")
+    return refs.stdout
 
 
 def _acceptance_setup_write_roots(
@@ -663,6 +690,9 @@ def _acceptance_cache_key(
                 for host in verify_hosts
             ],
         }
+        if verify_hosts and defaults.remote_refs:
+            inputs["remote_refs"] = defaults.remote_refs
+            inputs["remote_ref_tips"] = _acceptance_remote_ref_tips(project, defaults.remote_refs)
         if candidates:
             # Implicit expected-red checks look for candidate files at checkout HEAD,
             # even when the acceptance commands run on a different branch.

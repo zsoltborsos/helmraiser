@@ -796,6 +796,77 @@ class TestIntakeAcceptanceCheck:
             assert secret not in feedback
         assert checked.result["steps"][0]["tail"] == tail
 
+    def test_remote_checks_scout_redacts_overlapping_env_and_service_values(
+        self, tmp_project, tmp_path, monkeypatch
+    ):
+        project_toml(
+            tmp_project,
+            '[defaults.env]\nDSN = "host=127.0.0.1 password=project-secret"\n'
+            'TOKEN = "service-secret"\n'
+            '[[services]]\nname = "postgres"\nimage = "postgres:16"\nport = 5432\n'
+            'provides = { PGHOST = "{host}", AUTH = "service-secret@{host}:{port}", '
+            'MULTILINE = "start\\nprivate-{port}" }\n',
+        )
+        output = (
+            "start\nprivate-54321\nhost=127.0.0.1 password=project-secret\n127.0.0.1\n"
+            "service-secret@127.0.0.1:54321\nservice-secret@127.0.0.1:54322\n"
+            "postgres://admin:url-password@db.internal/app"
+        )
+        tail = output.removeprefix("start\n")  # The display tail splits a service value.
+        payload = {
+            "host": {"name": "lab"},
+            "services": [],
+            "commands": [{"name": "verify", "exit_code": 1, "output": output, "tail": tail}],
+        }
+        monkeypatch.setattr(intake, "run_preflight_steps", lambda *args, **kwargs: payload)
+        spec = replace(self.spec(tmp_project), verify=(VerifyStep("verify", "check"),), evidence=())
+
+        checked = _acceptance_callback({}, tmp_path)(spec)
+
+        assert checked.feedback() == (
+            "Step: verify\nCommand: check\nOutput:\n<redacted:MULTILINE>\n"
+            "<redacted:DSN>\n<redacted:PGHOST>\n<redacted:AUTH>\n<redacted:AUTH>\n"
+            "postgres://admin:<redacted>@db.internal/app"
+        )
+        assert checked.result["steps"][0]["tail"] == tail
+
+    @pytest.mark.parametrize(
+        ("code", "marker", "diagnostic"),
+        [
+            (0, "expected", "passed on the unchanged code"),
+            (1, None, "has no red_output"),
+            (1, "expected", "expected red_output text was not in the output"),
+        ],
+    )
+    def test_remote_checks_scout_keeps_red_on_base_diagnostics(
+        self, tmp_project, tmp_path, monkeypatch, code, marker, diagnostic
+    ):
+        project_toml(tmp_project, SERVICE)
+        tail = "redis://127.0.0.1:54321/0" if code else ""
+        command = {
+            "name": "verify",
+            "exit_code": code,
+            "red_on_base": True,
+            "red_output": marker,
+            "output": f"earlier lines\n{tail}\n" if code else "",
+            "tail": tail,
+        }
+        payload = {"host": {"name": "lab"}, "services": [], "commands": [command]}
+        monkeypatch.setattr(intake, "run_preflight_steps", lambda *args, **kwargs: payload)
+        spec = replace(
+            self.spec(tmp_project),
+            verify=(VerifyStep("verify", "check", red_on_base=True, red_output=marker),),
+            evidence=(),
+        )
+
+        checked = _acceptance_callback({}, tmp_path)(spec)
+
+        assert checked.failed == ["verify"]
+        normalized = checked.result["steps"][0]["tail"]
+        assert diagnostic in normalized
+        expected = normalized.replace(tail, "<redacted:REDIS_URL>") if tail else normalized
+        assert checked.feedback() == f"Step: verify\nCommand: check\nOutput:\n{expected}"
+
     def test_run_acceptance_check_preflight_error(self, tmp_project, tmp_path, monkeypatch):
         def unavailable(*args, **kwargs):
             raise PreflightError("no sandbox")

@@ -238,6 +238,9 @@ def test_rework_history_from_ledger_without_summary(ledger, data_dir, tmp_path, 
         lane = {"awaiting_approval": "awaiting", "failed": "failed", "landed": "landed"}[status]
         assert report[lane][0]["reworks"] == requests
         assert report[lane][0]["rework_rounds"] == 2
+        if lane != "awaiting":
+            assert "coordinator_reworks" not in report[lane][0]
+            assert "rethink_task" not in report[lane][0]
         human_report = invoke("report", data_dir=data_dir).output
         assert human_report.count("rework rounds: 2") == 1
         assert "rework rounds: 99" not in human_report
@@ -288,6 +291,39 @@ def test_rework_tripwire_status(ledger, data_dir, tmp_path, mixed):
     assert len(rethink_lines) == 1
     assert rethink_lines[0].startswith(f"  rethink {run_id}: reworked 2 times with feedback:")
     assert ('  merge rework: helmraiser rework <run> --note "<feedback>"' in human.output) == mixed
+
+
+def test_rework_tripwire_report(ledger, data_dir, tmp_path):
+    seed_reworked_approval(ledger, tmp_path, "twice-reworked", "merge", 2)
+    seed_reworked_approval(ledger, tmp_path, "once-reworked", "merge", 1)
+    seed_reworked_approval(ledger, tmp_path, "reworked-scope", "scope", 2)
+    task_id = seed_task(ledger, tmp_path, task_id="no-reworks")
+    seed_run(ledger, task_id, "no-reworks", "awaiting_approval", started_at=time.time())
+    ledger.record_approval("no-reworks", "plan", "pending")
+
+    result = invoke("report", "--json", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    awaiting = {entry["run_id"]: entry for entry in json.loads(result.output)["awaiting"]}
+    for run_id, count, rethink in (
+        ("twice-reworked", 2, True),
+        ("once-reworked", 1, False),
+        ("reworked-scope", 2, True),
+    ):
+        assert awaiting[run_id]["coordinator_reworks"] == count
+        assert awaiting[run_id]["rethink_task"] is rethink
+    assert "coordinator_reworks" not in awaiting["no-reworks"]
+    assert "rethink_task" not in awaiting["no-reworks"]
+
+    human = invoke("report", data_dir=data_dir)
+    assert human.exit_code == 0, human.output
+    lines = human.output.splitlines()
+    rethink_lines = [line for line in lines if line.startswith("- rethink:")]
+    assert len(rethink_lines) == 1
+    assert rethink_lines[0].startswith("- rethink: reworked 2 times with feedback:")
+    assert 'helmraiser reject twice-reworked --note "<why>"' in rethink_lines[0]
+    assert [line for line in lines if line.startswith("- or:")] == [
+        '- or: `helmraiser rework once-reworked --note "<feedback>"`'
+    ]
 
 
 def test_status_preserves_same_project_siblings(ledger, data_dir, tmp_path, monkeypatch):

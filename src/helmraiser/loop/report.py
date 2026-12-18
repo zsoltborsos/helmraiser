@@ -17,6 +17,7 @@ from helmraiser.ledger.rundir import RunDir
 from helmraiser.leeboard import run_entries
 from helmraiser.loop import blinding
 from helmraiser.loop.review import parse_verdict
+from helmraiser.loop.reworks import REWORK_TRIPWIRE, coordinator_reworks, rethink_hint
 from helmraiser.loop.spend import (
     WINDOWS,
     cost_entries,
@@ -197,6 +198,9 @@ def build_report(
         if status == "landed":
             landed.append(entry)
         elif status == "awaiting_approval":
+            if reworks:
+                count = coordinator_reworks(reworks)
+                entry.update(coordinator_reworks=count, rethink_task=count >= REWORK_TRIPWIRE)
             pending = ledger.pending_approval(run_id)
             entry["pending"] = pending["kind"] if pending else "merge"
             entry["plan_path"] = str(rundir.plan_md) if entry["pending"] == "plan" else None
@@ -316,7 +320,11 @@ def render_report(report: dict[str, Any], since_label: str) -> str:
             f"`helmraiser reject {entry['run_id']}` — {what}"
         )
         if entry["pending"] == "merge":
-            out.append(f"- or: `helmraiser rework {entry['run_id']} --note \"<feedback>\"`")
+            hint = rethink_hint(entry["run_id"], entry.get("coordinator_reworks", 0))
+            if hint is None:
+                out.append(f'- or: `helmraiser rework {entry["run_id"]} --note "<feedback>"`')
+            else:
+                out.append(f"- rethink: {hint}")
         if entry["fragment"]:
             out += ["", entry["fragment"]]
         elif entry["findings"]:

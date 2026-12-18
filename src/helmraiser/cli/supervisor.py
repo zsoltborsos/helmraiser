@@ -83,7 +83,7 @@ from helmraiser.loop.scout_state import (
     head_commit,
     scout_gate,
 )
-from helmraiser.loop.status import write_status
+from helmraiser.loop.status import scout_status_changed, write_status
 from helmraiser.runner.process_control import PosixProcessController, ProcessController
 from helmraiser.storage.state import StateManager
 from helmraiser.task.project import effective_run_limit, worktree_manager
@@ -479,7 +479,7 @@ class Supervisor:
                         for scout_id in self._pending_idle_mark_clears.copy():
                             self.ledger.clear_idle_scout(scout_id)
                             self._pending_idle_mark_clears.remove(scout_id)
-                        self._publish(status_only=True)
+                        self._publish(scouts_only=True)
                         next_check = self.clock()
                     if self._reap() or self._identify_children():
                         next_check = self.clock()  # a slot opened: look again at once
@@ -993,7 +993,7 @@ class Supervisor:
             if self._start_scout(project, None, lens, idle=True):
                 spawned += 1
         if observed:
-            self._publish(status_only=True)
+            self._publish(scouts_only=True)
         return spawned
 
     def _backing_off(self, projects: set[str]) -> set[str]:
@@ -1547,9 +1547,9 @@ class Supervisor:
     def _say(self, payload: dict[str, Any], text: str) -> None:
         typer.echo(json.dumps(payload) if self.as_json else text)
 
-    def _publish(self, *, status_only: bool = False) -> None:
-        """Refresh ``status.json`` and, unless status-only, the active worker record."""
-        record = None if status_only else read_record(self.data_dir)
+    def _publish(self, *, scouts_only: bool = False) -> None:
+        """Scout-only polls refresh status on change and leave the active worker record alone."""
+        record = None if scouts_only else read_record(self.data_dir)
         if record is not None and record.get("pid") == os.getpid():
             write_active(
                 {
@@ -1566,13 +1566,14 @@ class Supervisor:
                 self.data_dir,
             )
         try:
-            write_status(self.ledger, self.data_dir)
+            if not scouts_only or scout_status_changed(self.ledger, self.data_dir):
+                write_status(self.ledger, self.data_dir)
         except sqlite3.OperationalError as exc:
             if not is_busy(exc):
                 raise
             self._ledger_busy("status", exc)
         else:
-            if not status_only:
+            if not scouts_only:
                 self._leeboard_holds_pending = False
 
     def _ledger_busy(self, stage: str, exc: sqlite3.OperationalError) -> None:

@@ -3383,8 +3383,9 @@ work), `idle_since` (when the worker first observed this HEAD, in UTC ISO format
 scout, `slots busy` when the worker's slots are occupied, or a lens or gate reason:
 `cooldown`, `queue paused`, `project busy` (queued or non-terminal work), `draft cap`,
 `not idle`, `window used`, `daily cap`, `no headroom`, or `blocked` when no reason is
-available. Status uses recorded HEAD observations and cached usage. The worker refreshes
-the snapshot after observing HEADs even when it starts no scout.
+available. Status uses recorded HEAD observations and cached usage. After observing
+HEADs, the worker refreshes the snapshot only if the `scouts` object changed. This
+includes changes in idle eligibility even when no scout starts.
 
 When idle scouting is enabled, human status prints one `Idle scout: <project> ready
 (next lens <lens>)` or `Idle scout: <project> waiting (<wait_reason>)` line per project.

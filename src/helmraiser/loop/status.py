@@ -622,15 +622,34 @@ def _invalid_constant(value: str) -> NoReturn:
     raise ValueError(f"non-JSON constant {value}")
 
 
-def write_status_atomic(payload: dict[str, Any], path: Path) -> Path:
-    """Replace a missing, invalid or materially changed snapshot atomically."""
+def _read_status(path: Path) -> dict[str, Any] | None:
     try:
         existing = json.loads(path.read_text(encoding="utf-8"), parse_constant=_invalid_constant)
-        if isinstance(existing, dict) and _json_equal(
+    except (OSError, ValueError, RecursionError):
+        return None
+    return existing if isinstance(existing, dict) else None
+
+
+def scout_status_changed(ledger: Ledger, data_dir: Path) -> bool:
+    """Compare scouts alone: unrelated fields like an empty 5h window's reset drift each poll."""
+    from helmraiser.cli.worker_commands import worker_payload
+
+    existing = _read_status(status_path(data_dir))
+    if existing is None:
+        return True
+    scouts = build_scout_status(ledger, load_config(), time.time(), worker_payload(data_dir))
+    return not _json_equal(existing.get("scouts"), scouts)
+
+
+def write_status_atomic(payload: dict[str, Any], path: Path) -> Path:
+    """Replace a missing, invalid or materially changed snapshot atomically."""
+    existing = _read_status(path)
+    try:
+        if existing is not None and _json_equal(
             _normalized_status(existing), _normalized_status(payload)
         ):
             return path
-    except (OSError, ValueError, RecursionError):
+    except RecursionError:
         pass
 
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -510,8 +511,11 @@ def test_scout_idle_worker_notifications(tmp_path, harness):
 def test_scout_idle_worker_observation_only_publishes_status(tmp_path, harness, heads, monkeypatch):
     repo = tmp_path / "project"
     config = idle_config(repo)
+    # An empty estimated 5h window reports the current time as its reset.
+    config["subscriptions"]["estimated"] = {"default_monthly_limit_usd": 15}
     save_config(config)
     monkeypatch.setattr(status, "time", SimpleNamespace(time=harness.clock))
+    monkeypatch.setattr(scout_state, "calculate_headroom", lambda *args: {})
     monkeypatch.setattr(supervisor, "read_record", lambda data_dir: pytest.fail("full publication"))
     worker = idle_worker(harness, config)
     path = harness.ledger.db_path.parent / "status.json"
@@ -519,12 +523,29 @@ def test_scout_idle_worker_observation_only_publishes_status(tmp_path, harness, 
     assert worker._fill() == 0
     assert harness.scout_spawned == []
     content = path.read_text()
-    [row] = json.loads(content)["scouts"]["idle"]["projects"]
+    snapshot = json.loads(content)
+    window = snapshot["usage"]["estimated"]["5h"]
+    assert (window["source"], window["resets_at"]) == ("estimate", 100000.0)
+    [row] = snapshot["scouts"]["idle"]["projects"]
     assert (row["idle_since"], row["wait_reason"]) == ("1970-01-02T03:46:40+00:00", "not idle")
 
+    full_status = Mock(wraps=status.build_status)
+    monkeypatch.setattr(status, "build_status", full_status)
     pinned = 100000_000_000_000
     os.utime(path, ns=(pinned, pinned))
     harness.now += 30
     assert worker._fill() == 0
     assert path.stat().st_mtime_ns == pinned
     assert path.read_text() == content
+    full_status.assert_not_called()
+
+    # Even with the same HEAD and no start, crossing the idle threshold is a change.
+    harness.now = 103600.0
+    assert worker._fill() == 0
+    [row] = json.loads(path.read_text())["scouts"]["idle"]["projects"]
+    assert (row["idle"], row["wait_reason"]) == (True, "no headroom")
+
+    heads[repo] = "head-2"
+    assert worker._fill() == 0
+    [row] = json.loads(path.read_text())["scouts"]["idle"]["projects"]
+    assert (row["idle_since"], row["wait_reason"]) == ("1970-01-02T04:46:40+00:00", "not idle")

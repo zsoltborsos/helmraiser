@@ -363,6 +363,22 @@ def test_related_tests_name_matches(related_tests_repo):
     assert related_tests_outside_scope(("src/", "pkg/"), repo) == sorted(tests)
 
 
+def test_related_cap_ranking(related_tests_repo):
+    sources = ("pkg/engine.py", "pkg/valve.py")
+    tests = {
+        "tests/test_valve.py": "import pkg.engine\n",
+        "tests/test_zulu.py": "import pkg.engine, pkg.valve\n",
+        "tests/test_alpha.py": "import pkg.engine\n",
+        "tests/test_beta.py": "import pkg.valve\n",
+        "tests/zzz/test_engine.py": "import pkg.engine, engine\n",
+        "tests/aaa/test_engine.py": "",
+    }
+    repo = related_tests_repo({**dict.fromkeys(sources, ""), **tests, "tests/test_other.py": ""})
+    ranked = related_tests_outside_scope(sources, repo)
+    assert set(ranked) == set(tests)
+    assert ranked == list(tests)
+
+
 @pytest.mark.parametrize(
     "directory", ["__tests__", "tests", "test", "e2e", "contest", "tests-extra"]
 )
@@ -803,7 +819,7 @@ def test_related_tests_monorepo(related_tests_repo):
     # The two engine-named tests share the app root: the independent name rule applies.
     assert related_tests_outside_scope((ts_source,), repo) == [
         "app/__tests__/runtime.test.tsx",
-        "app/lib/circle/vault/__tests__/engine.test.ts",
         "app/lib/vault/__tests__/engine.test.ts",
         "app/lib/vault/__tests__/legacy.test.ts",
+        "app/lib/circle/vault/__tests__/engine.test.ts",
     ]

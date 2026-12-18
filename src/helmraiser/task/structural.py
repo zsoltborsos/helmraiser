@@ -297,7 +297,7 @@ def related_tests_warnings(task: TaskSpec, outside: list[str] | None = None) -> 
         outside = related_tests_outside_scope(task.paths, task.project)
     if not outside:
         return []
-    names = ", ".join(outside[:10])
+    names = ", ".join(sorted(outside)[:10])
     if len(outside) > 10:
         names += f" and {len(outside) - 10} more"
     return [
@@ -489,7 +489,7 @@ def _js_import_matches(source: str, test: str, specifier: str) -> bool:
 
 
 def related_tests_outside_scope(paths: tuple[str, ...] | None, repo: Path) -> list[str]:
-    """Sorted tracked tests directly related to declared JS/TS or Python sources."""
+    """Related tracked tests ranked by direct import, matched source count, then path."""
     if not paths:
         return []
     files = _tracked_files(repo)
@@ -508,7 +508,7 @@ def related_tests_outside_scope(paths: tuple[str, ...] | None, repo: Path) -> li
     }
     if not sources:
         return []
-    related = []
+    ranked: list[tuple[int, int, str]] = []
     for path in files:
         if (
             PurePosixPath(path).suffix not in _RELATED_SOURCE_SUFFIXES
@@ -521,30 +521,25 @@ def related_tests_outside_scope(paths: tuple[str, ...] | None, repo: Path) -> li
                 text = stream.read(256 * 1024).decode("utf-8", errors="replace")
         except OSError:
             continue
-        imported = (
-            _python_import_keys(text)
-            if PurePosixPath(path).suffix == ".py"
-            else _js_import_keys(text)
-        )
-        candidates = [
-            source
-            for source in sources
-            if (PurePosixPath(source).suffix == ".py") == (PurePosixPath(path).suffix == ".py")
-        ]
-        if any(
-            (
-                _test_name_key(path) == _source_key(source)
-                and _package_root(path, roots) == _package_root(source, roots)
-            )
-            or (
-                any(_python_import_matches(source, path, module) for module in imported)
-                if PurePosixPath(path).suffix == ".py"
-                else any(_js_import_matches(source, path, module) for module in imported)
-            )
-            for source in candidates
-        ):
-            related.append(path)
-    return sorted(related)
+        is_python = PurePosixPath(path).suffix == ".py"
+        imported = _python_import_keys(text) if is_python else _js_import_keys(text)
+        import_matches = _python_import_matches if is_python else _js_import_matches
+        test_key = _test_name_key(path)
+        has_import = False
+        matched_count = 0
+        for source in sources:
+            if (PurePosixPath(source).suffix == ".py") != is_python:
+                continue
+            by_name = test_key == _source_key(source) and _package_root(
+                path, roots
+            ) == _package_root(source, roots)
+            by_import = any(import_matches(source, path, module) for module in imported)
+            if by_name or by_import:
+                matched_count += 1
+                has_import = has_import or by_import
+        if matched_count:
+            ranked.append((0 if has_import else 1, -matched_count, path))
+    return [path for _, _, path in sorted(ranked)]
 
 
 def structural_reason(run: str) -> str | None:

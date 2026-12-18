@@ -41,8 +41,8 @@ JUDGE = "claude-code/oracle (opus, xhigh)"
 PICK = ("--reason", REASON, "--judge", JUDGE)
 
 
-def invoke(*args: str, data_dir: Path):  # noqa: F811
-    return runner.invoke(app, [*args, "--data-dir", str(data_dir)])
+def invoke(*args: str, data_dir: Path, stdin: str | None = None):  # noqa: F811
+    return runner.invoke(app, [*args, "--data-dir", str(data_dir)], input=stdin)
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -177,59 +177,124 @@ def test_pick_rejects_the_loser_then_delivers_the_winner(
         assert "  Y was arm A: {}" in lines
 
 
-def test_pick_holds_a_winner_whose_last_review_has_severe_findings(
-    tmp_project, data_dir, pi, reading  # noqa: F811
-):
+def _seed_severe_review(ledger, run_id, verdict="concerns"):
+    finding = {"severity": "severe", "file": "done.txt", "line": 1, "note": "double charge"}
+    ledger.append_event(
+        run_id,
+        "helmraiser",
+        "review_verdict",
+        {"verdict": verdict, "findings": [finding], "evidence_checks": []},
+    )
+
+
+def test_pick_severe_note_refuses_before_recording(
+    tmp_project, data_dir, pi, reading
+):  # noqa: F811
     task_id = queue_task(tmp_project, data_dir)
     start_experiment(data_dir)
     x, y, _ = work(data_dir=data_dir)
+    xid, yid = x["run_id"], y["run_id"]
     head = git(tmp_project, "rev-parse", "HEAD")
-    finding = {"severity": "severe", "file": "done.txt", "line": 1, "note": "double charge"}
     with open_ledger(data_dir) as ledger:
-        ledger.append_event(
-            x["run_id"],
-            "helmraiser",
-            "review_verdict",
-            {"verdict": "uncertain", "findings": [finding], "evidence_checks": []},
-        )
+        _seed_severe_review(ledger, xid, verdict="uncertain")
+        pair = ledger.pair_for_task(task_id)
+        assert pair["pick"] is None
+        approvals = {rid: ledger.approvals(rid) for rid in (xid, yid)}
+        events = {rid: ledger.events(rid) for rid in (xid, yid)}
 
-    result = invoke("pick", "fix-widget", "X", *PICK, "--json", data_dir=data_dir)
+    pick_args = ("pick", "fix-widget", "X", *PICK, "--json")
+    severe_error = f"arm X (run {xid}) has 1 severe finding(s) in its last review"
+    for extra, error in (
+        ([], severe_error),
+        (["--note", " \t "], severe_error),
+        (["--no-deliver", "--note", "-"], "--note cannot be used with --no-deliver"),
+    ):
+        result = invoke(*pick_args, *extra, data_dir=data_dir)
+        assert result.exit_code == 2, result.output
+        payload = json.loads(result.stdout)
+        assert set(payload) == {"error"}
+        assert error in payload["error"]
+        assert git(tmp_project, "rev-parse", "HEAD") == head
+        with open_ledger(data_dir) as ledger:
+            assert ledger.pair_for_task(task_id) == pair
+            for rid in (xid, yid):
+                assert ledger.get_run(rid)["status"] == "awaiting_approval"
+                assert ledger.pending_approval(rid)["kind"] == "merge"
+                assert ledger.approvals(rid) == approvals[rid]
+                assert ledger.events(rid) == events[rid]
 
+    result = invoke(*pick_args, "--no-deliver", data_dir=data_dir)
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
-    assert payload["delivered"] is None and "error" not in payload
-    assert payload["held"] == "1 severe finding(s) in its last review"
+    assert payload["delivered"] is None and "error" not in payload and "held" not in payload
     assert payload["winner"]["status"] == "awaiting_approval"
     assert git(tmp_project, "rev-parse", "HEAD") == head
     with open_ledger(data_dir) as ledger:
         assert ledger.pair_for_task(task_id)["pick"] == "X"
-        assert ledger.get_run(y["run_id"])["failure_reason"] == "rejected"
-        assert ledger.pending_approval(x["run_id"])["kind"] == "merge"
-    # The coordinator who judges the finding wrong approves the winner as any run.
-    approved = invoke("approve", x["run_id"], "--json", data_dir=data_dir)
+        assert ledger.get_run(yid)["failure_reason"] == "rejected"
+        assert ledger.pending_approval(xid)["kind"] == "merge"
+        assert ledger.approvals(xid) == approvals[xid]
+    approved = invoke(
+        "approve", xid, "--note", "The charge is idempotent", "--json", data_dir=data_dir
+    )
     assert approved.exit_code == 0, approved.output
     assert (tmp_project / "done.txt").read_text() == "ok\n"
 
 
-def test_pick_held_output_names_the_findings(tmp_project, data_dir, pi, reading):  # noqa: F811
+def test_pick_severe_note_refusal_text(tmp_project, data_dir, pi, reading):  # noqa: F811
     queue_task(tmp_project, data_dir)
     start_experiment(data_dir)
     x, _y, _ = work(data_dir=data_dir)
-    finding = {"severity": "severe", "file": "done.txt", "line": 1, "note": "double charge"}
+    xid = x["run_id"]
     with open_ledger(data_dir) as ledger:
-        ledger.append_event(
-            x["run_id"],
-            "helmraiser",
-            "review_verdict",
-            {"verdict": "concerns", "findings": [finding], "evidence_checks": []},
-        )
+        _seed_severe_review(ledger, xid)
 
     result = invoke("pick", "fix-widget", "X", *PICK, data_dir=data_dir)
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 2, result.output
     lines = result.output.splitlines()
-    assert f"  X not delivered: 1 severe finding(s) in its last review: run {x['run_id']}" in lines
+    message = " ".join(result.output.split())
+    assert f"arm X (run {xid}) has 1 severe finding(s) in its last review" in message
+    assert f"helmraiser pick {xid} X" in message
+    assert '--note "<why>"' in message
+    assert "--no-deliver" in message
+    assert f'helmraiser approve {xid} --note "<why>"' in message
+    assert "rework" in message
     assert not [line for line in lines if "landed" in line]
+
+
+def test_pick_severe_note_delivers_and_records_stdin(
+    tmp_project, data_dir, pi, reading
+):  # noqa: F811
+    task_id = queue_task(tmp_project, data_dir)
+    start_experiment(data_dir)
+    x, y, _ = work(data_dir=data_dir)
+    xid, yid = x["run_id"], y["run_id"]
+    with open_ledger(data_dir) as ledger:
+        _seed_severe_review(ledger, xid)
+
+    note = "The charge is idempotent.\nSee the transaction test."
+    result = invoke(
+        "pick", task_id, "X", *PICK, "--note", "-", "--json", data_dir=data_dir, stdin=note + "\n"
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert (payload["delivered"], payload["reason"], payload["winner"]["status"]) == (
+        "X",
+        REASON,
+        "landed",
+    )
+    assert (tmp_project / "done.txt").read_text() == "ok\n"
+    with open_ledger(data_dir) as ledger:
+        assert ledger.pair_for_task(task_id)["reason"] == REASON
+        approval = ledger.approvals(xid)[-1]
+        assert (approval["kind"], approval["decision"], approval["note"]) == (
+            "merge",
+            "approved",
+            note,
+        )
+        assert ledger.get_run(yid)["failure_reason"] == "rejected"
 
 
 def test_pick_delivers_a_pull_request_and_the_last_pick_ends_the_experiment(
@@ -303,6 +368,36 @@ def test_tie_is_recorded_as_a_tie_and_delivers_the_cheaper_arm(
         assert ledger.approvals(x["run_id"])[-1]["note"] == "pair pick: X lost"
         assert ledger.experiment_pair_counts(experiment_id)["ties"] == 1
         assert ledger.get_task(task_id)["status"] == "landed"
+
+
+def test_pick_severe_note_tie_checks_the_arm_it_would_deliver(
+    tmp_project, data_dir, pi, reading  # noqa: F811
+):
+    task_id = queue_task(tmp_project, data_dir)
+    start_experiment(data_dir)
+    script(pi, cost=0.05)
+    x = work_once(data_dir)
+    script(pi, cost=0.01)
+    y = work_once(data_dir)
+    xid, yid = x["run_id"], y["run_id"]
+    head = git(tmp_project, "rev-parse", "HEAD")
+    with open_ledger(data_dir) as ledger:
+        _seed_severe_review(ledger, yid)
+        pair = ledger.pair_for_task(task_id)
+        approvals = {rid: ledger.approvals(rid) for rid in (xid, yid)}
+
+    result = invoke("pick", task_id, "tie", *PICK, "--json", data_dir=data_dir)
+
+    assert result.exit_code == 2, result.output
+    error = json.loads(result.stdout)["error"]
+    assert f"arm Y (run {yid}) has 1 severe finding(s)" in error
+    assert f"helmraiser pick {yid} tie" in error
+    assert git(tmp_project, "rev-parse", "HEAD") == head
+    with open_ledger(data_dir) as ledger:
+        assert ledger.pair_for_task(task_id) == pair and pair["pick"] is None
+        for rid in (xid, yid):
+            assert ledger.get_run(rid)["status"] == "awaiting_approval"
+            assert ledger.approvals(rid) == approvals[rid]
 
 
 def test_pick_is_refused_without_a_pair(tmp_project, data_dir, pi, reading):  # noqa: F811

@@ -14,6 +14,7 @@ from helmraiser.cli import commands
 from helmraiser.cli.monitor import _resolve_wait_ref
 from helmraiser.loop import pairs
 from helmraiser.loop.packet import build_packet
+from helmraiser.loop.severe import last_review_severe
 
 _CHOICES = {"x": "X", "y": "Y", "tie": "tie"}
 
@@ -83,10 +84,13 @@ def pick(
     reason: str = typer.Option(
         ...,
         "--reason",
-        help="Why: recorded with the pick and as the winner's approval note; - reads stdin",
+        help="Why: recorded with the pick and used as the default approval note; - reads stdin",
     ),
     judge: str = typer.Option(
         ..., "--judge", help="Who judged: harness/agent (model, effort); recorded with the pick"
+    ),
+    note: str | None = typer.Option(
+        None, "--note", help="Why to deliver the winner over severe findings; - reads stdin"
     ),
     deliver: bool = typer.Option(
         True,
@@ -110,9 +114,12 @@ def pick(
     picked = _CHOICES.get(choice.lower())
     if picked is None:
         refuse(f"pick X, Y or tie, not {choice}", commands.EXIT_VALIDATION)
+    if note is not None and not deliver:
+        refuse("--note cannot be used with --no-deliver", commands.EXIT_VALIDATION)
     reason = commands._resolve_note(reason, as_json=as_json) or ""
     if not reason.strip() or not judge.strip():
         refuse("--reason and --judge must not be blank", commands.EXIT_VALIDATION)
+    note = commands._resolve_note(note, as_json=as_json)
     config = commands.load_config()
     base = commands._data_dir(data_dir)
     ledger = commands._ledger(data_dir)
@@ -133,12 +140,21 @@ def pick(
         winner = pairs.delivered_label(ledger, states, picked)
     except pairs.PickRefused as exc:
         refuse(str(exc))
+    winner_id = states[winner].run_id
     loser = pairs.other(winner)
     # Both arms are loaded before anything is recorded: a task that no longer loads
     # refuses the pick whole.
-    winner_row, winner_task = commands._awaiting_run(
-        ledger, states[winner].run_id, config, as_json=as_json
-    )
+    winner_row, winner_task = commands._awaiting_run(ledger, winner_id, config, as_json=as_json)
+    if deliver and (not note or not note.strip()):
+        severe = last_review_severe(ledger, winner_id)
+        if severe:
+            retry = f'helmraiser pick {winner_id} {picked} --reason "<reason>" --judge "<judge>"'
+            refuse(
+                f"arm {winner} (run {winner_id}) has {severe} severe finding(s) in its last review; "
+                f'deliver it with `{retry} --note "<why>"`, or use `{retry} --no-deliver` '
+                f'and then rework it or run `helmraiser approve {winner_id} --note "<why>"`',
+                commands.EXIT_VALIDATION,
+            )
     loser_run = (
         commands._awaiting_run(ledger, states[loser].run_id, config, as_json=as_json)
         if states[loser].awaiting_merge
@@ -169,23 +185,19 @@ def pick(
         )
     won: dict[str, Any] = {
         "label": winner,
-        "run_id": states[winner].run_id,
+        "run_id": winner_id,
         "branch_name": winner_row["branch_name"],
         "delivery": winner_row["delivery"],
     }
     error: str | None = None
-    # A winner whose last review still names severe findings is not delivered: the
-    # coordinator reworks it, or approves it after judging the findings wrong.
-    severe = _severe_findings(ledger, states[winner].run_id)
-    held = f"{severe} severe finding(s) in its last review" if deliver and severe else None
-    if deliver and held is None:
+    if deliver:
         try:
             pr_url, head = commands._approve_merge(
                 ledger,
                 winner_row,
                 winner_task,
-                ledger.pending_approval(states[winner].run_id),
-                reason,
+                ledger.pending_approval(winner_id),
+                note if note is not None else reason,
                 base,
             )
             won.update({"pr_url": pr_url} if pr_url else {"head": head})
@@ -193,7 +205,7 @@ def pick(
             error = str(exc)
     # The run says what became of it: ``landed`` once its merge or its pull request
     # is made, ``awaiting_approval`` after a refused delivery.
-    delivered = ledger.get_run(states[winner].run_id)
+    delivered = ledger.get_run(winner_id)
     won["status"] = delivered["status"] if delivered is not None else None
     experiment = ledger.experiment_by_id(int(pair["experiment_id"]))
     payload: dict[str, Any] = {
@@ -202,7 +214,7 @@ def pick(
         "decided_by": decided_by,
         "reason": reason,
         "judge": judge,
-        "delivered": winner if error is None and deliver and held is None else None,
+        "delivered": winner if error is None and deliver else None,
         "winner": won,
         "loser": lost,
         "reveal": pairs.reveal(ledger, pair),
@@ -215,31 +227,22 @@ def pick(
     }
     if error is not None:
         payload["error"] = error
-    if held is not None:
-        payload["held"] = held
     hint = commands._eligible_hint(ledger, winner_task.project, data_dir, config)
     if hint:
         payload["eligible"] = hint
     if as_json:
         typer.echo(json.dumps(payload))
     else:
-        _print_pick(payload)
+        needs_note = payload["delivered"] is None and last_review_severe(ledger, winner_id) > 0
+        _print_pick(payload, needs_note=needs_note)
         commands._print_eligible(hint)
     if error is not None:
         raise typer.Exit(code=commands.EXIT_ERROR)
 
 
-def _severe_findings(ledger: Any, run_id: str) -> int:
-    """The number of severe findings in the run's last review."""
-    reviews = ledger.events(run_id, types=("review_verdict",))
-    if not reviews:
-        return 0
-    findings = reviews[-1]["payload"].get("findings") or []
-    return sum(1 for f in findings if isinstance(f, dict) and f.get("severity") == "severe")
-
-
-def _print_pick(payload: dict[str, Any]) -> None:
+def _print_pick(payload: dict[str, Any], *, needs_note: bool) -> None:
     won, lost = payload["winner"], payload["loser"]
+    approve = f"helmraiser approve {won['run_id']}" + (' --note "<why>"' if needs_note else "")
     kept = "delivered" if payload["delivered"] else "kept"
     what = f"tie ({won['label']} is {kept})" if payload["picked"] == "tie" else payload["picked"]
     typer.echo(f"picked {what} for {payload['task_id']}, judged by {payload['judge']}")
@@ -253,20 +256,12 @@ def _print_pick(payload: dict[str, Any]) -> None:
     if "error" in payload:
         typer.echo(f"  {won['label']} not delivered: {payload['error']}")
         typer.echo(
-            "  the pick is recorded and the run awaits merge approval as any run: "
-            f"helmraiser approve {won['run_id']}"
-        )
-    elif "held" in payload:
-        typer.echo(f"  {won['label']} not delivered: {payload['held']}: run {won['run_id']}")
-        typer.echo(
-            "  rework it, or approve it if the findings are wrong: "
-            f"helmraiser rework {won['run_id']} or helmraiser approve {won['run_id']}"
+            f"  the pick is recorded and the run awaits merge approval as any run: {approve}"
         )
     elif payload["delivered"] is None:
         typer.echo(f"  {won['label']} not delivered (--no-deliver): run {won['run_id']}")
         typer.echo(
-            "  it awaits merge approval as any run: "
-            f"helmraiser rework {won['run_id']} or helmraiser approve {won['run_id']}"
+            f"  it awaits merge approval as any run: helmraiser rework {won['run_id']} or {approve}"
         )
     elif "pr_url" in won:
         typer.echo(f"  {won['label']} PR opened: run {won['run_id']} → {won['pr_url']}")

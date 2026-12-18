@@ -181,6 +181,24 @@ def select_scout_model(
     raise ScoutError("; ".join(reasons), wait_reason="no headroom")
 
 
+def check_project_free(ledger: Ledger, resolved: Path) -> None:
+    """Refuse scouting while the queue is paused or the project has work."""
+    if ledger.is_paused() is not None:
+        raise ScoutError("queue is paused", wait_reason="queue paused")
+    if ledger.list_tasks(status="queued", project=str(resolved)):
+        raise ScoutError("project has queued work", wait_reason="project busy")
+    active = [
+        row
+        for row in ledger.list_runs(project=str(resolved))
+        if str(row["status"]) not in TERMINAL_RUN_STATUSES
+    ]
+    if active:
+        raise ScoutError(
+            f"project has a non-terminal run: {active[0]['status']}",
+            wait_reason="project busy",
+        )
+
+
 def scout_gate(
     repo: Path,
     ledger: Ledger,
@@ -215,20 +233,7 @@ def scout_gate(
         raise ScoutError(f"project is paused for scouting: {resolved}")
     if resolved not in configured_focus_projects(config):
         raise ScoutError(f"project is not in routing.scout.focus_projects: {resolved}")
-    if ledger.is_paused() is not None:
-        raise ScoutError("queue is paused", wait_reason="queue paused")
-    if ledger.list_tasks(status="queued", project=str(resolved)):
-        raise ScoutError("project has queued work", wait_reason="project busy")
-    active = [
-        row
-        for row in ledger.list_runs(project=str(resolved))
-        if str(row["status"]) not in TERMINAL_RUN_STATUSES
-    ]
-    if active:
-        raise ScoutError(
-            f"project has a non-terminal run: {active[0]['status']}",
-            wait_reason="project busy",
-        )
+    check_project_free(ledger, resolved)
     maximum = _nonnegative_number(scout.get("max_pending_drafts", 3), "max_pending_drafts")
     pending = len(ledger.list_tasks(status="draft", project=str(resolved)))
     if pending >= maximum:

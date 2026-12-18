@@ -5,6 +5,7 @@ known sandbox signatures. The fake srt runs the command after ``--``."""
 from __future__ import annotations
 
 import copy
+import fcntl
 import json
 import os
 import shlex
@@ -1178,7 +1179,7 @@ def test_remote_checks_failed_drop_warns_and_keeps_lock(
 
 
 @pytest.mark.parametrize("sigterm", [False, True], ids=["keyboard-interrupt", "sigterm"])
-def test_remote_checks_interruption_still_drops(
+def test_preflight_cap_remote_checks_interruption_still_drops(
     remote_host, remote_check_config, monkeypatch, sigterm
 ):
     remote = remote_host
@@ -1186,6 +1187,8 @@ def test_remote_checks_interruption_still_drops(
 
     def interrupt(check_batch, config, data_dir, on_event):
         assert remote_steps.run_remote_batch(check_batch, config, data_dir, lambda *_: None)
+        (local_check,) = active_checks(data_dir)
+        assert local_check["repo"] == str(remote.batch.project)
         assert remote_steps._run_lock_path(remote.host, data_dir, check_batch.run_id).is_file()
         assert check_batch.logs_dir.is_dir()
         interrupted.append(check_batch.run_id)
@@ -1210,6 +1213,8 @@ def test_remote_checks_interruption_still_drops(
         signal.signal(signal.SIGTERM, previous)
 
     assert active_check(remote.data_dir) is None
+    assert not list(remote.data_dir.glob("preflight.active*.json"))
+    assert not list(remote.data_dir.glob(".preflight.active*.tmp"))
     (run_id,) = interrupted
     (drop,) = _drop_calls(remote)
     assert drop[4] == run_id
@@ -1532,6 +1537,8 @@ class TestRunPreflight:
         assert fake_docker.containers() == {}
         assert_cleaned_up(tmp_project, tmp_path / "d", seen[0])
         assert not seen[1].exists()
+        assert not list((tmp_path / "d").glob("preflight.active*.json"))
+        assert not list((tmp_path / "d").glob(".preflight.active*.tmp"))
 
     def test_preflight_cap_one_waits_for_other_repo(
         self, tmp_project, tmp_path, config, srt_log, monkeypatch, git_init
@@ -1691,9 +1698,209 @@ class TestRunPreflight:
         assert len(notices) == 1
         assert not list(data_dir.glob("preflight.active*.json"))
 
-    @pytest.mark.parametrize("raises", [False, True])
+    def test_preflight_cap_one_at_a_time_per_project(
+        self, tmp_project, tmp_path, config, srt_log, monkeypatch
+    ):
+        config["max_preflight_checks"] = 4
+        data_dir = tmp_path / "data"
+        waiting = Event()
+        notices = []
+        shell = Mock(return_value=ShellResult(0, 0, ""))
+        monkeypatch.setattr(verify, "run_shell", shell)
+        monkeypatch.setattr(preflight_slot, "CHECK_POLL_SECONDS", 0.01)
+
+        def on_wait(notice):
+            notices.append(notice)
+            waiting.set()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with preflight_slot._check_slot(data_dir, tmp_project, max_checks=4, task="holder"):
+                (record,) = active_checks(data_dir)
+                future = pool.submit(
+                    run_preflight,
+                    tmp_project,
+                    ["waiter"],
+                    config=config,
+                    data_dir=data_dir,
+                    on_wait=on_wait,
+                )
+                assert waiting.wait(5)
+                assert not future.done()
+                shell.assert_not_called()
+                iso = (
+                    datetime.fromtimestamp(record["started_at"], UTC)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+                expected = {
+                    "reason": "project",
+                    "holder": {
+                        "pid": os.getpid(),
+                        "project": str(tmp_project),
+                        "task": "holder",
+                        "started_at": iso,
+                    },
+                    "message": (
+                        f"waiting for another preflight check: project {tmp_project}, task holder, "
+                        f"started {iso} (0m ago); another check is running for this project"
+                    ),
+                }
+                assert notices == [expected]
+                no_wait_callback = Mock()
+                with pytest.raises(PreflightBusy) as busy:
+                    run_preflight(
+                        tmp_project,
+                        ["must not run"],
+                        config=config,
+                        data_dir=data_dir,
+                        wait=False,
+                        on_wait=no_wait_callback,
+                    )
+                assert busy.value.notice == expected and str(busy.value) == expected["message"]
+                no_wait_callback.assert_not_called()
+                shell.assert_not_called()
+                assert active_checks(data_dir) == [record]
+            result = future.result(timeout=5)
+        shell.assert_called_once()
+        assert notices == [expected]
+        assert result["ok"] and result["wait"]["reason"] == "project"
+        assert result["wait"]["holder"] == expected["holder"]
+        assert result["wait"]["seconds"] > 0
+
+    def test_preflight_cap_busy_and_interrupted_admission(
+        self, tmp_project, tmp_path, config, srt_log, monkeypatch
+    ):
+        config["max_preflight_checks"] = 1
+        data_dir = tmp_path / "data"
+        other = tmp_path / "holder"
+        rejected = tmp_path / "rejected"
+        waiting = Event()
+        interrupt_wait = Event()
+        notices = []
+        shell = Mock(return_value=ShellResult(0, 0, ""))
+        monkeypatch.setattr(verify, "run_shell", shell)
+        monkeypatch.setattr(preflight_slot, "CHECK_POLL_SECONDS", 0.01)
+
+        def on_wait(notice):
+            notices.append(notice)
+            waiting.set()
+            assert interrupt_wait.wait(10)
+            raise KeyboardInterrupt
+
+        def assert_project_lock_free(repo):
+            with (data_dir / f"preflight-{remote_steps.project_key(repo)}.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with preflight_slot._check_slot(data_dir, other, max_checks=1, task="blocker"):
+                (record_path,) = data_dir.glob("preflight.active*.json")
+                future = pool.submit(
+                    run_preflight,
+                    tmp_project,
+                    ["must not run"],
+                    config=config,
+                    data_dir=data_dir,
+                    on_wait=on_wait,
+                )
+                try:
+                    assert waiting.wait(5)
+                    with pytest.raises(PreflightBusy) as sibling:
+                        run_preflight(
+                            tmp_project,
+                            ["must not run"],
+                            config=config,
+                            data_dir=data_dir,
+                            wait=False,
+                        )
+                    assert sibling.value.notice == {
+                        "reason": "project",
+                        "holder": None,
+                        "message": (
+                            "waiting for another preflight check: "
+                            "the other check for this project is still waiting for a slot"
+                        ),
+                    }
+                    no_wait_callback = Mock()
+                    with pytest.raises(PreflightBusy) as busy:
+                        with preflight_slot._check_slot(
+                            data_dir, rejected, max_checks=1, wait=False, on_wait=no_wait_callback
+                        ):
+                            pytest.fail("an extra check was admitted")
+                    assert busy.value.notice == notices[0]
+                    assert busy.value.notice["reason"] == "machine"
+                    no_wait_callback.assert_not_called()
+                    assert_project_lock_free(rejected)
+                finally:
+                    interrupt_wait.set()
+                with pytest.raises(KeyboardInterrupt):
+                    future.result(timeout=5)
+                shell.assert_not_called()
+                assert_project_lock_free(tmp_project)
+                assert list(data_dir.glob("preflight.active*.json")) == [record_path]
+                assert not list(data_dir.glob(".preflight.active*.tmp"))
+            assert run_preflight(
+                tmp_project, ["retry"], config=config, data_dir=data_dir, wait=False
+            )["ok"]
+        shell.assert_called_once()
+
+    def test_preflight_cap_reports_older_check_holding_admission_lock(
+        self, tmp_project, tmp_path, config, srt_log, monkeypatch
+    ):
+        waiting = Event()
+        notices = []
+        legacy = tmp_path / "preflight.active.json"
+        record = {
+            "pid": os.getpid(),
+            "process_start_token": process_start_token(os.getpid()),
+            "repo": str(tmp_path / "legacy"),
+            "started_at": time.time(),
+        }
+        monkeypatch.setattr(preflight_slot, "CHECK_POLL_SECONDS", 0.01)
+
+        def on_wait(notice):
+            notices.append(notice)
+            waiting.set()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with (tmp_path / "preflight.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                legacy.write_text(json.dumps(record))
+                future = pool.submit(
+                    run_preflight,
+                    tmp_project,
+                    ["true"],
+                    config=config,
+                    data_dir=tmp_path,
+                    on_wait=on_wait,
+                )
+                try:
+                    assert waiting.wait(5), "legacy holder must not cause a silent, blocking flock"
+                    assert not future.done()
+                    (notice,) = notices
+                    assert notice["reason"] == "machine"
+                    iso = (
+                        datetime.fromtimestamp(record["started_at"], UTC)
+                        .isoformat()
+                        .replace("+00:00", "Z")
+                    )
+                    assert notice["holder"] == {
+                        "pid": record["pid"],
+                        "project": record["repo"],
+                        "task": None,
+                        "started_at": iso,
+                    }
+                    assert "machine admission lock is held (1 running, cap 2)" in notice["message"]
+                finally:
+                    legacy.unlink()
+            assert future.result(timeout=5)["ok"]
+        assert notices == [notice]
+        assert not list(tmp_path.glob("preflight.active*.json"))
+
+    @pytest.mark.parametrize(
+        "raises, exit_code", [(False, 0), (False, 1), (True, 0)], ids=["pass", "fail", "raise"]
+    )
     def test_check_slot_active_record_is_cleaned_up(
-        self, tmp_project, tmp_path, config, srt_log, monkeypatch, raises
+        self, tmp_project, tmp_path, config, srt_log, monkeypatch, raises, exit_code
     ):
         data_dir = tmp_path / "data"
         started = time.time()
@@ -1717,7 +1924,7 @@ class TestRunPreflight:
             assert active_check(data_dir) == record
             if raises:
                 raise error
-            return ShellResult(0, 0, "")
+            return ShellResult(exit_code, 0, "")
 
         monkeypatch.setattr(verify, "run_shell", run_shell)
         if raises:
@@ -1725,7 +1932,10 @@ class TestRunPreflight:
                 run_preflight(tmp_project, ["mocked"], config=config, data_dir=data_dir)
             assert caught.value is error
         else:
-            assert run_preflight(tmp_project, ["mocked"], config=config, data_dir=data_dir)["ok"]
+            payload = run_preflight(tmp_project, ["mocked"], config=config, data_dir=data_dir)
+            assert payload["ok"] is (exit_code == 0)
+            assert payload["commands"][0]["exit_code"] == exit_code
+            assert payload["wait"] is None
         assert not records[0].exists()
         assert active_check(data_dir) is None
         assert not list(data_dir.glob(".preflight.active*.tmp"))

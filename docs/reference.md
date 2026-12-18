@@ -840,6 +840,8 @@ unknown names exit 2 and list the known lenses. Each session follows one method:
 - `docs`: find concrete documentation claims contradicted by code, pairing document and code lines.
 - `tests`: find tests that give no real assurance and behaviour no test protects, as `Gap:`, `False picture:`, `Duplicate:` and `Cosmetic:` candidates, and propose stronger behavioural checks.
 - `guardrails`: find project-stated rules without enforcing checks and guards that cannot catch the violations they name.
+- `cleanup`: find behaviour-preserving removals backed by repository searches showing the code has no callers.
+- `housekeeping`: check state files against code and recent commits, and name the edited state files in draft `paths`.
 
 Automatic worker scouting uses per-lens settings. Start gates and the pending-draft
 cap remain per project; successful history and cooldown are per project and lens.
@@ -1648,7 +1650,7 @@ whole nested dictionaries.
         "enabled": false,
         "idle_hours": 6,
         "max_per_day": 6,
-        "lenses": ["docs", "tests"],
+        "lenses": ["docs", "tests", "cleanup", "housekeeping"],
         "projects": {}
       }
     },
@@ -1686,7 +1688,7 @@ whole nested dictionaries.
   - `max_per_day`: positive integer, default `6`. The gate counts marked starts across
     all projects in the preceding 24 hours. A marked start uses the project's window
     for that HEAD even if the scout fails.
-  - `lenses`: non-empty list of distinct known lenses, default `["docs", "tests"]`.
+  - `lenses`: non-empty list of distinct known lenses, default `["docs", "tests", "cleanup", "housekeeping"]`.
     Among due lenses, one with no successful scout goes first, then the least recently
     successful; ties follow list order. Per-lens cooldown still applies.
   - `projects`: a map of non-empty project paths to `{}` or an `idle_hours` override
@@ -2041,8 +2043,10 @@ commit its in-scope work and to answer with the first line `SCOPE: <path>[, <pat
 <reason>`. With `paths`, the implement and plan directives also say that plan and status
 files (`TASKS.md`, `CURRENT_STATE.md` and the like) belong to the queueing session after
 landing, so the run neither edits them nor requests them. The review directive tells
-reviewers not to expect those updates in a diff with declared paths. In an implement
-iteration with no out-of-scope changes, Helmraiser commits any uncommitted work, records
+reviewers not to expect those updates in a diff with declared paths. As a directive
+exception, a task may edit a `TASKS.md`, `CURRENT_STATE.md`, `STATUS.md` or `known-issues.md`
+it names literally in `paths` as the task directs; globs and directory declarations do not qualify.
+In an implement iteration with no out-of-scope changes, Helmraiser commits any uncommitted work, records
 `scope_requested` (`{n, paths, reason}`) and parks the run as
 `awaiting_approval` with a pending `scope` approval, keeping its worktree and branch. It
 runs no verify and no further iteration. Requested paths that `paths` already covers are

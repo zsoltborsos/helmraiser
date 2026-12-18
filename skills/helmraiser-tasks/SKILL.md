@@ -98,7 +98,9 @@ what moved and the merge is clean, and otherwise refuses until `rework <run> --r
 (no `--note`; see §8). Keep `TASKS.md`
 and `CURRENT_STATE.md` out of the task's `paths` and its change list, or every sibling
 task overlaps: the run leaves plan and status files to you, and you update both in your
-commit after it lands.
+commit after it lands. A scout-drafted housekeeping task is the exception: list the state
+files it will change by literal path, and the directive lets the run edit exactly those
+state files as the task specifies.
 
 Diff guards must use `$HELMRAISER_BASE_SHA`, so scope checks use the captured base
 rather than a moving branch. Keep fetch/rebase commands out of task bodies;

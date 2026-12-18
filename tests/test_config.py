@@ -72,6 +72,13 @@ class TestLoadConfig:
         for value in (config, written):
             assert not any(p.get("model") for p in value["profiles"].values())
             assert value["routing"]["scout"]["model"] is None
+            assert value["routing"]["scout"]["idle"] == {
+                "enabled": False,
+                "idle_hours": 6,
+                "max_per_day": 6,
+                "lenses": ["docs", "tests"],
+                "projects": {},
+            }
             assert value["hosts"] == {}
             assert value["remote_projects"] == {}
         assert config["budget"] == isolated_config.DEFAULT_BUDGET
@@ -357,6 +364,28 @@ class TestLoadConfig:
 
         config["routing"]["scout"]["paused_projects"].append("/paused")
         assert isolated_config.DEFAULT_ROUTING["scout"]["paused_projects"] == []
+
+    @pytest.mark.parametrize(
+        "idle, expected",
+        [
+            (
+                {"enabled": True, "idle_hours": 2.5},
+                {
+                    "enabled": True,
+                    "idle_hours": 2.5,
+                    "max_per_day": 6,
+                    "lenses": ["docs", "tests"],
+                    "projects": {},
+                },
+            ),
+            ("invalid", "invalid"),
+        ],
+    )
+    def test_scout_idle_gate_config_loading(self, isolated_config, idle, expected):
+        original = json.dumps({"routing": {"scout": {"idle": idle}}})
+        isolated_config.CONFIG_FILE.write_text(original)
+        assert isolated_config.load_config()["routing"]["scout"]["idle"] == expected
+        assert isolated_config.CONFIG_FILE.read_text() == original
 
     @pytest.mark.parametrize("threshold", [None, 0.3])
     def test_preserves_explicit_dispatch_routing_settings(self, isolated_config, threshold):

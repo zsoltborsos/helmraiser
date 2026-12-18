@@ -107,6 +107,13 @@ DEFAULT_ROUTING: dict[str, Any] = {
         "max_drafts_per_run": 3,
         "cooldown_hours": 24,
         "model": None,
+        "idle": {
+            "enabled": False,
+            "idle_hours": 6,
+            "max_per_day": 6,
+            "lenses": ["docs", "tests"],
+            "projects": {},
+        },
     },
     "plan": {"enabled": False},
     "implement": {"enabled": False, "codex_headroom": 0.15},

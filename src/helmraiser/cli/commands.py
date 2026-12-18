@@ -514,7 +514,8 @@ def intake(
             code=EXIT_VALIDATION,
             errors=queued.errors,
             check=queued.check,
-            notes=queue_notes,
+            # Only the editor path has already printed the pre-queue notes.
+            notes=queue_notes if shown else queued.notes,
         )
     write_status(ledger, _data_dir(data_dir))
     notes += queue_notes

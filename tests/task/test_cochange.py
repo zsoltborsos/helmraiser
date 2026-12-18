@@ -112,3 +112,24 @@ def test_co_change_coverage_and_no_chaining():
         CoChangeMatch(workflow, ("workflows/new.yaml",), ("docs/*.md",)),
         CoChangeMatch(followup, (pin,), ()),
     )
+
+
+def test_co_change_stamped_paths_cover_companions_but_do_not_trigger():
+    workflow = "workflows/ci.yaml"
+    pin = "tests/test_pins.py"
+    docs = "docs/new.md"
+    initial = CoChangeRule("workflows/*.yaml", ("tests/**", pin, docs, "docs/other.md"))
+    pin_rule = CoChangeRule("tests/*.py", ("extra-pins.md",))
+    docs_rule = CoChangeRule("docs/*.md", ("extra-docs.md",))
+    rules = (initial, pin_rule, docs_rule)
+    paths = ("workflows/", "tests/**", docs)
+    tracked = {workflow, pin}
+    stamped = {"tests/**", docs}
+
+    assert match_co_change(paths, rules, tracked, intake_added=stamped) == (
+        CoChangeMatch(initial, (workflow,), ("docs/other.md",)),
+    )
+    assert match_co_change((*paths, "tests/"), rules, tracked, intake_added=stamped) == (
+        CoChangeMatch(initial, (workflow,), ("docs/other.md",)),
+        CoChangeMatch(pin_rule, (pin,), ("extra-pins.md",)),
+    )

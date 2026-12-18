@@ -2994,6 +2994,30 @@ class TestCoChangeRules:
         assert ledger.get_task(spec.task_id) == before
         assert ledger.get_run("holder") == run_before
 
+    @pytest.mark.parametrize("as_json", [False, True])
+    def test_co_change_propose_active_refusal_shows_advisory(self, task, data_dir, ledger, as_json):
+        from tests.ledger.test_db import run_row
+
+        spec = parse_task(task.read_text(), task, {})
+        ledger.upsert_task(replace(spec, status="running"), task.read_text())
+        ledger.create_run(run_row("holder", spec.task_id, str(spec.project)))
+        before = ledger.get_task(spec.task_id)
+
+        result = invoke(
+            "intake", str(task), "--propose", *(["--json"] if as_json else []), data_dir=data_dir
+        )
+
+        assert result.exit_code == 2, result.output
+        if as_json:
+            payload = json.loads(result.output)
+            assert "has nonterminal run holder (running)" in payload["error"]
+            assert payload["notes"] == [self.ADVISORY]
+        else:
+            output = " ".join(result.output.split())
+            assert "has nonterminal run holder (running)" in output
+            assert output.count(self.ADVISORY) == 1
+        assert ledger.get_task(spec.task_id) == before
+
     @pytest.mark.parametrize("change_paths", [False, True])
     def test_co_change_editor_shows_each_advisory_once(
         self, task, data_dir, monkeypatch, change_paths

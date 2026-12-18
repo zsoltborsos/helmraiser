@@ -1649,9 +1649,10 @@ mode = "warn"
 - `mode` is `add` by default, or `warn` to report the configured companions without
   adding them. Other keys and mode values are rejected.
 
-Intake evaluates rules in file order against the declared paths before augmentation.
-Neither related tests nor co-change additions from that intake can trigger another
-rule. Use `intake --check` to preview additions and see advisories.
+Intake evaluates rules in file order against the owner's declared paths. Neither current
+additions nor entries stamped as previously added by intake can trigger another rule.
+Previously added paths still count as coverage. Use `intake --check` to preview
+additions and see advisories.
 
 ## Model profiles and budgets
 

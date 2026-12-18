@@ -592,7 +592,8 @@ def test_queue_co_change_adds_after_related_tests_and_keeps_stamp(
     (co_change_project / ".helmraiser/project.toml").write_text(
         CO_CHANGE_RULE.replace(f'"{PIN_PATH}"', f'"{PIN_PATH}", "{TEST_PATH}"')
         + CO_CHANGE_RULE
-        + f'[[co_change]]\nwhen = "{TEST_PATH}"\nadd = ["no-chain.md"]\n',
+        + f'[[co_change]]\nwhen = "{TEST_PATH}"\nadd = ["no-chain-related.md"]\n'
+        + f'[[co_change]]\nwhen = "{PIN_PATH}"\nadd = ["no-chain-pin.md"]\n',
         encoding="utf-8",
     )
     spec = _task(
@@ -626,6 +627,14 @@ def test_queue_co_change_adds_after_related_tests_and_keeps_stamp(
     row = ledger.get_task(spec.task_id)
     assert row["snapshot"].encode("utf-8") == spec.source_path.read_bytes()
 
+    expected_notes = [CO_CHANGE_NOTE.replace(PIN_PATH, f"{PIN_PATH}, {TEST_PATH}"), CO_CHANGE_NOTE]
+    checked = _prepare_for_queue(saved, configured_config, tmp_path, approve=False)
+    assert "intake" not in checked.spec.extra
+    assert checked.preview.co_change_would_add == []
+    assert checked.preview.notes == expected_notes
+    assert spec.source_path.read_bytes() == row["snapshot"].encode("utf-8")
+    assert ledger.get_task(spec.task_id) == row
+
     again = intake.queue(
         _prepare_for_queue(saved, configured_config, tmp_path), ledger, config=configured_config
     )
@@ -634,6 +643,7 @@ def test_queue_co_change_adds_after_related_tests_and_keeps_stamp(
     assert again.spec.paths == saved.paths
     assert again.spec.extra["intake"]["co_change_added"] == stamp["co_change_added"]
     assert again.spec.extra["intake"]["related_tests_added"] == stamp["related_tests_added"]
+    assert again.notes == expected_notes
 
 
 @pytest.mark.parametrize("case", ["warn", "queued-in-file", "queued-in-ledger", "edited", "draft"])

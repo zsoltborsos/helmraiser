@@ -1,5 +1,6 @@
 """Project rules for files that change together."""
 
+from collections.abc import Set
 from dataclasses import dataclass
 from typing import Literal
 
@@ -25,13 +26,20 @@ def _literal(entry: str) -> bool:
 
 
 def match_co_change(
-    paths: tuple[str, ...] | None, rules: tuple[CoChangeRule, ...], tracked: set[str]
+    paths: tuple[str, ...] | None,
+    rules: tuple[CoChangeRule, ...],
+    tracked: set[str],
+    *,
+    intake_added: Set[str] = frozenset(),
 ) -> tuple[CoChangeMatch, ...]:
-    """Match every rule against the same declarations, without extending their scope."""
+    """Trigger on owner declarations only; use all paths to check coverage."""
     if not paths or not rules:
         return ()
-    candidates = {path for path in tracked if matches_paths(path, paths)}
-    candidates.update(entry for entry in paths if _literal(entry))
+    owner_paths = tuple(entry for entry in paths if entry not in intake_added)
+    if not owner_paths:
+        return ()
+    candidates = {path for path in tracked if matches_paths(path, owner_paths)}
+    candidates.update(entry for entry in owner_paths if _literal(entry))
     ordered = sorted(candidates)
     matches: list[CoChangeMatch] = []
     for rule in rules:

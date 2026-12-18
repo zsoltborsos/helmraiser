@@ -869,11 +869,31 @@ def _scope_warnings(spec: TaskSpec) -> list[str]:
     )
 
 
-def _co_change_matches(spec: TaskSpec) -> tuple[CoChangeMatch, ...]:
+_SCOPE_ADDITION_KEYS = ("related_tests_added", "co_change_added")
+
+
+def _intake_added_paths(spec: TaskSpec) -> frozenset[str]:
+    stamp = spec.extra.get("intake")
+    if not isinstance(stamp, dict):
+        return frozenset()
+    return frozenset(
+        path
+        for key in _SCOPE_ADDITION_KEYS
+        if isinstance(recorded := stamp.get(key), list)
+        for path in recorded
+        if isinstance(path, str)
+    )
+
+
+def _co_change_matches(spec: TaskSpec, intake_added: frozenset[str]) -> tuple[CoChangeMatch, ...]:
     if not spec.paths:
         return ()
     rules = load_project_defaults(spec.project).co_change
-    return match_co_change(spec.paths, rules, tracked_files(spec.project)) if rules else ()
+    if not rules:
+        return ()
+    return match_co_change(
+        spec.paths, rules, tracked_files(spec.project), intake_added=intake_added
+    )
 
 
 CO_CHANGE_ADVISORY_PREFIX = "co-change rule for "
@@ -917,6 +937,8 @@ class Prepared:
     source_text: str
     was_queued: bool
     edited: bool = False
+    # Draft preparation drops the stamp, but matching still needs its provenance.
+    intake_added: frozenset[str] = frozenset()
 
     @property
     def passed(self) -> bool:
@@ -924,7 +946,9 @@ class Prepared:
 
     @property
     def scope_notes(self) -> list[str]:
-        _, advisories = _select_co_change(_co_change_matches(self.spec), [], eligible=False)
+        _, advisories = _select_co_change(
+            _co_change_matches(self.spec, self.intake_added), [], eligible=False
+        )
         return _scope_warnings(self.spec) + related_tests_warnings(self.spec) + advisories
 
     @property
@@ -941,7 +965,7 @@ class Prepared:
         else:
             notes += related_tests_warnings(self.spec, candidates)
         co_change, advisories = _select_co_change(
-            _co_change_matches(self.spec), would_add, eligible=eligible
+            _co_change_matches(self.spec, self.intake_added), would_add, eligible=eligible
         )
         if co_change:
             notes.append("Would add co-change paths to paths: " + ", ".join(co_change))
@@ -1009,7 +1033,15 @@ def prepare(
         if check
         else None
     )
-    return Prepared(outcome.spec, outcome.proposal, outcome.notes, checked, source_text, was_queued)
+    return Prepared(
+        outcome.spec,
+        outcome.proposal,
+        outcome.notes,
+        checked,
+        source_text,
+        was_queued,
+        intake_added=_intake_added_paths(spec),
+    )
 
 
 def _never_startable_warning(never: dict[str, Any]) -> str:
@@ -1048,7 +1080,7 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
             )
         else:
             notes.append(_never_startable_warning(never))
-    matches = _co_change_matches(spec)
+    matches = _co_change_matches(spec, prepared.intake_added)
     if spec.status == "draft":
         _, advisories = _select_co_change(matches, [], eligible=False)
         write_task(spec, spec.source_path)
@@ -1204,7 +1236,7 @@ def run_intake(
         previous_intake = spec.extra.get("intake")
         previous_additions = {
             key: recorded
-            for key in ("related_tests_added", "co_change_added")
+            for key in _SCOPE_ADDITION_KEYS
             if isinstance(previous_intake, dict)
             and isinstance(recorded := previous_intake.get(key), list)
         }

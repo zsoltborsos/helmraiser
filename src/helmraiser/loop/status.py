@@ -28,6 +28,7 @@ from helmraiser.loop.batch import batch_payload
 from helmraiser.loop.pairs import awaiting_pick_count, run_pair
 from helmraiser.loop.preflight_slot import active_check
 from helmraiser.loop.routing import calculate_headroom
+from helmraiser.loop.scout_idle import idle_hours_for, idle_settings, pick_idle_lens, project_idle
 from helmraiser.loop.spend import (
     caps_enforcement,
     live_for,
@@ -165,7 +166,7 @@ def build_scout_status(
     now: float,
     worker: dict[str, Any],
 ) -> dict[str, Any]:
-    """Build the owner-facing state of requested and recent scouts."""
+    """Build the owner-facing state of scout activity and idle scheduling."""
     from helmraiser.loop.scout_lenses import scout_lens_settings
     from helmraiser.loop.scout_state import (
         ScoutError,
@@ -174,17 +175,19 @@ def build_scout_status(
         scout_gate,
     )
 
+    focus_projects = configured_focus_projects(config)
+    paused_projects = configured_paused_projects(config)
+    marks = ledger.idle_scout_marks()
+    marked_ids = {mark["scout_id"] for mark in marks}
     ledger_running = [row for row in ledger.list_scouts() if row["outcome"] == "running"]
     running_by_id = {str(row["id"]): row for row in ledger_running}
+    children = list(worker.get("children") or [])
     scout_children = [
-        child
-        for child in worker.get("children", [])
-        if child.get("kind") == "scout" and child.get("scout_id")
+        child for child in children if child.get("kind") == "scout" and child.get("scout_id")
     ]
     running_projects = {
         str(Path(str(row["project"])).expanduser().resolve()) for row in ledger_running
     }
-    children = list(worker.get("children") or [])
     running_projects.update(
         str(Path(str(child["project"])).expanduser().resolve())
         for child in children
@@ -233,6 +236,7 @@ def build_scout_status(
             "scout_id": str(row["id"]),
             "lens": row["lens"],
             "started_at": _iso_timestamp(float(row["started_at"])),
+            "idle": str(row["id"]) in marked_ids,
         }
         for row in ledger_running
     ]
@@ -246,6 +250,7 @@ def build_scout_status(
                 "scout_id": scout_id,
                 "lens": child["lens"],
                 "started_at": _iso_timestamp(float(child["started_at"])),
+                "idle": scout_id in marked_ids,
             }
         )
     running.sort(key=lambda row: (row["started_at"], row["scout_id"]))
@@ -266,16 +271,102 @@ def build_scout_status(
                 "drafts": len(row["drafts_written"]),
                 "report": str(report),
                 "error": row.get("error"),
+                "idle": str(row["id"]) in marked_ids,
             }
         )
     recent.sort(key=lambda row: row["ended_at"], reverse=True)
     return {
         "lenses": scout_lens_settings(config, ledger),
-        "focus_projects": [str(path) for path in configured_focus_projects(config)],
-        "paused_projects": [str(path) for path in configured_paused_projects(config)],
+        "focus_projects": [str(path) for path in focus_projects],
+        "paused_projects": [str(path) for path in paused_projects],
         "pending": pending,
         "running": running,
         "recent": recent,
+        "idle": _build_idle_scout_status(
+            ledger,
+            config,
+            now,
+            focus_projects=focus_projects,
+            paused_projects=set(paused_projects),
+            marks=marks,
+            running_projects=running_projects,
+            slots_busy=slots_busy,
+        ),
+    }
+
+
+def _build_idle_scout_status(
+    ledger: Ledger,
+    config: dict[str, Any],
+    now: float,
+    *,
+    focus_projects: tuple[Path, ...],
+    paused_projects: set[Path],
+    marks: list[dict[str, Any]],
+    running_projects: set[str],
+    slots_busy: bool,
+) -> dict[str, Any]:
+    from helmraiser.loop.scout_state import ScoutError, scout_gate
+
+    try:
+        settings = idle_settings(config)
+    except ScoutError as exc:
+        return {"enabled": False, "error": str(exc)}
+    if not settings.enabled:
+        return {"enabled": False}
+
+    projects = []
+    for repo in focus_projects:
+        if repo in paused_projects or (settings.projects and repo not in settings.projects):
+            continue
+        project = str(repo)
+        observation = ledger.head_observation(project)
+        # Even if an observation arrives during this check, never fall back to Git.
+        head = observation["head"] if observation is not None else ""
+        lens: str | None = None
+        reason: str | None = None
+        if observation is not None:
+            try:
+                lens = pick_idle_lens(repo, ledger, config, now, settings, current_head=head)
+            except ScoutError as exc:
+                reason = exc.wait_reason or "blocked"
+        if project in running_projects:
+            reason = "project busy"
+        elif slots_busy:
+            reason = "slots busy"
+        elif reason is None:
+            try:
+                scout_gate(
+                    repo,
+                    ledger,
+                    config,
+                    now,
+                    lens=lens or settings.lenses[0],
+                    idle=True,
+                    refresh=False,
+                    current_head=head,
+                )
+            except ScoutError as exc:
+                reason = exc.wait_reason or "blocked"
+        projects.append(
+            {
+                "project": project,
+                "idle_hours": idle_hours_for(settings, repo),
+                "idle": project_idle(ledger, repo, now, settings),
+                "idle_since": (
+                    _iso_timestamp(float(observation["since"])) if observation is not None else None
+                ),
+                "next_lens": lens,
+                "wait_reason": reason,
+            }
+        )
+    return {
+        "enabled": True,
+        "idle_hours": settings.idle_hours,
+        "max_per_day": settings.max_per_day,
+        "started_24h": sum(mark["started_at"] > now - 86400 for mark in marks),
+        "lenses": list(settings.lenses),
+        "projects": projects,
     }
 
 

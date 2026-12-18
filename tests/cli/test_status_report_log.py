@@ -946,6 +946,7 @@ class TestStatus:
             "pending": [],
             "running": [],
             "recent": [],
+            "idle": {"enabled": False},
         }
         assert written["caps_enforced"] is True
         assert written["paused"]["reason"] == "maintenance"

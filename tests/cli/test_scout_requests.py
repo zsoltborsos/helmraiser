@@ -869,6 +869,7 @@ def test_scout_status_running_recent_shape_and_cutoff(
         "drafts": 2,
         "report": str(report.resolve()),
         "error": "model failed",
+        "idle": False,
     }
 
 
@@ -982,6 +983,7 @@ def test_child_only_running_lens(tmp_path, lens):
             "project": "/one",
             "started_at": "1970-01-01T00:00:10+00:00",
             "lens": lens,
+            "idle": False,
         },
     ]
 

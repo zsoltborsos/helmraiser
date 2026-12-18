@@ -72,8 +72,8 @@ def _git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def invoke(*args: str, data_dir: Path):
-    return runner.invoke(app, [*args, "--data-dir", str(data_dir)])
+def invoke(*args: str, data_dir: Path, stdin: str | None = None):
+    return runner.invoke(app, [*args, "--data-dir", str(data_dir)], input=stdin)
 
 
 def queue_and_run(
@@ -154,6 +154,120 @@ def test_plan_approval_without_configured_models(tmp_project, data_dir, fake_pi,
     assert "models_not_configured" not in result.output
     assert fake_pi.calls() == before
     assert Ledger(data_dir / "helmraiser.db").get_run(outcome["run_id"])["status"] == "resuming"
+
+
+def _append_review(ledger, run_id, *severities):
+    ledger.append_event(
+        run_id,
+        "helmraiser",
+        "review_verdict",
+        {
+            "verdict": "concerns" if severities else "pass",
+            "findings": [
+                {"severity": severity, "note": "check the charge"} for severity in severities
+            ],
+        },
+    )
+
+
+def test_approve_severe_note_required_for_merge(tmp_project, data_dir, fake_pi):
+    run_id = queue_and_run(tmp_project, data_dir, fake_pi)["run_id"]
+    head = _git(tmp_project, "rev-parse", "HEAD")
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        _append_review(ledger, run_id, "severe", "minor", "severe")
+        before = ledger.approvals(run_id)
+        assert len(before) == 1 and before[0]["decision"] == "pending"
+        for args, stdin in (([], None), (["--note", " \t"], None), (["--note", "-"], " \n")):
+            result = invoke("approve", run_id, *args, "--json", data_dir=data_dir, stdin=stdin)
+            assert result.exit_code == 2, result.output
+            payload = json.loads(result.stdout)
+            assert set(payload) == {"error"}
+            if stdin is not None:
+                assert payload["error"] == "note read from stdin was empty"
+            else:
+                assert f"run {run_id} has 2 severe finding(s)" in payload["error"]
+                assert f"helmraiser approve {run_id} --note" in payload["error"]
+                assert f"helmraiser show {run_id} --json" in payload["error"]
+                assert "rework" in payload["error"]
+            assert ledger.get_run(run_id)["status"] == "awaiting_approval"
+            assert ledger.approvals(run_id) == before
+            assert _git(tmp_project, "rev-parse", "HEAD") == head
+
+        result = invoke("approve", run_id, "--note", "x", "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["status"] == ledger.get_run(run_id)["status"] == "landed"
+        (approval,) = ledger.approvals(run_id)
+        assert (approval["id"], approval["decision"], approval["note"]) == (
+            before[0]["id"],
+            "approved",
+            "x",
+        )
+        assert (tmp_project / "done.txt").read_text() == "ok\n"
+
+
+@pytest.mark.parametrize("reviews", ["minor", "absent", "cleared"])
+def test_approve_severe_note_not_needed_without_current_severe_findings(
+    tmp_project, data_dir, fake_pi, reviews
+):
+    run_id = queue_and_run(tmp_project, data_dir, fake_pi)["run_id"]
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        if reviews == "minor":
+            _append_review(ledger, run_id, "minor")
+        elif reviews == "absent":
+            with ledger._write() as conn:
+                conn.execute(
+                    "DELETE FROM run_events WHERE run_id=? AND type='review_verdict'", (run_id,)
+                )
+            assert ledger.events(run_id, types=("review_verdict",)) == []
+        else:
+            _append_review(ledger, run_id, "severe")
+            _append_review(ledger, run_id)
+        result = invoke("approve", run_id, "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        assert ledger.get_run(run_id)["status"] == "landed"
+        (approval,) = ledger.approvals(run_id)
+        assert (approval["decision"], approval["note"]) == ("approved", None)
+
+
+def test_approve_severe_note_not_needed_for_plan(tmp_project, data_dir, fake_pi):
+    run_id = queue_and_run(tmp_project, data_dir, fake_pi, policy="approve-plan-first")["run_id"]
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        _append_review(ledger, run_id, "severe")
+        result = invoke("approve", run_id, "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["approved"] == "plan"
+        assert ledger.get_run(run_id)["status"] == "resuming"
+        (approval,) = ledger.approvals(run_id)
+        assert (approval["kind"], approval["decision"], approval["note"]) == (
+            "plan",
+            "approved",
+            None,
+        )
+
+
+@pytest.mark.parametrize("decline", [False, True])
+def test_approve_severe_note_does_not_guard_scope(tmp_project, data_dir, fake_pi, decline):
+    from tests.cli.test_scope_request import park_on_scope
+
+    outcome, path = park_on_scope(tmp_project, data_dir, fake_pi)
+    run_id = outcome["run_id"]
+    original = path.read_text()
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        _append_review(ledger, run_id, "severe")
+        note = "Keep the original scope" if decline else None
+        args = ["--decline", "--note", note] if note else []
+        result = invoke("approve", run_id, *args, "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        decision = "declined" if decline else "approved"
+        assert json.loads(result.stdout)[decision] == "scope"
+        assert ledger.get_run(run_id)["status"] == "resuming"
+        (approval,) = ledger.approvals(run_id)
+        assert (approval["kind"], approval["decision"], approval["note"]) == (
+            "scope",
+            decision,
+            note,
+        )
+        assert (path.read_text() == original) is decline
 
 
 class TestApprove:

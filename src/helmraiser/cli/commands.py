@@ -83,6 +83,7 @@ from helmraiser.loop.reconcile import find_phantom_runs, reconcile, remove_orpha
 from helmraiser.loop.report import pending_scope_request
 from helmraiser.loop.review import parse_verdict
 from helmraiser.loop.reworks import rethink_hint
+from helmraiser.loop.severe import last_review_severe
 from helmraiser.loop.spend import live_for, subscription_warnings, usage
 from helmraiser.loop.status import held_task_text, write_status
 from helmraiser.loop.transitions import settle_run
@@ -1971,6 +1972,29 @@ def _refuse_pair_arm(
         )
 
 
+def _require_severe_approval_note(
+    ledger: Ledger,
+    run_id: str,
+    note: str | None,
+    *,
+    command: str,
+    as_json: bool,
+    failure: Callable[..., NoReturn] | None = None,
+) -> None:
+    if note and note.strip():
+        return
+    severe = last_review_severe(ledger, run_id)
+    if severe:
+        action = "land it alone" if command == "land" else "approve it"
+        (failure or _fail)(
+            f"run {run_id} has {severe} severe finding(s) in its last review; "
+            f'rework it, or {action} with `helmraiser {command} {run_id} --note "<why the findings do not stand>"` '
+            f"(findings: helmraiser show {run_id} --json)",
+            as_json=as_json,
+            code=EXIT_VALIDATION,
+        )
+
+
 def _approve_merge(
     ledger: Ledger,
     row: dict[str, Any],
@@ -2165,6 +2189,7 @@ def approve(
         return
 
     _refuse_pair_arm(ledger, run_id, as_json=as_json)
+    _require_severe_approval_note(ledger, run_id, note, command="approve", as_json=as_json)
     try:
         pr_url, head = _approve_merge(ledger, row, task, pending, note, base)
     except MergeApprovalRefused as exc:

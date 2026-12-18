@@ -157,7 +157,9 @@ Inspect the diff, verify/evidence results and independent review before approvin
 **delivery**. Check the diff against the task file: does it do what the brief asked,
 within its paths? A spec-review skill (such as `/spec-review`, if installed) is one way. For `delivery: pr`, approve opens the PR and only then starts its PR
 CI. Every repository CI check applicable to touched files must already be a verify
-step: approval is not a trial CI run.
+step: approval is not a trial CI run. For merge approval, `approve` and `land` refuse
+if the last review has a severe finding unless you give `--note "<why>"`; the approval
+keeps the note and `stats` counts it.
 
 While awaiting **merge** approval, fix with
 `helmraiser rework <run> --note "<feedback>"`, never by editing the run branch by
@@ -275,13 +277,14 @@ the task and wrote its brief, so you are not a blind judge: do not judge it your
    `--no-deliver` (step 5): the winner stays awaiting merge approval, so you can rework
    it (step 6) and then `approve` it.
 5. Run `helmraiser pick <task> X|Y|tie --reason "<the judge's reason>" --judge
-   "<harness>/<agent> (<model>, <effort>)" [--no-deliver]`, copying its choice. Pick
-   rejects the other arm (its branch is kept), delivers the chosen one as `approve` does
-   (merge delivery merges it; PR delivery opens its PR), and reveals the setups. With
-   `--no-deliver` it delivers nothing: the winner awaits merge approval as any run. It
-   also holds a winner whose last review still names severe findings (`held` in
-   `--json`): rework it, or `approve` it if you judge the findings wrong. For PR
-   delivery, then `helmraiser land <run>` as usual.
+   "<harness>/<agent> (<model>, <effort>)" [--note "<why>"] [--no-deliver]`, copying its
+   choice. Pick rejects the other arm (its branch is kept), delivers the chosen one as
+   `approve` does (merge delivery merges it; PR delivery opens its PR), and reveals the
+   setups. If the winner's last review names severe findings, `pick` refuses delivery
+   (exit 2, nothing recorded) unless you give `--note "<why>"`. With `--no-deliver` it
+   delivers nothing: the winner awaits merge approval as any run, so `rework` it or use
+   `approve --note "<why>"` if proceeding over severe findings. For PR delivery, then
+   `helmraiser land <run>` as usual.
 6. Rework only the winner, after the pick, if it needs it: that rework counts against it.
 
 The judge prompt, given verbatim:

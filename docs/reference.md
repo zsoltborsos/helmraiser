@@ -186,7 +186,7 @@ Until the pick, the commands and the status output name a paired run by its labe
 by its arm.
 
 ```bash
-helmraiser pick <task> X|Y|tie --reason "<why>" --judge "<harness/agent (model, effort)>" [--no-deliver] [--json]
+helmraiser pick <task> X|Y|tie --reason "<why>" --judge "<harness/agent (model, effort)>" [--note "<why>"] [--no-deliver] [--json]
 ```
 
 `<task>` is a task id (the short id or `<project-key>:<id>`) or a run of the pair,
@@ -204,8 +204,14 @@ when:
   rejected);
 - `tie` is asked while only one arm awaits its merge approval.
 
-A choice other than `X`, `Y` or `tie` (any case), or a blank `--reason` or `--judge`,
-exits 2. Otherwise `pick`, in this order:
+Validation refusals exit 2 without recording a pick or rejecting either arm
+(`--json`: `{"error": "…"}`). These include an invalid choice (anything other than
+`X`, `Y` or `tie`, case-insensitive), a blank `--reason` or `--judge`, `--note`
+combined with `--no-deliver`, or trying to deliver an arm whose last review has
+severe findings without a nonblank `--note`. The severe check applies to the arm
+that would be delivered, including for a `tie`. `--reason` alone does not satisfy it.
+
+Otherwise `pick`, in this order:
 
 1. records the pick on the pair: `pick`, `decided_by` (`judged`, or `tie`), the reason,
    the judge and the time. A pair is picked once. Each run gets a `pair_pick` event with
@@ -213,20 +219,18 @@ exits 2. Otherwise `pick`, in this order:
 2. rejects the other arm as `reject` does (worktree removed, branch kept, run `failed`
    with `rejected`), with the note `pair pick: <label> lost`. An arm that is already
    over is left as it is.
-3. approves the picked arm as `approve` does, with the reason as the approval note: a
-   fast-forward merge, or a pull request for `delivery: pr`. Either leaves the run
+3. approves the picked arm as `approve` does: a fast-forward merge, or a pull request
+   for `delivery: pr`. The approval uses `--note` if supplied, otherwise `--reason`.
+   Either leaves the run
    `landed`: a `delivery: pr` run is `landed` when its pull request opens, not when it
    merges (see [Policies](#policies)).
 4. prints the reveal: which arm each label was, with that arm's overrides.
 
-With `--no-deliver`, step 3 is skipped: the picked arm stays `awaiting_approval` with
-its pending merge approval, as an ordinary run. Rework it with `rework`, then deliver it
-with `approve` (or `land` for `delivery: pr`). `delivered` is then `null`.
-
-Step 3 is also skipped when the picked arm's last review still names severe findings:
-`pick` prints `<label> not delivered: <n> severe finding(s) in its last review`, and
-`--json` carries `held` with that reason and `delivered: null`. Rework the arm, or
-`approve` it if you judge the findings wrong.
+To deliver an arm over severe findings at pick time, give `--note "<why>"`. To
+choose it without delivering, use `--no-deliver`: step 3 is skipped, `delivered`
+is `null`, and the picked arm stays `awaiting_approval` with its pending merge
+approval. Then rework it or use `approve <run> --note "<why>"`
+(`land <run> --note "<why>"` also works for `delivery: pr`).
 
 `tie` delivers the cheaper arm (lower `cost_usd`), then the one with fewer iterations,
 then X. The pair's `pick` stays `tie`.
@@ -257,7 +261,8 @@ If the delivery is refused (a dirty primary checkout, a rebase conflict, …), t
 and the other arm's rejection stand: the output adds `error`, `delivered` is `null`,
 `winner.status` is `awaiting_approval` and the exit code is 1. The picked run is then
 an ordinary run awaiting merge approval: fix the cause and run `helmraiser approve
-<run>`, or `helmraiser rework <run> --rebase`.
+<run>` (with `--note "<why>"` if its last review has severe findings), or
+`helmraiser rework <run> --rebase`.
 
 After the pick the picked run is an ordinary run: `approve`, `rework`, `retry` and
 `land` work on it, and rework rounds are counted against it.
@@ -667,6 +672,8 @@ helmraiser wait <ref> --json # block until owner attention or completion
 # 6. Decide on runs that wait for you
 helmraiser approve <run>     # rebase if needed, ff-merge into the base branch, remove worktree
 helmraiser land <run>        # delivery: pr — holds, approve, CI, push into origin base, confirm
+helmraiser approve <run> --note "…"  # over severe review findings
+helmraiser land <run> --note "…"     # over severe review findings
 helmraiser approve <run> --paths a,b  # a scope request: add (some of) its paths, resume
 helmraiser approve <run> --decline --note "…"  # say no to the paths and resume with advice
 helmraiser reject <run> --note "wrong approach"  # worktree + metadata removed; branch kept
@@ -678,7 +685,9 @@ helmraiser retry <run> --adopt-base # record a host rebase onto the run's base b
 helmraiser record-landed <run> --commit <rev> --note "…"  # a failed run whose branch was merged by hand: record it landed, release its dependents
 ```
 
-For `approve` (including `--decline`), `reject`, `rework` and `record-landed`, `--note -` reads the note from stdin, removes one trailing newline and rejects empty or whitespace-only input.
+For `approve` (including `--decline`), `land`, `pick`, `reject`, `rework` and
+`record-landed`, `--note -` reads the note from stdin, removes one trailing newline
+and rejects empty or whitespace-only input.
 
 `add --title` writes a new draft to `<repo>/.helmraiser/tasks/<slug>.md`. On a terminal, `intake`
 without `--yes` or `--check` opens the merged task in `$VISUAL`/`$EDITOR`; the saved result is validated
@@ -2224,7 +2233,13 @@ During PR approval, both `approve` and `land` check the local base against its c
 upstream, fast-forwarding when safe. Approval refuses if it cannot prove the local base
 contains that upstream; dirty or other-worktree checkouts are never moved by this check.
 
-**Landing a pull request.** `helmraiser land <run-or-unique-prefix> [--json]` takes a
+When deciding a merge approval, `approve` and `land` refuse with exit code 2 if the
+run's last review has severe findings and no nonblank `--note` is supplied. The run
+stays awaiting approval. Rework it or give a written reason to proceed; the note is
+recorded with the merge approval. This guard does not apply to plan or scope decisions.
+The single-run `land --json` refusal has `landed: false`, `error` and `steps: []`.
+
+**Landing a pull request.** `helmraiser land <run-or-unique-prefix> [--note "<why>"] [--json]` takes a
 `delivery: pr` run awaiting **merge** approval (or an already approved run with a PR)
 through preflight and optional [Leeboard holds](#leeboard-optional). On first approval,
 `land` opens a PR. If a reworked run already has a PR, it requires that PR to still be open
@@ -2257,7 +2272,8 @@ CI polling defaults to `--timeout 1800` seconds per head and `--interval 10` sec
 interval `0` is allowed. Missing checks are retried for a 60-second grace before failing closed.
 Use `--no-ci` only for repositories without CI: it accepts absent checks immediately,
 but existing checks still must pass. A failed or timed-out landing leaves the approved
-run `landed` with its PR; re-running is safe and skips approval. Each attempt on a run
+run `landed` with its PR; re-running is safe and skips approval, so no note is needed.
+Each attempt on a run
 whose PR is delivered is recorded, and `helmraiser show <run>` reports the last as
 `last_land`: its `result` (or `land`'s exit code 0), not the run's status, says whether
 the PR merged. An attempt refused before approval records no `land` event. An already
@@ -2270,6 +2286,9 @@ unique prefixes. Before attempting any run, `land` resolves the references and
 checks eligibility. All runs must be distinct and share a project and captured
 base branch. It then attempts them in the supplied order, rechecking eligibility
 before each one. `--timeout`, `--interval`, and `--no-ci` apply to each run.
+A series refuses `--note` (one reason cannot cover several runs). If any listed run
+needs a note to approve over severe findings, the upfront check refuses the whole
+series before attempting any PR and names the run to land alone with `--note`.
 
 Before merge approval in a series, `land` checks the local run branch against the
 fetched origin base. If approval fetches a newer origin commit, `land` checks it
@@ -2961,7 +2980,15 @@ minutes: 12.0 of 53.3
 
 `--json` prints one flat object. `worktree_exists` is true when `worktree_path` is a
 directory now. `pending_approval` is `plan`, `scope` or `merge` only while an approval is
-pending, otherwise null. `rework_rounds` counts all rework requests; `coordinator_reworks`
+pending, otherwise null. `approved_over_severe` is always present: it is null if no
+approved merge decision was made over severe findings, otherwise `{severe, note, at}`
+for the latest such approval. `severe` is the number of severe findings in the last
+review at or before that decision (ties between reviews use event ID); `note` is the
+recorded text or null for an absent or blank note, and `at` is the approval time in
+ISO-8601 UTC. This includes approvals made before notes were required. Text prints
+`approved_over_severe: <n> severe finding(s), note: <text>` after `pending_approval`,
+collapsing the note to one line, or `…, no note`; a null entry prints nothing.
+`rework_rounds` counts all rework requests; `coordinator_reworks`
 excludes rebase-only requests. `rethink_task` is true at two or more coordinator reworks,
 regardless of run status. All three fields are always present.
 `landed_outside` is `{commit, note}` for a run recorded with `record-landed`, otherwise null.
@@ -3201,7 +3228,7 @@ Run the replay as a live experiment in that directory: set `experiment` in confi
 `helmraiser experiment start --data-dir <dir>`, `helmraiser worker start --data-dir <dir>`,
 then pick each pair blind (§12 of the helmraiser-tasks skill) with
 `helmraiser pick <task> X|Y|tie --no-deliver --data-dir <dir>` and `helmraiser reject` the
-held winner to free its project's slot. `helmraiser experiment report --data-dir <dir>`
+undelivered winner to free its project's slot. `helmraiser experiment report --data-dir <dir>`
 scores it. Reject removes the worktree; the run branches and replay branches stay in each project until removed.
 
 ### Omarchy widget
@@ -3251,8 +3278,8 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
 
   Rejected arms are counted separately in `runs` and `weekly`. They are excluded
   from failures, quality, latency, review, other weekly run outcomes, and the run
-  history used for first-time-right and draft outcomes. `reworks` and
-  `scope_requests` also exclude them. `remote_hosts` uses all runs in the window,
+  history used for first-time-right and draft outcomes. `severe_approvals`,
+  `reworks` and `scope_requests` also exclude them. `remote_hosts` uses all runs in the window,
   including rejected arms. Their spend stays in `cost`.
 - `quality`:
   - `first_time_right`: `{count, rate}` among landed runs. A qualifying run has
@@ -3286,6 +3313,13 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
     is a repeat without a trigger, for example after a park or retry.
     Review `message_end` spend is joined to verdicts by session ID within each
     run. Spend without a matching verdict goes to `other` without adding a session.
+- `severe_approvals`: `{approvals, with_note, without_note}` counts approved merge
+  decisions, not distinct runs, for runs started in the window, excluding rejected
+  pair arms. A decision counts if the last review at or before it contained a severe
+  finding (ties between reviews use event ID). Historical approvals count too; absent
+  or blank notes count toward `without_note`. Text follows the review block with
+  `Severe approvals: total=<n>, with note=<n>, without note=<n>`, including zeros for
+  an empty window.
 - `reworks`: `by_count` buckets runs by the number of coordinator rework requests
   (`0`, `1`, `2`, and `3+`). Each bucket gives `runs` and the sum of their full run
   costs (`cost_usd`). Rebase-only requests do not count toward the buckets: they

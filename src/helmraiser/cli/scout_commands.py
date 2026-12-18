@@ -345,6 +345,7 @@ def scout(
     scout_id: str | None = typer.Option(None, "--scout-id", hidden=True),
     request_id: int | None = typer.Option(None, "--request-id", hidden=True),
     automatic: bool = typer.Option(False, "--automatic", hidden=True),
+    idle: bool = typer.Option(False, "--idle", hidden=True),
 ) -> None:
     """Run one read-only scout session and write proposed tasks as drafts."""
     from helmraiser.loop.scout import effective_scout_limit, execute_scout
@@ -385,6 +386,8 @@ def scout(
                     ignore_enabled_and_cooldown=request_id is not None,
                     lens=lens,
                     automatic=automatic,
+                    idle=idle,
+                    own_scout_id=scout_id,
                 )
             except (ScoutError, ValueError) as exc:
                 # Requests stay pending until execute_scout atomically creates

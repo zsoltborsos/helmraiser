@@ -8,7 +8,7 @@ import pytest
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import stats
 from helmraiser.loop.prompts import REBASE_NOTE
-from helmraiser.loop.reworks import is_rebase_only
+from helmraiser.loop.reworks import coordinator_reworks, is_rebase_only
 from helmraiser.loop.scout import draft_acceptance_scope_hash
 from helmraiser.loop.scout_lenses import LENSES
 from tests.cli.test_status_report_log import seed_run
@@ -75,6 +75,7 @@ def test_empty(ledger):
         "runs",
         "quality",
         "review",
+        "reworks",
         "failures",
         "cost",
         "latency",
@@ -282,6 +283,57 @@ def test_stats_breakdown_pair_draft_outcomes(ledger, make_task, experiment, tmp_
 )
 def test_stats_breakdown_is_rebase_only(payload, expected):
     assert is_rebase_only(payload) is expected
+
+
+def test_stats_sections_reworks(ledger, make_task, experiment):
+    task = make_task().task_id
+    rebase = {"rebase": True, "mechanical": True}
+    feedback = {"note": "Fix the findings"}
+    for count, payloads in enumerate(
+        [
+            [rebase, {"rebase": True, "note": REBASE_NOTE}],
+            [{"rebase": True, **feedback}],
+            [feedback] * 2,
+            [feedback] * 3,
+            [feedback] * 4,
+        ]
+    ):
+        run = seed_run(ledger, task, str(count), "landed", started_at=NOW - 100, cost=count + 1)
+        for payload in payloads:
+            ledger.append_event(run, "helmraiser", "rework_requested", payload)
+        assert coordinator_reworks(iter(payloads)) == count
+
+    rejected = seed_run(
+        ledger,
+        task,
+        "rejected",
+        "failed",
+        started_at=NOW - 100,
+        cost=100,
+        failure_reason="rejected",
+    )
+    _pick_pair(ledger, experiment, task, "0", rejected)
+    for payload in (rebase, feedback):
+        ledger.append_event(rejected, "helmraiser", "rework_requested", payload)
+
+    assert build(ledger)["reworks"] == {
+        "by_count": {
+            "0": {"runs": 1, "cost_usd": 1},
+            "1": {"runs": 1, "cost_usd": 2},
+            "2": {"runs": 1, "cost_usd": 3},
+            "3+": {"runs": 2, "cost_usd": 9},
+        },
+        "rebase_only": {"runs": 1, "requests": 2},
+        "tripwire": {"threshold": 2, "runs": 3},
+    }
+
+
+def test_stats_sections_reworks_empty(ledger):
+    assert build(ledger)["reworks"] == {
+        "by_count": {k: {"runs": 0, "cost_usd": 0.0} for k in ("0", "1", "2", "3+")},
+        "rebase_only": {"runs": 0, "requests": 0},
+        "tripwire": {"threshold": 2, "runs": 0},
+    }
 
 
 def test_stats_breakdown_without_experiment_tables(tmp_path):

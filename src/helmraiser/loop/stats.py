@@ -11,7 +11,7 @@ from typing import Any, NamedTuple, TypedDict
 
 from helmraiser.config import load_config
 from helmraiser.ledger.db import Ledger, pair_loser
-from helmraiser.loop.reworks import is_rebase_only
+from helmraiser.loop.reworks import REWORK_TRIPWIRE, coordinator_reworks, is_rebase_only
 from helmraiser.loop.scout import (
     DROP_CLASSES,
     ScoutError,
@@ -154,6 +154,34 @@ def _review_summary(
             "by_model": _first_pass_rows(models, "model"),
         },
         "by_trigger": triggers,
+    }
+
+
+def _reworks_summary(
+    runs: list[dict[str, Any]], events: dict[str, list[dict[str, Any]]]
+) -> dict[str, Any]:
+    by_count = {k: {"runs": 0, "cost_usd": 0.0} for k in ("0", "1", "2", "3+")}
+    rebase_only = {"runs": 0, "requests": 0}
+    tripwire_runs = 0
+    for run in runs:
+        payloads = [
+            event["payload"]
+            for event in events[run["run_id"]]
+            if event["type"] == "rework_requested"
+        ]
+        count = coordinator_reworks(payloads)
+        bucket = by_count[str(count) if count < 3 else "3+"]
+        bucket["runs"] += 1
+        bucket["cost_usd"] += run["cost_usd"]
+        rebases = len(payloads) - count
+        if rebases:
+            rebase_only["runs"] += 1
+            rebase_only["requests"] += rebases
+        tripwire_runs += count >= REWORK_TRIPWIRE
+    return {
+        "by_count": by_count,
+        "rebase_only": rebase_only,
+        "tripwire": {"threshold": REWORK_TRIPWIRE, "runs": tripwire_runs},
     }
 
 
@@ -446,6 +474,7 @@ def build_stats(
             "review_verdicts": {k: verdicts[k] for k in ("pass", "concerns", "uncertain", "none")},
         },
         "review": _review_summary(runs, sessions, session_costs),
+        "reworks": _reworks_summary(runs, events),
         "failures": dict(sorted(failures.items())),
         "cost": {
             "total_usd": total,

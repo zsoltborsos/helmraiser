@@ -30,6 +30,7 @@ def test_json_read_only(tmp_path, monkeypatch):
             "runs",
             "quality",
             "review",
+            "reworks",
             "failures",
             "cost",
             "latency",

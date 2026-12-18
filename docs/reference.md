@@ -768,24 +768,27 @@ them as `check.reused.created_at` and `check.reused.commit`. Cached checks do no
 step output: on reuse, `check.steps[].tail` is an empty string for every step.
 
 For a newly queued task with `paths:`, `intake --yes` (with or without `--check`)
-appends the tracked related tests it detects, up to 20 tests. A related test must use
+appends all tracked related tests it detects if there are at most 20. A related test must use
 the same language family (Python or JS/TS) and either match the source name within
 the same nearest tracked package root, or import the declared source through a full
 Python module path or resolved JS/TS path. Package roots are directories containing
 a tracked `pyproject.toml`, `setup.py`, `setup.cfg`, or `package.json`, falling back
-to the repository root when none exists. If it finds more than
-20, it adds none and reports the total with an advisory to review the missing scope.
-Check-only reports `Would add related tests to paths:` without changing scope or
-addition metadata. Its preview is conditional: check-only does not inspect ledger
-state, and additions require a task that is neither queued nor active in the ledger.
+to the repository root when none exists. If intake finds more than 20 candidates, it
+adds the 20 most relevant: direct importers rank ahead of name-only matches, then
+within each group more distinct matched source files rank first. Path breaks ties.
+The cut note says how many tests were left out and lists up to ten of them.
+Check-only previews the same selection with `Would add related tests to paths:`
+without changing scope or addition metadata. The preview is conditional: check-only
+skips ledger checks, and additions require a task that is neither queued nor active
+in the ledger.
 Already-queued tasks (in either the file or ledger), active runs,
 `--propose`, editor-based intake, and tasks without `paths:` are not auto-expanded.
 Successful additions are listed in human output and recorded in
 `intake.related_tests_added` in the file and queued snapshot. Queueing and check-only
 JSON include `related_tests_added` (this invocation's actual additions),
 `related_tests_would_add` (preview paths, conditional on ledger eligibility as explained
-in `notes`), and `related_tests_count` (total
-candidates detected). Lists are empty when no addition or preview occurred.
+in `notes`), and `related_tests_count` (the full candidate count, even when the list
+is cut). Lists are empty when no addition or preview occurred.
 Intake serializes the augmented task through the normal task renderer for both the
 file and queued snapshot; original YAML formatting and comments are not preserved.
 It still updates status, approval metadata, accepted proposal fields and an explicit
@@ -1301,10 +1304,13 @@ checked normally. There is no body note when `paths` is omitted or the project i
 advisory and does not change the declared paths.
 Intake detects tracked tests outside `paths` that import or are named after in-scope
 JS/TS or Python source files. New queueing through `--yes` appends all candidates
-when there are at most 20; above that cap, none are added and a bounded advisory
-lists the first ten names and the remaining count. Other intake modes remain
-advisory, except check-only previews eligible additions. The detector can miss
-indirect, inventory, golden and fixture tests; authors still need to grep for them.
+when there are at most 20. Above the cap it appends the 20 most relevant: direct
+importers first, then name-only matches; within each group, more distinct matched
+sources rank first, then path. The cut note gives the number left out, and
+`related_tests_count` in JSON still reports the full detected total. Check-only
+previews the same selection without inspecting ledger eligibility; other modes
+remain advisory. The detector can miss indirect, inventory, golden and fixture
+tests; authors still need to grep for them.
 Added test files participate in the scheduler's disjoint-paths check and the
 `task-paths` scope gate just like owner-declared paths. Shared tests can therefore
 serialize previously disjoint tasks, and the gate permits the whole test file.

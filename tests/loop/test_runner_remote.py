@@ -143,6 +143,44 @@ async def test_remote_mechanical_verify_runs_on_opted_in_host(
     assert (worktree / ".venv/setup-calls").read_text() == "setup\n"
 
 
+async def test_remote_mechanical_verify_unreachable_host_falls_back_locally(
+    queue_mechanical_rework, config, ledger, data_dir, monkeypatch
+):
+    run_id, _, _, since_id = await queue_mechanical_rework()
+    monkeypatch.setenv("FAKE_SSH_UNREACHABLE", "1")
+    adapter = rework_adapter(PiScript())
+    outcome = await resume_rework(run_id, adapter, config, ledger, data_dir).run()
+
+    (fallback,) = ledger.events(run_id, since_id=since_id, types=("host_fallback",))
+    assert fallback["stage"] == "verify"
+    assert fallback["payload"]["kind"] == "verify"
+    assert fallback["payload"]["host"] == "lab"
+    assert "Connection refused" in fallback["payload"]["reason"]
+    (result,) = outcome.verify_results
+    assert result["passed"] and result["tail"] == outcome.worktree_path
+    assert adapter.calls_for("implement") == []
+    assert not ledger.events(run_id, since_id=since_id, types=("rebase_mechanical_fallback",))
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert ledger.pending_approval(run_id)["kind"] == "merge"
+
+
+async def test_remote_mechanical_verify_without_opt_in_stays_local(
+    queue_mechanical_rework, remote_host, config, ledger, data_dir
+):
+    run_id, _, _, _ = await queue_mechanical_rework(opted_in=False)
+    adapter = rework_adapter(PiScript())
+    resumed = resume_rework(run_id, adapter, config, ledger, data_dir)
+    outcome = await resumed.run()
+
+    (result,) = outcome.verify_results
+    assert result["passed"] and result["tail"] == outcome.worktree_path
+    assert adapter.calls_for("implement") == []
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert ledger.pending_approval(run_id)["kind"] == "merge"
+    assert not _host_events(resumed)
+    assert not remote_host.ssh_log.read_text()
+
+
 async def test_opted_in_verify_and_evidence_run_on_host(runner_host, remote_host):
     run = runner_host()
     outcome = await run.run()

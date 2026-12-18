@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-18 (main @ 1d75725)
+As of: 2026-12-18 (main @ 380c0a9)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -144,6 +144,11 @@ Preflight checks (`intake --check`, `preflight`, scout preparation) run one at a
 `status.json` is rewritten only when its content changes (ignoring `updated_at` and the routing headroom's time-paced `elapsed` and `headroom`), so the widget's file watch and FunkyOctopus's mtime cache wake only on real changes; `add`, `intake`, `queue remove|pause|resume`, scope and plan approvals, `rework`, `retry` and `caps on|off|reset` publish it, as run settlement already did. Tests run with their own `XDG_RUNTIME_DIR`.
 Intake adds an advisory note (`notes` in `--json`) when `budget.max_cost_usd` is at least $20, suggesting smaller tasks linked with `depends_on`.
 New `intake --yes` queueing adds detected related tests to `paths:`: all up to 20; above that, the 20 most relevant (direct importers first) with a note naming how many were left out. Check-only previews the same selection, and recorded additions are marked as permitted test scope.
+A project can declare `[[co_change]]` rules in `.helmraiser/project.toml` (files that change
+together, such as a workflow and the test that pins its hash): intake adds each triggered
+rule's companions to `paths:` the same way, or only notes them for a `warn` rule. Rules
+trigger on the owner's declared paths only, never on paths intake added. No project
+declares rules yet.
 
 **Remote hosts** (landed 2026-12-13; see `docs/reference.md` "Remote hosts"): a project opted in
 with `helmraiser host enable` sends each verify batch and the evidence batch of a

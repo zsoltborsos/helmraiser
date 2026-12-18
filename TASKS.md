@@ -195,14 +195,6 @@ recall instead (see [docs/design/review-replay.md](docs/design/review-replay.md)
 unless `--note` is given; the note is stored with the approval, shown by `show`, and `stats`
 counts approvals over severe findings, with and without a note.
 
-### T-24 Files that change together
-- Status: next
-- Updated: 2026-12-17
-
-**Evidence:** hash-pin and citation-pin files make up about a quarter of scope requests.
-
-**Acceptance:** a project can declare co-change rules that intake applies to a task's
-paths; rules marked warn-only only warn.
 
 ### T-14 Evaluation pack
 - Status: next

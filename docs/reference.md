@@ -3050,9 +3050,10 @@ resolved and filter every section. SQLite may create WAL reader sidecars; no
 ledger rows are changed.
 
 Plain-text output covers every section: overall and per-project run counts, cost
-by stage, review and quality breakdowns, failure classes, latency, a weekly table,
-and a scout-cohort summary. Rates print as whole percentages, money to cents,
-and unavailable values as `-`.
+by stage, review and quality breakdowns, coordinator reworks, scope requests,
+remote-host usage, failure classes, latency, a weekly table, and a scout-cohort
+summary. Rates print as whole percentages, money to cents, and unavailable values
+as `-`.
 
 All sections are always present. Rates are fractions rounded to three decimal
 places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
@@ -3071,7 +3072,9 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
 
   Rejected arms are counted separately in `runs` and `weekly`. They are excluded
   from failures, quality, latency, review, other weekly run outcomes, and the run
-  history used for first-time-right and draft outcomes. Their spend stays in `cost`.
+  history used for first-time-right and draft outcomes. `reworks` and
+  `scope_requests` also exclude them. `remote_hosts` uses all runs in the window,
+  including rejected arms. Their spend stays in `cost`.
 - `quality`:
   - `first_time_right`: `{count, rate}` among landed runs. A qualifying run has
     exactly one iteration, no merge `rework` decision, no scope approval row
@@ -3104,6 +3107,40 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
     is a repeat without a trigger, for example after a park or retry.
     Review `message_end` spend is joined to verdicts by session ID within each
     run. Spend without a matching verdict goes to `other` without adding a session.
+- `reworks`: `by_count` buckets runs by the number of coordinator rework requests
+  (`0`, `1`, `2`, and `3+`). Each bucket gives `runs` and the sum of their full run
+  costs (`cost_usd`). Rebase-only requests do not count toward the buckets: they
+  have the rebase flag and either the mechanical flag or the fixed rebase note
+  used by older requests. `rebase_only` counts those `requests` and the `runs`
+  with at least one. `tripwire` gives the `threshold` (2) and the number of `runs`
+  at or above it.
+- `scope_requests`: `total` counts `scope_requested` events; `by_stage` always
+  contains `plan` and `implement`, with zero counts when there are no requests.
+  Requests use the event stage, or `unknown` if missing. For each run, the i-th
+  request by event ID is matched to the i-th `scope` approval by approval ID.
+  Each stage row has `requests` and counts of `approved`, `declined`, `rejected`,
+  `pending`, and `unknown`. A missing approval or unrecognized decision counts
+  as `unknown`.
+- `remote_hosts`: `batches.remote` counts `host_batch` events;
+  `batches.fallback_local` counts `host_fallback` events, when a batch ran locally
+  after trying a host or being refused one. Purely local batches on projects not
+  opted in for remote use leave neither event and are not counted.
+  - `by_kind` always has `verify` and `evidence`, with `remote`, `fallback_local`,
+    and remote-only `seconds` (`median` and `p90`, both `null` without samples).
+    Other kinds count in the totals but do not get a `by_kind` row.
+  - `by_host` lists named hosts in host-name order, with remote `batches`,
+    `seconds_total`, `peak_busy_slots`, and `drop_failures`. A fallback without a
+    host still counts but does not create a host row. `drop_failures` counts
+    `host_drop_failed` events, including repeated failures
+    on retries, both per host and overall.
+  - `peak_busy_slots` is the largest per-host overlap of remote batch intervals
+    reconstructed as `[event time - seconds, event time]`. Touching endpoints do
+    not overlap, and the peak is zero when there are no batches. Read it as
+    "at least this many busy slots": batch timings approximate how long slots
+    are held, and stats does not read configured slot counts.
+  - `fallbacks` gives `total` and `by_reason`. A reason class is the trimmed
+    prefix before the first colon (or the whole trimmed reason if there is no
+    colon), with an empty reason or prefix counted as `unknown`.
 - `failures`: failed and aborted runs grouped by class. The class is the trimmed
   prefix before the first colon in `failure_reason`, or the trimmed whole reason
   without a colon; empty reasons or prefixes become `unknown`. Each class contains

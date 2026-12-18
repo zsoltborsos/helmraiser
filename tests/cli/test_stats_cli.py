@@ -5,10 +5,12 @@ import re
 import sqlite3
 from types import SimpleNamespace
 
+import pytest
 from typer.testing import CliRunner
 
 from helmraiser.cli import app
 from helmraiser.ledger.db import Ledger
+from tests.cli.test_status_report_log import seed_run, seed_task
 
 runner = CliRunner()
 
@@ -98,6 +100,43 @@ def test_stats_sections_cli_empty(tmp_path, monkeypatch):
     assert (
         "Remote hosts: remote=0, fallback-local=0, peak busy slots=0, drop failures=0"
         in human.output
+    )
+
+
+@pytest.mark.parametrize("populated", [False, True])
+def test_stats_cli_severe_note_json_and_text(tmp_path, monkeypatch, populated):
+    now = 1767614400.0
+    monkeypatch.setattr("helmraiser.loop.stats.load_config", lambda: {})
+    monkeypatch.setattr("helmraiser.loop.stats.time", SimpleNamespace(time=lambda: now))
+    with Ledger(tmp_path / "helmraiser.db") as ledger:
+        if populated:
+            task = seed_task(ledger, tmp_path / "repo")
+            with monkeypatch.context() as patch:
+                patch.setattr("helmraiser.ledger.db.time", SimpleNamespace(time=lambda: now - 10))
+                for rid, note in (("noted", "Reason"), ("historical", None)):
+                    seed_run(ledger, task, rid, "landed", started_at=now - 60)
+                    ledger.append_event(
+                        rid,
+                        "helmraiser",
+                        "review_verdict",
+                        {"verdict": "concerns", "findings": [{"severity": "severe"}]},
+                    )
+                    ledger.record_approval(rid, "merge", "approved", note)
+
+    args = ["stats", "--data-dir", str(tmp_path)]
+    result = runner.invoke(app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    count = int(populated)
+    assert json.loads(result.stdout)["severe_approvals"] == {
+        "approvals": 2 * count,
+        "with_note": count,
+        "without_note": count,
+    }
+    human = runner.invoke(app, args)
+    assert human.exit_code == 0, human.output
+    assert (
+        f"Severe approvals: total={2 * count}, with note={count}, without note={count}"
+        in human.output.splitlines()
     )
 
 

@@ -77,7 +77,10 @@ class Preflight:
         task: str | None,
         wait: bool,
         on_wait,
+        on_admitted,
     ) -> dict:
+        if on_admitted is not None:
+            on_admitted()
         head = git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
         self.calls.append((ref, head, steps))
         self.tasks.append(task)

@@ -570,6 +570,7 @@ def run_acceptance_check(
     data_dir: Path,
     wait: bool = True,
     on_wait: Callable[[dict[str, Any]], None] | None = None,
+    on_admitted: Callable[[], None] | None = None,
 ) -> AcceptanceCheck:
     """Preflight verify then evidence on the task's base branch (HEAD without one),
     as a run would start from it, without pi or ledger access."""
@@ -584,6 +585,7 @@ def run_acceptance_check(
             task=spec.id,
             wait=wait,
             on_wait=on_wait,
+            on_admitted=on_admitted,
         )
     except PreflightError as exc:
         return AcceptanceCheck(failed_scout_preflight(str(exc)), tuple(steps), spec, None)
@@ -841,6 +843,7 @@ def check_acceptance(
     recheck: bool = False,
     wait: bool = True,
     on_wait: Callable[[dict[str, Any]], None] | None = None,
+    on_admitted: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Return the normalized acceptance check without preparing retry feedback."""
     steps = _acceptance_steps(spec)
@@ -857,7 +860,7 @@ def check_acceptance(
                 return cached
 
     checked = run_acceptance_check(
-        spec, config=config, data_dir=data_dir, wait=wait, on_wait=on_wait
+        spec, config=config, data_dir=data_dir, wait=wait, on_wait=on_wait, on_admitted=on_admitted
     )
     payload = checked.payload or {}
     host = payload.get("host")
@@ -1034,7 +1037,7 @@ def prepare(
     wait: bool = True,
     on_wait: Callable[[dict[str, Any]], None] | None = None,
 ) -> Prepared | Refused:
-    """Prepare without saving; defer the proposal callback when a busy check must not save."""
+    """Prepare without saving; for a fresh no-wait check, notify the caller on admission."""
     source_text = spec.source_path.read_bytes().decode("utf-8")
     was_queued = spec.status == "queued"
     requires_approval = load_project_defaults(spec.project).require_approval
@@ -1062,9 +1065,23 @@ def prepare(
         scope_additions=_scope_additions(spec),
     )
     notify = on_proposal if outcome.proposal is not None else None
-    defer_proposal = check and not wait
-    if notify is not None and not defer_proposal:
+    if notify is not None and (not check or wait):
         notify(prepared.spec_for_save)
+        notify = None
+
+    def save_deferred_proposal() -> None:
+        nonlocal notify
+        save = notify
+        notify = None
+        if save is not None:
+            # Another intake or an edit may have changed the file before admission.
+            try:
+                current = spec.source_path.read_bytes()
+            except FileNotFoundError:
+                return
+            if current == source_text.encode("utf-8"):
+                save(prepared.spec_for_save)
+
     if check:
         checked = check_acceptance(
             outcome.spec,
@@ -1073,9 +1090,10 @@ def prepare(
             recheck=recheck,
             wait=wait,
             on_wait=on_wait,
+            on_admitted=save_deferred_proposal if notify is not None else None,
         )
-        if notify is not None and defer_proposal:
-            notify(prepared.spec_for_save)
+        # Cache hits and start errors do not reach admission. Busy checks raise instead.
+        save_deferred_proposal()
         return replace(prepared, check=checked)
     return prepared
 

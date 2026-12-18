@@ -340,6 +340,7 @@ def run_preflight_steps(
     task: str | None = None,
     wait: bool = True,
     on_wait: Callable[[dict[str, Any]], None] | None = None,
+    on_admitted: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run named verify ``steps`` in a throwaway worktree at ``ref``, as verify would."""
     top = _git(repo, "rev-parse", "--show-toplevel")
@@ -366,6 +367,8 @@ def run_preflight_steps(
             on_wait=on_wait,
         ) as waited,
     ):
+        if on_admitted is not None:
+            on_admitted()
         payload = _run_preflight_in_slot(
             repo,
             steps,

@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 from helmraiser.cli import app, commands
 from helmraiser.ledger.db import Ledger, TaskActive, default_data_dir
-from helmraiser.loop import intake
+from helmraiser.loop import intake, preflight
 from helmraiser.loop.preflight import PreflightError
 from helmraiser.task.loader import TaskLoadError, load_task, render_task
 from helmraiser.task.model import TaskSpec
@@ -522,24 +522,37 @@ def test_cli_renders_shared_task_loader_refusals(
     assert json.loads(result.output) == {"error": "refused by task loader"}
 
 
+@pytest.mark.parametrize("no_wait", [False, True], ids=["wait", "no-wait"])
 def test_queue_cannot_be_overwritten_by_a_checked_proposal(
-    tmp_project, configured_config, tmp_path, monkeypatch
+    tmp_project, configured_config, tmp_path, monkeypatch, no_wait
 ):
     spec = _task(tmp_project, configured_config)
     path = spec.source_path
     ledger = Ledger(tmp_path / "ledger.db")
     approved = _prepare_for_queue(spec, configured_config, tmp_path)
 
-    def preflight(repo, steps, **kwargs):
+    def run_in_slot(repo, steps, **kwargs):
+        saved = load_task(path, configured_config)
+        assert saved.status == "draft" and saved.verify == approved.spec.verify
         assert isinstance(intake.queue(approved, ledger, config=configured_config), intake.Queued)
         return {"commands": [{"name": step.name, "exit_code": 0} for step in steps]}
 
-    monkeypatch.setattr(intake, "run_preflight_steps", preflight)
+    monkeypatch.setattr(preflight.ProcessIsolation, "check_available", lambda _isolation: None)
+    monkeypatch.setattr(preflight, "_run_preflight_in_slot", run_in_slot)
     monkeypatch.setattr(commands, "load_config", lambda: configured_config)
     monkeypatch.setattr(commands, "get_intake_adapter", lambda _config: _adapter())
     monkeypatch.setattr(commands, "_ledger", lambda *a: pytest.fail("check opened ledger"))
     result = CliRunner().invoke(
-        app, ["intake", str(path), "--check", "--data-dir", str(tmp_path / "data"), "--json"]
+        app,
+        [
+            "intake",
+            str(path),
+            "--check",
+            *(["--no-wait"] if no_wait else []),
+            "--data-dir",
+            str(tmp_path / "data"),
+            "--json",
+        ],
     )
     assert result.exit_code == 0, (result.output, result.exception)
     assert json.loads(result.output)["check"]["summary"] == "green"

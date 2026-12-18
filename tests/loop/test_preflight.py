@@ -19,6 +19,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -438,6 +439,7 @@ class TestIntakeAcceptanceCheck:
                     "task": "check",
                     "wait": True,
                     "on_wait": None,
+                    "on_admitted": None,
                 },
             )
         ]
@@ -1552,6 +1554,12 @@ class TestRunPreflight:
     ):
         config["max_preflight_checks"] = 1
         monkeypatch.setattr(preflight_slot, "CHECK_POLL_SECONDS", 0.01)
+        whole_second = int(time.time())
+        monkeypatch.setattr(
+            preflight_slot,
+            "time",
+            SimpleNamespace(time=lambda: whole_second, monotonic=time.monotonic, sleep=time.sleep),
+        )
         other_repo = tmp_path / "other-project"
         other_repo.mkdir()
         git_init(other_repo)
@@ -1594,8 +1602,10 @@ class TestRunPreflight:
                     on_wait=on_wait,
                 )
                 assert second_waiting.wait(5)
-                iso = datetime.fromtimestamp(record["started_at"], UTC).strftime(
-                    "%Y-%m-%dT%H:%M:%S.%fZ"
+                iso = (
+                    datetime.fromtimestamp(record["started_at"], UTC)
+                    .isoformat()
+                    .replace("+00:00", "Z")
                 )
                 holder = {
                     "pid": os.getpid(),

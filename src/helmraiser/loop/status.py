@@ -26,7 +26,7 @@ from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import admission, blinding
 from helmraiser.loop.batch import batch_payload
 from helmraiser.loop.pairs import awaiting_pick_count, run_pair
-from helmraiser.loop.preflight_slot import active_check
+from helmraiser.loop.preflight_slot import active_checks
 from helmraiser.loop.routing import calculate_headroom
 from helmraiser.loop.scout_idle import idle_hours_for, idle_settings, pick_idle_lens, project_idle
 from helmraiser.loop.spend import (
@@ -554,6 +554,7 @@ def build_status(
             }
         )
         seen.add(task_id)
+    checks = active_checks(data_dir if data_dir is not None else default_data_dir())
     return {
         "updated_at": datetime.fromtimestamp(now, tz=UTC).isoformat(),
         "queued_count": len(queued),
@@ -577,7 +578,8 @@ def build_status(
         "paused": ledger.is_paused(),
         "held_providers": held_providers,
         "worker": worker,
-        "preflight_check": active_check(data_dir if data_dir is not None else default_data_dir()),
+        "preflight_check": checks[0] if checks else None,
+        "preflight_checks": checks,
     }
 
 

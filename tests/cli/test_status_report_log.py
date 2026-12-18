@@ -844,7 +844,7 @@ class TestStatus:
             *paused_lines,
         ]
 
-    def test_writes_status_json_atomically_with_spec_shape(
+    def test_preflight_cap_writes_status_json_atomically_with_spec_shape(
         self, ledger: Ledger, data_dir: Path, tmp_project: Path, cli_env: Path
     ):
         task_id = seed_task(ledger, tmp_project)
@@ -912,9 +912,11 @@ class TestStatus:
             "held_providers",
             "worker",
             "preflight_check",
+            "preflight_checks",
         }
         assert written["preflight_check"] is None
         assert out["preflight_check"] is None
+        assert written["preflight_checks"] == out["preflight_checks"] == []
         assert written["queued_count"] == 1 and written["awaiting_count"] == 1
         assert written["drafts"] == {"/other": 1, str(tmp_project): 2}
         assert out["queue"] == {"queued": 1}

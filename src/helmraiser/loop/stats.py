@@ -25,6 +25,8 @@ from helmraiser.loop.scout_lenses import LENSES, scout_lens_settings
 from helmraiser.utils.markdown import parse_frontmatter
 
 WINDOWS = {"24h": 86400, "7d": 604800, "30d": 2592000, "90d": 7776000, "all": None}
+_SCOPE_STAGES = ("plan", "implement")
+_SCOPE_OUTCOMES = ("approved", "declined", "rejected", "pending", "unknown")
 
 
 def _iso(ts: float | None) -> str | None:
@@ -183,6 +185,33 @@ def _reworks_summary(
         "rebase_only": rebase_only,
         "tripwire": {"threshold": REWORK_TRIPWIRE, "runs": tripwire_runs},
     }
+
+
+def _scope_requests_summary(
+    runs: list[dict[str, Any]],
+    events: dict[str, list[dict[str, Any]]],
+    approvals: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    zeros = dict.fromkeys(("requests", *_SCOPE_OUTCOMES), 0)
+    by_stage = {stage: zeros.copy() for stage in _SCOPE_STAGES}
+    total = 0
+    for run in runs:
+        rid = run["run_id"]
+        requests = sorted(
+            (e for e in events[rid] if e["type"] == "scope_requested"), key=lambda e: e["id"]
+        )
+        decisions = sorted(
+            (a for a in approvals[rid] if a["kind"] == "scope"), key=lambda a: a["id"]
+        )
+        total += len(requests)
+        # Pair by ordinal because resolving a pending approval changes its timestamp.
+        for i, request in enumerate(requests):
+            stage = request["stage"] or "unknown"
+            row = by_stage.setdefault(stage, zeros.copy())
+            decision = decisions[i]["decision"] if i < len(decisions) else "unknown"
+            row["requests"] += 1
+            row[decision if decision in _SCOPE_OUTCOMES else "unknown"] += 1
+    return {"total": total, "by_stage": by_stage}
 
 
 def build_stats(
@@ -475,6 +504,7 @@ def build_stats(
         },
         "review": _review_summary(runs, sessions, session_costs),
         "reworks": _reworks_summary(runs, events),
+        "scope_requests": _scope_requests_summary(runs, events, approvals),
         "failures": dict(sorted(failures.items())),
         "cost": {
             "total_usd": total,

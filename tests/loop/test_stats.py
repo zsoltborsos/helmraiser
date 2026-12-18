@@ -76,6 +76,7 @@ def test_empty(ledger):
         "quality",
         "review",
         "reworks",
+        "scope_requests",
         "failures",
         "cost",
         "latency",
@@ -333,6 +334,76 @@ def test_stats_sections_reworks_empty(ledger):
         "by_count": {k: {"runs": 0, "cost_usd": 0.0} for k in ("0", "1", "2", "3+")},
         "rebase_only": {"runs": 0, "requests": 0},
         "tripwire": {"threshold": 2, "runs": 0},
+    }
+
+
+def test_stats_sections_scope_requests(ledger, make_task, experiment, monkeypatch):
+    task = make_task().task_id
+    run = seed_run(ledger, task, "run", "landed", started_at=NOW - 100)
+    # Insert in a different order from the timestamps. Only IDs determine the matching.
+    for offset, stage, decision in (
+        (20, "plan", "approved"),
+        (40, "implement", "declined"),
+        (30, "implement", None),
+    ):
+        monkeypatch.setattr("helmraiser.ledger.db.time.time", lambda offset=offset: NOW - offset)
+        ledger.append_event(run, "helmraiser", "scope_requested", {}, stage=stage)
+        if decision is not None:
+            ledger.record_approval(run, "scope", decision)
+        if stage == "plan":
+            ledger.record_approval(run, "merge", "approved")
+
+    for i, (stage, decision) in enumerate(
+        [("implement", "pending"), ("plan", "rejected"), ("plan", "rework"), (None, "approved")]
+    ):
+        other = seed_run(ledger, task, str(i), "awaiting_approval", started_at=NOW - 100)
+        ledger.append_event(other, "helmraiser", "scope_requested", {}, stage=stage)
+        ledger.record_approval(other, "scope", decision)
+    ledger.record_approval(other, "scope", "declined")  # No matching request.
+
+    rejected = seed_run(
+        ledger, task, "rejected", "failed", started_at=NOW - 100, failure_reason="rejected"
+    )
+    _pick_pair(ledger, experiment, task, run, rejected)
+    ledger.append_event(rejected, "helmraiser", "scope_requested", {}, stage="implement")
+    ledger.record_approval(rejected, "scope", "approved")
+
+    assert build(ledger)["scope_requests"] == {
+        "total": 7,
+        "by_stage": {
+            "plan": {
+                "requests": 3,
+                "approved": 1,
+                "declined": 0,
+                "rejected": 1,
+                "pending": 0,
+                "unknown": 1,
+            },
+            "implement": {
+                "requests": 3,
+                "approved": 0,
+                "declined": 1,
+                "rejected": 0,
+                "pending": 1,
+                "unknown": 1,
+            },
+            "unknown": {
+                "requests": 1,
+                "approved": 1,
+                "declined": 0,
+                "rejected": 0,
+                "pending": 0,
+                "unknown": 0,
+            },
+        },
+    }
+
+
+def test_stats_sections_scope_requests_empty(ledger):
+    zeros = dict.fromkeys(("requests", "approved", "declined", "rejected", "pending", "unknown"), 0)
+    assert build(ledger)["scope_requests"] == {
+        "total": 0,
+        "by_stage": {"plan": zeros, "implement": zeros},
     }
 
 

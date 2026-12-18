@@ -2391,6 +2391,50 @@ def test_related_test_metadata_and_prompt(tmp_project, isolated_config, data_dir
     )
 
 
+def test_co_change_metadata_and_prompt(tmp_project, isolated_config, data_dir):
+    from helmraiser.loop.prompts import paths_block
+
+    path = tmp_project / "task.md"
+    spec = parse_task(
+        COMPLETE.format(project=tmp_project).replace(
+            "status: draft\n",
+            "status: draft\npaths: [workflows/, tests/test_pin.py, tests/test_widget.py, tests/shared.py]\n"
+            "intake:\n"
+            "  related_tests_added: [tests/test_widget.py, tests/shared.py, tests/stale_related.py]\n"
+            "  co_change_added: [tests/test_pin.py, tests/shared.py, tests/stale_pin.py, 3]\n",
+        ),
+        path,
+        isolated_config,
+    )
+    outcome = intake_logic.run_intake(
+        spec, config=isolated_config, adapter=None, model=None, data_dir=data_dir, allow_auto=False
+    )
+    roundtrip = parse_task(render_task(outcome.spec), path, isolated_config)
+    assert roundtrip.extra["intake"]["co_change_added"] == [
+        "tests/test_pin.py",
+        "tests/shared.py",
+        "tests/stale_pin.py",
+        3,
+    ]
+    block = paths_block(roundtrip)
+    assert "- `workflows/`\n" in block
+    assert "- `tests/test_pin.py` (co-change file, added by intake)\n" in block
+    assert "- `tests/test_widget.py` (related test, added by intake)\n" in block
+    assert (
+        "- `tests/shared.py` (related test, added by intake) (co-change file, added by intake)\n"
+        in block
+    )
+    assert "tests/stale_" not in block
+    assert "keeping each assertion at least as strict" in block
+    assert (
+        block.count(
+            "Co-change files are permitted scope, not required edits; change them only "
+            "where the requested behavior forces it."
+        )
+        == 1
+    )
+
+
 class TestRelatedTestsOutsidePaths:
     SOURCE = "src/widgets/icon-symbol.tsx"
     NOTE = (

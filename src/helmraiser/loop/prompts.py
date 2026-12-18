@@ -12,18 +12,24 @@ REBASE_NOTE = "Rebase the run branch onto the current base branch."
 
 
 def paths_block(task: TaskSpec) -> str:
-    if task.paths is None:
+    paths = task.paths
+    if paths is None:
         return ""
     intake = task.extra.get("intake")
-    recorded = intake.get("related_tests_added") if isinstance(intake, dict) else None
-    related = (
-        {path for path in recorded if isinstance(path, str) and path in task.paths}
-        if isinstance(recorded, list)
-        else set()
-    )
+
+    def marked(key: str) -> set[str]:
+        recorded = intake.get(key) if isinstance(intake, dict) else None
+        if not isinstance(recorded, list):
+            return set()
+        return {path for path in recorded if isinstance(path, str) and path in paths}
+
+    related = marked("related_tests_added")
+    co_change = marked("co_change_added")
     entries = "\n".join(
-        f"- `{pattern}`" + (" (related test, added by intake)" if pattern in related else "")
-        for pattern in task.paths
+        f"- `{pattern}`"
+        + (" (related test, added by intake)" if pattern in related else "")
+        + (" (co-change file, added by intake)" if pattern in co_change else "")
+        for pattern in paths
     )
     guidance = (
         "These tests are permitted scope, not required edits. Update them only where "
@@ -31,6 +37,11 @@ def paths_block(task: TaskSpec) -> str:
         if related
         else ""
     )
+    if co_change:
+        guidance += (
+            "Co-change files are permitted scope, not required edits; change them only "
+            "where the requested behavior forces it.\n\n"
+        )
     return (
         "## Allowed paths\n\n"
         + entries

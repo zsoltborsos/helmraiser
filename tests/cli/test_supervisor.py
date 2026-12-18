@@ -1998,6 +1998,26 @@ assert TaskLocked is runner.TaskLocked
         assert result.exit_code == 0, result.output
         assert json.loads(result.stdout)["preflight_check"] is None
 
+    def test_preflight_cap_status_lists_all_live_checks(self, data_dir: Path, tmp_path: Path):
+        older = {
+            "pid": os.getpid(),
+            "process_start_token": process_start_token(os.getpid()),
+            "repo": str(tmp_path / "older"),
+            "started_at": time.time() - 30,
+        }
+        newer = dict(older, repo=str(tmp_path / "newer"), started_at=time.time(), task="check-it")
+        (data_dir / "preflight.active.1.json").write_text(json.dumps(newer))
+        (data_dir / "preflight.active.json").write_text(json.dumps(older))
+
+        result = runner.invoke(app, ["status", "--json", "--data-dir", str(data_dir)])
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        written = json.loads(Path(payload["status_path"]).read_text())
+        for status in (payload, written):
+            assert status["preflight_checks"] == [older, newer]
+            assert status["preflight_check"] == older
+
     def test_the_recorded_worker_lists_its_children(
         self, ledger: Ledger, data_dir: Path, harness: Harness, tmp_path: Path
     ):

@@ -2816,6 +2816,182 @@ class TestRelatedTestsOutsidePaths:
         assert len(adapter.calls) == 1
 
 
+class TestCoChangeRules:
+    WORKFLOW = "workflows/ci.yaml"
+    PIN = "tests/test_workflow_pins.py"
+    RELATED = "tests/test_widget.py"
+    ADVISORY = (
+        f"co-change rule for workflows/*.yaml: also changes {PIN}"
+        " — add them to paths if the change may need to update them"
+    )
+
+    @pytest.fixture
+    def task(self, tmp_project, monkeypatch):
+        use_adapter(monkeypatch, None)
+        for name, text in {
+            self.WORKFLOW: "name: CI\n",
+            self.PIN: "def test_workflow_pin():\n    assert True\n",
+            "src/widget.py": "def widget():\n    return 1\n",
+            self.RELATED: "from src.widget import widget\n",
+            ".helmraiser/project.toml": (
+                f'[[co_change]]\nwhen = "workflows/*.yaml"\nadd = ["{self.PIN}"]\n'
+            ),
+        }.items():
+            path = tmp_project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        subprocess.run(["git", "add", "workflows/", "src/", "tests/"], cwd=tmp_project, check=True)
+        return write_task(
+            tmp_project,
+            COMPLETE.replace(
+                "policy: review\n", "policy: review\npaths: [src/widget.py, workflows/]\n"
+            ),
+        )
+
+    @pytest.mark.parametrize("related_count", [1, 21])
+    def test_co_change_check_then_queue_json(self, task, data_dir, monkeypatch, related_count):
+        TestIntakeCheck.preflight(monkeypatch, "green")
+        repo = task.parent.parent
+        # Same-ranked imports, so the cap uses path order before co-change is appended.
+        extras = [f"tests/test_extra{n:02}.py" for n in range(related_count - 1)]
+        for name in extras:
+            (repo / name).write_text("from src.widget import widget\n", encoding="utf-8")
+        if extras:
+            subprocess.run(["git", "add", *extras], cwd=repo, check=True)
+        related = sorted([*extras, self.RELATED])[:20]
+        original = task.read_bytes()
+        with monkeypatch.context() as check_only:
+            TestIntakeCheck.no_ledger(check_only)
+            result = invoke("intake", str(task), "--check", "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        preview = json.loads(result.output)
+        assert preview["related_tests_would_add"] == related
+        assert preview["related_tests_added"] == preview["co_change_added"] == []
+        assert preview["related_tests_count"] == related_count
+        assert preview["co_change_would_add"] == [self.PIN]
+        assert f"Would add co-change paths to paths: {self.PIN}" in preview["notes"]
+        assert sum(note.startswith("Preview only:") for note in preview["notes"]) == 1
+        assert task.read_bytes() == original
+        assert not data_dir.exists()
+
+        result = invoke("intake", str(task), "--yes", "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        actual = json.loads(result.output)
+        assert actual["related_tests_added"] == related
+        assert actual["related_tests_would_add"] == actual["co_change_would_add"] == []
+        assert actual["related_tests_count"] == related_count
+        assert actual["co_change_added"] == [self.PIN]
+        assert f"Added co-change paths to paths: {self.PIN}" in actual["notes"]
+        saved = parse_task(task.read_text(), task, {})
+        assert saved.paths == ("src/widget.py", "workflows/", *related, self.PIN)
+        assert saved.extra["intake"]["co_change_added"] == [self.PIN]
+        assert saved.extra["intake"]["related_tests_added"] == related
+        ledger = Ledger(data_dir / "helmraiser.db")
+        assert ledger.get_task(saved.task_id)["snapshot"].encode("utf-8") == task.read_bytes()
+
+        result = invoke("intake", str(task), "--yes", "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        repeat = json.loads(result.output)
+        assert repeat["co_change_added"] == repeat["co_change_would_add"] == []
+        assert repeat["related_tests_added"] == repeat["related_tests_would_add"] == []
+        assert self.ADVISORY in repeat["notes"]
+        again = parse_task(task.read_text(), task, {})
+        assert again.paths == saved.paths
+        assert again.extra["intake"]["co_change_added"] == [self.PIN]
+        assert again.extra["intake"]["related_tests_added"] == related
+
+    @pytest.mark.parametrize("case", ["warn", "queued", "no-trigger", "propose", "non-interactive"])
+    def test_co_change_json_advisories(self, task, data_dir, monkeypatch, case):
+        project_toml = task.parent.parent / ".helmraiser/project.toml"
+        if case == "warn":
+            project_toml.write_text(project_toml.read_text() + 'mode = "warn"\n')
+        if case == "queued":
+            task.write_text(task.read_text().replace("status: draft", "status: queued"))
+        if case == "no-trigger":
+            task.write_text(task.read_text().replace(", workflows/", ""))
+        original = task.read_bytes()
+        options = {"propose": ["--propose"], "non-interactive": []}.get(case, ["--yes"])
+        result = invoke("intake", str(task), *options, "--json", data_dir=data_dir)
+
+        assert result.exit_code == (1 if case == "non-interactive" else 0), result.output
+        payload = json.loads(result.output)
+        assert payload["co_change_added"] == payload["co_change_would_add"] == []
+        assert payload["notes"].count(self.ADVISORY) == (0 if case == "no-trigger" else 1)
+        assert "co_change_added" not in parse_task(task.read_text(), task, {}).extra.get(
+            "intake", {}
+        )
+        if case == "non-interactive":
+            assert not data_dir.exists()
+            assert task.read_bytes() == original
+
+    def test_co_change_active_refusal_keeps_advisory(self, task, data_dir, ledger, monkeypatch):
+        from tests.ledger.test_db import run_row
+
+        TestIntakeCheck.preflight(monkeypatch, "green")
+        source = task.read_bytes()
+        spec = parse_task(source.decode(), task, {})
+        ledger.upsert_task(replace(spec, status="running"), source.decode())
+        ledger.create_run(run_row("holder", spec.task_id, str(spec.project)))
+        before = ledger.get_task(spec.task_id)
+        run_before = ledger.get_run("holder")
+
+        result = invoke("intake", str(task), "--yes", "--check", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 2, result.output
+        payload = json.loads(result.output)
+        assert payload["error"] == (
+            f"task {spec.task_id} has nonterminal run holder (running); "
+            "its snapshot cannot change until the run settles"
+        )
+        assert payload["notes"] == [self.ADVISORY]
+        assert payload["check"]["summary"] == "green"
+        assert "co_change_added" not in payload
+        assert task.read_bytes() == source
+        assert ledger.get_task(spec.task_id) == before
+        assert ledger.get_run("holder") == run_before
+
+    @pytest.mark.parametrize("change_paths", [False, True])
+    def test_co_change_editor_shows_each_advisory_once(
+        self, task, data_dir, monkeypatch, change_paths
+    ):
+        project_toml = task.parent.parent / ".helmraiser/project.toml"
+        project_toml.write_text(
+            project_toml.read_text()
+            + '[[co_change]]\nwhen = "docs/*.md"\nadd = ["tests/citations.py"]\n'
+        )
+        new_advisory = (
+            "co-change rule for docs/*.md: also changes tests/citations.py"
+            " — add them to paths if the change may need to update them"
+        )
+        monkeypatch.setattr(commands, "_is_tty", lambda: True)
+        printed = []
+        real_print = commands.console.print
+
+        def record(*args, **kwargs):
+            printed.extend(args)
+            real_print(*args, **kwargs)
+
+        def fake_edit(text, extension):
+            assert printed.count(self.ADVISORY) == 1
+            assert new_advisory not in printed
+            doc = parse_frontmatter(text)
+            if change_paths:
+                doc["frontmatter"]["paths"].append("docs/new.md")
+            return serialize_frontmatter(doc["frontmatter"], doc["body"])
+
+        monkeypatch.setattr(commands.console, "print", record)
+        monkeypatch.setattr(commands.click, "edit", fake_edit)
+        result = invoke("intake", str(task), data_dir=data_dir)
+
+        assert result.exit_code == 0, result.output
+        assert printed.count(self.ADVISORY) == 1
+        assert printed.count(new_advisory) == int(change_paths)
+        saved = parse_task(task.read_text(), task, {})
+        assert self.PIN not in saved.paths
+        assert "tests/citations.py" not in saved.paths
+        assert ("docs/new.md" in saved.paths) is change_paths
+
+
 class TestStructuralSteps:
     """Intake flags, never drops, proposed steps that inspect source text."""
 

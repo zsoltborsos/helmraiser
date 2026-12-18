@@ -151,6 +151,7 @@ def _fail(
     code: int,
     errors: list[str] | None = None,
     check: dict[str, Any] | None = None,
+    notes: list[str] | None = None,
 ) -> NoReturn:
     if as_json:
         payload: dict[str, Any] = {"error": message}
@@ -158,11 +159,15 @@ def _fail(
             payload["errors"] = errors
         if check is not None:
             payload["check"] = check
+        if notes:
+            payload["notes"] = notes
         typer.echo(json.dumps(payload))
     else:
         console.print(f"[red]Error:[/red] {message}")
         for err in errors or []:
             console.print(f"  - {err}")
+        for note in notes or []:
+            console.print(note, markup=False, highlight=False)
     raise typer.Exit(code=code)
 
 
@@ -440,6 +445,8 @@ def intake(
                             "related_tests_added": [],
                             "related_tests_would_add": preview.would_add if preview else [],
                             "related_tests_count": preview.count if preview else 0,
+                            "co_change_added": [],
+                            "co_change_would_add": preview.co_change_would_add if preview else [],
                             **({"error": "acceptance check failed"} if not passed else {}),
                         }
                     )
@@ -454,6 +461,9 @@ def intake(
     shown = 0
     if not yes:
         notes += prepared.scope_notes
+    pre_queue_advisories = {
+        note for note in notes if note.startswith(intake_logic.CO_CHANGE_ADVISORY_PREFIX)
+    }
     if not (yes or propose):
         if as_json or not _is_tty():
             rendered = render_task(prepared.spec)
@@ -465,6 +475,8 @@ def intake(
                             "proposal": prepared.proposal,
                             "task": rendered,
                             "notes": notes,
+                            "co_change_added": [],
+                            "co_change_would_add": [],
                         }
                     )
                 )
@@ -494,6 +506,7 @@ def intake(
 
     ledger = _ledger(data_dir)
     queued = intake_logic.queue(prepared, ledger, config=config)
+    queue_notes = [note for note in queued.notes if note not in pre_queue_advisories]
     if isinstance(queued, intake_logic.Refused):
         _fail(
             queued.message,
@@ -501,9 +514,10 @@ def intake(
             code=EXIT_VALIDATION,
             errors=queued.errors,
             check=queued.check,
+            notes=queue_notes,
         )
     write_status(ledger, _data_dir(data_dir))
-    notes += queued.notes
+    notes += queue_notes
     if as_json:
         payload: dict[str, Any] = {
             "task_id": queued.task_id,
@@ -511,6 +525,8 @@ def intake(
             "status": queued.spec.status,
             "path": str(queued.spec.source_path),
             "proposal": prepared.proposal,
+            "co_change_added": queued.co_change_added,
+            "co_change_would_add": [],
         }
         if propose:
             payload.update(task=render_task(queued.spec), notes=notes)

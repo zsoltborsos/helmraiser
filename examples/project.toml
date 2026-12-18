@@ -59,3 +59,9 @@ PYTHONDONTWRITEBYTECODE = "1"
 # [models]
 # implement = "opencode-go/deepseek-v4.1-flash:medium"
 # fallback = "openai-codex/gpt-6.1-sol:high"
+
+# Optional: include a workflow's hash-pin test when intake first queues a task.
+# [[co_change]]
+# when = "workflows/*.yaml"
+# add = ["tests/test_workflow_pins.py"]
+# mode = "add"  # default; use "warn" for an advisory without adding paths

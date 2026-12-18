@@ -798,6 +798,21 @@ JSON include `related_tests_added` (this invocation's actual additions),
 `related_tests_would_add` (preview paths, conditional on ledger eligibility as explained
 in `notes`), and `related_tests_count` (the full candidate count, even when the list
 is cut). Lists are empty when no addition or preview occurred.
+
+Project [`[[co_change]]` rules](#co-change-rules) have the same eligibility. Intake
+appends their uncovered companion paths after the selected related tests, skipping
+exact duplicates. Companions do not count toward the 20-test cap. A triggered `warn`
+rule is advisory only, as are all triggered rules when intake cannot auto-expand
+scope (including an active run that refuses queueing). Interactive intake shows
+advisories before the editor and reports any new ones after editing. Successful
+additions appear as `Added co-change paths to paths:` and are recorded in
+`intake.co_change_added` in the file and queued snapshot. Re-intake keeps that record.
+Check-only reports `Would add co-change paths to paths:` without writing the added
+scope or inspecting the ledger. It can still save a newly generated acceptance proposal
+as described above. JSON includes `co_change_added` (paths actually added this invocation)
+and `co_change_would_add` (check-only preview paths, conditional on ledger eligibility).
+Each list is empty when its addition or preview did not occur.
+
 Intake serializes the augmented task through the normal task renderer for both the
 file and queued snapshot; original YAML formatting and comments are not preserved.
 It still updates status, approval metadata, accepted proposal fields and an explicit
@@ -829,8 +844,8 @@ a `::...` node ID to either path spelling.
 To review a proposal before queueing, use `intake --propose`: it asks the intake model as
 today, writes the proposed acceptance block into the task file with `status: draft` (no
 approval stamp) and registers it as a draft, without queueing. Read the file, adjust it if
-needed, then `intake <file> --check --yes` checks and queues it with any detected
-related-test scope additions — the acceptance model is not asked again.
+needed, then `intake <file> --check --yes` checks and queues it with any applicable
+related-test and co-change paths — the acceptance model is not asked again.
 
 Every command takes `--json` and `--data-dir` (default `$HELMRAISER_DATA_DIR`, else
 `~/.helmraiser`). Exit codes are 0 for ok, 1 for an error, 2 for a validation failure and
@@ -1603,6 +1618,40 @@ npm_config_store_dir = "/data/.pnpm-store"
 write = ["$npm_config_store_dir"]
 allowed_domains = ["registry.npmjs.org"]
 ```
+
+### Co-change rules
+
+Use `[[co_change]]` for companions the related-test detector cannot see. For example,
+a workflow `.yaml` change brings its hash-pin test into scope. For citation files, matching
+by path would add more wrong paths than right ones, so use an advisory instead:
+
+```toml
+[[co_change]]
+when = "workflows/*.yaml"
+add = ["tests/test_workflow_pins.py"]
+
+[[co_change]]
+when = "docs/citations/*.md"
+add = ["tests/test_citations.py"]
+mode = "warn"
+```
+
+- `when` is one required repository-relative pattern in the `paths:` dialect:
+  `*` and `?` match within a segment, `**` as a whole segment crosses directories,
+  and a trailing slash matches descendants. A rule triggers if a tracked file
+  matches both `when` and the task's declared paths, or if a declared entry with
+  no `*` or `?` matches `when` itself (for instance, a new file).
+- `add` is a required non-empty list of relative `paths:` entries. Absolute paths,
+  `..` segments, and entries naming sandbox write-protected paths are rejected,
+  even in `warn` rules. An entry is covered if it equals a declaration or if it
+  has no `*` or `?` and matches the declared patterns. Intake does not infer glob
+  coverage: an uncovered glob is appended as written, not expanded.
+- `mode` is `add` by default, or `warn` to report the configured companions without
+  adding them. Other keys and mode values are rejected.
+
+Intake evaluates rules in file order against the declared paths before augmentation.
+Neither related tests nor co-change additions from that intake can trigger another
+rule. Use `intake --check` to preview additions and see advisories.
 
 ## Model profiles and budgets
 
@@ -3312,8 +3361,9 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
     values, uses empty lists for absent/null verify/evidence/paths and an empty
     mapping for absent/null budget. Body line endings become LF and outer
     whitespace is stripped; internal whitespace is preserved. Exact paths in
-    `intake.related_tests_added` are removed; status, origin, intake stamps and
-    other fields are ignored. Comparison uses the ledger's current task snapshot;
+    `intake.related_tests_added` and `intake.co_change_added` are removed without
+    expanding globs; status, origin, intake stamps and other fields are ignored.
+    Comparison uses the ledger's current task snapshot;
     immutable queue history and later re-intake edits cannot be reconstructed.
     For these counters and draft outcomes, **ever-queued** means the task is
     currently `queued` or has at least one run. A draft queued and then dequeued

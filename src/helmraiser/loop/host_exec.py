@@ -487,7 +487,9 @@ def fetch(run_id: str, root: Path, out: BinaryIO) -> int:
     return 0
 
 
-def _drop_git_error(exc: subprocess.CalledProcessError, mirror: Path, worktree: Path) -> str:
+def _drop_error(exc: OSError | SubprocessError, mirror: Path, worktree: Path) -> str:
+    if not isinstance(exc, subprocess.CalledProcessError):
+        return "; ".join(str(exc).splitlines())
     command = " ".join(exc.cmd[4:6])  # _git's argv after the -C <mirror> option.
     message = f"git {command} failed (exit {exc.returncode})"
     stderr = (
@@ -527,8 +529,12 @@ def _is_drop_leftover(mirror: Path, worktree: Path) -> bool:
         if not line.startswith(prefix) or not line[len(prefix) :]:
             return False
         target = (worktree / line[len(prefix) :]).resolve()
-        admin_root = mirror / "worktrees"
-        return admin_root in target.parents
+        if mirror / "worktrees" not in target.parents:
+            return False
+        try:
+            return stat.S_ISDIR(target.stat().st_mode)
+        except FileNotFoundError:
+            return True  # The admin directory need not survive the failed removal.
     except (OSError, ValueError, RuntimeError):
         return False
 
@@ -552,20 +558,30 @@ def _make_writable_and_remove(path: Path) -> None:
     shutil.rmtree(path, onexc=on_error)
 
 
-def _remove_drop_worktree(mirror: Path, worktree: Path) -> None:
+def _remove_drop_worktree(mirror: Path, worktree: Path) -> str | None:
+    """Remove the worktree, or return the failure reason."""
     try:
         _git(mirror, "worktree", "remove", "--force", str(worktree))
-        return
-    except subprocess.CalledProcessError:
-        pass
-    with suppress(subprocess.CalledProcessError):  # An unlocked worktree makes this fail.
-        _git(mirror, "worktree", "unlock", str(worktree))
+        return None
+    except subprocess.CalledProcessError as exc:
+        initial_error = exc
+
     try:
-        _git(mirror, "worktree", "remove", "--force", "--force", str(worktree))
-    except subprocess.CalledProcessError:
-        if not _is_drop_leftover(mirror, worktree):
-            raise
-        _make_writable_and_remove(worktree)
+        with suppress(subprocess.CalledProcessError):  # An unlocked worktree makes this fail.
+            _git(mirror, "worktree", "unlock", str(worktree))
+        try:
+            _git(mirror, "worktree", "remove", "--force", "--force", str(worktree))
+        except subprocess.CalledProcessError:
+            if not _is_drop_leftover(mirror, worktree):
+                raise
+            _make_writable_and_remove(worktree)
+    except (OSError, SubprocessError) as exc:
+        # A partial removal can erase both ownership records. In that case the
+        # retry only reports an unknown worktree, not what went wrong initially.
+        initial = _drop_error(initial_error, mirror, worktree)
+        recovery = _drop_error(exc, mirror, worktree)
+        return initial if initial == recovery else f"{initial}; recovery: {recovery}"
+    return None
 
 
 def drop(project: str, run_id: str, root: Path) -> int:
@@ -580,15 +596,15 @@ def drop(project: str, run_id: str, root: Path) -> int:
         worktree_exists = _drop_directory_exists(root, worktree)
         if mirror.is_dir():
             if worktree_exists:
-                _remove_drop_worktree(mirror, worktree)
+                error = _remove_drop_worktree(mirror, worktree)
+                if error is not None:
+                    return _command_error("drop", error)
             _git(mirror, "worktree", "prune", "--expire", "now")
         elif worktree_exists:
             shutil.rmtree(worktree)
         rundir = RunDir(run_id, data_dir=root)
         if _drop_directory_exists(root, rundir.path):
             _make_writable_and_remove(rundir.path)
-    except subprocess.CalledProcessError as exc:
-        return _command_error("drop", _drop_git_error(exc, mirror, worktree))
     except (OSError, SubprocessError) as exc:
-        return _command_error("drop", "; ".join(str(exc).splitlines()))
+        return _command_error("drop", _drop_error(exc, mirror, worktree))
     return 0

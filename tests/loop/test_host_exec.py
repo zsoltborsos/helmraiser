@@ -759,6 +759,49 @@ def test_host_drop_recovery_unwritable_directories(mirror, batch_request, fake_d
                 directory.chmod(0o700)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can delete from mode 0500 directories")
+def test_host_drop_recovery_preserves_first_error_if_git_loses_ownership_proof(
+    mirror, batch_request, fake_docker, monkeypatch, capsys
+):
+    monkeypatch.setenv("LC_ALL", "C")
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    rundir = root / "runs" / RUN_ID
+    assert host_exec.run_batch(batch_request, root, [].append) == 0
+    assert os.access(worktree, os.W_OK)
+    admin = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+    protected = worktree / "read-only"
+    protected.mkdir()
+    marker = protected / "keep"
+    marker.touch()
+    run = subprocess.run
+
+    def git_removes_both_ownership_records(argv, *args, **kwargs):
+        try:
+            return run(argv, *args, **kwargs)
+        except subprocess.CalledProcessError:
+            if argv[-4:] == ["worktree", "remove", "--force", str(worktree)]:
+                # Model Git visiting .git before the protected directory, independent
+                # of this filesystem's entry order and Git's bookkeeping cleanup.
+                (worktree / ".git").unlink(missing_ok=True)
+                if admin.is_dir():
+                    shutil.rmtree(admin)
+            raise
+
+    monkeypatch.setattr(subprocess, "run", git_removes_both_ownership_records)
+    protected.chmod(0o500)
+    try:
+        assert host_exec.drop(PROJECT, RUN_ID, root) == 1
+        assert not (worktree / ".git").exists() and not admin.exists()
+        assert marker.is_file() and rundir.is_dir()
+        (line,) = capsys.readouterr().err.splitlines()
+        assert line.startswith("host-exec drop: git worktree remove failed (exit ")
+        assert "Permission denied" in line
+    finally:
+        if protected.is_dir():
+            protected.chmod(0o700)
+
+
 def test_host_drop_recovery_half_removed_keeps_symlink_target_mode(
     mirror, batch_request, fake_docker, tmp_path
 ):
@@ -866,6 +909,24 @@ def test_host_drop_recovery_external_gitdir_is_refused(mirror, fake_docker, tmp_
 
     assert host_exec.drop(PROJECT, RUN_ID, root) == 1
     assert gitfile.is_file() and marker.is_file() and outside.is_dir() and rundir.is_dir()
+
+
+def test_host_drop_recovery_gitdir_target_file_is_refused(mirror, fake_docker):
+    root = mirror.parent.parent
+    worktree = root / "worktrees" / PROJECT / RUN_ID
+    worktree.mkdir(parents=True)
+    marker = worktree / "keep"
+    marker.touch()
+    rundir = root / "runs" / RUN_ID
+    rundir.mkdir(parents=True)
+    index = mirror / "worktrees" / "metadata" / "index"
+    index.parent.mkdir(parents=True)
+    index.touch()
+    gitfile = worktree / ".git"
+    gitfile.write_text(f"gitdir: {index}\n")
+
+    assert host_exec.drop(PROJECT, RUN_ID, root) == 1
+    assert gitfile.is_file() and marker.is_file() and index.is_file() and rundir.is_dir()
 
 
 def test_host_drop_recovery_gitfile_symlink_is_refused(mirror, fake_docker, tmp_path):

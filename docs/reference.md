@@ -2577,11 +2577,14 @@ on a later close that uses the same host. Cleanup leaves mirrors and local outpu
 With a mirror, the host first tries `git worktree remove --force`. If that fails, it tries
 to unlock the worktree and retries with `--force --force`. As a last resort it repairs owner
 permissions on directories and removes the tree directly, but only if the host's mirror
-still lists that worktree or the worktree's `.git` file points into that mirror's worktree
-metadata. It removes the run directory only after the worktree is gone.
+still lists that worktree or the worktree's `.git` file points to a worktree metadata
+directory in that mirror (which Git may already have removed). If both ownership records
+are gone, cleanup leaves the tree in place. It removes the run directory only after the
+worktree is gone.
 
-Look for `host_drop_failed` in `helmraiser log` for the run doing the cleanup. A Git failure
-includes Git's exit status and diagnostic. Pruning counts passes in which the host refuses
+Look for `host_drop_failed` in `helmraiser log` for the run doing the cleanup. If recovery
+fails, the reason includes the original Git exit status and diagnostic even if the retry
+fails differently. Pruning counts passes in which the host refuses
 a drop in the local `<data dir>/hosts/<host>/drop-<run id>.json` file. Transport failures do
 not count, and a successful prune clears the file. After five refusals, Helmraiser records
 one `host_drop_abandoned` naming the host and leftover run, then skips that run on later

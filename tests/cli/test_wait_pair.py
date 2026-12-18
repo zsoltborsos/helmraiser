@@ -99,6 +99,31 @@ def test_wait_returns_when_both_arms_can_be_picked(pair, ledger, data_dir):  # n
     assert "arm" not in result.stdout and "test/arm-b" not in result.stdout
 
 
+def test_rework_tripwire_wait_pair(pair, ledger, data_dir):  # noqa: F811
+    park(ledger, pair["run_x"])
+    park(ledger, pair["run_y"])
+    for round_n in (1, 2):
+        ledger.append_event(
+            pair["run_x"],
+            "helmraiser",
+            "rework_requested",
+            {"round": round_n, "note": "Fix the widget"},
+        )
+
+    result = wait(pair["task_id"], data_dir)
+    assert result.exit_code == 0, result.output
+    row = json.loads(result.stdout)
+    assert MERGE_KEYS.isdisjoint(row)
+    x, y = row["pair"]["x"], row["pair"]["y"]
+    assert x["coordinator_reworks"] == 2 and x["rethink_task"] is True
+    assert y["coordinator_reworks"] == 0 and y["rethink_task"] is False
+
+    human = wait(pair["task_id"], data_dir, human=True)
+    assert human.exit_code == 0, human.output
+    assert "next: helmraiser pick-packet" in human.stdout
+    assert "rethink the task" not in human.stdout
+
+
 def test_wait_on_a_run_of_a_pair_keeps_the_runs_row(pair, ledger, data_dir):  # noqa: F811
     park(ledger, pair["run_x"])
 

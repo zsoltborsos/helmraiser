@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-18 (main @ 71d9c2c)
+As of: 2026-12-18 (main @ 881bf79)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -62,6 +62,8 @@ The bar widget runs `drafts list --json` only on the first status with drafts, w
 `loop/intake.py` `prepare` and `queue` hold intake's logic (proposal, related-test augmentation, scope notes, acceptance check, save); the `intake` command parses options and prints. Check-only never opens the ledger.
 
 `helmraiser stats --json` provides read-only window/project outcome, quality, failure, cost, latency, scout-funnel and weekly aggregates, with scout acceptance/scope fingerprints and cooldown scheduling errors isolated per project. Rejected arms of decided experiment pairs count as `pair_rejected`, not failures, and are left out of everything but cost. A `review` section gives rounds per run, first-review pass by project and review model, and review sessions and cost by trigger (first, feedback, rework, rebase, other); `cost.review_usd` names review spend and the weekly rows carry the review trend. Further sections count runs by coordinator reworks (with cost, and runs at or past the rethink tripwire), scope requests by stage and outcome, and remote-host batches, fallbacks, durations, peak busy slots and drop failures. The text output prints every section.
+
+**Idle scouts** (`routing.scout.idle`, off by default): the worker records each allowed focus project's HEAD and when it first saw it. Once a project has had no queued or non-terminal work and an unchanged HEAD for `idle_hours` (default 6), the worker starts one read-only scout for that HEAD, with the lens that has gone longest without a successful scout (`docs`, `tests`), at most 3 drafts, at most `max_per_day` (6) across projects, and the per-lens cooldown still applying. A marker per idle scout, written before it starts, counts toward the caps and is cleared if the scout never recorded a row. Each project's first three idle scouts send a desktop notification. `status` prints an `Idle scout:` line per project and `status --json` carries `scouts.idle` and an `idle` flag on scout rows. Enabled on 2026-12-18 as a trial on two projects.
 
 After a run's second coordinator rework (a `rework` with feedback; a plain `--rebase` does not count), `wait`, `status`, `show`, the morning report, the run summary and the run's outcome line advise rethinking or rewriting the task instead of a third rework; `show`, `status`, `wait` and `work --json` carry `coordinator_reworks` and `rethink_task`. Nothing is blocked.
 

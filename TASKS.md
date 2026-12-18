@@ -222,19 +222,6 @@ counts approvals over severe findings, with and without a note.
 **Acceptance:** a project can declare co-change rules that intake applies to a task's
 paths; rules marked warn-only only warn.
 
-### T-25 Idle-time maintenance scouts
-- Status: doing
-- Updated: 2026-12-18
-- Summary: Run maintenance scouts on a project when nothing has happened on it for hours.
-
-**Evidence:** scout-drafted tasks pass first review 89% of the time against 66%; projects
-sit idle for long stretches.
-
-**Acceptance:** the idle rule, caps and switch under "Idle-time maintenance" in the design,
-with a notification for each project's first three idle scouts. Landed: the
-`routing.scout.idle` settings, the idle gate and lens rotation (nothing starts idle scouts yet).
-Remaining: the worker starts them, notifies and reports them.
-
 ### T-26 Cleanup and housekeeping lenses
 - Status: next
 - Updated: 2026-12-17

@@ -14,16 +14,30 @@ import typer
 
 from helmraiser.config import load_config
 from helmraiser.ledger.db import default_data_dir
-from helmraiser.loop.preflight import PreflightError, run_preflight
+from helmraiser.loop.preflight import PreflightBusy, PreflightError, run_preflight
 
 EXIT_ERROR = 1
 EXIT_VALIDATION = 2
+EXIT_BUSY = 4
 EXIT_INTERRUPTED = 130
 
 
 def _fail(message: str, *, as_json: bool, code: int) -> NoReturn:
     typer.echo(json.dumps({"error": message}) if as_json else f"Error: {message}")
     raise typer.Exit(code=code)
+
+
+def print_preflight_wait(notice: dict[str, Any]) -> None:
+    typer.echo(notice["message"], err=True)
+
+
+def fail_preflight_busy(exc: PreflightBusy, *, as_json: bool) -> NoReturn:
+    print_preflight_wait(exc.notice)
+    message = str(exc)
+    typer.echo(
+        json.dumps({"error": message, "busy": exc.notice}) if as_json else f"Error: {message}"
+    )
+    raise typer.Exit(code=EXIT_BUSY)
 
 
 def _interrupt(_signum: int, _frame: FrameType | None) -> None:
@@ -93,6 +107,7 @@ def preflight(
     run: list[str] = typer.Option([], "--run", help="A shell command to run; repeatable"),
     timeout: int = typer.Option(600, "--timeout", help="Seconds per command"),
     tail: int = typer.Option(40, "--tail", help="Output lines to show per command"),
+    no_wait: bool = typer.Option(False, "--no-wait", help="Exit 4 if a check slot is busy"),
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
@@ -121,7 +136,11 @@ def preflight(
             timeout=timeout,
             tail=tail,
             progress=progress,
+            wait=not no_wait,
+            on_wait=print_preflight_wait,
         )
+    except PreflightBusy as exc:
+        fail_preflight_busy(exc, as_json=as_json)
     except PreflightError as exc:
         _fail(str(exc), as_json=as_json, code=EXIT_ERROR)
     except KeyboardInterrupt:

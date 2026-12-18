@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import subprocess
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -12,8 +13,10 @@ from typer.testing import CliRunner
 
 from helmraiser.cli import app, preflight_commands
 from helmraiser.config import DEFAULT_CONFIG
+from helmraiser.loop import preflight_slot
 from helmraiser.loop.hints import SETUP_READONLY_HINT, SOCKET_HINT
-from tests.loop.test_preflight import project_toml, srt_log  # noqa: F401 (fixture)
+from tests.loop.test_preflight import project_toml, srt_calls
+from tests.loop.test_preflight import srt_log as srt_log
 
 runner = CliRunner()
 pytestmark = pytest.mark.usefixtures("srt_log")
@@ -28,7 +31,9 @@ def preflight(*args: str, data_dir: Path):
     return runner.invoke(app, ["preflight", "--data-dir", str(data_dir), *args])
 
 
-def test_json_reports_each_command_and_touches_no_ledger(tmp_project: Path, tmp_path: Path):
+def test_preflight_cap_json_reports_each_command_and_touches_no_ledger(
+    tmp_project: Path, tmp_path: Path
+):
     data_dir = tmp_path / "data"
 
     result = preflight(
@@ -45,6 +50,7 @@ def test_json_reports_each_command_and_touches_no_ledger(tmp_project: Path, tmp_
 
     assert result.exit_code == 1, result.output
     payload = json.loads(result.output)
+    assert payload["wait"] is None
     assert [c["command"] for c in payload["commands"]] == [
         "echo first",
         "sh -c 'echo '\"'\"'listen EPERM: operation not permitted /tmp/tsx/1.pipe'\"'\"'; exit 4'",
@@ -54,6 +60,80 @@ def test_json_reports_each_command_and_touches_no_ledger(tmp_project: Path, tmp_
     assert second["exit_code"] == 4 and second["hints"] == [SOCKET_HINT]
     assert not Path(payload["worktree"]).exists()
     assert not (data_dir / "helmraiser.db").exists()
+
+
+@pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
+def test_preflight_cap_wait_goes_to_stderr(tmp_project, tmp_path, monkeypatch, machine):
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(preflight_slot, "CHECK_POLL_SECONDS", 0.01)
+    run = preflight_commands.run_preflight
+    notices = []
+
+    with ExitStack() as holder:
+        holder.enter_context(
+            preflight_slot._check_slot(data_dir, tmp_project, max_checks=2, task="holding")
+        )
+
+        def run_and_release(*args, on_wait, **kwargs):
+            def report(notice):
+                notices.append(notice)
+                on_wait(notice)
+                holder.close()
+
+            return run(*args, on_wait=report, **kwargs)
+
+        monkeypatch.setattr(preflight_commands, "run_preflight", run_and_release)
+        result = preflight(
+            str(tmp_project), *(["--json"] if machine else []), "--run", "true", data_dir=data_dir
+        )
+
+    assert result.exit_code == 0, result.output
+    (notice,) = notices
+    assert result.stderr == notice["message"] + "\n"
+    assert notice["reason"] == "project"
+    assert f"project {tmp_project}, task holding, started " in result.stderr
+    if machine:
+        payload = json.loads(result.stdout)
+        waited = payload["wait"]
+        assert waited["reason"] == "project" and waited["holder"] == notice["holder"]
+        assert waited["seconds"] > 0
+    else:
+        assert "1 of 1 commands passed; worktree removed" in result.stdout
+
+
+@pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
+def test_preflight_cap_no_wait_exits_busy(tmp_project, tmp_path, srt_log, machine):  # noqa: F811
+    data_dir = tmp_path / "data"
+    with preflight_slot._check_slot(data_dir, tmp_project, max_checks=2, task="holding"):
+        (active,) = preflight_slot.active_checks(data_dir)
+        result = preflight(
+            str(tmp_project),
+            *(["--json"] if machine else []),
+            "--no-wait",
+            "--run",
+            "true",
+            data_dir=data_dir,
+        )
+        assert preflight_slot.active_checks(data_dir) == [active]
+        assert len(list(data_dir.glob("preflight.active*.json"))) == 1
+        assert not list(data_dir.glob(".preflight.active*.tmp"))
+
+    assert result.exit_code == 4, result.output
+    (message,) = result.stderr.splitlines()
+    assert message.startswith(f"waiting for another preflight check: project {tmp_project}")
+    if machine:
+        payload = json.loads(result.stdout)
+        notice = payload["busy"]
+        assert payload == {"error": message, "busy": notice}
+        assert notice == {"reason": "project", "message": message, "holder": notice["holder"]}
+        assert notice["holder"]["pid"] == active["pid"]
+        assert notice["holder"]["project"] == str(tmp_project)
+        assert notice["holder"]["task"] == "holding"
+        assert notice["holder"]["started_at"].endswith("Z")
+    else:
+        assert result.stdout == f"Error: {message}\n"
+    assert srt_calls(srt_log) == []
+    assert not (tmp_project / ".helmraiser" / "worktrees").exists()
 
 
 def test_a_single_trailing_argument_is_a_shell_command(tmp_project: Path, tmp_path: Path):

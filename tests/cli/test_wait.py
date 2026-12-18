@@ -53,6 +53,8 @@ KEYS = {
     "ended_at",
     "timed_out",
 }
+MERGE_KEYS = {"coordinator_reworks", "rethink_task"}
+APPROVAL_KEYS = {"plan": set(), "scope": {"scope_request"}, "merge": MERGE_KEYS}
 
 
 @pytest.fixture
@@ -154,7 +156,7 @@ def test_payload_pending(ledger, tmp_path, pending):
     if pending == "scope":
         ledger.append_event("run-1", "helmraiser", "scope_requested", scope)
     row = monitor._wait_run_row(ledger, ledger.get_run("run-1"), task, "queued", timed_out=False)
-    assert set(row) == KEYS | ({"scope_request"} if pending == "scope" else set())
+    assert set(row) == KEYS | APPROVAL_KEYS[pending or "merge"]
     assert row["pending"] == (pending or "merge")
     assert row["started_at"] == "1970-01-01T00:00:00+00:00"
     assert row["ended_at"] == "1970-01-01T00:00:01+00:00"
@@ -197,7 +199,7 @@ def test_immediate_outcomes(ledger, data_dir, tmp_path, clock, status, code):
     result = invoke("run-1", data_dir, "--timeout", "0")
     assert result.exit_code == code, result.output
     row = json.loads(result.stdout)
-    assert set(row) == KEYS
+    assert set(row) == KEYS | (MERGE_KEYS if status == "awaiting_approval" else set())
     assert row["status"] == status
     assert row["timed_out"] is False
     assert row["pending"] == ("merge" if status == "awaiting_approval" else None)
@@ -550,7 +552,7 @@ def test_pending_command(ledger, data_dir, tmp_path, clock, pending):
     assert result.exit_code == 0, result.output
     row = json.loads(result.stdout)
     assert row["pending"] == (pending or "merge")
-    assert set(row) == KEYS | ({"scope_request"} if pending == "scope" else set())
+    assert set(row) == KEYS | APPROVAL_KEYS[pending or "merge"]
     if pending == "scope":
         assert row["scope_request"] == scope
     human = invoke("run-1", data_dir, human=True)
@@ -562,6 +564,37 @@ def test_pending_command(ledger, data_dir, tmp_path, clock, pending):
     assert "next: helmraiser approve run-1 (or reject)" in human.stdout
     if pending == "scope":
         assert "scope request run-1: extra.py — [bold]café[/bold]" in human.stdout
+
+
+@pytest.mark.parametrize("pending,count", [("merge", 2), ("merge", 1), ("scope", 2)])
+def test_rework_tripwire_wait(ledger, data_dir, tmp_path, clock, pending, count):
+    task = seed_task(ledger, tmp_path)
+    run_id = seed_run(ledger, task, status="awaiting_approval")
+    ledger.record_approval(run_id, pending, "pending")
+    for round_n in range(1, count + 1):
+        ledger.append_event(
+            run_id, "helmraiser", "rework_requested", {"round": round_n, "note": "Fix the widget"}
+        )
+
+    result = invoke(run_id, data_dir)
+    assert result.exit_code == 0, result.output
+    row = json.loads(result.stdout)
+    assert row["pending"] == pending
+    if pending == "merge":
+        assert row["coordinator_reworks"] == count
+        assert row["rethink_task"] is (count == 2)
+    else:
+        assert MERGE_KEYS.isdisjoint(row)
+
+    human = invoke(run_id, data_dir, human=True)
+    assert human.exit_code == 0, human.output
+    if pending == "merge" and count == 2:
+        assert (
+            f"  next: helmraiser approve {run_id} (or reject)\n"
+            "  next: reworked 2 times with feedback: rethink the task"
+        ) in human.stdout
+    else:
+        assert "rethink the task" not in human.stdout
 
 
 @pytest.mark.parametrize(

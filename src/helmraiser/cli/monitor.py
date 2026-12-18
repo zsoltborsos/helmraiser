@@ -452,9 +452,13 @@ def _wait_run_row(
         ts = run[field] if run else None
         row[field] = datetime.fromtimestamp(ts, tz=UTC).isoformat() if ts is not None else None
     if run and run["status"] == "awaiting_approval":
-        row["pending"] = _pending_kind(ledger, str(run["run_id"]))
-        if row["pending"] == "scope":
-            scope = pending_scope_request(ledger, str(run["run_id"]))
+        run_id = str(run["run_id"])
+        row["pending"] = _pending_kind(ledger, run_id)
+        if row["pending"] == "merge":
+            count = coordinator_reworks(ledger.reworks(run_id))
+            row.update(coordinator_reworks=count, rethink_task=count >= REWORK_TRIPWIRE)
+        elif row["pending"] == "scope":
+            scope = pending_scope_request(ledger, run_id)
             if scope:
                 row["scope_request"] = scope
     if run and run["status"] == RESUMING_RUN_STATUS and run["stage"] == "review":
@@ -943,6 +947,10 @@ def _print_wait_result(row: dict[str, Any]) -> None:
             console.print(f"  next: {steps[pair['state']]}", markup=False, soft_wrap=True)
     elif row["status"] == "awaiting_approval":
         console.print(f"  next: helmraiser approve {row['run_id']} (or reject)", markup=False)
+        if row["pending"] == "merge":
+            hint = rethink_hint(row["run_id"], row["coordinator_reworks"])
+            if hint is not None:
+                console.print(f"  next: {hint}", markup=False, soft_wrap=True)
     if row["timed_out"]:
         typer.echo("Timed out waiting for the requested condition.", err=True)
 

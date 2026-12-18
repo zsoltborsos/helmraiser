@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 from helmraiser.cli import app
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import experiments, pairs
-from tests.cli.test_wait import KEYS
+from tests.cli.test_wait import KEYS, MERGE_KEYS
 from tests.loop.conftest import config, data_dir, ledger, make_task  # noqa: F401 -- fixtures
 from tests.loop.test_experiment_forking import start
 from tests.loop.test_pairs import claim_pair, fail, park
@@ -82,7 +82,7 @@ def test_wait_returns_when_both_arms_can_be_picked(pair, ledger, data_dir):  # n
     waited = row["pair"]
     assert set(waited) == {"state", "picked", "pick", "decided_by", "x", "y"}
     assert (waited["state"], waited["picked"], waited["pick"]) == ("awaiting_pick", False, None)
-    assert set(waited["x"]) == set(waited["y"]) == LABEL_KEYS
+    assert set(waited["x"]) == set(waited["y"]) == LABEL_KEYS | MERGE_KEYS
     for label, run_id, verdict, cost in (
         ("x", pair["run_x"], "pass", 0.7),
         ("y", pair["run_y"], "concerns", 0.3),
@@ -106,7 +106,11 @@ def test_wait_on_a_run_of_a_pair_keeps_the_runs_row(pair, ledger, data_dir):  # 
 
     assert result.exit_code == 0, result.output
     row = json.loads(result.stdout)
-    assert set(row) == KEYS and row["run_id"] == pair["run_x"] and row["pending"] == "merge"
+    assert (
+        set(row) == KEYS | MERGE_KEYS
+        and row["run_id"] == pair["run_x"]
+        and row["pending"] == "merge"
+    )
 
 
 def test_wait_returns_when_an_arm_awaits_a_scope_approval(pair, ledger, data_dir):  # noqa: F811

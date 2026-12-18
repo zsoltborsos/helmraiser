@@ -1,7 +1,7 @@
 import pytest
 
 from helmraiser.loop.scout import build_scout_prompt
-from helmraiser.loop.scout_lenses import lens_text
+from helmraiser.loop.scout_lenses import LENSES, lens_text
 from helmraiser.pi.directives import render_scout_directives
 from tests.cli.test_scout_requests import available_headroom  # noqa: F401
 
@@ -218,6 +218,51 @@ def test_lens_section(lens):
     )
 
 
+LENS_NAMES = ["state", "docs", "tests", "guardrails", "cleanup", "housekeeping"]
+
+
+@pytest.mark.parametrize(
+    ("lens", "constraints"),
+    [
+        (
+            "cleanup",
+            (
+                "Behaviour-preserving only",
+                "Search the whole repository to show that each removal has no callers",
+                "No change to a public interface",
+                "Size S or M only",
+                "set needs_owner_ruling and give a non-empty ruling_question, not a draft",
+                "Never remove or weaken a test or assertion",
+                'In "why", give each search and its result',
+                "As evidence, not verify, run the full suite with its coverage gate",
+            ),
+        ),
+        (
+            "housekeeping",
+            (
+                "TASKS.md, CURRENT_STATE.md and STATUS.md where present, and docs/known-issues.md",
+                "History is only recent_commits (up to 40 commit subjects)",
+                "One candidate for all state-file fixes",
+                'literal paths in "files": exactly the state files being edited',
+                'The draft uses "files" as its "paths"',
+                "state-files format check",
+                "$HELMRAISER_BASE_SHA",
+                "Every check must run offline",
+            ),
+        ),
+    ],
+)
+def test_maintenance_lens_text(lens, constraints):
+    assert list(LENSES) == LENS_NAMES
+    text = lens_text(lens)
+    for constraint in constraints:
+        assert constraint in " ".join(text.split())
+    directive = render_scout_directives(
+        scout_id="id", project="repo", worktree="tree", exclusions=(), lens=lens
+    )
+    assert directive.endswith(f"\n## Lens: {lens}\n\n" + text)
+
+
 CONSISTENCY_RULES = (
     'Keep each evidence entry exactly "file:line"; name the symbol at that line in "why" '
     '(for example "DiaryExcerpt in src/api.py"), so the finding survives small line shifts.',
@@ -231,7 +276,7 @@ CONSISTENCY_RULES = (
 )
 
 
-@pytest.mark.parametrize("lens", ["state", "docs", "tests", "guardrails"])
+@pytest.mark.parametrize("lens", LENS_NAMES)
 def test_consistency_rules(lens):
     directive = render_scout_directives(
         scout_id="id", project="repo", worktree="tree", exclusions=(), lens=lens
@@ -241,7 +286,7 @@ def test_consistency_rules(lens):
         assert directive.count(f"- {rule}\n") == 1
 
 
-@pytest.mark.parametrize("lens", ["state", "docs", "tests", "guardrails"])
+@pytest.mark.parametrize("lens", LENS_NAMES)
 def test_structured_hint_contract(lens):
     directive = render_scout_directives(
         scout_id="id", project="repo", worktree="tree", exclusions=(), lens=lens
@@ -261,16 +306,16 @@ def test_structured_hint_contract(lens):
 
 
 def test_unknown():
-    with pytest.raises(ValueError, match="state, docs, tests, guardrails"):
+    with pytest.raises(ValueError, match="state, docs, tests, guardrails, cleanup, housekeeping"):
         render_scout_directives(
             scout_id="id", project="repo", worktree="tree", exclusions=(), lens="bad"
         )
 
 
-@pytest.mark.parametrize("lens", ["state", "docs", "tests", "guardrails"])
+@pytest.mark.parametrize("lens", LENS_NAMES)
 @pytest.mark.parametrize("failed", [False, True])
 @pytest.mark.usefixtures("available_headroom")
-def test_execution(tmp_project, tmp_path, monkeypatch, lens, failed):
+def test_maintenance_lens_execution(tmp_project, tmp_path, monkeypatch, lens, failed):
     import json
     from pathlib import Path
 
@@ -280,11 +325,32 @@ def test_execution(tmp_project, tmp_path, monkeypatch, lens, failed):
     from tests.cli.test_scout_requests import config_for
     from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
+    picked = candidate()
+    if lens == "cleanup":
+        picked = candidate(
+            id="remove-old-helper",
+            title="Remove an unused helper",
+            why="A repository-wide grep for old_helper finds only its definition.",
+            files=["src/old_helper.py"],
+            evidence=["src/old_helper.py:12"],
+            change="Remove the old_helper definition without changing parser behaviour.",
+            verify_hints=["! grep -rn 'old_helper' src tests docs"],
+        )
+    elif lens == "housekeeping":
+        picked = candidate(
+            id="refresh-state-files",
+            title="Refresh parser task and issue status",
+            why="The parser now rejects the invalid value that both entries describe.",
+            files=["TASKS.md", "docs/known-issues.md"],
+            evidence=["TASKS.md:12", "docs/known-issues.md:8", "src/parser.py:12"],
+            change="Remove T-12 from TASKS.md and mark the parser issue fixed in docs/known-issues.md.",
+            verify_hints=["! grep -n 'T-12' TASKS.md"],
+        )
     ledger = Ledger(tmp_path / "ledger.db")
     adapter = ScriptedPiAdapter(
         {
             "scout": PiScript(
-                final_text=json.dumps([candidate()]),
+                final_text=json.dumps([picked]),
                 ok=not failed,
                 error_message="failure" if failed else None,
             )
@@ -316,7 +382,9 @@ def test_execution(tmp_project, tmp_path, monkeypatch, lens, failed):
     assert f"Lens: {lens}" in Path(outcome.report_path).read_text()
     request = adapter.calls_for("scout")[0]
     directive = request.system_prompt_path.read_text()
-    if lens != "state":
+    if lens in ("cleanup", "housekeeping"):
+        assert directive.endswith(f"\n## Lens: {lens}\n\n" + lens_text(lens))
+    elif lens != "state":
         assert directive.endswith(f"\n## Lens: {lens}\n\n" + TEXTS[lens])
     else:
         assert "## Lens:" not in directive
@@ -324,8 +392,13 @@ def test_execution(tmp_project, tmp_path, monkeypatch, lens, failed):
         assert draft_rows(ledger)[0]["lens"] == lens
         from helmraiser.task.loader import parse_frontmatter
 
-        tags = parse_frontmatter(Path(outcome.written_paths[0]).read_text())["frontmatter"]["tags"]
+        frontmatter = parse_frontmatter(Path(outcome.written_paths[0]).read_text())["frontmatter"]
+        tags = frontmatter["tags"]
         assert tags == (["scout"] if lens == "state" else ["scout", f"scout-{lens}"])
+        if lens == "cleanup":
+            assert frontmatter["paths"] == ["src/old_helper.py"]
+        elif lens == "housekeeping":
+            assert frontmatter["paths"] == ["TASKS.md", "docs/known-issues.md"]
 
 
 def test_settings_precedence_and_validation(tmp_path):
@@ -334,7 +407,7 @@ def test_settings_precedence_and_validation(tmp_path):
 
     with Ledger(tmp_path / "ledger.db") as ledger:
         settings = scout_lens_settings({}, ledger)
-        assert list(settings) == ["state", "docs", "tests", "guardrails"]
+        assert list(settings) == LENS_NAMES
         assert settings["guardrails"] == {
             "auto": False,
             "cooldown_hours": 24,

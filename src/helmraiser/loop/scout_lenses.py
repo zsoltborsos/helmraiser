@@ -158,6 +158,68 @@ non-zero when the guard accepts it, and exits 0 when the guard rejects it. The p
 red_on_base, with red_output "GUARD MISSED: <guard name>". The project's full test suite
 as evidence.
 """,
+    "cleanup": """Find code that can go without changing what the project does. Look for:
+1. Unused functions, methods, classes, constants, parameters, imports, fixtures and test
+   helpers; unreachable branches and options no caller passes; commented-out code;
+   compatibility shims whose last caller is gone; always-on or always-off flags; duplicate
+   helpers with the same body.
+2. Behaviour-preserving only: report nothing whose removal could change what a user,
+   test, document or another program sees. No change to a public interface: CLI commands
+   and flags, config keys, environment variables, exported names (__all__, package
+   re-exports, documented API), file or wire formats, database schema, or messages a test
+   or document pins.
+3. Search the whole repository to show that each removal has no callers: source, tests,
+   scripts, docs, configuration, CI files and packaging metadata. Use only read, grep,
+   find and ls. Search by name and trace dynamic routes: getattr, importlib, registries,
+   command or route registration, serialisation keys and templates.
+4. Size S or M only. For an apparently unused public interface, a restructure, a change
+   across many modules, or safety the searches cannot establish, set needs_owner_ruling
+   and give a non-empty ruling_question, not a draft. Do not report style, naming,
+   formatting, refactoring opportunities, performance or missing tests. Never remove or
+   weaken a test or assertion.
+
+In "evidence", give each definition's exact file:line, with no prose. In "why", give each
+search and its result, for example "a repository-wide grep for old_helper finds only its
+definition".
+
+In "change", name each definition to remove, every associated import, export or document
+line to remove, and what must stay unchanged. Group removals in one area into one candidate.
+Verify hints: the project's lint and type checks (including configured unused-code rules),
+touched-area tests, and a check for no remaining reference to each removed name, such as
+"! grep -rn 'old_helper' src tests docs". As evidence, not verify, run the full suite with
+its coverage gate.
+""",
+    "housekeeping": """Check the project's state files against the code and recent commits. Look for:
+1. Read TASKS.md, CURRENT_STATE.md and STATUS.md where present, and docs/known-issues.md
+   in full, including headers. Follow the header rules in every edit: keep the format
+   marker, required fields and the convention for recording finished items. The first
+   three come in state_documents where present; read docs/known-issues.md directly.
+2. Tasks still listed that are finished; issues still open that are fixed, or fixed but
+   visibly back; an \"As of\" or other date line older than the newest commit; lines in
+   CURRENT_STATE.md describing behaviour the code no longer has; files that disagree;
+   references to missing task or issue IDs or linked files that do not exist.
+3. History is only recent_commits (up to 40 commit subjects); the scout cannot run git.
+   A subject is a hint, not proof: confirm it in the code. Do not infer a date from an
+   undated subject. If needed history falls outside recent_commits, a date cannot be
+   established, or a fix needs a decision (done or dropped? fixed or still open?), set
+   needs_owner_ruling and give a non-empty ruling_question instead of guessing.
+4. One candidate for all state-file fixes: overlapping candidates can be skipped. Use
+   literal paths in "files": exactly the state files being edited and no other files,
+   directories or globs. The draft uses "files" as its "paths", so the task explicitly
+   names the state files it may edit.
+
+In "evidence", pair the state-file file:line with the code file:line that contradicts it.
+For disagreements and missing targets, cite the existing lines; do not invent a line for
+an absent target. Put commit subjects and search results in "why", not "evidence".
+In "change", give each edit: file, entry, and replacement text or status.
+
+Verify hints: use the project's state-files format check, if it has one, on the changed
+files. Look for a script, make target or CI step in AGENTS.md, CLAUDE.md, CONTRIBUTING,
+Makefile, scripts/ and CI workflows. If there is none, check that each applicable format
+marker remains and that the stale text is gone (e.g. "! grep -n 'T-12' TASKS.md" when that
+entry should disappear). Check that the diff against $HELMRAISER_BASE_SHA touches only the
+files listed in "files". Every check must run offline.
+""",
 }
 
 

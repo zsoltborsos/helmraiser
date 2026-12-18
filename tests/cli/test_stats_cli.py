@@ -150,7 +150,7 @@ def test_maintenance_stats_cli_output(tmp_path, monkeypatch):
     human = runner.invoke(app, args)
     assert human.exit_code == 0, human.output
     assert human.output.splitlines()[-3:] == [
-        "Scout cohorts: 4; weekly buckets: 1",
+        "Scout cohorts: 6; weekly buckets: 1",
         f"Idle maintenance: {project} idle_hours=0.50 scouts=1",
         "  docs: scouts=1 drafts=0 queued_ever=0 landed=0 dropped=0 "
         "(wrong=0, unwanted=0, duplicate=0, unusable=0, unclassified=0) "

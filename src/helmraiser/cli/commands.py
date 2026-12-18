@@ -3,7 +3,7 @@
 live in ``monitor``.
 
 Every command accepts ``--json`` and ``--data-dir``. Exit codes: 0 ok, 1 error,
-2 validation, 3 queue paused.
+2 validation, 3 queue paused, 4 intake check busy.
 """
 
 from __future__ import annotations
@@ -36,7 +36,11 @@ from rich.table import Table
 
 from helmraiser import config as config_module
 from helmraiser.cli.model_setup import require_models, require_work_models
-from helmraiser.cli.preflight_commands import format_check_host
+from helmraiser.cli.preflight_commands import (
+    fail_preflight_busy,
+    format_check_host,
+    print_preflight_wait,
+)
 from helmraiser.cli.resources import disable_core_dumps
 from helmraiser.cli.worker_commands import (
     exit_text,
@@ -78,6 +82,7 @@ from helmraiser.loop.cleanup import discard_landed_worktree
 from helmraiser.loop.delivery import open_pull_request, pr_body
 from helmraiser.loop.intake import _intake_model_overrides, get_intake_adapter
 from helmraiser.loop.pairs import FAILED_RUN_STATUSES, arms, task_pair
+from helmraiser.loop.preflight_slot import PreflightBusy
 from helmraiser.loop.prompts import REBASE_NOTE, initial_prompt
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile, remove_orphaned_services
 from helmraiser.loop.report import pending_scope_request
@@ -345,6 +350,9 @@ def intake(
     recheck: bool = typer.Option(
         False, "--recheck", help="Rerun --check even when a passing result is cached"
     ),
+    no_wait: bool = typer.Option(
+        False, "--no-wait", help="With --check, exit 4 if the slot is busy"
+    ),
     model: str | None = typer.Option(None, "--model", help="Intake model provider/id[:thinking]"),
     allow_auto: bool = typer.Option(False, "--allow-auto", help="Let intake propose policy auto"),
     origin: str | None = typer.Option(
@@ -357,6 +365,8 @@ def intake(
     check_only = check and not yes
     if recheck and not check:
         _fail("--recheck requires --check", as_json=as_json, code=EXIT_VALIDATION)
+    if no_wait and not check:
+        _fail("--no-wait requires --check", as_json=as_json, code=EXIT_VALIDATION)
     if propose and yes:
         _fail("--propose and --yes are exclusive", as_json=as_json, code=EXIT_VALIDATION)
     requested_origin = _parse_origin_option(origin, as_json=as_json) if origin is not None else None
@@ -393,7 +403,11 @@ def intake(
             check=check,
             recheck=recheck,
             on_proposal=save_proposal if check_only else None,
+            wait=not no_wait,
+            on_wait=print_preflight_wait,
         )
+    except PreflightBusy as exc:
+        fail_preflight_busy(exc, as_json=as_json)
     except ValueError as exc:
         _fail(str(exc), as_json=as_json, code=EXIT_ERROR)
     if isinstance(prepared, intake_logic.Refused):

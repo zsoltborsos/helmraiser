@@ -15,13 +15,14 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from helmraiser.cli import app, commands
+from helmraiser.cli import app, commands, supervisor
 from helmraiser.config import DEFAULT_CONFIG
 from helmraiser.isolation import process as process_module
 from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import intake as intake_logic
 from helmraiser.loop import preflight as preflight_logic
+from helmraiser.loop import preflight_slot
 from helmraiser.loop.intake import _intake_model_overrides, build_intake_prompt
 from helmraiser.loop.preflight import PreflightError
 from helmraiser.pi import skills
@@ -1089,6 +1090,114 @@ class TestIntakeModels:
 
 
 class TestIntakeCheck:
+    @pytest.mark.parametrize("needs_proposal", [False, True], ids=["complete", "draft"])
+    @pytest.mark.parametrize("yes", [False, True], ids=["check-only", "yes"])
+    def test_preflight_cap_busy_keeps_task_and_cache_unchanged(
+        self, tmp_project, data_dir, intake_srt_log, monkeypatch, needs_proposal, yes
+    ):
+        self.no_ledger(monkeypatch)
+        monkeypatch.setattr(
+            supervisor, "code_version", lambda: supervisor.CodeVersion("abc", "tree")
+        )
+        adapter = ScriptedPiAdapter(
+            {"intake": PiScript(final_text=PROPOSAL.format(policy="review", isolation="process"))}
+            if needs_proposal
+            else {}
+        )
+        use_adapter(monkeypatch, adapter)
+        path = write_task(tmp_project, DRAFT if needs_proposal else COMPLETE)
+        original = path.read_bytes()
+        with preflight_slot._check_slot(data_dir, tmp_project, max_checks=2, task="holding"):
+            (holder,) = preflight_slot.active_checks(data_dir)
+            result = invoke(
+                "intake",
+                str(path),
+                "--check",
+                "--no-wait",
+                "--json",
+                *(["--yes"] if yes else []),
+                data_dir=data_dir,
+            )
+            assert preflight_slot.active_checks(data_dir) == [holder]
+            assert len(list(data_dir.glob("preflight.active*.json"))) == 1
+        assert result.exit_code == 4, result.output
+        (message,) = result.stderr.splitlines()
+        assert message.startswith(
+            f"waiting for another preflight check: project {tmp_project}, task holding"
+        )
+        payload = json.loads(result.stdout)
+        notice = payload["busy"]
+        assert payload == {"error": message, "busy": notice}
+        assert notice == {"reason": "project", "holder": notice["holder"], "message": message}
+        assert notice["holder"]["project"] == str(tmp_project)
+        assert notice["holder"]["task"] == "holding"
+        assert len(adapter.calls) == int(needs_proposal)
+        assert path.read_bytes() == original
+        assert not (data_dir / "intake-checks").exists()
+        assert not (data_dir / "helmraiser.db").exists()
+        assert srt_calls(intake_srt_log) == []
+
+    def test_preflight_cap_no_wait_requires_check(self, data_dir):
+        result = invoke("intake", "missing.md", "--no-wait", "--json", data_dir=data_dir)
+        assert result.exit_code == 2, result.output
+        assert json.loads(result.stdout) == {"error": "--no-wait requires --check"}
+        assert not data_dir.exists()
+
+    @pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
+    def test_preflight_cap_wait_notice_reaches_stderr(
+        self, tmp_project, data_dir, monkeypatch, machine
+    ):
+        self.no_ledger(monkeypatch)
+        use_adapter(monkeypatch, ScriptedPiAdapter({}))
+        path = write_task(tmp_project, COMPLETE)
+        message = "waiting for another preflight check: the other check is still waiting for a slot"
+        notice = {"reason": "project", "holder": None, "message": message}
+        waited = {"seconds": 1.5, "reason": "project", "holder": None}
+        payload = self.preflight(monkeypatch, "green")
+
+        def run(repo, steps, *, task, wait, on_wait, **kwargs):
+            assert wait is True and task == "fix-widget"
+            on_wait(notice)
+            return {**payload, "wait": waited}
+
+        monkeypatch.setattr(intake_logic, "run_preflight_steps", run)
+        result = invoke(
+            "intake", str(path), "--check", *(["--json"] if machine else []), data_dir=data_dir
+        )
+        assert result.exit_code == 0, result.output
+        assert result.stderr == message + "\n"
+        if machine:
+            assert json.loads(result.stdout)["check"]["wait"] == waited
+        else:
+            assert "tests: green" in result.stdout
+
+    def test_preflight_cap_no_wait_uses_cache_even_when_slot_busy(
+        self, tmp_project, data_dir, intake_srt_log, monkeypatch
+    ):
+        self.no_ledger(monkeypatch)
+        use_adapter(monkeypatch, ScriptedPiAdapter({}))
+        monkeypatch.setattr(
+            supervisor, "code_version", lambda: supervisor.CodeVersion("abc", "tree")
+        )
+        path = write_task(tmp_project, COMPLETE.replace("pytest -q", "'true'"))
+        fresh = invoke("intake", str(path), "--check", "--json", data_dir=data_dir)
+        assert fresh.exit_code == 0, fresh.output
+        assert json.loads(fresh.stdout)["check"]["wait"] is None
+        assert len(srt_calls(intake_srt_log)) == 1
+        (entry,) = (data_dir / "intake-checks").glob("*.json")
+        stored = entry.read_bytes()
+
+        with preflight_slot._check_slot(data_dir, tmp_project, max_checks=2):
+            result = invoke(
+                "intake", str(path), "--check", "--no-wait", "--json", data_dir=data_dir
+            )
+        assert result.exit_code == 0, result.output
+        assert result.stderr == ""
+        check = json.loads(result.stdout)["check"]
+        assert "reused" in check and "wait" not in check
+        assert len(srt_calls(intake_srt_log)) == 1
+        assert entry.read_bytes() == stored
+
     @pytest.mark.parametrize("kind", ["verify", "evidence"])
     @pytest.mark.parametrize(
         "code,hints,classification",

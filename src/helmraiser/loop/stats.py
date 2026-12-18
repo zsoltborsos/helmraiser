@@ -22,6 +22,7 @@ from helmraiser.loop.scout import (
     scout_due_at,
 )
 from helmraiser.loop.scout_lenses import LENSES, scout_lens_settings
+from helmraiser.loop.severe import approvals_over_severe
 from helmraiser.utils.markdown import parse_frontmatter
 
 WINDOWS = {"24h": 86400, "7d": 604800, "30d": 2592000, "90d": 7776000, "all": None}
@@ -651,6 +652,15 @@ def build_stats(
         )
         week += timedelta(weeks=1)
     verdicts = Counter(r["verdict"] or "none" for r in runs)
+    with_note = without_note = 0
+    for run in runs:
+        rid = run["run_id"]
+        reviews = [event for event in events[rid] if event["type"] == "review_verdict"]
+        for approval in approvals_over_severe(approvals[rid], reviews):
+            if approval["note"] is not None:
+                with_note += 1
+            else:
+                without_note += 1
     return {
         "window": {
             "since": since,
@@ -676,6 +686,11 @@ def build_stats(
             "review_verdicts": {k: verdicts[k] for k in ("pass", "concerns", "uncertain", "none")},
         },
         "review": _review_summary(runs, sessions, session_costs),
+        "severe_approvals": {
+            "approvals": with_note + without_note,
+            "with_note": with_note,
+            "without_note": without_note,
+        },
         "reworks": _reworks_summary(runs, events),
         "scope_requests": _scope_requests_summary(runs, events, approvals),
         "remote_hosts": _remote_hosts_summary(window_runs, events),
@@ -762,6 +777,13 @@ def _render_review(review: dict[str, Any]) -> list[str]:
             f"    {trigger}: sessions={entry['sessions']}, cost={_money(entry['cost_usd'])}"
         )
     return lines
+
+
+def _render_severe_approvals(data: dict[str, int]) -> str:
+    return (
+        f"Severe approvals: total={data['approvals']}, "
+        f"with note={data['with_note']}, without note={data['without_note']}"
+    )
 
 
 def _render_reworks(reworks: dict[str, Any]) -> list[str]:
@@ -882,6 +904,7 @@ def render_stats(data: dict[str, Any]) -> str:
             *_render_cost(data["cost"]),
             *projects,
             *_render_review(data["review"]),
+            _render_severe_approvals(data["severe_approvals"]),
             *_render_reworks(data["reworks"]),
             *_render_scope_requests(data["scope_requests"]),
             *_render_remote_hosts(data["remote_hosts"]),

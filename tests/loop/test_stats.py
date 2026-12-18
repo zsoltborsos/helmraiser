@@ -109,6 +109,7 @@ def test_empty(ledger):
         "runs",
         "quality",
         "review",
+        "severe_approvals",
         "reworks",
         "scope_requests",
         "remote_hosts",
@@ -371,6 +372,60 @@ def test_stats_sections_reworks_empty(ledger):
         "rebase_only": {"runs": 0, "requests": 0},
         "tripwire": {"threshold": 2, "runs": 0},
     }
+
+
+def test_stats_severe_note_counts(ledger, make_task, experiment, monkeypatch):
+    task = make_task().task_id
+    noted = seed_run(ledger, task, "noted", "landed", started_at=NOW - 100)
+    blank = seed_run(ledger, task, "blank", "landed", started_at=NOW - 100)
+    cleared = seed_run(ledger, task, "cleared", "landed", started_at=NOW - 100)
+    rejected = seed_run(
+        ledger, task, "rejected", "failed", started_at=NOW - 100, failure_reason="rejected"
+    )
+    old = seed_run(ledger, task, "old", "landed", started_at=NOW - 8 * 86400)
+    _pick_pair(ledger, experiment, task, noted, rejected)
+    monkeypatch.setattr("helmraiser.ledger.db.time.time", lambda: NOW - 80)
+    for rid in (noted, blank, cleared, rejected, old):
+        ledger.append_event(
+            rid,
+            "helmraiser",
+            "review_verdict",
+            {"verdict": "concerns", "findings": [{"severity": "severe"}]},
+        )
+    monkeypatch.setattr("helmraiser.ledger.db.time.time", lambda: NOW - 70)
+    _review_verdict(ledger, cleared, "clean-review")
+    # These decisions are all within the window, but eligibility is by run start.
+    monkeypatch.setattr("helmraiser.ledger.db.time.time", lambda: NOW - 60)
+    for rid, note in (
+        (noted, None),
+        (noted, "Reason"),
+        (blank, " \t\n"),
+        (cleared, None),
+        (rejected, "Rejected arm"),
+        (old, "Older run"),
+    ):
+        ledger.record_approval(rid, "merge", "approved", note)
+
+    data = build(ledger)
+    assert data["severe_approvals"] == {"approvals": 3, "with_note": 1, "without_note": 2}
+    lines = stats.render_stats(data).splitlines()
+    index = lines.index("Severe approvals: total=3, with note=1, without note=2")
+    assert next(i for i, line in enumerate(lines) if line.startswith("Review:")) < index
+    assert lines[index + 1].startswith("Reworks:")
+    assert build(ledger, since="all")["severe_approvals"] == {
+        "approvals": 4,
+        "with_note": 2,
+        "without_note": 2,
+    }
+
+
+def test_stats_severe_note_empty(ledger):
+    data = build(ledger)
+    assert data["severe_approvals"] == {"approvals": 0, "with_note": 0, "without_note": 0}
+    assert (
+        "Severe approvals: total=0, with note=0, without note=0"
+        in stats.render_stats(data).splitlines()
+    )
 
 
 def test_stats_sections_scope_requests(ledger, make_task, experiment, monkeypatch):

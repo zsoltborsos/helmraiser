@@ -16,8 +16,10 @@ from helmraiser.task.structural import (
     body_paths_outside_scope,
     large_budget_warnings,
     outside_paths_warnings,
+    related_tests_cut_note,
     related_tests_outside_scope,
     related_tests_warnings,
+    split_ranked_related_tests,
     structural_reason,
 )
 
@@ -639,6 +641,26 @@ def test_related_tests_python_import_forms(related_tests_repo, text):
 def test_related_tests_python_comments_and_prose(related_tests_repo, text):
     repo = related_tests_repo({"pkg/mod_a.py": "", "tests/test_other.py": text})
     assert related_tests_outside_scope(("pkg/",), repo) == []
+
+
+@pytest.mark.parametrize("count", [0, 7, 20, 25])
+def test_related_cap_split(count):
+    ranked = [f"tests/widget-{n:02}.test.ts" for n in reversed(range(count))]
+    added, omitted = split_ranked_related_tests(ranked)
+    assert added == sorted(ranked[:20])
+    assert omitted == ranked[20:]
+
+
+@pytest.mark.parametrize("left_out", [10, 11])
+def test_related_cap_cut_note(left_out):
+    omitted = [f"tests/widget-{n:02}.test.ts" for n in reversed(range(left_out))]
+    names = ", ".join(omitted[:10]) + (" and more" if left_out == 11 else "")
+    assert related_tests_cut_note(20, omitted) == (
+        f"Related tests cut to the 20 most relevant (direct importers first; "
+        f"20 of {20 + left_out} selected; {left_out} left out). Other tests outside paths may "
+        f"still exercise in-scope files: {names} — add them to paths if the change "
+        "may need to update them"
+    )
 
 
 def test_related_tests_warnings(related_tests_repo):

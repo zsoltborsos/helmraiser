@@ -291,6 +291,25 @@ def body_outside_paths_warnings(task: TaskSpec) -> list[str]:
 RELATED_TESTS_AUTO_ADD_LIMIT = 20
 
 
+def split_ranked_related_tests(ranked: list[str]) -> tuple[list[str], list[str]]:
+    """Choose by rank, then sort only the selected paths for insertion."""
+    limit = RELATED_TESTS_AUTO_ADD_LIMIT
+    return sorted(ranked[:limit]), ranked[limit:]
+
+
+def related_tests_cut_note(added_count: int, omitted: list[str]) -> str:
+    """Describe a capped selection and the highest-ranked omitted tests."""
+    names = ", ".join(omitted[:10])
+    if len(omitted) > 10:
+        names += " and more"
+    return (
+        f"Related tests cut to the {RELATED_TESTS_AUTO_ADD_LIMIT} most relevant "
+        f"(direct importers first; {added_count} of {added_count + len(omitted)} selected; "
+        f"{len(omitted)} left out). Other tests outside paths may still exercise "
+        f"in-scope files: {names} — add them to paths if the change may need to update them"
+    )
+
+
 def related_tests_warnings(task: TaskSpec, outside: list[str] | None = None) -> list[str]:
     """One bounded advisory, optionally reusing already detected candidates."""
     if outside is None:

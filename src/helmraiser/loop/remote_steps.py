@@ -739,6 +739,7 @@ def prune_remote_runs(
             try:
                 lock_path = _run_lock_path(host, data_dir, run_id)
                 unknown = ledger.get_run(run_id) is None
+                lock: BinaryIO
                 if unknown:
                     # One-shot checks can retire the marker after the host listing.
                     try:

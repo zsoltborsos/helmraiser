@@ -763,12 +763,19 @@ Before accepting with `--yes`, use `helmraiser intake <file> --check`. A fresh c
 throwaway worktree at the commit of the task's local `base:` branch (`refs/heads/<base>`, the
 branch a run starts from), or committed HEAD when the task has no `base:`. It uses the
 project's [verify host](#preflight-and-acceptance-checks) when opted in, with local fallback.
-Check-only never
-opens an editor or writes to the ledger, and leaves an already-valid file byte-for-byte
-unchanged. If intake needs a model proposal, it saves the validated proposal as a draft
-without an approval stamp, even if the check fails. `--check --propose` is also check-only.
-`--check --yes` queues and approves only after a successful check; on check failure it
-leaves the file and ledger unchanged.
+Check-only never opens an editor or writes to the ledger, and leaves an already-valid file
+byte-for-byte unchanged. If intake needs a model proposal, it saves the validated proposal
+as a draft without an approval stamp, even if the check fails. `--check --propose` is also
+check-only. `--check --yes` queues and approves only after a successful check; on check
+failure it leaves the file and ledger unchanged.
+
+Intake prints one plain-text wait notice on stderr, even with `--json`. A fresh result
+includes `check.wait`, which is `null` without a wait or records the elapsed wait in
+`seconds` and the first contention `reason` and `holder` (see
+[Trying commands in the sandbox](#trying-commands-in-the-sandbox)). `--no-wait` requires
+`--check` (exit 2 otherwise). If a fresh check would wait, it exits 4 with the notice and,
+with `--json`, an object with `error` and `busy` on stdout. It runs no check, leaves the task
+file unchanged and writes no cache or queue entry, even with `--yes`.
 
 Both `--check` and `--check --yes` reuse a passing result less than 24 hours old when
 the project, base commit, ordered steps, project defaults used by the check, ordered verify
@@ -782,8 +789,9 @@ the refs to sync or resolve stable setup write roots. A local fallback does not 
 entry unless its reason starts with `ineligible:`; in that case the batch would also run
 locally in a governed run. Use `--check --recheck` to force a fresh check. On a hit, human
 output shows the check time and base commit; JSON reports them as `check.reused.created_at`
-and `check.reused.commit`. Reused checks omit `check.host` and carry no step output:
-`check.steps[].tail` is an empty string for every step.
+and `check.reused.commit`. Reused checks never wait, including with `--no-wait`. They omit
+`check.host` and `check.wait` and carry no step output: `check.steps[].tail` is an empty
+string for every step.
 
 For a newly queued task with `paths:`, `intake --yes` (with or without `--check`)
 appends all tracked related tests it detects if there are at most 20. A related test must use
@@ -1735,6 +1743,7 @@ whole nested dictionaries.
   "notify": true,
   "max_parallel_runs": 2,
   "max_runs_per_project": 1,
+  "max_preflight_checks": 2,
   "worker_poll_seconds": 30,
   "base_sync_interval_seconds": 300,
   "worker_exclude_projects": [],
@@ -1777,8 +1786,11 @@ whole nested dictionaries.
   project (the two runs of an experiment's pair count as one); a top-level setting of
   the same name in `project.toml` overrides it. Both values must be positive integers.
   `max_parallel_runs` limits new starts by the long-running worker (`work --watch`,
-  `worker start`): it counts child processes plus one for a live preflight check.
-  `--max-parallel N` overrides the limit for one invocation. `worker_poll_seconds`
+  `worker start`): it counts child processes plus one for each live preflight check.
+  `max_preflight_checks` (positive integer, default 2) caps running preflight checks per
+  data directory. With both limits at their defaults, two checks occupy both worker slots;
+  raise `max_parallel_runs` to start runs alongside them. `--max-parallel N` overrides
+  `max_parallel_runs` for one invocation. `worker_poll_seconds`
   is how often it re-checks the queue while nothing is eligible. `base_sync_interval_seconds` (default 300) independently limits attempts
   to synchronize dependency-held PR bases per (project, local base branch), including
   failed or skipped attempts. Its cooldown lasts for the supervisor's lifetime.
@@ -2584,7 +2596,7 @@ Security notes:
 
 ### Trying commands in the sandbox
 
-`helmraiser preflight <repo> [--run CMD]… [-- CMD…]` runs commands as verify would, before
+`helmraiser preflight <repo> [--no-wait] [--run CMD]… [-- CMD…]` runs commands as verify would, before
 you queue a task that depends on them:
 
 ```bash
@@ -2597,14 +2609,25 @@ for one) is refused with exit 1, naming the primary checkout to use: preflight t
 primary checkout's HEAD and reads its `.helmraiser/project.toml`, which a run's worktree does
 not have.
 
-Preflight checks from `preflight`, `intake --check`, and scout run one at a time across
-projects on the same machine when they share a Helmraiser data directory. Separate data
-directories do not share the lock. A running check occupies one worker slot. Interactive
-text-mode `helmraiser preflight` reports a wait once on stderr.
+Preflight checks from `preflight`, `intake --check`, and scout run one at a time per
+resolved project, with up to `max_preflight_checks` (default 2) running in a Helmraiser
+data directory. Separate data directories share neither locks nor capacity. A cap of 1
+serializes checks across projects. Admission is not first come, first served. Each running
+check occupies one worker slot.
+
+`preflight` and `intake --check` report the first wait in plain text on stderr, even when
+redirected or with `--json`; scout waits silently. The notice explains whether the check
+is waiting on its project or on machine admission and, when known, names the holder's
+project, task and start time. `preflight --json` returns `wait: null` if there was no wait,
+or a `wait` object with the elapsed `seconds`, `reason` (`project` or `machine`) and
+`holder` (`pid`, `project`, `task`, and UTC ISO `started_at` ending in `Z`, or `null` when
+unknown). Status records instead use Unix seconds for `started_at`. With `--no-wait`, a
+busy check emits the same notice, runs no check and exits 4. With `--json`, stdout then
+contains `error` (the message) and `busy` (the `reason`, `holder`, and `message`).
 
 Preflight uses the project's [verify-stage host](#preflight-and-acceptance-checks) when
-opted in, with local fallback. It still requires local process isolation to be available
-for that fallback.
+opted in, with local fallback. A remote check holds its local slot for its entire duration.
+Preflight still requires local process isolation to be available for the fallback.
 
 When running locally it adds a detached worktree of the repository's HEAD under
 `<worktree_root>/<repo-name>-<hash>` (or the project's explicit `worktree_dir`),
@@ -2629,8 +2652,8 @@ directory lives in `helmraiser-preflight-<id>` under `isolation.tmpdir`, or the 
 temporary directory when unset, and is removed afterwards. The services,
 the worktree and the temporary run directory are removed on every exit, Ctrl-C and
 SIGTERM included; nothing is written to the ledger. Exit codes: 0 when every command
-passed, 1 otherwise, 2 without a command, 130 when interrupted. `--timeout` (600 s) applies
-per command.
+passed, 1 for a failed command or preflight error, 2 without a command, 4 when busy with
+`--no-wait`, and 130 when interrupted. `--timeout` (600 s) applies per command.
 
 ## Remote hosts
 
@@ -2796,7 +2819,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser status` | Queue depth, running runs, runs waiting for the worker to resume them, awaiting approvals, held tasks with their holder runs or unmet-dependency reasons, failures and landings in the last 24 h (`--json`: `failed` and `landed` lists, by when the run ended), provider spend and subscription routing headroom. It refreshes `status.json` only when its content changes |
 | `helmraiser stats [--since 24h\|7d\|30d\|90d\|all] [--project PATH] [--json]` | Read-only run outcomes (including rejected pair arms), review breakdowns, cost, quality, latency, scout funnel and weekly trends |
 | `helmraiser report [--since 24h\|7d\|30d] [--models [--by model\|setup\|pool]] [--json]` | Morning report: Landed, Awaiting your approval, Failed, Cost; `--models` appends a table grouped by implement model, whole setup, or implement model, task size, risk and pool control |
-| `helmraiser preflight <repo> [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
+| `helmraiser preflight <repo> [--no-wait] [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
 | `helmraiser ledger compact [--no-vacuum] [--no-run-files] [--json] [--data-dir PATH]` | Manually slims stored pi tool results and vacuums the ledger with the worker stopped (see [Compacting the ledger](#compacting-the-ledger)) |
 | `helmraiser compare <run-a> <run-b> [--json]` / `helmraiser compare --variant-of <task> [--project P] [--json]` | Judges two runs blind, then reveals their setups (see [Comparing runs](#comparing-runs)) |
@@ -3507,7 +3530,8 @@ The `status.json` object has these fields:
 | `caps_enforced` | boolean | Whether `stop_at` enforcement is active: the `helmraiser caps on` / `off` switch, otherwise on |
 | `paused` | `null` or `{reason, until}` | Queue pause state; `until` is a Unix timestamp or `null` |
 | `held_providers` | object | Provider → `{until, detail, manual}` for active provider holds; `manual` is a boolean, `until` is Unix seconds, and `detail` is the reason or `null`. Expired holds are omitted |
-| `preflight_check` | object or `null` | Live check in this data directory: `pid`, `process_start_token`, `repo` (repository root), and `started_at` (Unix seconds). An absent or stale record yields `null` |
+| `preflight_check` | object or `null` | Earliest live check in this data directory, or `null` if none. Same record shape as `preflight_checks` |
+| `preflight_checks` | list | Live checks in this data directory, oldest first, or `[]`. Each record has `pid`, `process_start_token`, `repo` (repository root), `started_at` (Unix seconds), and `task` (short task ID or `null`). Legacy records may omit `task` |
 | `worker` | object | The background worker: its `worker.json` record (`pid`, `started_at`, `argv`, `log`, `projects`, `exclude_projects`, `max_parallel_runs`) with `state` `running` or `exited`, or `{"state": "none", "leeboard_holds": []}` without a record. A running worker also has `children`: one `{pid, project, run_id, kind, started_at}` per child in flight (`kind` is `run`, `scout`, or `batch`; scout children also have `scout_id`; batch children also have `job_id`, with `project` set to `batch:<job_id>` and `run_id` set to `null`; `run_id` is available for fresh runs after registration via their task lock and child PID, and for selected resumptions), and `errors`: one `{project, stage, error, since, retry_at}` per project whose work currently fails (`stage` is `reconcile`, `task`, `start`, `run` or `scout`; `since` and `retry_at` are Unix timestamps). A running worker also has `skips: [{task_id, reason}]` for all current scheduler skip reasons (invalid tasks, quota, caps and optional [Leeboard holds](#leeboard-optional)), not skip history. The record also carries `code` (`{commit, snapshot}`: the commit of the code snapshot the worker runs, and its directory), `restarted` (`{at, from, to}`, the last restart on new code, commit hashes) after one, and `exit` (`{at, reason, error}`) once the worker has ended: `reason` is `stopped`, `max_runs`, or `error` with `error` saying why |
 
 `worker.leeboard_holds` is the last pass's survey from `worker.active.json`: rows have
@@ -4136,9 +4160,10 @@ serves only.
 `helmraiser work --watch` keeps running instead: it is the long-running worker. It runs
 each run in its own child process (`python -m helmraiser work --once --json --project
 <repo>` with the same data directory and caps flag). Before starting a child, it compares
-`max_parallel_runs` with the number of children plus one for a live preflight check in
+`max_parallel_runs` with the number of children plus one for each live preflight check in
 its data directory. A scout doing preflight counts in both roles, and already-running
-children continue. Independently, `max_runs_per_project` limits each project's
+children continue. At the default limits, two live checks prevent new starts until one ends.
+Independently, `max_runs_per_project` limits each project's
 nonterminal runs (default 1); higher limits permit only opted-in,
 disjoint, dependency-independent tasks. The two runs of an experiment's pair take one of
 those project slots together and a child each. A fresh child temporarily blocks further

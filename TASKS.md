@@ -167,17 +167,6 @@ known issue.
 From the December runtime review: findings and decisions are in
 [docs/design/runtime-review.md](docs/design/runtime-review.md).
 
-### T-18 Rework tripwire
-- Status: next
-- Updated: 2026-12-17
-- Summary: After a second rework, Helmraiser suggests rethinking the task instead of reworking again.
-
-**Evidence:** cost climbed most on tasks reworked three or more times, often because the
-task was wrong.
-
-**Acceptance:** after a run's second coordinator rework, its next step says to rethink or
-rewrite the task, and `stats` counts such runs.
-
 ### T-21 Opt projects into remote verify and evidence separately
 - Status: next
 - Updated: 2026-12-17

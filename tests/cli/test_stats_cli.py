@@ -1,4 +1,4 @@
-"""CLI stats opens only an existing, current ledger and never mutates it."""
+"""CLI stats opens only an existing, supported ledger and never mutates it."""
 
 import json
 import re
@@ -52,6 +52,21 @@ def test_json_read_only(tmp_path, monkeypatch):
     human = runner.invoke(app, ["stats", "--data-dir", str(tmp_path)])
     assert human.exit_code == 0
     assert "landed=0" in human.output and "$0.00" in human.output
+
+
+def test_stats_breakdown_cli_human_empty(tmp_path, monkeypatch):
+    monkeypatch.setattr("helmraiser.loop.stats.load_config", lambda: {})
+    with Ledger(tmp_path / "helmraiser.db"):
+        pass
+    result = runner.invoke(app, ["stats", "--data-dir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[0] == "Stats (7d)"
+    assert "landed=0" in result.output
+    assert "pair_rejected=0" in result.output
+    assert "Cost: $0.00" in result.output
+    assert "Review:" in result.output
+    assert "Failures: none" in result.output
+    assert "Scout cohorts:" in result.output
 
 
 def test_invalid_and_missing(tmp_path):

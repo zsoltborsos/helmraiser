@@ -810,8 +810,8 @@ def stats(
     as_json: bool = typer.Option(False, "--json"),
     data_dir: Path | None = typer.Option(None, "--data-dir"),
 ) -> None:
-    """Read-only outcome, cost, latency and scout-funnel aggregates."""
-    from helmraiser.loop.stats import WINDOWS, build_stats
+    """Read-only outcome, review, cost, latency and scout-funnel aggregates."""
+    from helmraiser.loop.stats import WINDOWS, build_stats, render_stats
 
     if since not in WINDOWS:
         _fail(
@@ -827,12 +827,7 @@ def stats(
     if as_json:
         typer.echo(json.dumps(data))
     else:
-        typer.echo(f"Stats ({since})")
-        typer.echo("Runs: " + ", ".join(f"{k}={v}" for k, v in data["runs"]["overall"].items()))
-        typer.echo(
-            f"Cost: ${data['cost']['total_usd']:.2f}; first-time-right: {data['quality']['first_time_right']['count']}"
-        )
-        typer.echo(f"Scout cohorts: {len(data['scouts'])}; weekly buckets: {len(data['weekly'])}")
+        typer.echo(render_stats(data))
 
 
 def report(

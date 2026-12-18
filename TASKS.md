@@ -182,19 +182,6 @@ configurable) that the worker still counts as slots; `intake --check` reports a 
 holder's project, task and start time (text and `--json`), and `--no-wait` fails fast with
 that notice.
 
-### T-29 Require a reason to approve over severe findings
-- Status: next
-- Updated: 2026-12-17
-- Summary: Approving a run whose last review still lists a severe finding needs a written reason, kept in the ledger and counted by `stats`.
-
-**Evidence:** in the severity replay, nearly all severe findings were real, and five real defects
-were approved over them with no recorded reason. Changing the reviewer's wording lowered its
-recall instead (see [docs/design/review-replay.md](docs/design/review-replay.md)).
-
-**Acceptance:** `approve`, `land` and `pick` refuse a run whose last review has a severe finding
-unless `--note` is given; the note is stored with the approval, shown by `show`, and `stats`
-counts approvals over severe findings, with and without a note.
-
 
 ### T-14 Evaluation pack
 - Status: next

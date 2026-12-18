@@ -249,3 +249,8 @@ command cannot delete; not confirmed. The stuck run also has no ledger row.
 Fixed: a refused drop now reports git's error and exit status, unlocks and force-removes the
 worktree, and removes a leftover of the host's own mirror directly. After five refused passes
 pruning records `host_drop_abandoned` and stops trying that run.
+
+The first drop after the fix reported the stuck tree's cause: `git worktree remove` exits 128
+with "is not a working tree", so git had already dropped its record of it, and the tree has no
+`.git` file naming the mirror. Recovery refuses it as unproven, by design; it will be abandoned
+after five passes, and the owner removes it by hand on the host.

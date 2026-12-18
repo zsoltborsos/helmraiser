@@ -533,6 +533,40 @@ def test_queue_does_not_add_tests_to_already_queued_task(
     assert "related_tests_added" not in result.spec.extra["intake"]
 
 
+@pytest.mark.parametrize("queued_in", ["file", "ledger"])
+def test_queue_related_cap_already_queued(widget_project, configured_config, tmp_path, queued_in):
+    extras = [f"tests/test_extra{n:02}.py" for n in range(20)]
+    for path in extras:
+        (widget_project / path).write_text("from src.widget import widget\n", encoding="utf-8")
+    subprocess.run(["git", "add", *extras], cwd=widget_project, check=True)
+    status = "queued" if queued_in == "file" else "draft"
+    spec = _task(
+        widget_project,
+        configured_config,
+        status=status,
+        acceptance=ACCEPTANCE.replace(f"pytest {TEST_PATH}", "pytest -q"),
+    )
+    ledger = Ledger(tmp_path / "ledger.db")
+    if queued_in == "ledger":
+        ledger.upsert_task(
+            replace(spec, status="queued"), spec.source_path.read_text(encoding="utf-8")
+        )
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path)
+
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    assert isinstance(result, intake.Queued)
+    assert result.related_tests_count == 21
+    assert result.related_tests_added == []
+    assert result.spec.paths == spec.paths
+    assert "related_tests_added" not in result.spec.extra["intake"]
+    assert result.notes == [
+        f"tests outside paths exercise in-scope files: {', '.join(extras[:10])} and 11 more"
+        " (intake adds only the 20 most relevant when it first queues the task)"
+        " — add them to paths if the change may need to update them"
+    ]
+
+
 def test_queue_skips_related_tests_when_edited(widget_project, configured_config, tmp_path):
     spec = _task(widget_project, configured_config, acceptance=ACCEPTANCE)
     prepared = _prepare_for_queue(spec, configured_config, tmp_path)

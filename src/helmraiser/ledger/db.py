@@ -2390,6 +2390,32 @@ class Ledger:
             key=lambda mark: (mark["started_at"], mark["scout_id"]),
         )
 
+    def add_idle_seconds(self, project: str, now: float, seconds: float) -> None:
+        hour = datetime.fromtimestamp(now, UTC).strftime("%Y%m%dT%H")
+        key = f"idle_seconds:{hour}:{project}"
+        with self._write() as conn:
+            previous = float(self._get_state(conn, key) or 0.0)
+            self._set_state(conn, key, str(previous + seconds))
+
+    def idle_seconds(
+        self, since: float | None, project: str | None = None, *, now: float | None = None
+    ) -> dict[str, float]:
+        """Sum whole UTC hour buckets, including the hours containing since and now."""
+        now = time.time() if now is None else now
+        if since is not None and since > now:
+            return {}
+        first = datetime.fromtimestamp(since, UTC).strftime("%Y%m%dT%H") if since is not None else ""
+        last = datetime.fromtimestamp(now, UTC).strftime("%Y%m%dT%H")
+        totals: dict[str, float] = {}
+        rows = self._get_conn().execute(
+            "SELECT key, value FROM queue_state WHERE key GLOB 'idle_seconds:*'"
+        )
+        for row in rows:
+            _, hour, path = row["key"].split(":", 2)
+            if first <= hour <= last and (project is None or path == project):
+                totals[path] = totals.get(path, 0.0) + float(row["value"])
+        return totals
+
     def pause_queue(self, reason: str, until: float | None = None) -> None:
         """Pause dispatch until ``until`` (epoch seconds; None = until resumed)."""
         with self._write() as conn:

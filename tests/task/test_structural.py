@@ -694,7 +694,11 @@ def test_related_tests_warnings_limit(tmp_path, monkeypatch, count):
     remainder = f" and {count - 10} more" if count > 10 else ""
     expected = [
         f"tests outside paths exercise in-scope files: {', '.join(names[:10])}{remainder}"
-        + (f" ({count} total; none automatically added: limit is 20)" if count > 20 else "")
+        + (
+            " (intake adds only the 20 most relevant when it first queues the task)"
+            if count > 20
+            else ""
+        )
         + " — add them to paths if the change may need to update them"
     ]
     assert related_tests_warnings(spec) == expected

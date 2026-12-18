@@ -322,8 +322,8 @@ def related_tests_warnings(task: TaskSpec, outside: list[str] | None = None) -> 
     return [
         f"tests outside paths exercise in-scope files: {names}"
         + (
-            f" ({len(outside)} total; none automatically added: limit is "
-            f"{RELATED_TESTS_AUTO_ADD_LIMIT})"
+            f" (intake adds only the {RELATED_TESTS_AUTO_ADD_LIMIT} most relevant "
+            "when it first queues the task)"
             if len(outside) > RELATED_TESTS_AUTO_ADD_LIMIT
             else ""
         )

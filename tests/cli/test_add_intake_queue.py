@@ -2553,16 +2553,17 @@ class TestRelatedTestsOutsidePaths:
         if as_json:
             payload = json.loads(result.output)
             assert payload["related_tests_added"] == []
-            assert payload["related_tests_would_add"] == (names if count <= 20 else [])
+            assert payload["related_tests_would_add"] == sorted(names[:20])
             assert payload["related_tests_count"] == count
             notes = " ".join(payload["notes"])
         else:
-            notes = result.output
-        if count <= 20:
-            assert "Would add related tests to paths:" in notes
-        else:
-            assert "21 total; none automatically added: limit is 20" in notes
-            assert "add them to paths if" in notes
+            notes = " ".join(result.output.split())
+        assert "Would add related tests to paths:" in notes
+        if count == 21:
+            assert "cut to the 20 most relevant" in notes
+            assert "1 left out" in notes
+            assert names[20] in notes
+            assert "add them to paths if the change may need to update them" in notes
 
     @pytest.mark.parametrize("as_json", [False, True])
     @pytest.mark.parametrize("ledger_status", ["queued", "running"])
@@ -2629,30 +2630,66 @@ class TestRelatedTestsOutsidePaths:
             "tests/other.test.tsx",
         ]
 
-    @pytest.mark.parametrize("count", [20, 21])
-    def test_all_or_none_cap(self, task, data_dir, ledger, monkeypatch, count):
+    @pytest.mark.parametrize("count", [20, 21, 30])
+    def test_related_cap_check_and_queue(self, task, data_dir, ledger, monkeypatch, count):
         use_adapter(monkeypatch, None)
+        TestIntakeCheck.preflight(monkeypatch, "green")
         repo = task.parent.parent
-        # Use the real detector, including its sorting and tracked-file rules.
-        for n in range(count - 1):
-            (repo / f"tests/extra{n}.test.tsx").write_text(
-                "import { IconSymbol } from '../src/widgets/icon-symbol';\n"
-            )
+        extras = [f"tests/extra{n:02}.test.tsx" for n in range(21 if count == 30 else 19)]
+        for name in extras:
+            (repo / name).write_text("import { IconSymbol } from '../src/widgets/icon-symbol';\n")
+        # Name-only matches sort before importers, but rank after them.
+        name_only = [
+            f"tests/aaa-{n:02}/icon-symbol.test.tsx" for n in range(count - len(extras) - 1)
+        ]
+        for name in name_only:
+            path = repo / name
+            path.parent.mkdir()
+            path.write_text("")
         subprocess.run(["git", "-C", str(repo), "add", "tests/"], check=True)
+        importers = [*extras, "tests/other.test.tsx"]
+        expected = importers[:20]
+        omitted = [*importers[20:], *name_only]
+        cut_prefix = "Related tests cut to the 20 most relevant"
+        cut_notes = (
+            [
+                f"{cut_prefix} (direct importers first; 20 of {count} selected; "
+                f"{count - 20} left out). Other tests outside paths may still exercise "
+                f"in-scope files: {', '.join(omitted)} — add them to paths if the change "
+                "may need to update them"
+            ]
+            if omitted
+            else []
+        )
+
+        original = task.read_bytes()
+        with monkeypatch.context() as check_only:
+            TestIntakeCheck.no_ledger(check_only)
+            preview = invoke("intake", str(task), "--check", "--json", data_dir=data_dir)
+        assert preview.exit_code == 0, preview.output
+        assert task.read_bytes() == original
+        assert ledger.list_tasks() == []
+        preview_payload = json.loads(preview.output)
+        assert preview_payload["related_tests_added"] == []
+        assert preview_payload["related_tests_would_add"] == expected
+        assert preview_payload["related_tests_count"] == count
+        assert [
+            note for note in preview_payload["notes"] if note.startswith(cut_prefix)
+        ] == cut_notes
+
         result = invoke("intake", str(task), "--yes", "--json", data_dir=data_dir)
         assert result.exit_code == 0, result.output
         payload = json.loads(result.output)
+        assert payload["related_tests_added"] == expected
+        assert payload["related_tests_would_add"] == []
         assert payload["related_tests_count"] == count
-        saved = parse_task(task.read_text(), task, {})
-        if count == 20:
-            assert len(payload["related_tests_added"]) == 20
-            assert saved.paths == (self.SOURCE, *payload["related_tests_added"])
-        else:
-            assert payload["related_tests_added"] == []
-            assert saved.paths == (self.SOURCE,)
-            assert "21 total; none automatically added: limit is 20" in " ".join(payload["notes"])
-            assert "related_tests_added" not in saved.extra["intake"]
-        assert ledger.list_tasks()[0]["snapshot"] == task.read_text()
+        assert [note for note in payload["notes"] if note.startswith(cut_prefix)] == cut_notes
+        document = task.read_text()
+        saved = parse_task(document, task, {})
+        assert saved.paths == (self.SOURCE, *expected)
+        assert saved.extra["intake"]["related_tests_added"] == expected
+        (row,) = ledger.list_tasks()
+        assert row["snapshot"] == document
 
     @pytest.mark.parametrize("scope", ["absent", "unmatched", "covered"])
     def test_no_additions(self, task, data_dir, monkeypatch, scope):

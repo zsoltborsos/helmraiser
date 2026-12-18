@@ -61,12 +61,13 @@ from helmraiser.task.project import (
 )
 from helmraiser.task.schema import protected_path_errors, validate_task
 from helmraiser.task.structural import (
-    RELATED_TESTS_AUTO_ADD_LIMIT,
     body_outside_paths_warnings,
     large_budget_warnings,
     outside_paths_warnings,
+    related_tests_cut_note,
     related_tests_outside_scope,
     related_tests_warnings,
+    split_ranked_related_tests,
     structural_reason,
 )
 from helmraiser.utils.markdown import serialize_frontmatter
@@ -812,13 +813,16 @@ class Prepared:
     def preview(self) -> RelatedTestsPreview:
         candidates = related_tests_outside_scope(self.spec.paths, self.spec.project)
         notes = _scope_warnings(self.spec)
-        if candidates and len(candidates) <= RELATED_TESTS_AUTO_ADD_LIMIT and not self.was_queued:
-            notes.append("Would add related tests to paths: " + ", ".join(candidates))
+        if candidates and not self.was_queued:
+            would_add, omitted = split_ranked_related_tests(candidates)
+            notes.append("Would add related tests to paths: " + ", ".join(would_add))
+            if omitted:
+                notes.append(related_tests_cut_note(len(would_add), omitted))
             notes.append(
                 "Preview only: additions require a task that is neither queued nor active "
                 "in the ledger; check-only does not inspect ledger state."
             )
-            return RelatedTestsPreview(len(candidates), candidates, notes)
+            return RelatedTestsPreview(len(candidates), would_add, notes)
         notes += related_tests_warnings(self.spec, candidates)
         return RelatedTestsPreview(len(candidates), [], notes)
 
@@ -913,6 +917,7 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
         return Queued(key, spec, notes, 0, [])
 
     additions: list[str] = []
+    omitted: list[str] = []
     count = 0
     if not prepared.edited:
         existing = ledger.get_task(spec.task_id)
@@ -924,12 +929,11 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
         count = len(candidates)
         if (
             candidates
-            and count <= RELATED_TESTS_AUTO_ADD_LIMIT
             and not prepared.was_queued
             and (existing is None or existing["status"] != "queued")
             and not active
         ):
-            additions = candidates
+            additions, omitted = split_ranked_related_tests(candidates)
             stamp = dict(spec.extra["intake"])
             recorded = stamp.get("related_tests_added")
             previous = (
@@ -956,6 +960,8 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
         return Refused(str(exc), check=prepared.check)
     if additions:
         notes.append("Added related tests to paths: " + ", ".join(additions))
+        if omitted:
+            notes.append(related_tests_cut_note(len(additions), omitted))
     return Queued(key, spec, notes, count, additions)
 
 

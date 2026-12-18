@@ -2579,17 +2579,31 @@ helmraiser host check builder
 helmraiser host enable builder ~/code/myrepo
 ```
 
+The example enables both stages. For a project not yet opted in, use
+`helmraiser host enable builder ~/code/myrepo --stage verify` to run verify remotely
+and keep evidence local.
+
 These commands use local `~/.helmraiser/config.json`. `hosts` maps each name to `ssh`
 (`user@address`), `port` (default 22), `slots` (default 1), an absolute remote `root`
 (`host add` defaults to `/home/<user>/helmraiser-host`), and optional local `identity`.
-`remote_projects` maps the resolved primary checkout path to an ordered list of host
-names. Projects are local by default. `host list` shows hosts and their opt-ins;
-`host disable <name> <project-dir>` removes that pairing; `host remove <name>` removes
-the registration and its opt-ins, not files on the host. All six commands accept
-`--json`. `host check <name>` probes SSH, tools and Docker, and syncs the Helmraiser
-commit the local process is running. Dispatch syncs the same commit if needed too:
-Helmraiser pushes it to the host's code store, builds a venv under `code/<commit>` in
-the host root, and reuses that venv when the commit is already ready.
+`remote_projects` maps each resolved primary checkout path to either an ordered list
+of host names for both stages (for example, `["builder"]`) or an object with separate
+ordered lists under `verify` and `evidence` (for example, `{"verify": ["builder"]}`).
+An omitted stage has no opt-in. Projects are local by default.
+
+`host enable` and `host disable` accept `--stage verify|evidence|both` (default `both`).
+Their JSON output always includes `stages`, the list of stages the command applied to.
+`host list --json` gives each host a `projects` list of paths that use it in either
+stage and a `stages` mapping from each of those paths to the stages it serves.
+In text output, single-stage paths have a ` (verify)` or ` (evidence)` suffix;
+paths that use the host for both stages have no suffix. `host remove <name>` removes
+the registration and its opt-ins in both stages, not files on the host.
+
+All six commands accept `--json`. `host check <name>` probes SSH, tools and Docker,
+and syncs the Helmraiser commit the local process is running. Dispatch syncs the
+same commit if needed too: Helmraiser pushes it to the host's code store, builds a
+venv under `code/<commit>` in the host root, and reuses that venv when the commit is
+already ready.
 
 ### Batch placement and results
 
@@ -2604,7 +2618,7 @@ list each machine's tool directory and install the same tool versions on all mac
 This check does not scan the verify or evidence shell bodies.
 
 For each eligible batch, Helmraiser takes the first free slot among the project's
-hosts in opt-in order. Slots are local lock files at
+hosts in opt-in order for the batch's stage. Slots are local lock files at
 `<data dir>/hosts/<name>/slot-*.lock`, held for one batch. A run is not pinned to a
 host. Helmraiser first pushes the batch's head and base to the project's bare mirror
 on the host. With a nonempty `[remote] refs` list, Helmraiser disables automatic tag
@@ -2619,12 +2633,13 @@ fetched back into the local run directory; `diff.patch` is written locally. Chan
 in the host worktree are not copied back. The host resets and cleans the worktree for
 a later batch, keeping ignored files such as setup dependencies until cleanup.
 
-Without an opt-in the batch runs locally without a host event. An ineligible batch,
-no free slot, or a host operation failure (for example a mirror push or output
-transfer failure) runs locally and records `host_fallback` with the reason. A failed
-remote setup runs the batch locally and records `host_setup_failed`. A completed
-remote batch records `host_batch`; a failed step in that batch counts as a normal
-step failure and does not trigger a local rerun.
+Without an opt-in the batch runs locally without a host event. This includes a batch
+with no registered host opted in for its stage, even if the other stage is remote.
+An ineligible batch, no free slot, or a host operation failure (for example a mirror
+push or output transfer failure) runs locally and records `host_fallback` with the
+reason. A failed remote setup runs the batch locally and records `host_setup_failed`.
+A completed remote batch records `host_batch`; a failed step in that batch counts
+as a normal step failure and does not trigger a local rerun.
 
 `helmraiser show <run>` prints one `hosts:` line per batch or fallback event, in
 ledger order. For example:

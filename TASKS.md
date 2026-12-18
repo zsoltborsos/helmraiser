@@ -222,15 +222,6 @@ counts approvals over severe findings, with and without a note.
 **Acceptance:** a project can declare co-change rules that intake applies to a task's
 paths; rules marked warn-only only warn.
 
-### T-26 Cleanup and housekeeping lenses
-- Status: next
-- Updated: 2026-12-17
-
-**Evidence:** code cleanup and state-file upkeep are not covered by any lens.
-
-**Acceptance:** lenses `cleanup` and `housekeeping` as in the design; housekeeping drafts
-carry the state files in scope and a format check.
-
 ### T-14 Evaluation pack
 - Status: next
 - Updated: 2026-12-16

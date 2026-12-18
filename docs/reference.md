@@ -3124,7 +3124,10 @@ Plain-text output covers every section: overall and per-project run counts, cost
 by stage, review and quality breakdowns, coordinator reworks, scope requests,
 remote-host usage, failure classes, latency, a weekly table, and a scout-cohort
 summary. Rates print as whole percentages, money to cents, and unavailable values
-as `-`.
+as `-`. Maintenance rows follow the scout summary: `Idle maintenance:` gives each
+project's available idle hours and scout count. Indented lens lines show scouts,
+drafts written, `queued_ever`, landed, dropped by class, first-review pass as
+`passed/reviewed`, and cost per landed draft (`n/a` when none landed).
 
 All sections are always present. Rates are fractions rounded to three decimal
 places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
@@ -3271,6 +3274,46 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
     This is cooldown only, not other start gates. An unavailable repository has
     null next eligibility and a short `scheduling_error`; healthy rows have null
     `scheduling_error`. Other projects' rows still return.
+- `maintenance`: idle-only scout cohorts, using the same window and project
+  filter. An idle scout has both a scout row and an idle marker in the ledger.
+  The window selects scouts by start time; drafts come from their linked
+  `scout_drafts` rows, even before the scout saves its final draft list.
+  - `projects` is sorted by `project` and includes configured focus projects,
+    projects with selected idle scouts, and projects with idle time in the
+    window. Each row gives `project`, `idle_hours_available`, `idle_scouts`,
+    `succeeded`, `failed`, `running`, `drafts_written`, and `scout_cost_usd`.
+    `running` counts all scouts not yet succeeded or failed, and `scout_cost_usd`
+    sums the selected scouts' spend.
+  - `idle_hours_available` is sampled by the running watch worker only while
+    `routing.scout.idle.enabled` is true. The project must meet its HEAD idle
+    threshold and have no queued tasks or nonterminal runs; no scout has to
+    start. The first idle observation sets a baseline. Consecutive idle
+    observations credit the elapsed seconds up to 120 seconds or twice the
+    worker poll interval, whichever is greater. A non-idle observation or an
+    observed queue pause breaks that baseline. The worker credits the UTC hour
+    of the later observation, and stats sums whole buckets, including the hour
+    containing the cutoff. `all` has no lower cutoff. Hours are rounded to two
+    decimal places; stats cannot reconstruct time the worker did not sample.
+  - `lenses` is sorted by `project` and `lens`. A row appears only if it has a
+    selected idle scout. Along with those two keys, each row has the same scout
+    and draft counts and scout cost as a project row (`idle_scouts`, `succeeded`,
+    `failed`, `running`, `drafts_written`, `scout_cost_usd`), but no idle-hours
+    field. `queued_ever` counts the grid's ever-queued drafts: the task is
+    currently queued or has had a run. `pending`, `queued`, `landed`, `dropped`,
+    and `failed_drafts` use the grid's current outcomes, so a drop after landing
+    still counts as landed. `dropped_by_class` always has `wrong`, `unwanted`,
+    `duplicate`, `unusable`, and `unclassified`. The drop class for “not worth
+    it” is `drafts drop --class unwanted`; `--reason` remains free text.
+  - Each lens row's `first_review` takes the earliest run of each ever-queued
+    draft's task, ordered by run start time then run ID, and that run's first
+    `review_verdict` event by event ID. `reviewed` counts drafts with such a
+    verdict, `passed` counts `pass` verdicts, and `rate` is `passed / reviewed`
+    or `null` with none reviewed. Later verdicts or retries cannot change the
+    first-review result.
+  - `run_cost_usd` sums all runs of the lens's draft tasks, regardless of when
+    they started or how they ended, including retries, reworks and rejected
+    pair arms. `cost_per_landed_usd` divides `scout_cost_usd + run_cost_usd` by
+    `landed`, or is `null` with none landed.
 - `weekly`: oldest-first UTC Monday ISO-week buckets, including zero weeks,
   capped at the newest 26 overlapping weeks. `week` is `YYYY-Www`; `landed`,
   `failed`, `pair_rejected`, and `first_time_right_rate` use run-start cohorts and

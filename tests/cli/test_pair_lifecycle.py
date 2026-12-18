@@ -188,8 +188,8 @@ def _seed_severe_review(ledger, run_id, verdict="concerns"):
 
 
 def test_pick_severe_note_refuses_before_recording(
-    tmp_project, data_dir, pi, reading
-):  # noqa: F811
+    tmp_project, data_dir, pi, reading  # noqa: F811
+):
     task_id = queue_task(tmp_project, data_dir)
     start_experiment(data_dir)
     x, y, _ = work(data_dir=data_dir)
@@ -264,8 +264,8 @@ def test_pick_severe_note_refusal_text(tmp_project, data_dir, pi, reading):  # n
 
 
 def test_pick_severe_note_delivers_and_records_stdin(
-    tmp_project, data_dir, pi, reading
-):  # noqa: F811
+    tmp_project, data_dir, pi, reading  # noqa: F811
+):
     task_id = queue_task(tmp_project, data_dir)
     start_experiment(data_dir)
     x, y, _ = work(data_dir=data_dir)

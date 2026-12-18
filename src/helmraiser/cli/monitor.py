@@ -686,6 +686,14 @@ def status(
             markup=False,
             soft_wrap=True,
         )
+    idle_scouts = payload["scouts"]["idle"]
+    if idle_scouts["enabled"]:
+        for row in idle_scouts["projects"]:
+            reason = row["wait_reason"]
+            state = (
+                f"ready (next lens {row['next_lens']})" if reason is None else f"waiting ({reason})"
+            )
+            console.print(f"Idle scout: {row['project']} {state}", markup=False, soft_wrap=True)
     for job in payload["batches"]["active"]:
         job_id = job["job_id"]
         if job["status"] == "running":

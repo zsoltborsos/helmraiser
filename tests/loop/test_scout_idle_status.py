@@ -1,7 +1,14 @@
 """Status projects the ledger's idle scout state without reading Git."""
 
-import pytest
+import json
+import re
+from types import SimpleNamespace
 
+import pytest
+from typer.testing import CliRunner
+
+from helmraiser.cli import app, monitor
+from helmraiser.config import save_config
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import scout_state
 from helmraiser.loop.status import build_scout_status
@@ -211,3 +218,35 @@ def test_scout_idle_worker_status_marks_running_and_recent_even_disabled(tmp_pat
         ("idle-recent", True),
         ("ordinary-recent", False),
     ]
+
+
+def test_scout_idle_worker_human_status(tmp_path, monkeypatch):
+    ready, waiting = tmp_path / "a-ready", tmp_path / "b-waiting"
+    data_dir = tmp_path / "data"
+    ledger = Ledger(data_dir / "helmraiser.db")
+    ledger.observe_head(str(ready), "head-1", 172800.0)
+    config = idle_config(waiting, ready)
+    save_config(config)
+    monkeypatch.setenv("COLUMNS", "120")
+    monkeypatch.setattr(monitor, "time", SimpleNamespace(time=lambda: NOW))
+    runner = CliRunner()
+    args = ["status", "--data-dir", str(data_dir)]
+
+    def idle_lines():
+        result = runner.invoke(app, args, catch_exceptions=False)
+        assert result.exit_code == 0, result.output
+        output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+        return [line for line in output.splitlines() if line.startswith("Idle scout:")]
+
+    assert idle_lines() == [
+        f"Idle scout: {ready} ready (next lens docs)",
+        f"Idle scout: {waiting} waiting (not idle)",
+    ]
+    snapshot = json.loads((data_dir / "status.json").read_text())
+    machine = runner.invoke(app, [*args, "--json"], catch_exceptions=False)
+    assert machine.exit_code == 0, machine.output
+    assert json.loads(machine.output)["scouts"] == snapshot["scouts"]
+
+    config["routing"]["scout"]["idle"]["enabled"] = False
+    save_config(config)
+    assert idle_lines() == []

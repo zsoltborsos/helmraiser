@@ -159,6 +159,8 @@ While awaiting **merge** approval, fix with
 `helmraiser rework <run> --note "<feedback>"`, never by editing the run branch by
 hand. A note names the change and the output wanted; it never predicts a behaviour
 change you have not reproduced, because the implementer builds the prediction.
+After a run’s second coordinator rework, rethink or rewrite the task instead of requesting a third rework.
+
 PR delivery removes the worktree and records delivery before the PR merges.
 While the PR remains OPEN, `helmraiser rework <run> --note '<feedback>'` restores
 its worktree and hands the same run back for implementation and governed checks;

@@ -416,7 +416,8 @@ null and `status` is the task's status; with a pick they are the picked run's.
 {"state": "awaiting_pick", "picked": false, "pick": null, "decided_by": null,
  "x": {"run_id": "…", "status": "awaiting_approval", "pending": "merge", "verdict": "pass",
        "cost_usd": 0.7, "failure_reason": null, "branch_name": "…", "pr_url": null,
-       "stage": null, "started_at": "…", "ended_at": "…"},
+       "stage": null, "started_at": "…", "ended_at": "…",
+       "coordinator_reworks": 0, "rethink_task": false},
  "y": {"…": "…"}}
 ```
 
@@ -428,8 +429,10 @@ null and `status` is the task's status; with a pick they are the picked run's.
 | `picked` | The pair has a pick; `pick` and `decided_by` say which | The picked run's: 0, or 1 when it failed |
 | `under_way` | Only with `timed_out`: an arm is still running or waits for the worker | 124 |
 
-`x` and `y` never carry an arm. `wait <run>` on a run of a pair waits for that run alone,
-with no `pair` object.
+`x` and `y` never carry an arm name or model. A label awaiting merge approval has
+`coordinator_reworks` and `rethink_task`; for an unpicked pair, the text gives the
+pair's next step rather than a rethink hint. `wait <run>` on a run of a pair waits
+for that run alone, with no `pair` object.
 
 **`helmraiser show <task>`**, when the task's latest run is one of a pair, shows the
 pair's runs side by side instead of one run. `--json`:
@@ -2690,8 +2693,9 @@ The condition is checked before sleeping, and sleeps never pass the deadline.
 Waiting only reads the ledger: it writes no status file, starts no work and takes
 no owner action. There is no intermediate output. On return, `--json` prints one
 object with these fields; errors instead print `{"error": "…"}`. Ctrl-C is silent.
-Human output summarizes the run, optional details and approval guidance; a human
-timeout notice goes to stderr.
+Human output summarizes the run, optional details and approval guidance. For a run
+awaiting merge approval at the rework tripwire, it adds a rethink hint after the
+approve line. A human timeout notice goes to stderr.
 
 | Field | Type | Meaning |
 |-------|------|---------|
@@ -2710,6 +2714,8 @@ timeout notice goes to stderr.
 | `ended_at` | ISO-8601 string (UTC) or null | Run end time |
 | `timed_out` | boolean | Deadline elapsed before the condition was met |
 | `scope_request` | object, optional | Pending scope request `{paths, reason}`, when available |
+| `coordinator_reworks` | integer, optional | Feedback reworks, excluding rebase-only requests; present only when `pending` is `merge`, including zero |
+| `rethink_task` | boolean, optional | At least two coordinator reworks; present only when `pending` is `merge` |
 | `parked` | object, optional | `{provider, until}` for `resuming` at `review` while the reviewer's provider hold is active. `until` is epoch seconds and `provider` is `hidden` for a blinded run |
 
 A task timing out without an eligible new run keeps `task_id`, `status: "queued"`
@@ -2776,8 +2782,10 @@ but the mark of `--reveal`.
 Human output begins with `pr: <url>` when available; JSON keeps the unchanged `pr_url`
 field. PR approval also ends its human output with the bare URL, so
 `helmraiser approve <run> | tail -1` returns it (approval JSON is unchanged).
-The text is one `label: value` line per field (null fields and a zero `rework_rounds` are
-left out; `worktree_path` ends with `(exists)` or `(missing)`), then the limits:
+The text uses `label: value` lines (null fields and a zero `rework_rounds` are left out;
+`worktree_path` ends with `(exists)` or `(missing)`). It shows `coordinator_reworks`
+when there is any rework history and a `next:` rethink hint when the run is at the
+tripwire and awaiting merge approval. The limits follow:
 
 ```
 iterations: 8 of 8 (rework_allowance)
@@ -2787,7 +2795,9 @@ minutes: 12.0 of 53.3
 
 `--json` prints one flat object. `worktree_exists` is true when `worktree_path` is a
 directory now. `pending_approval` is `plan`, `scope` or `merge` only while an approval is
-pending, otherwise null. `rework_rounds` counts the owner's rework requests.
+pending, otherwise null. `rework_rounds` counts all rework requests; `coordinator_reworks`
+excludes rebase-only requests. `rethink_task` is true at two or more coordinator reworks,
+regardless of run status. All three fields are always present.
 `landed_outside` is `{commit, note}` for a run recorded with `record-landed`, otherwise null.
 `last_land` is the last `helmraiser land` attempt on a run whose PR is delivered, since its
 latest rework: `{result, step, error, at}`, with `result` `merged`, `failed` or `blocked`
@@ -3313,9 +3323,13 @@ helmraiser status --json | jq '{queued_count, awaiting_count, running: (.running
 
 Each row carries the same identity keys — `run_id`, `task`, `project`, `id` and `title` —
 plus its own fields. An `awaiting` row also names where to review the run: `worktree`,
-`branch` and `base_commit`. A paired run's row in any of the three lists has the same
-`pair` object as in `running`. A `failed` row's `reason` names no model while the run is
-one of an unpicked pair.
+`branch` and `base_commit`. Awaiting rows with rework history carry `rework_rounds`,
+`reworks`, `coordinator_reworks` and `rethink_task`; the last two are the feedback rework
+count and whether it has reached two. Human status gives a rethink hint for each
+merge-pending run at the tripwire, except arms of unpicked pairs. It offers `merge rework:`
+only if a merge-pending run that can be reworked is below the tripwire.
+A paired run's row in any of the three lists has the same `pair` object as in `running`.
+A `failed` row's `reason` names no model while the run is one of an unpicked pair.
 
 The Omarchy widget reads the count keys `queued_count`, `awaiting_count` and
 `failed_24h_count`.
@@ -3367,6 +3381,8 @@ least one task, skipping one, or honouring a
 `Batch:` summary with outcome counts, total cost and time, each run, skipped tasks,
 provider holds, and any pause. `summary.counts` includes `resuming` only when at least
 one outcome parked at review; the human summary counts it as `resuming` too.
+Each `work --json` run outcome includes `coordinator_reworks`, the number of feedback
+reworks (zero for a fresh run). The compact batch summary rows do not include this field.
 `work` also sends that one-line summary through
 `notify-send` when available. Set `"notify": false` in `~/.helmraiser/config.json` to turn
 desktop notifications off, or pass `--no-notify` for one invocation.
@@ -3738,6 +3754,12 @@ preserved verbatim. The request closes that approval as `rework` and atomically 
 `rework_requested` with the note, last review's findings, round and budget extension.
 It hands the same run back at `resuming` / `implement`, without spawning pi.
 
+At the second coordinator rework, Helmraiser advises rethinking the task at merge
+approval instead of recommending another rework: reject the run with a note, then
+rewrite or split the task file before queueing it again. Any rework with feedback
+counts, including `--rebase` with `--note`; `--rebase` alone does not. This tripwire
+is advisory: `approve` still delivers the run as it is, and `rework` is not blocked.
+
 For an open PR, reopening retains the run ID, branch and PR URL without changing historical
 approvals. It fetches the published branch from `origin` and restores a removed worktree
 at that head; local-ahead or divergent branches and dirty trees are refused, never reset.
@@ -3828,8 +3850,12 @@ termination, while its usage still accumulates. Later resumes retain these recor
 extensions without granting another one.
 
 `summary.md`, `report` and `status` show ordered rework rounds and full notes. Report
-JSON adds `rework_rounds` and `reworks` only for reworked entries; status JSON also
-exposes history for awaiting and recent terminal runs independently of summary files.
+JSON adds `rework_rounds` and `reworks` only for reworked entries. Reworked entries
+in its awaiting lane also include `coordinator_reworks` and `rethink_task`: the count
+excluding rebase-only requests and whether it has reached two. At the tripwire the
+report's merge-approval guidance replaces the rework offer with a rethink hint.
+Status JSON also exposes history for awaiting and recent terminal runs independently
+of summary files.
 
 ### Running the queue
 

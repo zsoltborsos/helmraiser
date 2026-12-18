@@ -20,6 +20,13 @@ from helmraiser.task.model import TaskSpec
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 TEST_PATH = "tests/test_widget.py"
+WORKFLOW_PATH = "workflows/ci.yaml"
+PIN_PATH = "tests/test_workflow_pins.py"
+CO_CHANGE_RULE = f'[[co_change]]\nwhen = "workflows/*.yaml"\nadd = ["{PIN_PATH}"]\n'
+CO_CHANGE_NOTE = (
+    f"co-change rule for workflows/*.yaml: also changes {PIN_PATH}"
+    " — add them to paths if the change may need to update them"
+)
 ACCEPTANCE = "policy: review\nverify:\n- name: widget\n  run: pytest tests/test_widget.py\n"
 VERIFY_NOTE = (
     f"verify runs {TEST_PATH}, which is outside paths: add it if the change needs to edit it"
@@ -44,12 +51,14 @@ def _task(
     status: str = "draft",
     acceptance: str = "",
     body: str = "Improve the widget.",
+    paths: tuple[str, ...] | None = ("src/widget.py",),
 ) -> TaskSpec:
     path = project / ".helmraiser" / "tasks" / "widget.md"
     path.parent.mkdir(parents=True, exist_ok=True)
+    declaration = f"paths: {json.dumps(paths)}\n" if paths is not None else ""
     path.write_text(
         f"---\nid: widget\ntitle: Improve the widget\nproject: {project}\n"
-        f"status: {status}\npaths: [src/widget.py]\n{acceptance}---\n\n{body}\n",
+        f"status: {status}\n{declaration}{acceptance}---\n\n{body}\n",
         encoding="utf-8",
     )
     return load_task(path, config)
@@ -71,6 +80,20 @@ def widget_project(tmp_project):
     for args in (["add", "src", "tests"], ["commit", "-m", "Add widget and its test"]):
         subprocess.run(["git", *args], cwd=tmp_project, check=True, capture_output=True)
     return tmp_project
+
+
+@pytest.fixture
+def co_change_project(widget_project):
+    (widget_project / "workflows").mkdir()
+    (widget_project / WORKFLOW_PATH).write_text("name: CI\n", encoding="utf-8")
+    (widget_project / PIN_PATH).write_text(
+        "def test_workflow_pin():\n    assert True\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", WORKFLOW_PATH, PIN_PATH], cwd=widget_project, check=True)
+    project_toml = widget_project / ".helmraiser/project.toml"
+    project_toml.parent.mkdir(exist_ok=True)
+    project_toml.write_text(CO_CHANGE_RULE, encoding="utf-8")
+    return widget_project
 
 
 def test_prepare_merges_proposal_and_reports_scope_notes_once(
@@ -510,6 +533,117 @@ def test_queue_writes_matching_file_and_row_and_adds_related_tests_once(
     assert again.spec.extra["intake"]["related_tests_added"] == [TEST_PATH]
 
 
+def test_queue_co_change_adds_after_related_tests_and_keeps_stamp(
+    co_change_project, configured_config, tmp_path
+):
+    (co_change_project / ".helmraiser/project.toml").write_text(
+        CO_CHANGE_RULE.replace(f'"{PIN_PATH}"', f'"{PIN_PATH}", "{TEST_PATH}"')
+        + CO_CHANGE_RULE
+        + f'[[co_change]]\nwhen = "{TEST_PATH}"\nadd = ["no-chain.md"]\n',
+        encoding="utf-8",
+    )
+    spec = _task(
+        co_change_project,
+        configured_config,
+        paths=("src/widget.py", WORKFLOW_PATH),
+        acceptance=(
+            ACCEPTANCE + "intake: {related_tests_added: [tests/prior.py], "
+            f'co_change_added: [docs/prior.md, 7, "{PIN_PATH}"]}}\n'
+        ),
+    )
+    ledger = Ledger(tmp_path / "ledger.db")
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path)
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    assert isinstance(result, intake.Queued)
+    assert result.spec.paths == ("src/widget.py", WORKFLOW_PATH, TEST_PATH, PIN_PATH)
+    assert result.related_tests_count == 1
+    assert result.related_tests_added == [TEST_PATH]
+    assert result.co_change_added == [PIN_PATH]
+    assert result.notes == [
+        f"Added related tests to paths: {TEST_PATH}",
+        f"Added co-change paths to paths: {PIN_PATH}",
+    ]
+    assert prepared.spec.paths == spec.paths
+    saved = load_task(spec.source_path, configured_config)
+    assert saved.paths == result.spec.paths
+    stamp = saved.extra["intake"]
+    assert stamp["related_tests_added"] == ["tests/prior.py", TEST_PATH]
+    assert stamp["co_change_added"] == ["docs/prior.md", PIN_PATH]
+    row = ledger.get_task(spec.task_id)
+    assert row["snapshot"].encode("utf-8") == spec.source_path.read_bytes()
+
+    again = intake.queue(
+        _prepare_for_queue(saved, configured_config, tmp_path), ledger, config=configured_config
+    )
+    assert isinstance(again, intake.Queued)
+    assert again.related_tests_added == again.co_change_added == []
+    assert again.spec.paths == saved.paths
+    assert again.spec.extra["intake"]["co_change_added"] == stamp["co_change_added"]
+    assert again.spec.extra["intake"]["related_tests_added"] == stamp["related_tests_added"]
+
+
+@pytest.mark.parametrize("case", ["warn", "queued-in-file", "queued-in-ledger", "edited", "draft"])
+def test_queue_co_change_advisory_without_additions(
+    co_change_project, configured_config, tmp_path, case
+):
+    if case == "warn":
+        (co_change_project / ".helmraiser/project.toml").write_text(
+            CO_CHANGE_RULE + 'mode = "warn"\n', encoding="utf-8"
+        )
+    spec = _task(
+        co_change_project,
+        configured_config,
+        status="queued" if case == "queued-in-file" else "draft",
+        paths=(WORKFLOW_PATH,),
+        acceptance=ACCEPTANCE.replace(f"pytest {TEST_PATH}", "pytest -q"),
+    )
+    ledger = Ledger(tmp_path / "ledger.db")
+    if case == "queued-in-ledger":
+        ledger.upsert_task(replace(spec, status="queued"), render_task(spec))
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path, approve=case != "draft")
+    result = intake.queue(
+        replace(prepared, edited=case == "edited"), ledger, config=configured_config
+    )
+
+    assert isinstance(result, intake.Queued)
+    assert result.notes == [CO_CHANGE_NOTE]
+    assert result.co_change_added == result.related_tests_added == []
+    assert result.spec.paths == spec.paths
+    assert "co_change_added" not in result.spec.extra.get("intake", {})
+
+
+@pytest.mark.parametrize("case", ["no-trigger", "no-paths", "no-rules"])
+def test_queue_co_change_no_applicable_rule(co_change_project, configured_config, tmp_path, case):
+    if case == "no-rules":
+        (co_change_project / ".helmraiser/project.toml").unlink()
+    spec = _task(
+        co_change_project,
+        configured_config,
+        paths={
+            "no-trigger": ("src/widget.py",),
+            "no-paths": None,
+            "no-rules": ("src/widget.py", WORKFLOW_PATH),
+        }[case],
+        acceptance=ACCEPTANCE,
+    )
+    ledger = Ledger(tmp_path / "ledger.db")
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path)
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    assert isinstance(result, intake.Queued)
+    assert result.co_change_added == []
+    assert "co_change_added" not in result.spec.extra["intake"]
+    if case == "no-paths":
+        assert result.spec.paths is None
+        assert result.related_tests_added == []
+        assert result.notes == []
+    else:
+        assert result.spec.paths == (*(spec.paths or ()), TEST_PATH)
+        assert result.related_tests_added == [TEST_PATH]
+        assert result.notes == [f"Added related tests to paths: {TEST_PATH}"]
+
+
 @pytest.mark.parametrize("queued_in", ["file", "ledger"])
 def test_queue_does_not_add_tests_to_already_queued_task(
     widget_project, configured_config, tmp_path, queued_in
@@ -630,6 +764,55 @@ def test_queue_refuses_invalid_augmented_paths(
     assert result.errors and "../test_widget.py" in result.errors[0]
     assert prepared.check is not None and result.check is None
     assert spec.source_path.read_bytes() == prepared.source_text.encode("utf-8")
+    assert ledger.get_task(spec.task_id) is None
+
+
+def test_queue_co_change_invalid_augmentation_refuses_before_writing(
+    co_change_project, configured_config, tmp_path, monkeypatch
+):
+    spec = _task(
+        co_change_project,
+        configured_config,
+        paths=("src/widget.py", WORKFLOW_PATH),
+        acceptance=ACCEPTANCE,
+    )
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path)
+    ledger = Ledger(tmp_path / "ledger.db")
+    source = spec.source_path.read_bytes()
+
+    def refuse(augmented):
+        assert augmented.paths == ("src/widget.py", WORKFLOW_PATH, TEST_PATH, PIN_PATH)
+        return ["invalid augmented scope"]
+
+    monkeypatch.setattr(intake, "validate_task", refuse)
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    assert result == intake.Refused("augmented task is not valid", ["invalid augmented scope"])
+    assert spec.source_path.read_bytes() == source
+    assert ledger.get_task(spec.task_id) is None
+
+
+def test_queue_co_change_active_race_restores_file_and_reports_advisory(
+    co_change_project, configured_config, tmp_path, monkeypatch, green_check
+):
+    spec = _task(
+        co_change_project, configured_config, paths=(WORKFLOW_PATH,), acceptance=ACCEPTANCE
+    )
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path, check=True)
+    ledger = Ledger(tmp_path / "ledger.db")
+    source = spec.source_path.read_bytes()
+
+    def refuse(augmented, _snapshot):
+        assert augmented.paths == (WORKFLOW_PATH, PIN_PATH)
+        raise TaskActive("task already active")
+
+    monkeypatch.setattr(ledger, "upsert_task", refuse)
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    assert result == intake.Refused(
+        "task already active", check=prepared.check, notes=[CO_CHANGE_NOTE]
+    )
+    assert spec.source_path.read_bytes() == source
     assert ledger.get_task(spec.task_id) is None
 
 

@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path, PurePosixPath
@@ -44,6 +45,7 @@ from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest
 from helmraiser.pi.skills import stage_skill_args
 from helmraiser.project_notes import project_notes_for_body, project_notes_section
+from helmraiser.task.cochange import CoChangeMatch, match_co_change
 from helmraiser.task.loader import (
     TaskLoadError,
     parse_task,
@@ -73,6 +75,7 @@ from helmraiser.task.structural import (
     related_tests_warnings,
     split_ranked_related_tests,
     structural_reason,
+    tracked_files,
 )
 from helmraiser.utils.markdown import serialize_frontmatter
 
@@ -866,6 +869,37 @@ def _scope_warnings(spec: TaskSpec) -> list[str]:
     )
 
 
+def _co_change_matches(spec: TaskSpec) -> tuple[CoChangeMatch, ...]:
+    if not spec.paths:
+        return ()
+    rules = load_project_defaults(spec.project).co_change
+    return match_co_change(spec.paths, rules, tracked_files(spec.project)) if rules else ()
+
+
+CO_CHANGE_ADVISORY_PREFIX = "co-change rule for "
+
+
+def _select_co_change(
+    matches: tuple[CoChangeMatch, ...], related_additions: list[str], *, eligible: bool
+) -> tuple[list[str], list[str]]:
+    additions: list[str] = []
+    advisories: list[str] = []
+    seen = set(related_additions)
+    for match in matches:
+        rule = match.rule
+        if eligible and rule.mode == "add":
+            for entry in match.uncovered:
+                if entry not in seen:
+                    additions.append(entry)
+                    seen.add(entry)
+        else:
+            advisories.append(
+                f"{CO_CHANGE_ADVISORY_PREFIX}{rule.when}: also changes {', '.join(rule.add)}"
+                " — add them to paths if the change may need to update them"
+            )
+    return additions, advisories
+
+
 @dataclass(frozen=True)
 class RelatedTestsPreview:
     count: int
@@ -916,6 +950,7 @@ class Queued:
     notes: list[str]
     related_tests_count: int
     related_tests_added: list[str]
+    co_change_added: list[str]
 
 
 @dataclass(frozen=True)
@@ -923,6 +958,7 @@ class Refused:
     message: str
     errors: list[str] | None = None
     check: dict[str, Any] | None = None
+    notes: list[str] = dataclass_field(default_factory=list)
 
 
 def prepare(
@@ -973,6 +1009,18 @@ def _never_startable_warning(never: dict[str, Any]) -> str:
     )
 
 
+def _with_scope_additions(spec: TaskSpec, key: str, additions: list[str]) -> TaskSpec:
+    stamp = dict(spec.extra["intake"])
+    recorded = stamp.get(key)
+    previous = [p for p in recorded if isinstance(p, str)] if isinstance(recorded, list) else []
+    stamp[key] = list(dict.fromkeys([*previous, *additions]))
+    return replace(
+        spec,
+        paths=(*(spec.paths or ()), *additions),
+        extra={**spec.extra, "intake": stamp},
+    )
+
+
 def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queued | Refused:
     """Save the prepared draft or queued task to its file and the ledger."""
     spec = prepared.spec
@@ -990,14 +1038,17 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
             )
         else:
             notes.append(_never_startable_warning(never))
+    matches = _co_change_matches(spec)
     if spec.status == "draft":
+        _, advisories = _select_co_change(matches, [], eligible=False)
         write_task(spec, spec.source_path)
         try:
             key = ledger.upsert_task(spec, spec.source_path.read_text(encoding="utf-8"))
         except TaskActive as exc:
-            return Refused(str(exc))
-        return Queued(key, spec, notes, 0, [])
+            return Refused(str(exc), notes=advisories)
+        return Queued(key, spec, notes + advisories, 0, [], [])
 
+    eligible = False
     additions: list[str] = []
     omitted: list[str] = []
     count = 0
@@ -1007,44 +1058,44 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
             run["status"] not in TERMINAL_RUN_STATUSES
             for run in ledger.list_runs(task_id=spec.task_id)
         )
-        candidates = related_tests_outside_scope(spec.paths, spec.project)
-        count = len(candidates)
-        if (
-            candidates
+        eligible = (
+            bool(spec.paths)
             and not prepared.was_queued
             and (existing is None or existing["status"] != "queued")
             and not active
-        ):
+        )
+        candidates = related_tests_outside_scope(spec.paths, spec.project)
+        count = len(candidates)
+        if eligible and candidates:
             additions, omitted = split_ranked_related_tests(candidates)
-            stamp = dict(spec.extra["intake"])
-            recorded = stamp.get("related_tests_added")
-            previous = (
-                [p for p in recorded if isinstance(p, str)] if isinstance(recorded, list) else []
-            )
-            stamp["related_tests_added"] = list(dict.fromkeys([*previous, *additions]))
-            spec = replace(
-                spec,
-                paths=(*(spec.paths or ()), *additions),
-                extra={**spec.extra, "intake": stamp},
-            )
-            errors = validate_task(spec)
-            if errors:
-                return Refused("augmented task is not valid", errors)
+            spec = _with_scope_additions(spec, "related_tests_added", additions)
         else:
             notes += related_tests_warnings(spec, candidates)
+    co_change_added, advisories = _select_co_change(matches, additions, eligible=eligible)
+    if co_change_added:
+        spec = _with_scope_additions(spec, "co_change_added", co_change_added)
+    if additions or co_change_added:
+        errors = validate_task(spec)
+        if errors:
+            return Refused("augmented task is not valid", errors)
+    if not prepared.edited:
         notes += _scope_warnings(spec)
+    notes += advisories
     document = render_task(spec)
     spec.source_path.write_bytes(document.encode("utf-8"))
     try:
         key = ledger.upsert_task(spec, document)
     except TaskActive as exc:
         spec.source_path.write_bytes(prepared.source_text.encode("utf-8"))
-        return Refused(str(exc), check=prepared.check)
+        _, advisories = _select_co_change(matches, [], eligible=False)
+        return Refused(str(exc), check=prepared.check, notes=advisories)
     if additions:
         notes.append("Added related tests to paths: " + ", ".join(additions))
         if omitted:
             notes.append(related_tests_cut_note(len(additions), omitted))
-    return Queued(key, spec, notes, count, additions)
+    if co_change_added:
+        notes.append("Added co-change paths to paths: " + ", ".join(co_change_added))
+    return Queued(key, spec, notes, count, additions, co_change_added)
 
 
 def run_intake(
@@ -1141,13 +1192,14 @@ def run_intake(
     if approve:
         frontmatter["status"] = "queued"
         previous_intake = spec.extra.get("intake")
-        related = (
-            previous_intake.get("related_tests_added")
+        previous_additions = {
+            key: recorded
+            for key in ("related_tests_added", "co_change_added")
             if isinstance(previous_intake, dict)
-            else None
-        )
+            and isinstance(recorded := previous_intake.get(key), list)
+        }
         frontmatter["intake"] = {
-            **({"related_tests_added": related} if isinstance(related, list) else {}),
+            **previous_additions,
             **({"model": model.render()} if model is not None else {}),
             "approved_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }

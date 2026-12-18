@@ -850,6 +850,28 @@ def _render_weekly(weekly: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _render_maintenance(maintenance: dict[str, Any]) -> list[str]:
+    by_project: dict[str, list[str]] = defaultdict(list)
+    for row in maintenance["lenses"]:
+        classes = ", ".join(f"{name}={n}" for name, n in row["dropped_by_class"].items())
+        review = row["first_review"]
+        cost = row["cost_per_landed_usd"]
+        by_project[row["project"]].append(
+            f"  {row['lens']}: scouts={row['idle_scouts']} drafts={row['drafts_written']} "
+            f"queued_ever={row['queued_ever']} landed={row['landed']} "
+            f"dropped={row['dropped']} ({classes}) first-review pass={review['passed']}/{review['reviewed']} "
+            f"cost per landed={_money(cost) if cost is not None else 'n/a'}"
+        )
+    lines = []
+    for row in maintenance["projects"]:
+        lines.append(
+            f"Idle maintenance: {row['project']} idle_hours={row['idle_hours_available']:.2f} "
+            f"scouts={row['idle_scouts']}"
+        )
+        lines.extend(by_project[row["project"]])
+    return lines
+
+
 def render_stats(data: dict[str, Any]) -> str:
     """Render the stats contract as plain text without reading the ledger."""
     runs, *projects = _render_runs(data["runs"])
@@ -868,5 +890,6 @@ def render_stats(data: dict[str, Any]) -> str:
             *_render_latency(data["latency"]),
             *_render_weekly(data["weekly"]),
             f"Scout cohorts: {len(data['scouts'])}; weekly buckets: {len(data['weekly'])}",
+            *_render_maintenance(data["maintenance"]),
         ]
     )

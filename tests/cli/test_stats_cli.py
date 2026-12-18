@@ -3,6 +3,7 @@
 import json
 import re
 import sqlite3
+from types import SimpleNamespace
 
 from typer.testing import CliRunner
 
@@ -97,6 +98,64 @@ def test_stats_sections_cli_empty(tmp_path, monkeypatch):
         "Remote hosts: remote=0, fallback-local=0, peak busy slots=0, drop failures=0"
         in human.output
     )
+
+
+def test_maintenance_stats_cli_output(tmp_path, monkeypatch):
+    now = 1767614400.0
+    project = str(tmp_path / "repo")
+    monkeypatch.setattr("helmraiser.loop.stats.load_config", lambda: {})
+    monkeypatch.setattr("helmraiser.loop.stats.time", SimpleNamespace(time=lambda: now))
+    with Ledger(tmp_path / "helmraiser.db") as ledger:
+        ledger.create_scout(
+            {
+                "id": "idle-docs",
+                "project": project,
+                "lens": "docs",
+                "model": "fake",
+                "started_at": now - 600,
+                "ended_at": now - 500,
+                "outcome": "succeeded",
+                "report_path": "unused",
+                "cost_usd": 1.0,
+            }
+        )
+        ledger.mark_idle_scout("idle-docs", project, "head", now - 600)
+        ledger.add_idle_seconds(project, now - 60, 1800)
+        ledger.add_idle_seconds(str(tmp_path / "other"), now - 60, 3600)
+
+    args = ["stats", "--data-dir", str(tmp_path), "--since", "all", "--project", project]
+    result = runner.invoke(app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["window"]["project"] == project
+    assert data["window"]["since"] == "all"
+    assert set(data["maintenance"]) == {"projects", "lenses"}
+    assert data["maintenance"]["projects"] == [
+        {
+            "project": project,
+            "idle_hours_available": 0.5,
+            "idle_scouts": 1,
+            "succeeded": 1,
+            "failed": 0,
+            "running": 0,
+            "drafts_written": 0,
+            "scout_cost_usd": 1.0,
+        }
+    ]
+    (lens,) = data["maintenance"]["lenses"]
+    assert lens["project"] == project and lens["lens"] == "docs" and lens["idle_scouts"] == 1
+    assert lens["first_review"] == {"reviewed": 0, "passed": 0, "rate": None}
+    assert lens["cost_per_landed_usd"] is None
+
+    human = runner.invoke(app, args)
+    assert human.exit_code == 0, human.output
+    assert human.output.splitlines()[-3:] == [
+        "Scout cohorts: 4; weekly buckets: 1",
+        f"Idle maintenance: {project} idle_hours=0.50 scouts=1",
+        "  docs: scouts=1 drafts=0 queued_ever=0 landed=0 dropped=0 "
+        "(wrong=0, unwanted=0, duplicate=0, unusable=0, unclassified=0) "
+        "first-review pass=0/0 cost per landed=n/a",
+    ]
 
 
 def test_invalid_and_missing(tmp_path):

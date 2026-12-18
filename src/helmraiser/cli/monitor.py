@@ -838,7 +838,7 @@ def stats(
     as_json: bool = typer.Option(False, "--json"),
     data_dir: Path | None = typer.Option(None, "--data-dir"),
 ) -> None:
-    """Read-only outcome, review, cost, latency and scout-funnel aggregates."""
+    """Read-only run, review, cost, latency, scout-funnel and idle maintenance stats."""
     from helmraiser.loop.stats import WINDOWS, build_stats, render_stats
 
     if since not in WINDOWS:

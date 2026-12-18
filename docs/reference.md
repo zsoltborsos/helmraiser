@@ -977,6 +977,40 @@ only when supplied. JSON output includes `"class"` or null; human output shows
 review it and run `helmraiser intake --yes <file>` as usual; nothing is automatically
 queued.
 
+### Idle-time maintenance
+
+Set `routing.scout.idle.enabled` to `true` to opt in, independently of
+`routing.scout.enabled` and each lens's `auto` setting. The watching worker considers
+idle scouts after requested and automatic scouts, using spare slots. It considers only
+focus projects in its scope that aren't paused for scouting. If `routing.scout.idle.projects`
+is nonempty, it also restricts scouting to the listed paths. A listed project can
+override `idle_hours` or use `{}` to inherit it.
+
+A project must have no queued task or non-terminal run, including a run awaiting approval.
+Its HEAD must be unchanged for at least `idle_hours`, measured from when the worker
+first observed that HEAD, not from the commit date. The worker keeps observing even
+when slots are full, but stops observing while the queue is paused. The project must
+also be below `max_pending_drafts` and have a usable scout model.
+
+The worker marks a start before spawning the scout. A marked start spends the project's
+window for that HEAD, even if the recorded scout fails. A spawn failure or a child
+that exits without recording a scout releases the mark so the window can be retried.
+`max_per_day` limits marked starts across all projects in a rolling 24 hours. Among the
+configured idle lenses that are due, the worker chooses the least recently successful
+lens (never successful first, config order on ties). Each lens keeps its existing
+cooldown and unchanged-HEAD rule. An idle scout writes at most three drafts and never
+queues them.
+
+A successful scout among a project's first three retained idle starts sends one
+notification, even with zero drafts. Failed recorded scouts count toward those three
+positions, but send the usual error notice instead. Later idle scouts use the ordinary
+draft notification when they write drafts. The `notify` setting and `--no-notify`
+still apply. Review the drafts the same day if desired; Helmraiser does not schedule
+that review.
+
+The worker reads idle scheduling settings at startup. After changing them, run
+`helmraiser worker stop` and start the worker again. Each scout child reads config afresh.
+
 ## Batch jobs
 
 A batch job queues one-shot prompts for one exact model. It is not a task and has no
@@ -1643,8 +1677,8 @@ whole nested dictionaries.
 - **Scout fallback.** `routing.scout.fallback` is an optional `provider/id[:thinking]`
   string with no default. It is tried only when `routing.scout.model` is unusable.
 
-- **Idle scout eligibility.** `routing.scout.idle` defines a separate rule from ordinary
-  scouting; it does not make the worker start idle scouts yet.
+- **Idle scout eligibility.** `routing.scout.idle` configures the worker's
+  [idle-time maintenance](#idle-time-maintenance), separately from ordinary scouting.
   - `enabled`: boolean, default `false`, independent of `routing.scout.enabled` and lens `auto`.
   - `idle_hours`: finite positive number, default `6`. Age is measured from when the
     ledger first observed the current HEAD, not from the commit date.
@@ -3284,7 +3318,7 @@ The `status.json` object has these fields:
 | `spend` | object | Provider → rolling `5h`, `7d` and `30d` ledger spend in USD. The provider `hidden` holds the spend of the runs of unpicked pairs whose arms differ in a provider (see [Blind until the pick](#blind-until-the-pick)) |
 | `usage` | object | Per subscription and window: `fraction`, `spend_usd`, `resets_at`, `warn_at`, `stop_at` |
 | `routing` | object | `headroom` maps every configured or reported subscription to `has_headroom` and its available `5h`, `week` and `month` windows. Each window has `used`, `elapsed`, `target` and `headroom`; unavailable numeric values are `null`. `has_headroom` is true only when at least one window is present and every window's headroom is strictly above the configured margin |
-| `scouts` | object | Scout routing and activity: `focus_projects`, `paused_projects`, `pending`, `running`, and `recent` as described below |
+| `scouts` | object | Scout routing and activity: `lenses`, `focus_projects`, `paused_projects`, `pending`, `running`, `recent`, and `idle` as described below |
 | `batches` | object | `queued_count`, `running_count`, `paused_count`, `active`, and `recent`. `active` lists queued, running and paused [batch job objects](#manage-and-read-jobs) in queue order, each with `wait_reason`. For queued jobs the reason is the admission skip if any, otherwise `queue paused`, then `slots busy` if a running worker's slots are full, otherwise `null`. It is `null` on running and paused jobs. `recent` lists jobs that ended in the last 24 hours, newest first, without `wait_reason`. Without batch tables the counts are zero and the lists are empty |
 | `caps_enforced` | boolean | Whether `stop_at` enforcement is active: the `helmraiser caps on` / `off` switch, otherwise on |
 | `paused` | `null` or `{reason, until}` | Queue pause state; `until` is a Unix timestamp or `null` |
@@ -3308,15 +3342,16 @@ while a `never_startable` row in `held` reflects the admission check after routi
 warnings can overlap, but need not: an overflow implementer can reach its projection cap
 when the queued implementer does not.
 
-The `scouts` object also includes `lenses` as described above; its activity fields have this shape:
+The `scouts` object also includes `lenses` as described above. For example, the
+activity fields can look like this:
 
 ```json
 {
-  "focus_projects": ["/abs/repo"],
-  "paused_projects": ["/abs/repo"],
-  "pending": [{"project": "/abs/repo", "requested_at": "<iso>", "wait_reason": "queue paused"}],
-  "running": [{"project": "/abs/repo", "scout_id": "<id>", "started_at": "<iso>"}],
-  "recent": [{"project": "/abs/repo", "scout_id": "<id>", "ended_at": "<iso>", "ok": true, "drafts": 2, "report": "/abs/path/scout.md", "error": null}]
+  "focus_projects": ["/abs/repo", "/abs/paused"],
+  "paused_projects": ["/abs/paused"],
+  "pending": [{"project": "/abs/repo", "lens": "state", "requested_at": "<iso>", "wait_reason": "project busy"}],
+  "running": [{"project": "/abs/repo", "scout_id": "<id>", "lens": "docs", "started_at": "<iso>", "idle": true}],
+  "recent": [{"project": "/abs/repo", "scout_id": "<id>", "lens": "tests", "ended_at": "<iso>", "ok": true, "drafts": 2, "report": "/abs/path/scout.md", "error": null, "idle": false}]
 }
 ```
 
@@ -3325,11 +3360,33 @@ The `scouts` object also includes `lenses` as described above; its activity fiel
 requests are oldest first. `wait_reason` is `queue paused`, `project busy`, `draft cap`,
 `no headroom` (neither scout model is usable), `slots busy`, or `null` when the request
 can start on the next worker tick. `running` includes both ledger scouts and a newly
-spawned child before it creates its ledger row. `recent` contains requested and automatic
-scouts that ended during the last 24 hours, newest first. Human status prints one
-`Scout pending:` or `Scout running:`
-line per active scout and does not print recent scouts. `recent[].drafts` counts drafts
-written by that scout, not currently pending drafts.
+spawned child before it creates its ledger row. `recent` contains scouts that ended
+in the last 24 hours, newest first. Both `running` and `recent` rows have an `idle`
+boolean indicating whether the scout has an idle mark, even if idle scheduling is now
+disabled. Human status prints one `Scout pending:` or `Scout running:` line per active
+scout and does not print recent scouts. `recent[].drafts` counts drafts written by that
+scout, not currently pending drafts.
+
+`scouts.idle` is `{"enabled": false}` when idle scouting is off and
+`{"enabled": false, "error": "<message>"}` when the idle settings are invalid. When on,
+it has `enabled: true`, the default `idle_hours`, `max_per_day`, `started_24h` (retained
+starts strictly newer than 24 hours ago across all projects), `lenses` in config order,
+and `projects`. The project list is sorted by resolved path and contains unpaused focus
+projects allowed by the idle allowlist, regardless of the worker's invocation scope.
+
+Each project row has `project`, its effective `idle_hours`, `idle` (the recorded HEAD
+is old enough, the queue is unpaused and the project has no queued or non-terminal
+work), `idle_since` (when the worker first observed this HEAD, in UTC ISO format, or
+`null`), `next_lens` (the next due lens, or `null`), and `wait_reason`. A reason of
+`null` means ready. Otherwise it is `project busy` for in-flight project work or a
+scout, `slots busy` when the worker's slots are occupied, or a lens or gate reason:
+`cooldown`, `queue paused`, `project busy` (queued or non-terminal work), `draft cap`,
+`not idle`, `window used`, `daily cap`, `no headroom`, or `blocked` when no reason is
+available. Status uses recorded HEAD observations and cached usage. The worker refreshes
+the snapshot after observing HEADs even when it starts no scout.
+
+When idle scouting is enabled, human status prints one `Idle scout: <project> ready
+(next lens <lens>)` or `Idle scout: <project> waiting (<wait_reason>)` line per project.
 
 Human status also prints one `Batch queued:`, `Batch running:`, or `Batch paused:`
 line per active batch job and does not print recent jobs. `Queue:` still counts only tasks.

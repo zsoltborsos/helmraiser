@@ -21,6 +21,10 @@ _Avoid_: Proposal, todo
 A read-only model session that looks through a project and writes drafts.
 _Avoid_: Discovery agent
 
+**Idle scout**:
+A scout the worker starts because a project has had no work and no new commit for a set time.
+_Avoid_: maintenance run
+
 **Intake**:
 The step that turns a draft into a queued task, with a model proposing the acceptance block
 unless the task file already has one.

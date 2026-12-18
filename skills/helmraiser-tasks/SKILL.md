@@ -137,11 +137,13 @@ Credentials interactive agents use but Helmraiser runs must not read belong in
 boundary. See [Isolation](../../docs/reference.md#isolation) for read rules and exceptions.
 
 A project can also run its verify and evidence batches on another machine
-(`helmraiser host list` shows which). `intake --check` and `preflight` always run locally,
-so a green check does not prove the step passes there. Keep steps portable: no paths that
-exist only on this machine, no reliance on files in the real home directory, and no refs
-other than the run's head and base unless `[remote] refs` in `project.toml` names them (such
-as `refs/remotes/origin/release/*`). A project that pins tools with `PATH = "<dir>:$PATH"`
+(`helmraiser host list` shows which). `intake --check` and `preflight` use the project's
+verify host when opted in. In JSON, `check.host` (intake) or `host` (preflight) shows where
+a fresh check ran; a local fallback does not prove the step passes on the host. Keep steps
+portable: no paths that exist only on this machine, no reliance on files in the real home
+directory, and no refs other than the run's head and base unless `[remote] refs` in
+`project.toml` names them (such as `refs/remotes/origin/release/*`). A project that pins tools
+with `PATH = "<dir>:$PATH"`
 must list each machine's directory, with the same versions: a missing one is skipped
 silently. If a step fails only in a run, look at the `hosts:`
 lines of `helmraiser show <run>` before reworking it; when the change is not at fault, fix

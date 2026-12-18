@@ -750,9 +750,11 @@ checkout) runs inside `srt` with the same read rules and network allowlist as a 
 Without a working `srt`, intake refuses to ask the model unless
 `isolation.intake_unsandboxed` is `true` in `~/.helmraiser/config.json`.
 
-Before accepting with `--yes`, use `helmraiser intake <file> --check`. A fresh check runs
-in a throwaway worktree of the task's local `base:` branch (`refs/heads/<base>`, the branch
-a run starts from), or of committed HEAD when the task has no `base:`. Check-only never
+Before accepting with `--yes`, use `helmraiser intake <file> --check`. A fresh check uses a
+throwaway worktree at the commit of the task's local `base:` branch (`refs/heads/<base>`, the
+branch a run starts from), or committed HEAD when the task has no `base:`. It uses the
+project's [verify host](#preflight-and-acceptance-checks) when opted in, with local fallback.
+Check-only never
 opens an editor or writes to the ledger, and leaves an already-valid file byte-for-byte
 unchanged. If intake needs a model proposal, it saves the validated proposal as a draft
 without an approval stamp, even if the check fails. `--check --propose` is also check-only.
@@ -760,15 +762,17 @@ without an approval stamp, even if the check fails. `--check --propose` is also 
 leaves the file and ledger unchanged.
 
 Both `--check` and `--check --yes` reuse a passing result less than 24 hours old when
-the project, base commit, ordered steps, project defaults used by the check, Helmraiser
-package tree, and inputs to `expected red` classification match. The check uses the
-resolved setup write roots and worktree directory for this comparison. When running
-from a code snapshot, intake uses that snapshot's package tree, not the source
-checkout's HEAD. Intake skips caching when it cannot identify the package tree or
-when setup write roots depend on a particular run. Use `--check --recheck` to force a
-fresh check. On a hit, human output shows the check time and base commit; JSON reports
-them as `check.reused.created_at` and `check.reused.commit`. Cached checks do not keep
-step output: on reuse, `check.steps[].tail` is an empty string for every step.
+the project, base commit, ordered steps, project defaults used by the check, ordered verify
+hosts, Helmraiser package tree, and inputs to `expected red` classification match. The check
+uses the resolved setup write roots and worktree directory for this comparison. When running
+from a code snapshot, intake uses that snapshot's package tree, not the source checkout's
+HEAD. Intake skips caching when it cannot identify the package tree, read the host
+configuration or resolve stable setup write roots. A local fallback does not write a cache
+entry unless its reason starts with `ineligible:`; in that case the batch would also run
+locally in a governed run. Use `--check --recheck` to force a fresh check. On a hit, human
+output shows the check time and base commit; JSON reports them as `check.reused.created_at`
+and `check.reused.commit`. Reused checks omit `check.host` and carry no step output:
+`check.steps[].tail` is an empty string for every step.
 
 For a newly queued task with `paths:`, `intake --yes` (with or without `--check`)
 appends all tracked related tests it detects if there are at most 20. A related test must use
@@ -2525,7 +2529,11 @@ projects on the same machine when they share a Helmraiser data directory. Separa
 directories do not share the lock. A running check occupies one worker slot. Interactive
 text-mode `helmraiser preflight` reports a wait once on stderr.
 
-It adds a detached worktree of the repository's HEAD under
+Preflight uses the project's [verify-stage host](#preflight-and-acceptance-checks) when
+opted in, with local fallback. It still requires local process isolation to be available
+for that fallback.
+
+When running locally it adds a detached worktree of the repository's HEAD under
 `<worktree_root>/<repo-name>-<hash>` (or the project's explicit `worktree_dir`),
 runs the project's `setup` under
 `srt-settings-setup.json` (or its approved host escape), starts its `[[services]]` as a
@@ -2558,8 +2566,8 @@ host over SSH. The host runs setup for that batch's worktree, reusing a successf
 setup for the same run and command on that host. It starts and stops project services
 for each batch. The local run still does its own setup and service lifecycle. Pi
 sessions (including plan and review), the ledger, the primary checkout, path-scope
-checks, approvals and delivery stay local, as do mechanical-rebase verify, `preflight`,
-`intake --check`, scouts and batch jobs.
+checks, approvals and delivery stay local, as do mechanical-rebase verify, scout sessions
+and batch jobs.
 
 ### Register and enable a host
 
@@ -2681,6 +2689,29 @@ prunes. Delete its JSON file to let a later prune retry the drop.
 
 The host runs the same Helmraiser commit as the local process. A cleanup fix reaches the
 host the next time the updated local process syncs code for a batch or a drop.
+
+### Preflight and acceptance checks
+
+`helmraiser preflight`, `intake --check` and the checks that prepare scout drafts use the
+project's **verify** opt-in. An evidence-only opt-in leaves them local. Acceptance checks
+run verify steps followed by evidence steps as one verify batch, without collecting
+evidence artifacts. They use project setup, environment and services, not task overrides.
+
+The same fallback rules apply: an ineligible batch, no free host slot, a host operation
+failure or a failed host setup sends the check to a local worktree. A failed step in a
+completed remote batch does not run again locally. A local fallback says nothing about
+whether the steps pass on the host.
+
+There are no ledger events for checks. Text output from `preflight` and `intake --check`
+shows `ran on <host>` with the elapsed time and sync, setup, services and steps timings, or
+`ran locally: <reason>` after a fallback. In JSON, `preflight` reports `host` and a fresh
+`intake --check` reports `check.host`: either `{name, seconds, timings}` for a remote batch,
+`{name: null, fallback: <reason>}` after a fallback, or `null` without a verify opt-in.
+
+On exit Helmraiser tries to drop the check's worktree and run directory on each host it
+touched, even on interruption. A successful drop removes the check's local run lock file.
+If a drop fails, preflight reports a warning and keeps the lock so a later prune can retry.
+The host mirror stays in place and the local temporary check directory is removed.
 
 ## Monitoring
 

@@ -13,7 +13,8 @@ A **host** ([GLOSSARY.md](../../GLOSSARY.md)) is a machine that runs steps for H
 - v1 moves a governed run's **setup, services, verify and evidence** to a remote host. The
   ledger, primary checkout, git operations, pi sessions, review, delivery and every approval
   stay on the local machine. Agent sessions stay local; so do `intake --check`, `preflight`,
-  scouts, batch jobs and mechanical-rebase verify.
+  scouts, batch jobs and mechanical-rebase verify. [Remote host use](runtime-review.md#remote-host-use)
+  superseded the local-only decision for preflight, intake acceptance checks and scout preparation checks.
 - The local machine drives the host over SSH only; the host runs the **same Helmraiser
   commit** (pushed, venv built once per commit) as `helmraiser host-exec`, JSON on stdin,
   JSON lines out, `"protocol": 1`. One SSH call per batch; evidence and logs come back as a

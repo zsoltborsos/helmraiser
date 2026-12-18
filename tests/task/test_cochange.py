@@ -2,7 +2,7 @@
 
 import pytest
 
-from helmraiser.task.cochange import CoChangeRule
+from helmraiser.task.cochange import CoChangeMatch, CoChangeRule, match_co_change
 from helmraiser.task.project import PROJECT_FILE, load_project_defaults
 
 GOOD_RULE = '{ when = "workflows/*.yaml", add = ["tests/test_workflow_pins.py"] }'
@@ -73,3 +73,42 @@ def test_co_change_does_not_relax_top_level_keys(tmp_project):
     with pytest.raises(ValueError) as exc:
         load_project_defaults(tmp_project)
     assert f"{path}: unknown key(s) scuot" in str(exc.value)
+
+
+def test_co_change_matches_tracked_directory_and_new_literal():
+    yaml = CoChangeRule("workflows/*.yaml", ("tests/test_pins.py",))
+    nested = CoChangeRule("workflows/nested/*.json", ("tests/test_json.py",))
+    rules = (nested, yaml)
+    tracked = {"workflows/ci.yaml", "workflows/build.yaml", "workflows/nested/skip.yaml"}
+    paths = ("workflows/", "workflows/ci.yaml", "workflows/new.yaml")
+    assert match_co_change(paths, rules, tracked) == (
+        CoChangeMatch(
+            yaml, ("workflows/build.yaml", "workflows/ci.yaml", "workflows/new.yaml"), yaml.add
+        ),
+    )
+    assert match_co_change(("workflows/c?.yaml",), rules, tracked) == (
+        CoChangeMatch(yaml, ("workflows/ci.yaml",), yaml.add),
+    )
+    assert match_co_change(("workflows/n??.yaml",), rules, tracked) == ()
+    assert match_co_change(("README.md",), rules, tracked) == ()
+    assert match_co_change(None, rules, tracked) == ()
+    assert match_co_change((), rules, tracked) == ()
+
+
+def test_co_change_coverage_and_no_chaining():
+    pin = "tests/test_pins.py"
+    docs = "docs/changelog.md"
+    workflow = CoChangeRule(
+        "workflows/*.yaml",
+        ("README.md", "docs/reference.md", "docs/**", pin, "docs/*.md"),
+    )
+    followup = CoChangeRule(pin, (docs,), "warn")
+    paths = ("workflows/new.yaml", "docs/**", "README.md")
+    rules = (workflow, followup)
+    assert match_co_change(paths, rules, {pin}) == (
+        CoChangeMatch(workflow, ("workflows/new.yaml",), (pin, "docs/*.md")),
+    )
+    assert match_co_change((*paths, pin), rules, {pin}) == (
+        CoChangeMatch(workflow, ("workflows/new.yaml",), ("docs/*.md",)),
+        CoChangeMatch(followup, (pin,), ()),
+    )

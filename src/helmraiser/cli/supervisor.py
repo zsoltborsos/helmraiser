@@ -1454,21 +1454,21 @@ class Supervisor:
             f"{finished['outcome'] or 'no outcome'}): {len(drafts)} draft(s)",
         )
         succeeded = exit_code == 0 and outcome is not None and outcome.get("outcome") == "succeeded"
-        first_three = None
-        if succeeded:
-            first_three = next(
-                (
-                    n
-                    for n, mark in enumerate(self.ledger.idle_scout_marks(child.project)[:3], 1)
-                    if mark["scout_id"] == child.scout_id
-                ),
-                None,
-            )
-        if first_three is not None:
-            self.alert(
-                f"idle scout {Path(child.project).name} ({child.lens}, {first_three} of first 3): "
-                f"{len(drafts)} draft(s) — helmraiser drafts"
-            )
+        idle_number = next(
+            (
+                n
+                for n, mark in enumerate(self.ledger.idle_scout_marks(child.project), 1)
+                if mark["scout_id"] == child.scout_id
+            ),
+            None,
+        )
+        if idle_number is not None and idle_number <= 3:
+            # Failures get only the project error, even if some drafts were written.
+            if succeeded:
+                self.alert(
+                    f"idle scout {Path(child.project).name} ({child.lens}, {idle_number} of first 3): "
+                    f"{len(drafts)} draft(s) — helmraiser drafts"
+                )
         elif drafts:
             self.alert(f"{len(drafts)} drafts for {Path(child.project).name} — helmraiser drafts")
         if succeeded:
@@ -1499,10 +1499,7 @@ class Supervisor:
                 )
             if scout is None:
                 # The child never recorded a scout, so it did not spend the idle window.
-                if any(
-                    mark["scout_id"] == child.scout_id
-                    for mark in self.ledger.idle_scout_marks(child.project)
-                ):
+                if idle_number is not None:
                     self._clear_idle_scout_mark(child.scout_id)
                 scout_config = (self.scout_config or {}).get("routing", {}).get("scout", {})
                 try:

@@ -459,6 +459,24 @@ def test_scout_idle_worker_window_and_rotation_after_reported_outcome(
         ]
 
 
+def test_scout_idle_worker_failed_first_scout_with_drafts_alerts_once(tmp_path, harness, heads):
+    repo = tmp_path / "project"
+    project = str(repo)
+    harness.ledger.observe_head(project, "head-1", 96000.0)
+    harness.scout_fail.add(project)
+    harness.scout_drafts[project] = 1
+    alerts = []
+    worker = idle_worker(harness, idle_config(repo), alert=alerts.append)
+
+    assert worker._fill() == 1
+    harness.now += harness.duration
+    assert worker._reap() is True
+    [mark] = harness.ledger.idle_scout_marks()
+    scout = harness.ledger.get_scout(mark["scout_id"])
+    assert (scout["outcome"], scout["drafts_written"]) == ("failed", ["task-0"])
+    assert alerts == ["project: model failed"]
+
+
 def test_scout_idle_worker_notifications(tmp_path, harness):
     first, second = tmp_path / "first", tmp_path / "second"
     alerts = []

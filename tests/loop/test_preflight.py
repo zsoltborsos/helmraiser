@@ -431,7 +431,14 @@ class TestIntakeAcceptanceCheck:
                     VerifyStep("verify", "echo verify", 7, "host"),
                     VerifyStep("evidence", "echo evidence", 19, "host"),
                 ],
-                {"config": {}, "data_dir": tmp_path, "ref": "HEAD"},
+                {
+                    "config": {},
+                    "data_dir": tmp_path,
+                    "ref": "HEAD",
+                    "task": "check",
+                    "wait": True,
+                    "on_wait": None,
+                },
             )
         ]
 

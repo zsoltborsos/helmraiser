@@ -188,15 +188,6 @@ task was wrong.
 **Acceptance:** after a run's second coordinator rework, its next step says to rethink or
 rewrite the task, and `stats` counts such runs.
 
-### T-20 Recover a failed worktree drop on a host
-- Status: next
-- Updated: 2026-12-17
-
-**Evidence:** [KI-20](docs/known-issues.md).
-
-**Acceptance:** a failed drop records git's error, tries unlocking and a harder removal, and
-stops retrying after a bounded number of attempts with a recorded event.
-
 ### T-21 Opt projects into remote verify and evidence separately
 - Status: next
 - Updated: 2026-12-17

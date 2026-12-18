@@ -15,6 +15,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
@@ -25,7 +26,7 @@ from helmraiser import hosts
 from helmraiser.cli.scout_commands import _acceptance_callback
 from helmraiser.config import DEFAULT_CONFIG
 from helmraiser.isolation.process import ProcessIsolation
-from helmraiser.loop import intake, preflight, remote_steps, services, verify
+from helmraiser.loop import intake, preflight, preflight_slot, remote_steps, services, verify
 from helmraiser.loop.hints import (
     DENIED_HINT,
     NOT_PERMITTED_HINT,
@@ -34,6 +35,7 @@ from helmraiser.loop.hints import (
     sandbox_hints,
 )
 from helmraiser.loop.preflight import (
+    PreflightBusy,
     PreflightError,
     create_throwaway_worktree,
     remove_throwaway_worktree,
@@ -960,6 +962,7 @@ def test_remote_checks_verify_runs_without_local_worktree(
         "warnings": [],
         "error": None,
         "ok": True,
+        "wait": None,
     }
     assert len(commands) == len(steps)
     for command, step, output in zip(
@@ -1530,19 +1533,21 @@ class TestRunPreflight:
         assert_cleaned_up(tmp_project, tmp_path / "d", seen[0])
         assert not seen[1].exists()
 
-    def test_check_slot_waits_for_other_repo(
+    def test_preflight_cap_one_waits_for_other_repo(
         self, tmp_project, tmp_path, config, srt_log, monkeypatch, git_init
     ):
+        config["max_preflight_checks"] = 1
+        monkeypatch.setattr(preflight_slot, "CHECK_POLL_SECONDS", 0.01)
         other_repo = tmp_path / "other-project"
         other_repo.mkdir()
         git_init(other_repo)
         data_dir = tmp_path / "data"
         first_entered = Event()
         release_first = Event()
-        second_progress = Event()
+        second_waiting = Event()
         second_entered = Event()
         first_worktree: list[Path] = []
-        notices: list[str] = []
+        notices: list[dict] = []
 
         def run_shell(command, worktree, *args):
             if command == "first":
@@ -1554,56 +1559,159 @@ class TestRunPreflight:
                 assert not first_worktree[0].exists()
             return ShellResult(0, 0, "")
 
-        def progress(message):
-            if message.startswith("waiting for another preflight check"):
-                notices.append(message)
-            second_progress.set()
+        def on_wait(notice):
+            notices.append(notice)
+            second_waiting.set()
 
         monkeypatch.setattr(verify, "run_shell", run_shell)
         with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(
-                run_preflight, tmp_project, ["first"], config=config, data_dir=data_dir
+                run_preflight, tmp_project, ["first"], config=config, data_dir=data_dir, task="one"
             )
             try:
                 assert first_entered.wait(5)
+                (record,) = active_checks(data_dir)
                 second = pool.submit(
                     run_preflight,
                     other_repo,
                     ["second"],
                     config=config,
                     data_dir=data_dir,
-                    progress=progress,
+                    on_wait=on_wait,
                 )
-                assert second_progress.wait(5)
+                assert second_waiting.wait(5)
+                iso = datetime.fromtimestamp(record["started_at"], UTC).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ"
+                )
+                holder = {
+                    "pid": os.getpid(),
+                    "project": str(tmp_project),
+                    "task": "one",
+                    "started_at": iso,
+                }
                 expected = [
-                    f"waiting for another preflight check (pid {os.getpid()}, {tmp_project})"
+                    {
+                        "reason": "machine",
+                        "holder": holder,
+                        "message": (
+                            f"waiting for another preflight check: project {tmp_project}, task one, "
+                            f"started {iso} (0m ago); 1 running, cap 1"
+                        ),
+                    }
                 ]
                 assert notices == expected
                 assert not second_entered.is_set()
             finally:
                 release_first.set()
-            assert first.result(timeout=5)["ok"]
-            assert second.result(timeout=5)["ok"]
+            first_payload = first.result(timeout=5)
+            second_payload = second.result(timeout=5)
+            assert first_payload["ok"] and first_payload["wait"] is None
+            assert second_payload["ok"]
+            assert second_payload["wait"] == {
+                "seconds": second_payload["wait"]["seconds"],
+                "reason": "machine",
+                "holder": holder,
+            }
+            assert second_payload["wait"]["seconds"] > 0
             assert notices == expected
+
+    @pytest.mark.parametrize("lower_cap", [False, True], ids=["default", "lowered"])
+    def test_preflight_cap_counts_parallel_projects(
+        self, tmp_project, tmp_path, config, srt_log, monkeypatch, git_init, lower_cap
+    ):
+        config.pop("max_preflight_checks")  # Older/hand-built config dicts still default to two.
+        next_config = dict(config, max_preflight_checks=1) if lower_cap else config
+        monkeypatch.setattr(preflight_slot, "CHECK_POLL_SECONDS", 0.01)
+        repos = [tmp_project, tmp_path / "second", tmp_path / "third"]
+        for repo in repos[1:]:
+            repo.mkdir()
+            git_init(repo)
+        data_dir = tmp_path / "data"
+        entered = [Event() for _ in repos]
+        releases = [Event() for _ in repos]
+        waiting = Event()
+        notices = []
+
+        def run_shell(command, worktree, *args):
+            i = int(command)
+            entered[i].set()
+            assert releases[i].wait(15), f"check {i} was not released"
+            return ShellResult(0, 0, "")
+
+        def on_wait(notice):
+            notices.append(notice)
+            waiting.set()
+
+        monkeypatch.setattr(verify, "run_shell", run_shell)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            try:
+                first = pool.submit(
+                    run_preflight, repos[0], ["0"], config=config, data_dir=data_dir
+                )
+                assert entered[0].wait(5)
+                second = pool.submit(
+                    run_preflight, repos[1], ["1"], config=config, data_dir=data_dir
+                )
+                assert entered[1].wait(5)
+                checks = active_checks(data_dir)
+                assert [check["repo"] for check in checks] == [str(repo) for repo in repos[:2]]
+                assert {check["pid"] for check in checks} == {os.getpid()}
+                assert len(list(data_dir.glob("preflight.active.*.json"))) == 2
+                third = pool.submit(
+                    run_preflight,
+                    repos[2],
+                    ["2"],
+                    config=next_config,
+                    data_dir=data_dir,
+                    on_wait=on_wait,
+                )
+                assert waiting.wait(5)
+                assert not entered[2].is_set()
+                releases[0].set()
+                assert first.result(timeout=5)["ok"]
+                if lower_cap:
+                    with pytest.raises(PreflightBusy) as caught:
+                        with preflight_slot._check_slot(
+                            data_dir, repos[0], max_checks=1, wait=False
+                        ):
+                            pytest.fail("the remaining check still fills the lowered cap")
+                    assert caught.value.notice["reason"] == "machine"
+                    assert "1 running, cap 1" in str(caught.value)
+                    assert not entered[2].is_set()
+                    releases[1].set()
+                    assert second.result(timeout=5)["ok"]
+                assert entered[2].wait(5)
+                assert second.done() is lower_cap
+            finally:
+                for release in releases:
+                    release.set()
+            assert second.result(timeout=5)["ok"]
+            result = third.result(timeout=5)
+        assert result["ok"] and result["wait"]["reason"] == "machine"
+        assert len(notices) == 1
+        assert not list(data_dir.glob("preflight.active*.json"))
 
     @pytest.mark.parametrize("raises", [False, True])
     def test_check_slot_active_record_is_cleaned_up(
         self, tmp_project, tmp_path, config, srt_log, monkeypatch, raises
     ):
         data_dir = tmp_path / "data"
-        record_path = data_dir / "preflight.active.json"
         started = time.time()
         seen: list[Path] = []
+        records: list[Path] = []
         error = RuntimeError("step raised")
 
         def run_shell(command, worktree, *args):
             seen.append(worktree)
+            (record_path,) = data_dir.glob(f"preflight.active.{os.getpid()}-*.json")
+            records.append(record_path)
             record = json.loads(record_path.read_text())
             assert record == {
                 "pid": os.getpid(),
                 "process_start_token": process_start_token(os.getpid()),
                 "repo": str(tmp_project),
                 "started_at": record["started_at"],
+                "task": None,
             }
             assert started <= record["started_at"] <= time.time()
             assert active_check(data_dir) == record
@@ -1618,20 +1726,22 @@ class TestRunPreflight:
             assert caught.value is error
         else:
             assert run_preflight(tmp_project, ["mocked"], config=config, data_dir=data_dir)["ok"]
-        assert not record_path.exists()
+        assert not records[0].exists()
         assert active_check(data_dir) is None
+        assert not list(data_dir.glob(".preflight.active*.tmp"))
         assert_cleaned_up(tmp_project, data_dir, seen[0])
 
     def test_check_slot_cleans_up_if_interrupted_during_publication(
         self, tmp_project, tmp_path, config, srt_log, monkeypatch
     ):
         data_dir = tmp_path / "data"
-        active = data_dir / "preflight.active.json"
+        replaced = []
         replace_path = Path.replace
 
         def interrupt_after_replace(path, target):
             result = replace_path(path, target)
-            if target == active:
+            if target.parent == data_dir and target.name.startswith("preflight.active."):
+                replaced.append(target)
                 assert active_check(data_dir) is not None
                 raise KeyboardInterrupt
             return result
@@ -1644,21 +1754,29 @@ class TestRunPreflight:
             run_preflight(tmp_project, ["mocked"], config=config, data_dir=data_dir)
 
         run_shell.assert_not_called()
-        assert not active.exists()
+        assert len(replaced) == 1 and not replaced[0].exists()
         assert active_check(data_dir) is None
+        assert not list(data_dir.glob(".preflight.active*.tmp"))
 
     def test_check_slot_publication_error_is_not_masked(
-        self, tmp_project, tmp_path, config, srt_log
+        self, tmp_project, tmp_path, config, srt_log, monkeypatch
     ):
         data_dir = tmp_path / "data"
-        active = data_dir / "preflight.active.json"
-        active.mkdir(parents=True)
+        replace_path = Path.replace
+        targets = []
 
+        def replace_onto_directory(path, target):
+            if target.parent == data_dir and target.name.startswith("preflight.active."):
+                targets.append(target)
+                target.mkdir()
+            return replace_path(path, target)
+
+        monkeypatch.setattr(Path, "replace", replace_onto_directory)
         with pytest.raises(PreflightError, match="cannot publish preflight check"):
             run_preflight(tmp_project, ["mocked"], config=config, data_dir=data_dir)
 
-        assert active.is_dir()
-        assert not (data_dir / ".preflight.active.json.tmp").exists()
+        assert len(targets) == 1 and targets[0].is_dir()
+        assert not list(data_dir.glob(".preflight.active*.tmp"))
 
     @pytest.mark.parametrize("publish", [False, True], ids=["read", "publish"])
     def test_check_slot_handles_non_utf8_process_name(
@@ -1682,7 +1800,8 @@ class TestRunPreflight:
                 run_preflight(tmp_project, ["mocked"], config=config, data_dir=tmp_path)
             assert isinstance(caught.value.__cause__, UnicodeDecodeError)
             run_shell.assert_not_called()
-            assert not active.exists()
+            assert not list(tmp_path.glob("preflight.active*.json"))
+            assert not list(tmp_path.glob(".preflight.active*.tmp"))
         else:
             record = json.dumps(
                 {

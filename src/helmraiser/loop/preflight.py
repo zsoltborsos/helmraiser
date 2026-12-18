@@ -30,6 +30,7 @@ from helmraiser.isolation.setup import prepare_setup
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.excerpt import DEFAULT_EXCERPT_CHARS, DEFAULT_EXCERPT_LINES
 from helmraiser.loop.hints import SETUP_READONLY_HINT, sandbox_hints, setup_readonly_line
+from helmraiser.loop.preflight_slot import PreflightBusy as PreflightBusy
 from helmraiser.loop.preflight_slot import PreflightError as PreflightError
 from helmraiser.loop.preflight_slot import _check_slot
 from helmraiser.loop.remote_steps import (
@@ -336,6 +337,9 @@ def run_preflight_steps(
     tail: int = 40,
     progress: Callable[[str], None] = lambda _message: None,
     ref: str = "HEAD",
+    task: str | None = None,
+    wait: bool = True,
+    on_wait: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run named verify ``steps`` in a throwaway worktree at ``ref``, as verify would."""
     top = _git(repo, "rev-parse", "--show-toplevel")
@@ -351,8 +355,18 @@ def run_preflight_steps(
     reason = isolation.check_available()
     if reason is not None:
         raise PreflightError(f"process isolation is unavailable: {reason}")
-    with _interrupt_on_sigterm(), _check_slot(data_dir, repo, progress):
-        return _run_preflight_in_slot(
+    with (
+        _interrupt_on_sigterm(),
+        _check_slot(
+            data_dir,
+            repo,
+            max_checks=config.get("max_preflight_checks", 2),
+            task=task,
+            wait=wait,
+            on_wait=on_wait,
+        ) as waited,
+    ):
+        payload = _run_preflight_in_slot(
             repo,
             steps,
             config=config,
@@ -363,6 +377,8 @@ def run_preflight_steps(
             defaults=defaults,
             isolation=isolation,
         )
+        payload["wait"] = waited
+        return payload
 
 
 def _preflight_batch(
@@ -631,12 +647,23 @@ def run_preflight(
     timeout: int = 600,
     tail: int = 40,
     progress: Callable[[str], None] = lambda _message: None,
+    task: str | None = None,
+    wait: bool = True,
+    on_wait: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run ``helmraiser preflight``'s command strings as numbered verify steps."""
     require_primary_checkout(repo)
     steps = [VerifyStep(f"command-{n}", command, timeout) for n, command in enumerate(commands, 1)]
     payload = run_preflight_steps(
-        repo, steps, config=config, data_dir=data_dir, tail=tail, progress=progress
+        repo,
+        steps,
+        config=config,
+        data_dir=data_dir,
+        tail=tail,
+        progress=progress,
+        task=task,
+        wait=wait,
+        on_wait=on_wait,
     )
     for result in payload["commands"]:
         result.pop("output", None)

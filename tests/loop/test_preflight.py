@@ -22,7 +22,7 @@ import pytest
 
 from helmraiser.config import DEFAULT_CONFIG
 from helmraiser.isolation.process import ProcessIsolation
-from helmraiser.loop import intake, preflight, services, verify
+from helmraiser.loop import intake, preflight, remote_steps, services, verify
 from helmraiser.loop.hints import (
     DENIED_HINT,
     NOT_PERMITTED_HINT,
@@ -46,6 +46,8 @@ from helmraiser.task.schema import validate_task
 from helmraiser.utils.process import process_start_token
 from tests.conftest import FakeDocker
 from tests.isolation.test_process_settings import REAL_SRT, needs_real_srt
+from tests.loop.test_remote_steps import _fake_ssh_fixture, batch, ssh_log  # noqa: F401
+from tests.loop.test_remote_steps import remote_host as remote_host
 
 _PYTEST_MISSING = "ERROR: file or directory not found: "
 
@@ -816,6 +818,96 @@ class TestIntakeAcceptanceCheck:
         calls = srt_calls(srt_log)
         assert len(calls) == 2
         assert_cleaned_up(tmp_project, tmp_path / "data", Path(calls[0]["cwd"]))
+
+
+@pytest.fixture
+def remote_check_config(remote_host, config, tmp_path, monkeypatch):
+    project = remote_host.batch.project
+    config.update(
+        hosts=remote_host.config["hosts"], remote_projects={str(project): {"verify": ["lab"]}}
+    )
+    config.setdefault("isolation", {})["tmpdir"] = str(tmp_path / "check-tmp")
+    monkeypatch.setattr(ProcessIsolation, "check_available", lambda self: None)
+    return config
+
+
+def _no_local_worktree(*args, **kwargs):
+    pytest.fail("preflight must not create a local worktree for a completed remote batch")
+
+
+def _assert_remote_check_removed(remote, config, run_id):
+    key = remote_steps.project_key(remote.batch.project)
+    assert not (remote.host.root / "worktrees" / key / run_id).exists()
+    assert not (remote.host.root / "runs" / run_id).exists()
+    assert not remote_steps._run_lock_path(remote.host, remote.data_dir, run_id).exists()
+    assert not (Path(config["isolation"]["tmpdir"]) / f"helmraiser-preflight-{run_id}").exists()
+    assert remote.mirror.is_dir()
+
+
+def test_remote_checks_verify_runs_without_local_worktree(
+    remote_host, remote_check_config, monkeypatch
+):
+    remote = remote_host
+    repo = remote.batch.project
+    # Check the requested commit, not the newer HEAD, and use only project defaults.
+    ref = "refs/heads/check-base"
+    git(repo, "branch", "check-base", remote.batch.base)
+    project_toml(
+        repo,
+        '[defaults]\nsetup = "touch setup.txt"\n[defaults.env]\nCHECK_TEXT = "prepared"\n',
+    )
+    monkeypatch.setattr(preflight, "create_throwaway_worktree", _no_local_worktree)
+    steps = [
+        VerifyStep("location", 'printf "%s\\n" "$HELMRAISER_WORKTREE"'),
+        VerifyStep(
+            "defaults",
+            'test -f setup.txt && printf "%s:%s\\n" "$CHECK_TEXT" "$HELMRAISER_BASE_SHA"',
+        ),
+    ]
+
+    payload = run_preflight_steps(
+        repo, steps, config=remote_check_config, data_dir=remote.data_dir, ref=ref
+    )
+
+    worktree = remote.worktree.with_name(payload["run_id"])
+    host = payload["host"]
+    assert host["name"] == "lab" and host["seconds"] >= 0.0
+    assert set(host["timings"]) == {"sync", "setup", "services", "steps"}
+    commands = payload["commands"]
+    assert payload == {
+        "repo": str(repo),
+        "head": remote.batch.base,
+        "run_id": worktree.name,
+        "worktree": str(worktree),
+        "setup": None,
+        "services": [],
+        "host": host,
+        "commands": commands,
+        "warnings": [],
+        "error": None,
+        "ok": True,
+    }
+    assert len(commands) == len(steps)
+    for command, step, output in zip(
+        commands, steps, [str(worktree), f"prepared:{remote.batch.base}"], strict=True
+    ):
+        assert command == {
+            "name": step.name,
+            "command": step.run,
+            "exit_code": 0,
+            "passed": True,
+            "timed_out": False,
+            "error": None,
+            "seconds": command["seconds"],
+            "sandbox": "srt",
+            "output": output,
+            "tail": output,
+            "hints": [],
+        }
+    _assert_remote_check_removed(remote, remote_check_config, worktree.name)
+    assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+    assert not (remote.data_dir / "runs").exists()
+    assert not (remote.data_dir / "helmraiser.db").exists()
 
 
 class TestRunPreflight:

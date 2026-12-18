@@ -1,9 +1,9 @@
 """``helmraiser preflight``: run a project's commands the way verify would, before queueing.
 
-A throwaway worktree of the primary checkout's HEAD (detached, in the project's
-``worktree_dir``), the project's ``setup`` under its own sandbox settings, its
-``[[services]]``, then each command under the verify sandbox settings (srt, the verify environment, the service
-relays) with the runner's own helpers. Known sandbox signatures in a command's output get
+Use the project's verify host when opted in, with local fallback. In a throwaway
+worktree of the requested commit, run the project's ``setup`` under its own sandbox
+settings, its ``[[services]]``, then each command under the verify sandbox settings
+with the runner's own helpers. Known sandbox signatures in a command's output get
 a one-line hint (``loop/hints.py``; a refused loopback port that a service provides gets
 none). Services, worktree and run directory are always removed, also on an error or
 Ctrl-C. Nothing is written to the ledger.
@@ -11,23 +11,33 @@ Ctrl-C. Nothing is written to the ledger.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, cast
 
+from helmraiser import hosts
 from helmraiser.isolation.process import ProcessIsolation, tracked_denial_warnings, tracked_denials
 from helmraiser.isolation.setup import prepare_setup
 from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop.excerpt import DEFAULT_EXCERPT_CHARS, DEFAULT_EXCERPT_LINES
 from helmraiser.loop.hints import SETUP_READONLY_HINT, sandbox_hints, setup_readonly_line
 from helmraiser.loop.preflight_slot import PreflightError as PreflightError
 from helmraiser.loop.preflight_slot import _check_slot
+from helmraiser.loop.remote_steps import (
+    StepBatch,
+    StepSetup,
+    drop_ephemeral_remote_run,
+    project_key,
+    run_remote_batch,
+)
 from helmraiser.loop.services import RunningService, ServiceError, stop_services
 from helmraiser.loop.shell import SANDBOX_SRT, run_shell, tail_lines
-from helmraiser.loop.verify import run_step
+from helmraiser.loop.verify import VerifyResult, run_step
 from helmraiser.pipeline.run_identity import resolve_run_id
 from helmraiser.task.model import VerifyStep
 from helmraiser.task.project import ProjectDefaults, load_project_defaults, worktree_manager
@@ -260,15 +270,19 @@ def require_primary_checkout(repo: Path) -> None:
     )
 
 
-def create_throwaway_worktree(
-    repo: Path, purpose: str, run_id: str, ref: str = "HEAD"
-) -> tuple[Path, str]:
-    """Create a detached worktree at ``ref`` and return its path and commit."""
+def _resolve_preflight_head(repo: Path, ref: str) -> str:
     head_result = _git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
     if head_result.returncode != 0:
         detail = (head_result.stderr or head_result.stdout).strip()
         raise PreflightError(f"git rev-parse {ref} failed: {detail}")
-    head = head_result.stdout.strip()
+    return head_result.stdout.strip()
+
+
+def create_throwaway_worktree(
+    repo: Path, purpose: str, run_id: str, ref: str = "HEAD"
+) -> tuple[Path, str]:
+    """Create a detached worktree at ``ref`` and return its path and commit."""
+    head = _resolve_preflight_head(repo, ref)
     worktree = worktree_manager(repo).path_for(purpose, run_id)
     worktree.parent.mkdir(parents=True, exist_ok=True)
     added = _git(repo, "worktree", "add", "--detach", str(worktree), head)
@@ -325,6 +339,76 @@ def run_preflight_steps(
         )
 
 
+def _preflight_batch(
+    repo: Path,
+    steps: Sequence[VerifyStep],
+    head: str,
+    rundir: RunDir,
+    defaults: ProjectDefaults,
+    isolation: ProcessIsolation,
+    config: dict[str, Any],
+) -> StepBatch:
+    setup: StepSetup | None = None
+    if defaults.setup:
+        digest = hashlib.sha1(defaults.setup.encode()).hexdigest()[:12]
+        setup = StepSetup(
+            command=defaults.setup,
+            key=f"{rundir.run_id}:{digest}",
+            sandbox=defaults.setup_config.sandbox,
+            write=defaults.setup_config.write,
+            allowed_domains=defaults.setup_config.allowed_domains,
+        )
+    return StepBatch(
+        run_id=rundir.run_id,
+        project=repo,
+        head=head,
+        base=head,
+        kind="verify",
+        log_prefix="preflight",
+        steps=tuple(steps),
+        env=defaults.env,
+        setup=setup,
+        services=defaults.services,
+        allowed_domains=isolation.allowed_domains,
+        deny_read=isolation.configured_deny_read(),
+        tail_lines=int(config.get("verify_tail_lines", 120)),
+        excerpt_lines=int(config.get("verify_excerpt_lines", DEFAULT_EXCERPT_LINES)),
+        excerpt_chars=int(config.get("verify_excerpt_chars", DEFAULT_EXCERPT_CHARS)),
+        isolation_level="process",
+        evidence_dir=rundir.path,
+        logs_dir=rundir.path,
+        remote_refs=defaults.remote_refs,
+    )
+
+
+def _command_payload(
+    step: VerifyStep, result: VerifyResult, output: str, tail: int, hints: list[str]
+) -> dict[str, Any]:
+    return {
+        "name": step.name,
+        "command": step.run,
+        "exit_code": result.exit_code,
+        "passed": result.passed,
+        "timed_out": result.timed_out,
+        "error": result.error,
+        **({"red_on_base": True} if step.red_on_base else {}),
+        **({"red_output": step.red_output} if step.red_output is not None else {}),
+        "seconds": result.seconds,
+        "sandbox": result.sandbox,
+        "output": output,
+        "tail": tail_lines(output, tail),
+        "hints": hints,
+    }
+
+
+def _remote_command_payload(step: VerifyStep, result: VerifyResult, tail: int) -> dict[str, Any]:
+    try:
+        output = Path(result.log).read_text(encoding="utf-8") if result.log else result.tail
+    except (OSError, UnicodeError) as exc:
+        raise PreflightError(f"could not read remote preflight log: {exc}") from exc
+    return _command_payload(step, result, output, tail, result.hints)
+
+
 def _run_preflight_in_slot(
     repo: Path,
     steps: Sequence[VerifyStep],
@@ -353,23 +437,66 @@ def _run_preflight_in_slot(
     )
     rundir = RunDir(run_id, path=temp_root / f"helmraiser-preflight-{run_id}")
     worktree = worktree_manager(repo).path_for("preflight", run_id)
-    head = ""
     warnings = tracked_denial_warnings(tracked_denials(repo, isolation.configured_deny_read()))
     payload: dict[str, Any] = {
         "repo": str(repo),
-        "head": head,
+        "head": "",
         "run_id": run_id,
         "worktree": str(worktree),
         "setup": None,
         "services": [],
+        "host": None,
         "commands": [],
         "warnings": warnings,
         "error": None,
         "ok": False,
     }
+
+    def on_event(event: str, detail: dict[str, Any]) -> None:
+        if event == "host_batch":
+            payload["host"] = {
+                "name": detail["host"],
+                "seconds": detail["seconds"],
+                "timings": detail["timings"],
+            }
+        elif event == "host_fallback":
+            payload["host"] = {"name": None, "fallback": detail["reason"]}
+        elif event == "host_setup_failed":
+            payload["host"] = {"name": None, "fallback": "setup failed on the host"}
+        elif event == "host_drop_failed":
+            warnings.append(f"{detail['host']}: preflight cleanup failed ({detail['reason']})")
+
+    candidates: list[hosts.Host] | None = []
     running: list[RunningService] = []
-    worktree_created = False
+    local = worktree_created = False
     try:
+        try:
+            candidates = hosts.hosts_for_project(config, repo, "verify")
+        except (OSError, RuntimeError, ValueError):
+            candidates = None  # Let run_remote_batch report its configuration fallback.
+        if candidates is None or candidates:
+            try:
+                head = _resolve_preflight_head(repo, ref)
+            except PreflightError as exc:
+                payload["error"] = str(exc)
+                return payload
+            batch = _preflight_batch(repo, steps, head, rundir, defaults, isolation, config)
+            remote = run_remote_batch(batch, config, data_dir, on_event)
+            if remote is not None:
+                results = cast(list[VerifyResult], remote)  # Decoded as verify for this batch.
+                if len(results) != len(steps):
+                    raise PreflightError("remote preflight returned the wrong number of results")
+                host = next(h for h in (candidates or ()) if h.name == payload["host"]["name"])
+                payload["worktree"] = str(host.root / "worktrees" / project_key(repo) / run_id)
+                payload["head"] = head
+                payload["commands"] = [
+                    _remote_command_payload(step, result, tail)
+                    for step, result in zip(steps, results, strict=True)
+                ]
+                payload["ok"] = all(result.passed for result in results)
+                return payload
+
+        local = True
         try:
             worktree, head = create_throwaway_worktree(repo, "preflight", run_id, ref)
         except PreflightError as exc:
@@ -437,44 +564,36 @@ def _run_preflight_in_slot(
         for step in steps:
             progress(f"$ {step.run}")
             result = run_step(step, worktree, run_id, FULL_OUTPUT_LINES, verify_env, wrap)
-            payload["commands"].append(
-                {
-                    "name": step.name,
-                    "command": step.run,
-                    "exit_code": result.exit_code,
-                    "passed": result.passed,
-                    "timed_out": result.timed_out,
-                    "error": result.error,
-                    **({"red_on_base": True} if step.red_on_base else {}),
-                    **({"red_output": step.red_output} if step.red_output is not None else {}),
-                    "seconds": result.seconds,
-                    "sandbox": result.sandbox,
-                    "output": result.tail,
-                    "tail": tail_lines(result.tail, tail),
-                    "hints": sandbox_hints(
-                        result.tail,
-                        [s.host_port for s in running],
-                        sandboxed=result.sandbox == SANDBOX_SRT,
-                    ),
-                }
+            hints = sandbox_hints(
+                result.tail,
+                [s.host_port for s in running],
+                sandboxed=result.sandbox == SANDBOX_SRT,
             )
+            payload["commands"].append(_command_payload(step, result, result.tail, tail, hints))
         payload["ok"] = all(item["passed"] for item in payload["commands"])
         return payload
     finally:
-        if defaults.services:
+        try:
             try:
-                _removed, error = stop_services(run_id)
-            except Exception as exc:  # cleanup must not mask the result
-                error = f"{type(exc).__name__}: {exc}"
-            if error is not None:
-                warnings.append(
-                    f"services: cleanup failed ({error}); `helmraiser work` removes them later"
+                if local and defaults.services:
+                    try:
+                        _removed, error = stop_services(run_id)
+                    except Exception as exc:  # cleanup must not mask the result
+                        error = f"{type(exc).__name__}: {exc}"
+                    if error is not None:
+                        warnings.append(
+                            f"services: cleanup failed ({error}); `helmraiser work` removes them later"
+                        )
+                if local and (worktree_created or worktree.exists()):
+                    error = remove_throwaway_worktree(repo, worktree)
+                    if error is not None:
+                        warnings.append(error)
+            finally:
+                drop_ephemeral_remote_run(
+                    config, repo, data_dir, run_id, candidates or (), on_event
                 )
-        if worktree_created or worktree.exists():
-            error = remove_throwaway_worktree(repo, worktree)
-            if error is not None:
-                warnings.append(error)
-        shutil.rmtree(rundir.path, ignore_errors=True)
+        finally:
+            shutil.rmtree(rundir.path, ignore_errors=True)
 
 
 def run_preflight(

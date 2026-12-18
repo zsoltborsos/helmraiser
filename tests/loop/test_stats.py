@@ -57,12 +57,24 @@ def _review_message(ledger, run_id, session_id, cost, *, stage="review", event_t
     )
 
 
+def _review_verdict(ledger, run_id, session_id, verdict="pass"):
+    ledger.append_event(
+        run_id,
+        "helmraiser",
+        "review_verdict",
+        {"verdict": verdict},
+        stage="review",
+        session_id=session_id,
+    )
+
+
 def test_empty(ledger):
     data = build(ledger)
     assert set(data) == {
         "window",
         "runs",
         "quality",
+        "review",
         "failures",
         "cost",
         "latency",
@@ -462,6 +474,169 @@ def test_stats_breakdown_review_cost(ledger, make_task):
     assert build(ledger, since="24h", project="/other")["cost"]["other_usd"] == 0
 
 
+@pytest.mark.parametrize(
+    ("first_review", "between", "expected"),
+    [
+        (True, None, {"first": (1, 0.5)}),
+        (True, [("review_feedback", {})], {"first": (1, 0.5), "feedback": (1, 0.75)}),
+        (
+            True,
+            [("rework_requested", {"note": "Fix findings"})],
+            {"first": (1, 0.5), "rework": (1, 0.75)},
+        ),
+        (
+            True,
+            [("rework_requested", {"rebase": True, "mechanical": True})],
+            {"first": (1, 0.5), "rebase": (1, 0.75)},
+        ),
+        (
+            True,
+            [("rework_requested", {"rebase": True, "note": "Fix findings"})],
+            {"first": (1, 0.5), "rework": (1, 0.75)},
+        ),
+        (
+            True,
+            [("rework_requested", {"rebase": True, "note": REBASE_NOTE})],
+            {"first": (1, 0.5), "rebase": (1, 0.75)},
+        ),
+        (
+            True,
+            [
+                ("review_feedback", {}),
+                ("review_round_abandoned", {}),
+                ("rework_requested", {"note": "Fix findings"}),
+            ],
+            {"first": (1, 0.5), "rework": (1, 0.75)},
+        ),
+        (True, [], {"first": (1, 0.5), "other": (1, 0.75)}),
+        (True, [("escalated", {"reason": "review"})], {"first": (1, 0.5), "feedback": (1, 0.75)}),
+        (
+            True,
+            [("review_feedback", {}), ("review_round_abandoned", {})],
+            {"first": (1, 0.5), "other": (1, 0.75)},
+        ),
+        (True, [("escalated", {"reason": "verify"})], {"first": (1, 0.5), "other": (1, 0.75)}),
+        (
+            False,
+            [("rework_requested", {"note": "Fix findings"}), ("review_round_abandoned", {})],
+            {"rework": (1, 0.75)},
+        ),
+    ],
+    ids=[
+        "first",
+        "feedback",
+        "rework",
+        "mechanical",
+        "rebase-with-note",
+        "legacy-rebase",
+        "abandoned-then-rework",
+        "rerun",
+        "review-escalation",
+        "abandoned",
+        "verify-escalation",
+        "rework-before-first",
+    ],
+)
+def test_stats_breakdown_review_triggers(
+    ledger, make_task, monkeypatch, first_review, between, expected
+):
+    seed_run(ledger, make_task().task_id, "run", "landed", started_at=NOW - 100)
+    # Neither cost event is adjacent to its verdict, and the triggers can occur in implementation.
+    if between is not None:
+        _review_message(ledger, "run", "s2", 0.75)
+    if first_review:
+        _review_message(ledger, "run", "s1", 0.50)
+        monkeypatch.setattr("helmraiser.ledger.db.time.time", lambda: NOW - 10)
+        _review_verdict(ledger, "run", "s1", "concerns")
+    if between is not None:
+        monkeypatch.setattr("helmraiser.ledger.db.time.time", lambda: NOW - 20)
+        for kind, payload in between:
+            ledger.append_event("run", "helmraiser", kind, payload, stage="implement")
+        _review_verdict(ledger, "run", "s2")
+    review = build(ledger)["review"]
+    triggers = {
+        k: {"sessions": 0, "cost_usd": 0.0}
+        for k in ("first", "feedback", "rework", "rebase", "other")
+    }
+    triggers.update({k: {"sessions": n, "cost_usd": cost} for k, (n, cost) in expected.items()})
+    assert review["by_trigger"] == triggers
+    assert review["first_pass"]["count"] == (0 if first_review else 1)
+
+
+def test_stats_breakdown_review_unmatched_cost(ledger, make_task):
+    task = make_task().task_id
+    for rid in ("first", "reworked", "unreviewed"):
+        seed_run(ledger, task, rid, "landed", started_at=NOW - 10)
+    _review_message(ledger, "first", "shared", 1)
+    _review_message(ledger, "reworked", "shared", 2)
+    _review_message(ledger, "first", "unmatched", 3)
+    _review_message(ledger, "first", None, 4)
+    _review_message(ledger, "unreviewed", "shared", 5)
+    _review_verdict(ledger, "first", "shared")
+    ledger.append_event("first", "helmraiser", "review_feedback", {})
+    _review_verdict(ledger, "first", None)
+    ledger.append_event("reworked", "helmraiser", "rework_requested", {"note": "Fix findings"})
+    _review_verdict(ledger, "reworked", "shared")
+
+    data = build(ledger)
+    assert data["review"]["runs_reviewed"] == 2
+    assert data["review"]["by_trigger"] == {
+        "first": {"sessions": 1, "cost_usd": 1.0},
+        "feedback": {"sessions": 1, "cost_usd": 0.0},
+        "rework": {"sessions": 1, "cost_usd": 2.0},
+        "rebase": {"sessions": 0, "cost_usd": 0.0},
+        "other": {"sessions": 0, "cost_usd": 12.0},
+    }
+    assert data["cost"]["review_usd"] == 15
+
+
+def test_stats_breakdown_review_rounds_and_first_pass(ledger, make_task, monkeypatch):
+    empty = build(ledger)["review"]
+    assert empty["runs_reviewed"] == 0
+    assert empty["rounds"] == {"mean": None, "distribution": {"1": 0, "2": 0, "3": 0, "4+": 0}}
+    assert empty["first_pass"] == {"count": 0, "rate": None, "by_project": [], "by_model": []}
+
+    task = make_task().task_id
+    for rid, n, verdict, project, model in [
+        ("one", 1, "pass", "/z", "m/z"),
+        ("two", 2, "concerns", "/a", "m/a"),
+        ("three", 3, "uncertain", "/z", "m/a"),
+        ("five", 5, "pass", "/a", "m/a"),
+        ("none", 0, None, "/unreviewed", "m/unreviewed"),
+    ]:
+        seed_run(ledger, task, rid, "landed", started_at=NOW - 10)
+        ledger.update_run(rid, project=project, model_review=model)
+        for i in range(n):
+            _review_verdict(ledger, rid, str(i), verdict if i == 0 else "pass")
+
+    list_runs = ledger.list_runs
+
+    def with_null_model(**kwargs):
+        rows = list_runs(**kwargs)
+        for row in rows:
+            if row["run_id"] == "three":
+                row["model_review"] = None  # The current ledger schema requires a model.
+        return rows
+
+    monkeypatch.setattr(ledger, "list_runs", with_null_model)
+    review = build(ledger)["review"]
+    assert review["runs_reviewed"] == 4
+    assert review["rounds"] == {"mean": 2.75, "distribution": {"1": 1, "2": 1, "3": 1, "4+": 1}}
+    assert review["first_pass"] == {
+        "count": 2,
+        "rate": 0.5,
+        "by_project": [
+            {"project": "/a", "reviewed": 2, "passed": 1, "rate": 0.5},
+            {"project": "/z", "reviewed": 2, "passed": 1, "rate": 0.5},
+        ],
+        "by_model": [
+            {"model": "m/a", "reviewed": 2, "passed": 1, "rate": 0.5},
+            {"model": "m/z", "reviewed": 1, "passed": 1, "rate": 1.0},
+            {"model": "unknown", "reviewed": 1, "passed": 0, "rate": 0.0},
+        ],
+    }
+
+
 def test_bulk_query_count(ledger, make_task, experiment):
     task = make_task()
     conn = ledger._get_conn()
@@ -470,14 +645,7 @@ def test_bulk_query_count(ledger, make_task, experiment):
         for i in range(start, stop):
             seed_run(ledger, task.task_id, str(i), "landed", started_at=NOW - 100)
             _review_message(ledger, str(i), "s", 0.25)
-            ledger.append_event(
-                str(i),
-                "helmraiser",
-                "review_verdict",
-                {"verdict": "pass"},
-                stage="review",
-                session_id="s",
-            )
+            _review_verdict(ledger, str(i), "s")
         with ledger._write() as db:
             db.executemany(
                 "INSERT INTO run_events(run_id,ts,source,type,payload) VALUES (?,?,'pi','message',?)",

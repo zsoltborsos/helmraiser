@@ -7,10 +7,11 @@ import time
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple, TypedDict
 
 from helmraiser.config import load_config
 from helmraiser.ledger.db import Ledger, pair_loser
+from helmraiser.loop.reworks import is_rebase_only
 from helmraiser.loop.scout import (
     DROP_CLASSES,
     ScoutError,
@@ -60,6 +61,102 @@ def _counts(rows: list[dict[str, Any]], pair_rejected: set[str]) -> dict[str, in
     return result
 
 
+class _ReviewSession(NamedTuple):
+    session_id: str | None
+    trigger: str
+    passed: bool
+
+
+class _TriggerTotals(TypedDict):
+    sessions: int
+    cost_usd: float
+
+
+def _review_sessions(events: list[dict[str, Any]]) -> list[_ReviewSession]:
+    sessions: list[_ReviewSession] = []
+    pending: str | None = None
+    seen = False
+    for event in sorted(events, key=lambda e: e["id"]):
+        kind, payload = event["type"], event["payload"]
+        if kind == "review_feedback" or (kind == "escalated" and payload.get("reason") == "review"):
+            pending = "feedback"
+        elif kind == "review_round_abandoned" and pending == "feedback":
+            pending = None
+        elif kind == "rework_requested":
+            pending = "rebase" if is_rebase_only(payload) else "rework"
+        elif kind == "review_verdict":
+            trigger = pending if pending is not None else ("other" if seen else "first")
+            sessions.append(
+                _ReviewSession(event["session_id"], trigger, payload.get("verdict") == "pass")
+            )
+            pending = None
+            seen = True
+    return sessions
+
+
+def _mean_rounds(rounds: list[int]) -> float | None:
+    return round(sum(rounds) / len(rounds), 2) if rounds else None
+
+
+def _first_pass_rows(groups: dict[str, list[bool]], key: str) -> list[dict[str, Any]]:
+    return [
+        {
+            key: label,
+            "reviewed": len(results),
+            "passed": sum(results),
+            "rate": _rate(sum(results), len(results)),
+        }
+        for label, results in sorted(groups.items())
+    ]
+
+
+def _review_summary(
+    runs: list[dict[str, Any]],
+    sessions: dict[str, list[_ReviewSession]],
+    session_costs: dict[str, dict[str | None, float]],
+) -> dict[str, Any]:
+    triggers: dict[str, _TriggerTotals] = {
+        k: {"sessions": 0, "cost_usd": 0.0}
+        for k in ("first", "feedback", "rework", "rebase", "other")
+    }
+    rounds: list[int] = []
+    projects: dict[str, list[bool]] = defaultdict(list)
+    models: dict[str, list[bool]] = defaultdict(list)
+    first_passes = 0
+    for row in runs:
+        rid = row["run_id"]
+        reviews = sessions[rid]
+        if reviews:
+            rounds.append(len(reviews))
+            passed = reviews[0].passed
+            first_passes += passed
+            projects[row["project"]].append(passed)
+            model = row["model_review"]
+            models[model if model is not None else "unknown"].append(passed)
+        costs = session_costs.get(rid, {}).copy()
+        for session_id, trigger, _ in reviews:
+            triggers[trigger]["sessions"] += 1
+            if session_id is not None:
+                triggers[trigger]["cost_usd"] += costs.pop(session_id, 0.0)
+        # Unmatched costs still count as review spend, but not as additional sessions.
+        triggers["other"]["cost_usd"] += sum(costs.values())
+    distribution = Counter(str(n) if n < 4 else "4+" for n in rounds)
+    return {
+        "runs_reviewed": len(rounds),
+        "rounds": {
+            "mean": _mean_rounds(rounds),
+            "distribution": {k: distribution[k] for k in ("1", "2", "3", "4+")},
+        },
+        "first_pass": {
+            "count": first_passes,
+            "rate": _rate(first_passes, len(rounds)),
+            "by_project": _first_pass_rows(projects, "project"),
+            "by_model": _first_pass_rows(models, "model"),
+        },
+        "by_trigger": triggers,
+    }
+
+
 def build_stats(
     ledger: Ledger,
     since: str = "7d",
@@ -103,6 +200,7 @@ def build_stats(
         approvals[row["run_id"]].append(row)
     for row in detail["events"]:
         events[row["run_id"]].append(row)
+    sessions = {r["run_id"]: _review_sessions(events[r["run_id"]]) for r in runs}
     earlier: set[str] = set()
     first: set[str] = set()
     latest: dict[str, dict[str, Any]] = {}
@@ -337,6 +435,7 @@ def build_stats(
             "retried_tasks": sum(n > 1 for n in Counter(r["task_id"] for r in runs).values()),
             "review_verdicts": {k: verdicts[k] for k in ("pass", "concerns", "uncertain", "none")},
         },
+        "review": _review_summary(runs, sessions, session_costs),
         "failures": dict(sorted(failures.items())),
         "cost": {
             "total_usd": total,

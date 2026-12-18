@@ -49,7 +49,9 @@ from typing import Any
 
 from helmraiser.config import load_config, validate_run_limit
 from helmraiser.pipeline.worktree import WorktreeManager
+from helmraiser.task.cochange import CoChangeRule
 from helmraiser.task.model import PROFILE_NAMES, TaskSpec
+from helmraiser.task.paths import parse_paths, srt_protected_errors
 
 PROJECT_FILE = Path(".helmraiser") / "project.toml"
 SERVICE_KEYS = frozenset(
@@ -106,6 +108,7 @@ class ProjectDefaults:
     max_runs_per_project: int | None = None
     models: dict[str, str] = field(default_factory=dict)
     remote_refs: tuple[str, ...] = ()
+    co_change: tuple[CoChangeRule, ...] = ()
 
 
 def _string_table(value: object, where: str) -> dict[str, str]:
@@ -222,6 +225,35 @@ def _check_keys(table: dict[str, Any], known: set[str], where: str) -> None:
         raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}")
 
 
+def _co_change_rules(raw: object, path: Path) -> tuple[CoChangeRule, ...]:
+    if not isinstance(raw, list):
+        raise ValueError(f"{path}: co_change must be an array of tables ([[co_change]])")
+    rules: list[CoChangeRule] = []
+    for index, rule in enumerate(raw):
+        where = f"{path}: co_change[{index}]"
+        if not isinstance(rule, dict):
+            raise ValueError(f"{where} must be a table")
+        _check_keys(rule, {"when", "add", "mode"}, where)
+        for key in ("when", "add"):
+            if key not in rule:
+                raise ValueError(f"{where}.{key} is required")
+        try:
+            (when,) = parse_paths([rule["when"]])
+        except ValueError as exc:
+            raise ValueError(f"{where}.when: {exc}") from exc
+        try:
+            add = parse_paths(rule["add"])
+        except ValueError as exc:
+            raise ValueError(f"{where}.add: {exc}") from exc
+        if errors := srt_protected_errors(add):
+            raise ValueError(f"{where}.add: {'; '.join(errors)}")
+        mode: object = rule.get("mode", "add")
+        if mode not in ("add", "warn"):
+            raise ValueError(f'{where}.mode must be "add" or "warn"')
+        rules.append(CoChangeRule(when, add, mode="warn" if mode == "warn" else "add"))
+    return tuple(rules)
+
+
 def _remote_refs(raw: object, path: Path) -> tuple[str, ...]:
     if not isinstance(raw, dict):
         raise ValueError(f"{path}: [remote] must be a table")
@@ -270,6 +302,7 @@ def load_project_defaults(project: Path) -> ProjectDefaults:
         "services",
         "models",
         "remote",
+        "co_change",
     }
     defaults_keys = {"setup", "worktree_dir", "delivery", "base", "env", "require_approval"}
     unknown = sorted(set(data) - top_keys)
@@ -366,6 +399,7 @@ def load_project_defaults(project: Path) -> ProjectDefaults:
         max_runs_per_project=run_limit,
         models=models,
         remote_refs=_remote_refs(data.get("remote", {}), path),
+        co_change=_co_change_rules(data.get("co_change", []), path),
     )
 
 

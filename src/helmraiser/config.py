@@ -141,6 +141,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # once a commit changes Helmraiser's own code.
     "max_parallel_runs": 2,
     "max_runs_per_project": 1,
+    "max_preflight_checks": 2,
     "worker_poll_seconds": 30,
     # Dependency-held PR base attempts have a cooldown independent of polling.
     "base_sync_interval_seconds": 300,
@@ -197,10 +198,10 @@ def _fill_missing(defaults: dict[str, Any], values: dict[str, Any]) -> None:
             _fill_missing(default, values[key])
 
 
-def validate_run_limit(value: object) -> int:
-    """Validate the opt-in project concurrency limit."""
+def validate_run_limit(value: object, *, key: str = "max_runs_per_project") -> int:
+    """Validate a concurrency limit."""
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError("max_runs_per_project must be a positive integer")
+        raise ValueError(f"{key} must be a positive integer")
     return value
 
 
@@ -253,6 +254,7 @@ def load_config() -> dict[str, Any]:
         raise ValueError("cleanup.failed_after_days must be a positive integer or null")
 
     validate_run_limit(data["max_runs_per_project"])
+    validate_run_limit(data["max_preflight_checks"], key="max_preflight_checks")
     return data
 
 

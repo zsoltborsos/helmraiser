@@ -325,6 +325,17 @@ class TestLoadConfig:
         assert isolated_config.load_config()["max_runs_per_project"] == expected
         assert isolated_config.CONFIG_FILE.read_text() == original
 
+    @pytest.mark.parametrize("value", [0, -1, True, "3", 2.0])
+    def test_preflight_cap_invalid(self, isolated_config, value):
+        isolated_config.CONFIG_FILE.write_text(json.dumps({"max_preflight_checks": value}))
+        with pytest.raises(ValueError, match="max_preflight_checks"):
+            isolated_config.load_config()
+
+    @pytest.mark.parametrize("data, expected", [({}, 2), ({"max_preflight_checks": 3}, 3)])
+    def test_preflight_cap_loads(self, isolated_config, data, expected):
+        isolated_config.CONFIG_FILE.write_text(json.dumps(data))
+        assert isolated_config.load_config()["max_preflight_checks"] == expected
+
     @pytest.mark.parametrize(
         "data, expected", [({}, None), ({"worktree_root": "/mnt/runs"}, "/mnt/runs")]
     )

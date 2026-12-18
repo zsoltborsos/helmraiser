@@ -20,6 +20,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from helmraiser import hosts
 from helmraiser.config import DEFAULT_CONFIG
 from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.loop import intake, preflight, remote_steps, services, verify
@@ -908,6 +909,178 @@ def test_remote_checks_verify_runs_without_local_worktree(
     assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
     assert not (remote.data_dir / "runs").exists()
     assert not (remote.data_dir / "helmraiser.db").exists()
+
+
+def test_remote_checks_failed_output_is_read_from_log(
+    remote_host, remote_check_config, monkeypatch
+):
+    remote = remote_host
+    repo = remote.batch.project
+    marker = "red marker only in the full log"
+    red_command = f"printf '%s\\n' '{marker}' one two three four; exit 7"
+    remote_check_config.update(verify_tail_lines=2, verify_excerpt_lines=2, verify_excerpt_chars=80)
+    monkeypatch.setattr(preflight, "create_throwaway_worktree", _no_local_worktree)
+
+    def check_excerpt(*args):
+        results = remote_steps.run_remote_batch(*args)
+        assert results is not None
+        assert marker not in results[0].tail
+        return results
+
+    monkeypatch.setattr(preflight, "run_remote_batch", check_excerpt)
+    payload = run_preflight_steps(
+        repo,
+        [
+            VerifyStep("red", red_command, red_on_base=True, red_output=marker),
+            VerifyStep("denied", "printf 'EACCES: permission denied\\n' >&2; exit 8"),
+        ],
+        config=remote_check_config,
+        data_dir=remote.data_dir,
+        tail=1,
+    )
+
+    assert payload["host"]["name"] == "lab" and not payload["ok"]
+    red, denied = payload["commands"]
+    assert (red["exit_code"], denied["exit_code"]) == (7, 8)
+    assert red["red_on_base"] is True and red["red_output"] == marker
+    assert red["output"].splitlines() == [marker, "one", "two", "three", "four"]
+    assert red["tail"] == "four"
+    assert denied["hints"] == [DENIED_HINT]
+    normalized = preflight.normalize_scout_preflight(repo, payload, ())
+    assert [step["class"] for step in normalized["steps"]] == ["expected red", "sandbox"]
+    _assert_remote_check_removed(remote, remote_check_config, payload["run_id"])
+
+
+def _check_location(remote, config, *, sandbox=None):
+    return run_preflight_steps(
+        remote.batch.project,
+        [VerifyStep("location", 'printf "%s\\n" "$HELMRAISER_WORKTREE"', sandbox=sandbox)],
+        config=config,
+        data_dir=remote.data_dir,
+    )
+
+
+def _drop_calls(remote):
+    commands = [
+        shlex.split(json.loads(line)[-1]) for line in remote.ssh_log.read_text().splitlines()
+    ]
+    return [args for args in commands if args[1:3] == ["host-exec", "drop"]]
+
+
+@pytest.mark.parametrize("reason", ["unreachable", "ineligible", "setup", "configuration"])
+def test_remote_checks_fallback_uses_local_worktree(
+    remote_host, remote_check_config, srt_log, monkeypatch, reason
+):
+    remote = remote_host
+    repo = remote.batch.project
+    config = remote_check_config
+    sandbox = None
+    if reason == "unreachable":
+        monkeypatch.setenv("FAKE_SSH_UNREACHABLE", "1")
+    elif reason == "ineligible":
+        sandbox = "host"
+    elif reason == "configuration":
+        config["remote_projects"] = "invalid"
+    else:
+        setup = (
+            f'case "$HELMRAISER_WORKTREE" in {shlex.quote(str(remote.host.root))}/*) exit 47;; esac'
+        )
+        project_toml(repo, f"[defaults]\nsetup = {json.dumps(setup)}\n")
+
+    payload = _check_location(remote, config, sandbox=sandbox)
+
+    worktree = str(worktree_manager(repo).path_for("preflight", payload["run_id"]))
+    assert payload["ok"] and payload["worktree"] == worktree
+    assert payload["commands"][0]["output"] == worktree
+    assert (
+        len(srt_calls(srt_log))
+        == {"unreachable": 1, "ineligible": 0, "setup": 2, "configuration": 1}[reason]
+    )
+    placement = payload["host"]
+    if reason == "unreachable":
+        fallback = placement["fallback"]
+        assert "Connection refused" in fallback
+        assert remote.ssh_log.read_text()
+    elif reason == "ineligible":
+        fallback = "ineligible: step uses sandbox: host"
+        assert remote.ssh_log.read_text() == ""
+    elif reason == "configuration":
+        fallback = "remote_projects must be an object"
+        assert remote.ssh_log.read_text() == ""
+    else:
+        fallback = "setup failed on the host"
+        assert payload["setup"]["ok"]
+        (drop,) = _drop_calls(remote)
+        assert drop[4] == payload["run_id"]
+        _assert_remote_check_removed(remote, config, payload["run_id"])
+    assert placement == {"name": None, "fallback": fallback}
+    assert_cleaned_up(repo, remote.data_dir, payload)
+
+
+@pytest.mark.parametrize("evidence_only", [False, True])
+def test_remote_checks_without_verify_opt_in(
+    remote_host, remote_check_config, srt_log, evidence_only
+):
+    remote = remote_host
+    repo = remote.batch.project
+    remote_check_config["remote_projects"] = (
+        {str(repo): {"evidence": ["lab"]}} if evidence_only else {}
+    )
+
+    payload = _check_location(remote, remote_check_config)
+
+    assert payload["ok"] and payload["host"] is None
+    (local_call,) = srt_calls(srt_log)
+    assert payload["commands"][0]["output"] == local_call["cwd"] == payload["worktree"]
+    assert remote.ssh_log.read_text() == ""
+    assert_cleaned_up(repo, remote.data_dir, payload)
+
+
+def test_remote_checks_failed_drop_warns_and_keeps_lock(
+    remote_host, remote_check_config, monkeypatch
+):
+    remote = remote_host
+    run_remote = hosts.run_remote
+
+    def refuse_drop(host, command, **kwargs):
+        if shlex.split(command)[1:3] == ["host-exec", "drop"]:
+            return subprocess.CompletedProcess([], 1, "", "drop refused")
+        return run_remote(host, command, **kwargs)
+
+    monkeypatch.setattr(hosts, "run_remote", refuse_drop)
+    payload = _check_location(remote, remote_check_config)
+
+    run_id = payload["run_id"]
+    assert payload["ok"] and payload["host"]["name"] == "lab"
+    assert payload["commands"][0]["tail"] == payload["worktree"]
+    assert payload["warnings"] == ["lab: preflight cleanup failed (drop refused)"]
+    assert remote_steps._run_lock_path(remote.host, remote.data_dir, run_id).is_file()
+    assert Path(payload["worktree"]).is_dir() and (remote.host.root / "runs" / run_id).is_dir()
+    assert not (
+        Path(remote_check_config["isolation"]["tmpdir"]) / f"helmraiser-preflight-{run_id}"
+    ).exists()
+
+
+def test_remote_checks_interruption_still_drops(remote_host, remote_check_config, monkeypatch):
+    remote = remote_host
+    interrupted = []
+
+    def interrupt(check_batch, config, data_dir, on_event):
+        assert remote_steps.run_remote_batch(check_batch, config, data_dir, lambda *_: None)
+        assert remote_steps._run_lock_path(remote.host, data_dir, check_batch.run_id).is_file()
+        assert check_batch.logs_dir.is_dir()
+        interrupted.append(check_batch.run_id)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(preflight, "run_remote_batch", interrupt)
+    monkeypatch.setattr(preflight, "create_throwaway_worktree", _no_local_worktree)
+    with pytest.raises(KeyboardInterrupt):
+        _check_location(remote, remote_check_config)
+
+    (run_id,) = interrupted
+    (drop,) = _drop_calls(remote)
+    assert drop[4] == run_id
+    _assert_remote_check_removed(remote, remote_check_config, run_id)
 
 
 class TestRunPreflight:

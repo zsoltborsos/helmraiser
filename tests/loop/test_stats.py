@@ -11,6 +11,7 @@ from helmraiser.loop.prompts import REBASE_NOTE
 from helmraiser.loop.reworks import coordinator_reworks, is_rebase_only
 from helmraiser.loop.scout import draft_acceptance_scope_hash
 from helmraiser.loop.scout_lenses import LENSES
+from helmraiser.loop.severe import approvals_over_severe
 from tests.cli.test_status_report_log import seed_run
 from tests.ledger.test_db import make_v11_ledger
 
@@ -66,6 +67,39 @@ def _review_verdict(ledger, run_id, session_id, verdict="pass"):
         stage="review",
         session_id=session_id,
     )
+
+
+def test_severe_note_history_uses_review_at_approval():
+    def review(event_id, ts, findings):
+        return {"id": event_id, "ts": ts, "payload": {"findings": findings}}
+
+    def approval(approval_id, at, note=None, *, kind="merge", decision="approved"):
+        return {
+            "id": approval_id,
+            "decided_at": at,
+            "note": note,
+            "kind": kind,
+            "decision": decision,
+        }
+
+    reviews = [
+        review(3, 30, []),
+        review(2, 20, [{"severity": "severe"}, {"severity": "minor"}, "not a finding"]),
+        review(1, 20, []),
+    ]
+    note = "  context\nreason  "
+    approvals = [
+        approval(4, 30),
+        approval(3, 21, note),
+        approval(2, 20, " \n\t"),
+        approval(1, 19),
+        approval(5, 25, kind="plan"),
+        approval(6, 25, decision="rejected"),
+    ]
+    assert approvals_over_severe(approvals, reviews) == [
+        {"approval_id": 2, "decided_at": 20, "severe": 1, "note": None},
+        {"approval_id": 3, "decided_at": 21, "severe": 1, "note": note},
+    ]
 
 
 def test_empty(ledger):

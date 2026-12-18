@@ -72,6 +72,32 @@ def test_stats_breakdown_cli_human_empty(tmp_path, monkeypatch):
     assert "Scout cohorts:" in result.output
 
 
+def test_stats_sections_cli_empty(tmp_path, monkeypatch):
+    monkeypatch.setattr("helmraiser.loop.stats.load_config", lambda: {})
+    with Ledger(tmp_path / "helmraiser.db"):
+        pass
+    args = ["stats", "--data-dir", str(tmp_path)]
+    result = runner.invoke(app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["reworks"]["tripwire"]["runs"] == 0
+    assert data["scope_requests"]["total"] == 0
+    assert data["remote_hosts"]["peak_busy_slots"] == 0
+
+    human = runner.invoke(app, args)
+    assert human.exit_code == 0, human.output
+    reworks, scope, remote = (
+        human.output.index(s) for s in ("Reworks:", "Scope requests:", "Remote hosts:")
+    )
+    assert reworks < scope < remote
+    assert "tripwire (>=2) runs=0" in human.output[reworks:scope]
+    assert "Scope requests: total=0" in human.output
+    assert (
+        "Remote hosts: remote=0, fallback-local=0, peak busy slots=0, drop failures=0"
+        in human.output
+    )
+
+
 def test_invalid_and_missing(tmp_path):
     bad = runner.invoke(app, ["stats", "--since", "2d", "--data-dir", str(tmp_path)])
     assert bad.exit_code == 2

@@ -958,3 +958,128 @@ def test_stats_breakdown_weekly_review(ledger, make_task, experiment):
     assert data["review"]["runs_reviewed"] == 2
     assert data["review"]["by_trigger"]["first"] == {"sessions": 2, "cost_usd": 1.75}
     assert data["review"]["by_trigger"]["other"] == {"sessions": 1, "cost_usd": 6.25}
+
+
+def test_stats_breakdown_render_populated(ledger, make_task, experiment, tmp_project):
+    task = make_task(task_id="pair").task_id
+    seed_run(ledger, task, "winner", "landed", started_at=NOW - 10, cost=10)
+    seed_run(
+        ledger,
+        task,
+        "loser",
+        "failed",
+        started_at=NOW - 20,
+        cost=4,
+        failure_reason="rejected",
+    )
+    _pick_pair(ledger, experiment, task, "winner", "loser")
+    ledger.update_run("winner", plan_cost_usd=2, model_review="m/alpha")
+    _iteration(ledger, "winner", 3)
+    ledger.append_event("winner", "helmraiser", "run_end", {"active_minutes": 3})
+    _review_verdict(ledger, "winner", "s1", "concerns")
+    ledger.append_event("winner", "helmraiser", "review_feedback", {})
+    _review_verdict(ledger, "winner", "s2")
+    _review_message(ledger, "winner", "s1", 1)
+    _review_message(ledger, "winner", "s2", 0.5)
+    _review_message(ledger, "loser", "s1", 2)
+
+    other = make_task(task_id="other").task_id
+    seed_run(ledger, other, "old", "landed", started_at=NOW - 86400, cost=6)
+    ledger.update_run("old", project="/zeta", model_review="m/zeta")
+    ledger.append_event(
+        "old", "helmraiser", "rework_requested", {"rebase": True, "mechanical": True}
+    )
+    _review_verdict(ledger, "old", "s1")
+    _review_message(ledger, "old", "s1", 2)
+    failed = make_task(task_id="failure").task_id
+    seed_run(
+        ledger,
+        failed,
+        "budget",
+        "failed",
+        started_at=NOW - 86410,
+        cost=2,
+        failure_reason="budget:iterations",
+    )
+    seed_run(
+        ledger,
+        failed,
+        "unpaired",
+        "failed",
+        started_at=NOW - 30,
+        cost=0,
+        failure_reason="rejected",
+    )
+    ledger.create_scout(
+        {
+            "id": "scout",
+            "project": str(tmp_project),
+            "model": "fake",
+            "started_at": NOW - 100,
+            "report_path": "unused",
+            "drafts_written": [],
+        }
+    )
+
+    output = stats.render_stats(build(ledger))
+    lines = output.splitlines()
+    assert lines[0] == "Stats (7d)"
+    assert lines[1].startswith("Runs: landed=2, failed=2") and lines[1].endswith("pair_rejected=1")
+    assert lines[2].startswith("Cost: $22.00")
+    for snippet in (
+        "plan=$2.00",
+        "implement=$3.00",
+        "review=$5.50",
+        "other=$11.50",
+        "rejected pair arms=$4.00",
+        "per landed=$11.00",
+        "/repo: landed=1",
+        "/zeta: landed=1",
+        "Review: reviewed=2",
+        "mean rounds=1.50",
+        "1=50%, 2=50%, 3=0%, 4+=0%",
+        "first-review pass=50% (1/2)",
+        "First-review pass by project:",
+        "/repo: 0% (0/1)",
+        "/zeta: 100% (1/1)",
+        "First-review pass by model:",
+        "m/alpha: 0% (0/1)",
+        "m/zeta: 100% (1/1)",
+        "first: sessions=1, cost=$1.00",
+        "feedback: sessions=1, cost=$0.50",
+        "rework: sessions=0, cost=$0.00",
+        "rebase: sessions=1, cost=$2.00",
+        "other: sessions=0, cost=$0.00",
+        "Failures:",
+        "budget: 1",
+        "rejected: 1",
+        "Quality:",
+        "first-time-right: 50% (1/2)",
+        "rework rate: -",
+        "scope request rate: 0%",
+        "retried tasks: 1",
+        "review verdicts:",
+        "Latency (minutes):",
+        "active: median=3.00, p90=3.00",
+        "merge approval wait: median=-, p90=-",
+        "Weekly:",
+    ):
+        assert snippet in output
+    assert [line.split() for line in lines if line.lstrip().startswith("2026-W")] == [
+        ["2026-W01", "1", "1", "0", "1.00", "100%", "$2.00"],
+        ["2026-W02", "1", "1", "1", "2.00", "0%", "$1.50"],
+    ]
+    assert lines[-1] == f"Scout cohorts: {len(LENSES)}; weekly buckets: 2"
+
+
+def test_stats_breakdown_render_empty(ledger):
+    output = stats.render_stats(build(ledger))
+    assert output.splitlines()[0] == "Stats (7d)"
+    assert "Runs: landed=0" in output
+    assert "Cost: $0.00" in output and "per landed=-" in output
+    assert "Failures: none" in output
+    assert "first-review pass=- (0/0)" in output
+    assert any(
+        line.split() == ["2026-W01", "0", "0", "0", "-", "-", "-"] for line in output.splitlines()
+    )
+    assert output.endswith("Scout cohorts: 0; weekly buckets: 2")

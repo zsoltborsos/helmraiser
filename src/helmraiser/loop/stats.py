@@ -463,3 +463,130 @@ def build_stats(
         "scouts": grid,
         "weekly": weekly,
     }
+
+
+def _percent(rate: float | None) -> str:
+    return "-" if rate is None else f"{rate:.0%}"
+
+
+def _money(usd: float | None) -> str:
+    return "-" if usd is None else f"${usd:.2f}"
+
+
+def _decimal(value: float | None) -> str:
+    return "-" if value is None else f"{value:.2f}"
+
+
+def _format_rate(rate: float | None, count: int, total: int) -> str:
+    return f"{_percent(rate)} ({count}/{total})"
+
+
+def _render_runs(runs: dict[str, Any]) -> list[str]:
+    def counts(row: dict[str, Any]) -> str:
+        return ", ".join(f"{k}={v}" for k, v in row.items() if k != "project")
+
+    return [
+        "Runs: " + counts(runs["overall"]),
+        "Runs by project:" if runs["by_project"] else "Runs by project: none",
+        *(f"  {row['project']}: {counts(row)}" for row in runs["by_project"]),
+    ]
+
+
+def _render_cost(cost: dict[str, Any]) -> list[str]:
+    split = ", ".join(
+        f"{k}={_money(cost[k + '_usd'])}" for k in ("plan", "implement", "review", "other")
+    )
+    return [
+        f"Cost: {_money(cost['total_usd'])}",
+        "  " + split,
+        f"  rejected pair arms={_money(cost['pair_rejected_usd'])} (of total); "
+        f"per landed={_money(cost['per_landed_usd'])}",
+    ]
+
+
+def _render_review(review: dict[str, Any]) -> list[str]:
+    reviewed, first = review["runs_reviewed"], review["first_pass"]
+    rounds = review["rounds"]
+    distribution = ", ".join(
+        f"{k}={_percent(n / reviewed if reviewed else None)}"
+        for k, n in rounds["distribution"].items()
+    )
+    lines = [
+        f"Review: reviewed={reviewed}; mean rounds={_decimal(rounds['mean'])}; "
+        f"rounds: {distribution}; first-review pass={_format_rate(first['rate'], first['count'], reviewed)}"
+    ]
+    for key in ("project", "model"):
+        rows = first[f"by_{key}"]
+        lines.append(f"  First-review pass by {key}:" + ("" if rows else " none"))
+        for row in rows:
+            lines.append(
+                f"    {row[key]}: {_format_rate(row['rate'], row['passed'], row['reviewed'])}"
+            )
+    lines.append("  Sessions by trigger:")
+    for trigger, entry in review["by_trigger"].items():
+        lines.append(
+            f"    {trigger}: sessions={entry['sessions']}, cost={_money(entry['cost_usd'])}"
+        )
+    return lines
+
+
+def _render_failures(failures: dict[str, Any]) -> list[str]:
+    if not failures:
+        return ["Failures: none"]
+    return ["Failures:", *(f"  {cls}: {entry['count']}" for cls, entry in failures.items())]
+
+
+def _render_quality(quality: dict[str, Any], landed: int) -> list[str]:
+    ftr = quality["first_time_right"]
+    verdicts = ", ".join(f"{k}={v}" for k, v in quality["review_verdicts"].items())
+    return [
+        "Quality:",
+        f"  first-time-right: {_format_rate(ftr['rate'], ftr['count'], landed)}",
+        f"  rework rate: {_percent(quality['rework_rate'])}",
+        f"  scope request rate: {_percent(quality['scope_request_rate'])}",
+        f"  retried tasks: {quality['retried_tasks']}",
+        f"  review verdicts: {verdicts}",
+    ]
+
+
+def _render_latency(latency: dict[str, Any]) -> list[str]:
+    def percentiles(row: dict[str, Any]) -> str:
+        return f"median={_decimal(row['median'])}, p90={_decimal(row['p90'])}"
+
+    lines = ["Latency (minutes):", f"  active: {percentiles(latency['active_minutes'])}"]
+    for kind, row in latency["approval_wait_minutes"].items():
+        lines.append(f"  {kind} approval wait: {percentiles(row)}")
+    return lines
+
+
+def _render_weekly(weekly: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "Weekly:",
+        "  Week     Landed Failed Rejected arms Rounds/run First pass Review $/run",
+    ]
+    for row in weekly:
+        lines.append(
+            f"  {row['week']:<8} {row['landed']:>6} {row['failed']:>6} {row['pair_rejected']:>13} "
+            f"{_decimal(row['review_rounds_per_run']):>10} "
+            f"{_percent(row['first_review_pass_rate']):>10} {_money(row['review_usd_per_run']):>12}"
+        )
+    return lines
+
+
+def render_stats(data: dict[str, Any]) -> str:
+    """Render the stats contract as plain text without reading the ledger."""
+    runs, *projects = _render_runs(data["runs"])
+    return "\n".join(
+        [
+            f"Stats ({data['window']['since']})",
+            runs,
+            *_render_cost(data["cost"]),
+            *projects,
+            *_render_review(data["review"]),
+            *_render_failures(data["failures"]),
+            *_render_quality(data["quality"], data["runs"]["overall"]["landed"]),
+            *_render_latency(data["latency"]),
+            *_render_weekly(data["weekly"]),
+            f"Scout cohorts: {len(data['scouts'])}; weekly buckets: {len(data['weekly'])}",
+        ]
+    )

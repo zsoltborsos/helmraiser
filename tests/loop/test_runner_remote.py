@@ -112,6 +112,22 @@ async def test_opted_in_verify_and_evidence_run_on_host(runner_host, remote_host
     assert remote_host.ssh_log.read_text() == calls
 
 
+async def test_remote_stage_verify_only_runner(runner_host, remote_host):
+    project = str(remote_host.batch.project.resolve())
+    remote_host.config["remote_projects"][project] = {"verify": ["lab"]}
+    run = runner_host()
+    outcome = await run.run()
+
+    assert outcome.status == "awaiting_approval", outcome
+    iteration, result = _verify_iteration(run)
+    assert iteration["verify_passed"] == 1
+    assert result["tail"] == str(_host_worktree(remote_host, run))
+    assert [(e["type"], e["payload"]["kind"]) for e in _host_events(run)] == [
+        ("host_batch", "verify")
+    ]
+    _assert_evidence(run, run.worktree)
+
+
 async def test_runner_passes_project_refs_to_batches(runner_host, remote_host, monkeypatch):
     path = remote_host.batch.project / ".helmraiser" / "project.toml"
     path.parent.mkdir(exist_ok=True)

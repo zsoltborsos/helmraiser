@@ -96,6 +96,7 @@ from helmraiser.loop.report import (
     render_scope_request,
 )
 from helmraiser.loop.review import ScopeDecision, Verdict, build_review_prompt, parse_verdict
+from helmraiser.loop.reworks import coordinator_reworks, rethink_hint
 from helmraiser.loop.routing import format_dispatch_decision, pool_settings
 from helmraiser.loop.services import RunningService, ServiceError, start_service, stop_services
 from helmraiser.loop.shell import SANDBOX_HOST, UNCONFINED_NOTE, Wrap, run_shell, tail_lines
@@ -178,6 +179,7 @@ class RunOutcome:
     services: list[dict[str, Any]] = field(default_factory=list)
     setup_sandbox: str | None = None
     scope_request: dict[str, Any] | None = None  # {paths, reason} while scope is pending
+    coordinator_reworks: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -3021,6 +3023,7 @@ class GovernedRun:
             services=[service.as_dict() for service in self.services],
             setup_sandbox=self.setup_sandbox,
             scope_request=self.scope_request if status == "awaiting_approval" else None,
+            coordinator_reworks=coordinator_reworks(self.ledger.reworks(self.run_id)),
         )
         if parked is not None:
             self._write_summary(outcome)
@@ -3125,7 +3128,11 @@ class GovernedRun:
                 lines += render_scope_request(outcome.run_id, outcome.scope_request)
             lines.append(f"- next: `helmraiser approve {outcome.run_id}` (or reject) — {what}")
             if outcome.pending_approval == "merge":
-                lines.append(f'- or: `helmraiser rework {outcome.run_id} --note "<feedback>"`')
+                hint = rethink_hint(outcome.run_id, outcome.coordinator_reworks)
+                if hint is None:
+                    lines.append(f'- or: `helmraiser rework {outcome.run_id} --note "<feedback>"`')
+                else:
+                    lines.append(f"- rethink: {hint}")
         if setup_failure:
             lines += ["", "### Setup failure", "", "```", setup_failure.get("tail", ""), "```"]
             lines += [f"- hint: {hint}" for hint in setup_failure.get("hints", [])]

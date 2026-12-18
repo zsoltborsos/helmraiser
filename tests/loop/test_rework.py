@@ -116,7 +116,7 @@ def test_rework_prompt_order_scope_and_full_note(make_task, severities):
         ("uncertain", "auto", "merge"),
     ],
 )
-async def test_rework_resumes_same_pipeline_twice(
+async def test_rework_tripwire_resumes_same_pipeline_twice(
     make_task,
     make_run,
     ledger,
@@ -150,6 +150,7 @@ async def test_rework_resumes_same_pipeline_twice(
     first, _ = make_run(task, first_adapter)
     original = await first.run()
     assert original.status == "awaiting_approval"
+    assert original.coordinator_reworks == 0
     assert "## Owner's rework requests" not in first_adapter.calls_for("review")[0].prompt
     for round_n in (1, 2):
         note = f"café round {round_n}\nrequired change"
@@ -170,6 +171,7 @@ async def test_rework_resumes_same_pipeline_twice(
         outcome = await resumed.run()
         assert outcome.status == "awaiting_approval", outcome.failure_reason
         assert outcome.pending_approval == "merge"
+        assert outcome.coordinator_reworks == round_n
         assert outcome.verdict["verdict"] == "pass"
         assert (
             outcome.run_id,
@@ -201,7 +203,14 @@ async def test_rework_resumes_same_pipeline_twice(
         assert ledger.pending_approval(first.run_id)["kind"] == "merge"
         summary = resumed.rundir.summary_md.read_text()
         assert f"rework rounds: {round_n}" in summary and note.replace("\n", "\n  ") in summary
-        assert "helmraiser rework" in summary
+        assert f"- next: `helmraiser approve {first.run_id}` (or reject) — the merge" in summary
+        if round_n == 1:
+            assert "helmraiser rework" in summary
+            assert "- rethink:" not in summary
+        else:
+            assert "- rethink: reworked 2 times with feedback: rethink the task" in summary
+            assert f'helmraiser reject {first.run_id} --note "<why>"' in summary
+            assert "- or: `helmraiser rework" not in summary
         assert (data_dir / "runs" / first.run_id / f"review-{round_n}.md").is_file()
         event = next(e for e in reversed(ledger.events(first.run_id)) if e["type"] == "run_resume")
         assert event["payload"]["from"] == "rework"

@@ -581,8 +581,8 @@ def build_stats(
         ds = [d for s in cohort for d in by_scout[s["id"]]]
         outcomes, queued_drafts = draft_funnel(ds)
         verdicts_for_drafts = [first_review_by_task.get(d["task_id"]) for d in queued_drafts]
-        reviewed = sum(v is not None for v in verdicts_for_drafts)
-        passed = verdicts_for_drafts.count("pass")
+        reviewed_drafts = sum(v is not None for v in verdicts_for_drafts)
+        passed_drafts = verdicts_for_drafts.count("pass")
         totals = idle_totals(cohort)
         run_cost = sum((run_costs.get(d["task_id"], 0.0) for d in ds), 0.0)
         landed = outcomes["landed"]
@@ -594,9 +594,9 @@ def build_stats(
                 "queued_ever": len(queued_drafts),
                 **outcomes,
                 "first_review": {
-                    "reviewed": reviewed,
-                    "passed": passed,
-                    "rate": _rate(passed, reviewed),
+                    "reviewed": reviewed_drafts,
+                    "passed": passed_drafts,
+                    "rate": _rate(passed_drafts, reviewed_drafts),
                 },
                 "run_cost_usd": run_cost,
                 "cost_per_landed_usd": (

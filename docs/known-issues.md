@@ -254,3 +254,18 @@ The first drop after the fix reported the stuck tree's cause: `git worktree remo
 with "is not a working tree", so git had already dropped its record of it, and the tree has no
 `.git` file naming the mirror. Recovery refuses it as unproven, by design; it will be abandoned
 after five passes, and the owner removes it by hand on the host.
+
+## KI-21 — Check logs fetched from a host can be readable by other local users
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-18
+- **Updated:** 2026-12-18
+- **Summary:** A preflight or intake check's temporary folder is created with default permissions, so on a shared machine its logs, which can hold service credentials, are readable until cleanup.
+
+`_run_preflight_in_slot` (`loop/preflight.py`) creates `helmraiser-preflight-<id>` under the
+configured `isolation.tmpdir` (else the system temp directory) with the process umask, and
+fetched host logs are copied in with default modes. With the default `/tmp` and umask 022 the
+folder is 0755 and the logs 0644 until the check removes them. The local check path has the
+same pattern. Not exposed when `isolation.tmpdir` is a 0700 directory. Proposed: create the
+folder with mode 0700 before running or dispatching any step. Raised by run review on
+2026-12-18.

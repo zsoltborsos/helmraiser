@@ -167,15 +167,15 @@ known issue.
 From the December runtime review: findings and decisions are in
 [docs/design/runtime-review.md](docs/design/runtime-review.md).
 
-### T-22 Run checks and rebase verify on a host
+### T-22 Run rebase verify on a host
 - Status: next
-- Updated: 2026-12-17
-- Summary: Use the remote host for intake checks, preflight and mechanical-rebase verify too.
+- Updated: 2026-12-18
+- Summary: Use the remote host for mechanical-rebase verify too; intake checks and preflight already use it.
 
 **Evidence:** the host was idle most of the time while these ran locally.
 
-**Acceptance:** `intake --check`, `preflight` and mechanical-rebase verify run on an
-opted-in host with the same local fallback as a run's batches.
+**Acceptance:** mechanical-rebase verify runs on an opted-in host with the same local
+fallback as a run's batches.
 
 ### T-28 Run preflight checks in parallel across projects
 - Status: next

@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-18 (main @ 0ead9de)
+As of: 2026-12-18 (main @ aae1045)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -152,6 +152,10 @@ the host, same Helmraiser commit). Results, evidence and logs come back; any hos
 batch locally with a `host_fallback` event; `show` lists where each batch ran. A project can opt in per stage: `remote_projects` takes a list of hosts (both stages) or `{"verify": [...], "evidence": [...]}`, set with `host enable|disable --stage verify|evidence|both`; `host list` shows a project that uses one stage with that stage in brackets. A host drop that
 git refuses is unlocked and force-removed, its git error is kept in `host_drop_failed`, and after
 five refused prunes the run is recorded once as `host_drop_abandoned` and skipped.
+`intake --check`, `preflight` and scout preparation run their steps on the project's verify host
+too, with the same local fallback; `--json` reports where they ran (`host`), and a passing
+`--check` is reused only for the same hosts, endpoints and synced extra refs. A check that fell
+back to local for a host problem is not cached.
 
 Without `lb` on PATH, Leeboard is treated as not in use: runs and landing proceed silently, directives and reports omit its context, and doctor labels it optional.
 

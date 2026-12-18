@@ -619,7 +619,7 @@ def draft_acceptance_scope_hash(snapshot: str) -> str:
     """Canonical acceptance/scope fingerprint; null collections become empty.
 
     Preserve list order and internal body whitespace. Only exact paths recorded
-    as intake-added related tests are removed; other intake metadata is ignored.
+    as intake-added related tests or co-change files are removed.
     """
     from helmraiser.utils.markdown import parse_frontmatter
 
@@ -627,9 +627,15 @@ def draft_acceptance_scope_hash(snapshot: str) -> str:
     if parsed["error"]:
         raise ValueError(parsed["error"])
     fm = parsed["frontmatter"]
-    added = (fm.get("intake") or {}).get("related_tests_added") or []
+    intake = fm.get("intake") or {}
+    related = intake.get("related_tests_added") or []
+    co_change = intake.get("co_change_added")
+    if not isinstance(co_change, list):
+        co_change = []
     value = {key: fm.get(key) or [] for key in ("verify", "evidence", "paths")}
-    value["paths"] = [path for path in value["paths"] if path not in added]
+    value["paths"] = [
+        path for path in value["paths"] if path not in related and path not in co_change
+    ]
     value["budget"] = fm.get("budget") or {}
     value["body"] = parsed["body"].strip()
     return hashlib.sha256(

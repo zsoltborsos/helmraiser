@@ -562,6 +562,20 @@ def test_hash_normalization():
         draft_acceptance_scope_hash("---\n[invalid\n---\n")
 
 
+def test_co_change_paths_do_not_change_draft_hash():
+    original = "---\npaths: [src/a]\nverify: [{run: test x}]\n---\n Body\n"
+    queued = original.replace(
+        "paths: [src/a]",
+        'paths: [src/a, tests/a, "docs/*.md", tests/test_pin.py]\n'
+        'intake: {related_tests_added: [tests/a], co_change_added: ["docs/*.md", tests/test_pin.py]}',
+    )
+    assert draft_acceptance_scope_hash(original) == draft_acceptance_scope_hash(queued)
+    revised = queued.replace(
+        '"docs/*.md", tests/test_pin.py]\n', '"docs/*.md", tests/test_pin.py, docs/new.md]\n'
+    )
+    assert draft_acceptance_scope_hash(original) != draft_acceptance_scope_hash(revised)
+
+
 def test_grid_and_unavailable(ledger, tmp_path, monkeypatch):
     monkeypatch.setattr(stats, "head_commit", lambda p: "head")
     config = {"routing": {"scout": {"focus_projects": [str(tmp_path)]}}}

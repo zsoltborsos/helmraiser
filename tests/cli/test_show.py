@@ -69,6 +69,7 @@ SHOW_KEYS = {
     "started_at",
     "ended_at",
     "pending_approval",
+    "approved_over_severe",
     "rework_rounds",
     "coordinator_reworks",
     "rethink_task",
@@ -209,6 +210,7 @@ def test_a_fresh_failed_run_reports_its_state_and_limits(
         "started_at": "2027-01-15T06:00:00+00:00",
         "ended_at": "2027-01-15T07:00:00+00:00",
         "pending_approval": None,
+        "approved_over_severe": None,
         "rework_rounds": 0,
         "coordinator_reworks": 0,
         "rethink_task": False,
@@ -687,3 +689,66 @@ def test_the_latest_review_verdict_and_findings_are_reported(
     review = json.loads(show(RUN_ID, "--json", data_dir=data_dir).output)["review"]
 
     assert review == {"verdict": "concerns", "findings": [finding]}
+
+
+@pytest.mark.parametrize("case", ["noted", "historical", "never"])
+def test_show_severe_note_reports_latest_qualifying_approval(ledger, data_dir, tmp_path, case):
+    seed(
+        ledger,
+        data_dir,
+        tmp_path / "project",
+        status="awaiting_approval" if case == "noted" else "landed",
+    )
+
+    def approved_at(ts, note=None):
+        approval_id = ledger.record_approval(RUN_ID, "merge", "approved", note)
+        with ledger._write() as conn:
+            conn.execute("UPDATE approvals SET decided_at=? WHERE id=?", (ts, approval_id))
+
+    approved_at(NOW - 4000)  # The later severe review cannot affect this decision.
+    finding = {"severity": "severe", "note": "double charge"}
+    event(
+        ledger, RUN_ID, NOW - 3800, "review_verdict", {"verdict": "concerns", "findings": [finding]}
+    )
+    if case != "never":
+        approved_at(NOW - 3700)
+    if case == "noted":
+        note = "  The charge is idempotent.\n\tReplay is covered.  "
+        event(
+            ledger,
+            RUN_ID,
+            NOW - 3650,
+            "review_verdict",
+            {"verdict": "uncertain", "findings": [finding, finding]},
+        )
+        approved_at(NOW - 3600, note)
+        event(ledger, RUN_ID, NOW - 3500, "review_verdict", {"verdict": "pass", "findings": []})
+        approved_at(NOW - 3400, "after a clean review")
+        ledger.record_approval(RUN_ID, "merge", "pending")
+
+    result = show(RUN_ID, "--json", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    human = show(RUN_ID, data_dir=data_dir)
+    assert human.exit_code == 0, human.output
+    lines = human.output.splitlines()
+    if case == "noted":
+        assert payload["review"] == {"verdict": "pass", "findings": []}
+        assert payload["approved_over_severe"] == {
+            "severe": 2,
+            "note": note,
+            "at": "2027-01-15T07:00:00+00:00",
+        }
+        assert lines[lines.index("pending_approval: merge") + 1] == (
+            "approved_over_severe: 2 severe finding(s), note: The charge is idempotent. Replay is covered."
+        )
+    elif case == "historical":
+        assert payload["approved_over_severe"] == {
+            "severe": 1,
+            "note": None,
+            "at": "2027-01-15T06:58:20+00:00",
+        }
+        assert "approved_over_severe: 1 severe finding(s), no note" in lines
+    else:
+        assert payload["approved_over_severe"] is None
+        assert not any(line.startswith("approved_over_severe:") for line in lines)

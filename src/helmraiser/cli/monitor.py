@@ -60,6 +60,7 @@ from helmraiser.loop.report import build_report, parse_since, pending_scope_requ
 from helmraiser.loop.reworks import REWORK_TRIPWIRE, coordinator_reworks, rethink_hint
 from helmraiser.loop.routing import format_dispatch_decision
 from helmraiser.loop.services import docker_ready, labelled_containers
+from helmraiser.loop.severe import approvals_over_severe
 from helmraiser.loop.spend import subscription_warnings, usage_summary
 from helmraiser.loop.status import (
     build_status,
@@ -1402,6 +1403,8 @@ def build_show(
     lands = ledger.events(run_id, types=("land", "rework_requested"))
     lands = lands if not lands or lands[-1]["type"] == "land" else []
     reviews = ledger.events(run_id, types=("review_verdict",))
+    severe_approvals = approvals_over_severe(ledger.approvals(run_id), reviews)
+    latest_override = severe_approvals[-1] if severe_approvals else None
     worktree = row["worktree_path"]
     return {
         "run_id": run_id,
@@ -1429,6 +1432,15 @@ def build_show(
         "started_at": _iso(row["started_at"]),
         "ended_at": _iso(row["ended_at"]),
         "pending_approval": pending["kind"] if pending else None,
+        "approved_over_severe": (
+            {
+                "severe": latest_override["severe"],
+                "note": latest_override["note"],
+                "at": datetime.fromtimestamp(latest_override["decided_at"], tz=UTC).isoformat(),
+            }
+            if latest_override is not None
+            else None
+        ),
         "rework_rounds": len(reworks),
         "coordinator_reworks": count,
         "rethink_task": count >= REWORK_TRIPWIRE,
@@ -1496,6 +1508,10 @@ def _print_show(data: dict[str, Any]) -> None:
     for key in SHOW_FIELDS:
         if data[key] is not None:
             typer.echo(f"{key}: {data[key]}")
+    if approval := data["approved_over_severe"]:
+        note = approval["note"]
+        reason = "no note" if note is None else f"note: {' '.join(note.split())}"
+        typer.echo(f"approved_over_severe: {approval['severe']} severe finding(s), {reason}")
     if "pair" in data:
         pair = data["pair"]
         state = "picked" if pair["picked"] else "unpicked"

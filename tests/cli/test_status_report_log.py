@@ -253,6 +253,43 @@ def test_rework_guidance_is_not_offered_for_plan(ledger, data_dir, tmp_path):
     assert "helmraiser rework" not in invoke("report", data_dir=data_dir).output
 
 
+def seed_reworked_approval(ledger, project, run_id, pending, count):
+    task_id = seed_task(ledger, project, task_id=run_id)
+    seed_run(ledger, task_id, run_id, "awaiting_approval", started_at=time.time())
+    ledger.record_approval(run_id, pending, "pending")
+    for round_n in range(1, count + 1):
+        ledger.append_event(
+            run_id, "helmraiser", "rework_requested", {"round": round_n, "note": "Fix the widget"}
+        )
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_rework_tripwire_status(ledger, data_dir, tmp_path, mixed):
+    run_id = "0123abcd-0000-4000-8000-000000000001"
+    seed_reworked_approval(ledger, tmp_path, run_id, "merge", 2)
+    seed_reworked_approval(ledger, tmp_path, "reworked-scope", "scope", 2)
+    if mixed:
+        seed_reworked_approval(ledger, tmp_path, "once-reworked", "merge", 1)
+
+    result = invoke("status", "--json", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    awaiting = {row["run_id"]: row for row in json.loads(result.output)["awaiting"]}
+    assert awaiting[run_id]["coordinator_reworks"] == 2
+    assert awaiting[run_id]["rethink_task"] is True
+    assert awaiting["reworked-scope"]["coordinator_reworks"] == 2
+    assert awaiting["reworked-scope"]["rethink_task"] is True
+    if mixed:
+        assert awaiting["once-reworked"]["coordinator_reworks"] == 1
+        assert awaiting["once-reworked"]["rethink_task"] is False
+
+    human = invoke("status", data_dir=data_dir)
+    assert human.exit_code == 0, human.output
+    rethink_lines = [line for line in human.output.splitlines() if line.startswith("  rethink ")]
+    assert len(rethink_lines) == 1
+    assert rethink_lines[0].startswith(f"  rethink {run_id}: reworked 2 times with feedback:")
+    assert ('  merge rework: helmraiser rework <run> --note "<feedback>"' in human.output) == mixed
+
+
 def test_status_preserves_same_project_siblings(ledger, data_dir, tmp_path, monkeypatch):
     from helmraiser.cli import worker_commands
     from helmraiser.task.loader import render_task

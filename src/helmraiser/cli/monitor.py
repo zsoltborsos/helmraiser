@@ -530,6 +530,15 @@ def _awaiting_rows(ledger: Ledger, data_dir: Path) -> list[dict[str, Any]]:
         pending = _pending_kind(ledger, str(run["run_id"]))
         task = ledger.get_task(run["task_id"])
         reworks = ledger.reworks(str(run["run_id"]))
+        history = {}
+        if reworks:
+            count = coordinator_reworks(reworks)
+            history = {
+                "rework_rounds": len(reworks),
+                "reworks": reworks,
+                "coordinator_reworks": count,
+                "rethink_task": count >= REWORK_TRIPWIRE,
+            }
         scope = pending_scope_request(ledger, str(run["run_id"]))
         rows.append(
             {
@@ -540,7 +549,7 @@ def _awaiting_rows(ledger: Ledger, data_dir: Path) -> list[dict[str, Any]]:
                 "title": task["title"] if task else None,
                 "pending": pending,
                 **({"scope_request": scope} if scope else {}),
-                **({"rework_rounds": len(reworks), "reworks": reworks} if reworks else {}),
+                **history,
                 "verdict": run["verdict"],
                 "cost_usd": round(float(run["cost_usd"] or 0.0), 4),
                 "worktree": run["worktree_path"],
@@ -763,10 +772,16 @@ def status(
                 soft_wrap=True,
             )
         # Not for an arm of an unpicked pair: its rework waits for the pick.
-        if any(
-            row["pending"] == "merge" and ("pair" not in row or row["pair"]["picked"])
-            for row in full["awaiting"]
-        ):
+        offer_rework = False
+        for row in full["awaiting"]:
+            if row["pending"] != "merge" or ("pair" in row and not row["pair"]["picked"]):
+                continue
+            hint = rethink_hint(str(row["run_id"]), row.get("coordinator_reworks", 0))
+            if hint is None:
+                offer_rework = True
+            else:
+                console.print(f"  rethink {row['run_id']}: {hint}", markup=False, soft_wrap=True)
+        if offer_rework:
             console.print(
                 '  merge rework: helmraiser rework <run> --note "<feedback>"', markup=False
             )

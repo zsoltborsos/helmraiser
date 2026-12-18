@@ -13,7 +13,7 @@ from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.loop import scout_state, status
 from tests.cli.test_scout_requests import config_for
 from tests.cli.test_supervisor import FakeChild, Harness, events, make_supervisor, supervise
-from tests.ledger.test_db import make_spec
+from tests.ledger.test_db import busy_error, make_spec
 
 
 @pytest.fixture
@@ -240,6 +240,34 @@ def test_scout_idle_worker_observes_with_only_slot_taken_by_request(tmp_path, ha
     assert harness.ledger.head_observation(str(idle)) == {"head": "head-2", "since": 100000.0}
 
 
+def test_scout_idle_worker_waits_for_a_direct_scout(tmp_path, harness, heads):
+    repo = tmp_path / "project"
+    project = str(repo)
+    ledger = harness.ledger
+    ledger.observe_head(project, "head-1", 96000.0)
+    ledger.create_scout(
+        {
+            "id": "direct-scout",
+            "project": project,
+            "model": "p/m",
+            "started_at": 99999.0,
+            "report_path": "/report",
+        }
+    )
+    worker = idle_worker(harness, idle_config(repo))
+
+    assert worker._fill() == 0
+    assert harness.scout_spawned == []
+    assert ledger.idle_scout_marks() == []
+    ledger.finish_scout(
+        "direct-scout", outcome="failed", cost_usd=0, tokens_in=0, tokens_out=0, drafts_written=[]
+    )
+    assert worker._fill() == 1
+    assert [(s["project"], s["lens"], s["idle"]) for s in harness.scout_spawned] == [
+        (project, "docs", True)
+    ]
+
+
 def test_scout_idle_worker_queue_pause_stops_observing(tmp_path, harness, heads):
     repo = tmp_path / "project"
     harness.ledger.pause_queue("paused for tests")
@@ -329,6 +357,60 @@ def test_scout_idle_worker_no_outcome_releases_only_unrecorded_window(
     harness.now = 100306.0
     assert worker._fill() == retry_starts
     assert [s["lens"] for s in harness.scout_spawned] == (["docs"] if retry_starts else [])
+
+
+@pytest.mark.parametrize(
+    "spawn_fails,expected_error",
+    [(True, "RuntimeError: spawn failed"), (False, "scout exited (1)")],
+)
+def test_scout_idle_worker_retries_busy_marker_cleanup(
+    tmp_path, harness, heads, monkeypatch, spawn_fails, expected_error
+):
+    repo = tmp_path / "project"
+    ledger = harness.ledger
+    ledger.observe_head(str(repo), "head-1", 96000.0)
+    error = busy_error(tmp_path)
+    assigned_ids = []
+    clear_attempts = []
+    alerts = []
+    clear = ledger.clear_idle_scout
+
+    def clear_when_unlocked(scout_id):
+        clear_attempts.append((scout_id, harness.now))
+        if len(clear_attempts) <= 2:
+            raise error
+        clear(scout_id)
+
+    def spawn(project, output, scout_id, request_id, lens, *, idle):
+        assigned_ids.append(scout_id)
+        if spawn_fails:
+            raise RuntimeError("spawn failed")
+        return FakeChild(harness, 1000, lambda: 1, project)
+
+    monkeypatch.setattr(ledger, "clear_idle_scout", clear_when_unlocked)
+    data_dir = ledger.db_path.parent
+    # The stop request coincides with the child exit in that case. The worker
+    # must not drain while it still has a marker to clear.
+    harness.hooks[5] = (data_dir / "worker.stop").touch
+    result, _ = supervise(
+        ledger,
+        data_dir,
+        harness,
+        **worker_options(harness, idle_config(repo), spawn_scout=spawn, alert=alerts.append),
+    )
+    assert result.stopped
+    assert ledger.idle_scout_marks() == []
+    [scout_id] = assigned_ids
+    expected_times = (
+        [100000.0, 100001.0, 100002.0] if spawn_fails else [100005.0, 100006.0, 100007.0]
+    )
+    assert clear_attempts == [(scout_id, now) for now in expected_times]
+    assert alerts == [f"project: {expected_error}"]
+    scout = ledger.get_scout(scout_id)
+    if spawn_fails:
+        assert scout is None
+    else:
+        assert (scout["outcome"], scout["error"]) == ("failed", "scout exited (1)")
 
 
 @pytest.mark.parametrize("failed,next_lens", [(False, "tests"), (True, "docs")])

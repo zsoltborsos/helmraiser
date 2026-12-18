@@ -987,6 +987,7 @@ is nonempty, it also restricts scouting to the listed paths. A listed project ca
 override `idle_hours` or use `{}` to inherit it.
 
 A project must have no queued task or non-terminal run, including a run awaiting approval.
+The worker also waits for any in-flight child or running scout in that project.
 Its HEAD must be unchanged for at least `idle_hours`, measured from when the worker
 first observed that HEAD, not from the commit date. The worker keeps observing even
 when slots are full, but stops observing while the queue is paused. The project must
@@ -4081,11 +4082,14 @@ running}}`, `{"restarting": {from,
 to}}`, `{"restart_failed": {to, error}}`, `{"stopping": true, "running": N}`, and the
 usual final `{"runs", "paused", "held_providers", "summary"}` object. It sends one
 desktop notification per finished run (`<task>: landed — $0.42, 12.5 min`) instead of
-a batch notification, plus `N drafts for <project> — helmraiser drafts` when a scout
-writes drafts and the error/restart notifications above; zero-draft scouts send no draft
-notice. Batch outcomes `done`, `failed` and `paused` get their own notification and do
-not appear in the final run summary. Current task skips are also available under
-`worker.skips` for the recorded background worker. `--no-notify` or `"notify": false` turn notifications off.
+a batch notification, plus the error/restart notifications above. A scout that writes
+drafts normally sends `N drafts for <project> — helmraiser drafts`; a zero-draft scout
+normally sends no draft notice. A successful scout among the project's first three
+retained [idle starts](#idle-time-maintenance) sends the idle-specific notice instead,
+even with zero drafts. Batch outcomes `done`, `failed` and `paused` get their own
+notification and do not appear in the final run summary. Current task skips are also
+available under `worker.skips` for the recorded background worker. `--no-notify` or
+`"notify": false` turn notifications off.
 
 To keep the worker running after the terminal closes, start it in the background:
 

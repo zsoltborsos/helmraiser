@@ -439,6 +439,7 @@ class Supervisor:
         self.registered: set[int] = set()
         self.scout_config = scout_config
         self._last_idle_settings_error: str | None = None
+        self._pending_idle_mark_clears: set[str] = set()
         self.spawn_scout = spawn_scout
         self.spawn_batch = spawn_batch
         self.no_caps = no_caps
@@ -474,6 +475,12 @@ class Supervisor:
                 # fails this tick only; the next one tries again, and its reconcile
                 # closes a run whose child died on the same lock.
                 try:
+                    if self._pending_idle_mark_clears:
+                        for scout_id in self._pending_idle_mark_clears.copy():
+                            self.ledger.clear_idle_scout(scout_id)
+                            self._pending_idle_mark_clears.remove(scout_id)
+                        self._publish(status_only=True)
+                        next_check = self.clock()
                     if self._reap() or self._identify_children():
                         next_check = self.clock()  # a slot opened: look again at once
                     if not self.stopping and self.stop_file.exists():
@@ -488,7 +495,12 @@ class Supervisor:
                         if self.clock() >= next_code_check:
                             next_code_check = self.clock() + self.poll_s
                             self._check_code()
-                    if not self.stopping and self.restart_to is not None:
+                    # Finish deferred marker cleanup before it would be lost on exit or exec.
+                    if (
+                        not self.stopping
+                        and self.restart_to is not None
+                        and not self._pending_idle_mark_clears
+                    ):
                         self._restart()  # returns only when the process was not replaced
                         next_check = self.clock()
                     checked, spawned = False, 0
@@ -504,7 +516,7 @@ class Supervisor:
                     draining = self.stopping or self._limit_reached()
                     if draining:
                         self._report_leeboard_holds([])
-                    if not self.children:
+                    if not self.children and not self._pending_idle_mark_clears:
                         if draining:
                             break
                         if not self.watch and checked and not spawned:
@@ -959,6 +971,9 @@ class Supervisor:
             ):
                 continue
             try:
+                # A direct scout has a ledger row but no supervised child.
+                if any(row["outcome"] == "running" for row in self.ledger.list_scouts(project)):
+                    continue
                 lens = pick_idle_lens(repo, self.ledger, config, now, settings, current_head=head)
                 scout_gate(
                     repo,
@@ -1135,7 +1150,7 @@ class Supervisor:
                 process = self.spawn_scout(project, output, scout_id, request_id, lens)
         except Exception as exc:
             if marked:
-                self.ledger.clear_idle_scout(scout_id)
+                self._clear_idle_scout_mark(scout_id)
             output.unlink(missing_ok=True)
             self._project_error(project, "scout", exc)
             return False
@@ -1488,7 +1503,7 @@ class Supervisor:
                     mark["scout_id"] == child.scout_id
                     for mark in self.ledger.idle_scout_marks(child.project)
                 ):
-                    self.ledger.clear_idle_scout(child.scout_id)
+                    self._clear_idle_scout_mark(child.scout_id)
                 scout_config = (self.scout_config or {}).get("routing", {}).get("scout", {})
                 try:
                     self.ledger.create_scout(
@@ -1520,6 +1535,15 @@ class Supervisor:
                     error=error,
                 )
         self._project_error(child.project, "scout", error)
+
+    def _clear_idle_scout_mark(self, scout_id: str) -> None:
+        try:
+            self.ledger.clear_idle_scout(scout_id)
+        except sqlite3.OperationalError as exc:
+            if not is_busy(exc):
+                raise
+            self._pending_idle_mark_clears.add(scout_id)
+            self._ledger_busy("tick", exc)
 
     # ── output ────────────────────────────────────────────────────────
 

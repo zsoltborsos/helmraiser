@@ -2266,6 +2266,7 @@ def test_piped_status_keeps_free_text_lines_whole(
                 "errors": [{"project": "/p" * 20, "stage": "task", "error": "ValueError " * 10}],
             },
             "scouts": {
+                "idle": {"enabled": False},
                 "pending": [
                     {"project": "/projects/" + "s" * 80, "wait_reason": "cooldown", "lens": "state"}
                 ],

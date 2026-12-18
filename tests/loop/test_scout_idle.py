@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from helmraiser.ledger.db import Ledger
 from helmraiser.loop.scout_idle import IdleSettings, idle_hours_for, idle_settings
 from helmraiser.loop.scout_state import ScoutError
 
@@ -93,3 +94,12 @@ def test_scout_idle_gate_settings_project_overrides(
     assert idle_hours_for(settings, Path("~/first")) == 1.5
     assert idle_hours_for(settings, tmp_path / "second") == 5.0
     assert idle_hours_for(settings, tmp_path / "unlisted") == 5.0
+
+
+def test_scout_idle_gate_head_observation(ledger: Ledger) -> None:
+    assert ledger.head_observation("/project") is None
+    assert ledger.observe_head("/project", "first-head", 100.0) == 100.0
+    assert ledger.observe_head("/project", "first-head", 200.0) == 100.0
+    assert ledger.observe_head("/project", "new-head", 300.0) == 300.0
+    with Ledger(ledger.db_path) as reader:
+        assert reader.head_observation("/project") == {"head": "new-head", "since": 300.0}

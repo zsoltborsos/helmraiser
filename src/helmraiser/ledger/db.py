@@ -2354,6 +2354,22 @@ class Ledger:
     def _set_state(conn: sqlite3.Connection, key: str, value: str) -> None:
         conn.execute("INSERT OR REPLACE INTO queue_state (key, value) VALUES (?, ?)", (key, value))
 
+    def observe_head(self, project: str, head: str, now: float) -> float:
+        """Return when this HEAD was first seen, resetting the time if HEAD moved."""
+        key = f"idle_head:{project}"
+        with self._write() as conn:
+            raw = self._get_state(conn, key)
+            if raw is not None:
+                observation = json.loads(raw)
+                if observation["head"] == head:
+                    return float(observation["since"])
+            self._set_state(conn, key, json.dumps({"head": head, "since": now}))
+        return now
+
+    def head_observation(self, project: str) -> dict[str, Any] | None:
+        raw = self._get_state(self._get_conn(), f"idle_head:{project}")
+        return cast(dict[str, Any], json.loads(raw)) if raw is not None else None
+
     def pause_queue(self, reason: str, until: float | None = None) -> None:
         """Pause dispatch until ``until`` (epoch seconds; None = until resumed)."""
         with self._write() as conn:

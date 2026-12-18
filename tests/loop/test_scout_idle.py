@@ -29,9 +29,11 @@ NOW = 200000.0
 
 
 def test_scout_idle_gate_settings_defaults() -> None:
-    assert idle_settings({}) == IdleSettings(False, 6.0, 6, ("docs", "tests"), {})
+    assert idle_settings({}) == IdleSettings(
+        False, 6.0, 6, ("docs", "tests", "cleanup", "housekeeping"), {}
+    )
     assert idle_settings({"routing": {"scout": {"idle": {"max_per_day": 4}}}}) == IdleSettings(
-        False, 6.0, 4, ("docs", "tests"), {}
+        False, 6.0, 4, ("docs", "tests", "cleanup", "housekeeping"), {}
     )
 
 
@@ -448,6 +450,12 @@ def test_scout_idle_gate_lens_rotation(
     assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "tests"
 
     record_scout(ledger, tmp_project, "tests-1", "tests", observed_head, 90000.0, 109000.0)
+    assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "cleanup"
+    record_scout(ledger, tmp_project, "cleanup-1", "cleanup", observed_head, 198000.0, 198100.0)
+    assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "housekeeping"
+    record_scout(
+        ledger, tmp_project, "housekeeping-1", "housekeeping", observed_head, 198200.0, 198300.0
+    )
     assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "docs"
     record_scout(ledger, tmp_project, "docs-2", "docs", observed_head, 103000.0, 109000.0)
     scout["idle"]["lenses"] = ["tests", "docs"]

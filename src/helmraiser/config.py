@@ -111,7 +111,7 @@ DEFAULT_ROUTING: dict[str, Any] = {
             "enabled": False,
             "idle_hours": 6,
             "max_per_day": 6,
-            "lenses": ["docs", "tests"],
+            "lenses": ["docs", "tests", "cleanup", "housekeeping"],
             "projects": {},
         },
     },

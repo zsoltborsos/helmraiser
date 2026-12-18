@@ -185,7 +185,7 @@ def _load(path: Path, config: dict[str, Any], *, as_json: bool) -> TaskSpec:
         _fail(f"task file not found: {path}", as_json=as_json, code=EXIT_ERROR)
     try:
         return load_task(path, config)
-    except TaskLoadError as exc:
+    except ValueError as exc:  # TaskLoadError or invalid project defaults
         _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
 
 
@@ -439,7 +439,7 @@ def intake(
                             "status": spec.status,
                             "path": str(prepared.spec.source_path),
                             "proposal": prepared.proposal,
-                            "task": render_task(prepared.spec),
+                            "task": render_task(prepared.spec_for_save),
                             "notes": notes,
                             "check": checked,
                             "related_tests_added": [],

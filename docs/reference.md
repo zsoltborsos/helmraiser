@@ -806,7 +806,9 @@ rule is advisory only, as are all triggered rules when intake cannot auto-expand
 scope (including an active run that refuses queueing). Interactive intake shows
 advisories before the editor and reports any new ones after editing. Successful
 additions appear as `Added co-change paths to paths:` and are recorded in
-`intake.co_change_added` in the file and queued snapshot. Re-intake keeps that record.
+`intake.co_change_added` in the file and queued snapshot. Re-intake keeps both scope
+lists. Even when `--propose` or `--check` saves a draft and clears the old approval,
+previously added paths do not become owner declarations that can trigger more rules.
 Check-only reports `Would add co-change paths to paths:` without writing the added
 scope or inspecting the ledger. It can still save a newly generated acceptance proposal
 as described above. JSON includes `co_change_added` (paths actually added this invocation)

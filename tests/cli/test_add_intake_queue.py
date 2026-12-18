@@ -2892,6 +2892,78 @@ class TestCoChangeRules:
             ),
         )
 
+    def test_co_change_invalid_rule_is_a_json_validation_error(self, task, data_dir):
+        project_toml = task.parent.parent / ".helmraiser/project.toml"
+        project_toml.write_text(project_toml.read_text() + 'mode = "skip"\n')
+        original = task.read_bytes()
+
+        result = invoke("intake", str(task), "--yes", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 2, result.output
+        assert json.loads(result.output) == {
+            "error": f'{project_toml}: co_change[0].mode must be "add" or "warn"'
+        }
+        assert task.read_bytes() == original
+        assert not data_dir.exists()
+
+    def test_co_change_propose_then_requeue_does_not_chain(self, task, data_dir, ledger):
+        project_toml = task.parent.parent / ".helmraiser/project.toml"
+        project_toml.write_text(
+            project_toml.read_text()
+            + f'[[co_change]]\nwhen = "{self.PIN}"\nadd = ["pin-followup.md"]\n'
+            + f'[[co_change]]\nwhen = "{self.RELATED}"\nadd = ["related-followup.md"]\n'
+        )
+        first = invoke("intake", str(task), "--yes", "--json", data_dir=data_dir)
+        assert first.exit_code == 0, first.output
+        saved = parse_task(task.read_text(), task, {})
+        assert saved.paths == ("src/widget.py", "workflows/", self.RELATED, self.PIN)
+        assert saved.extra["intake"]["approved_at"]
+
+        proposal = invoke("intake", str(task), "--propose", "--json", data_dir=data_dir)
+        assert proposal.exit_code == 0, proposal.output
+        draft = parse_task(task.read_text(), task, {})
+        assert draft.status == "draft"
+        assert draft.paths == saved.paths
+        assert ledger.get_task(saved.task_id)["snapshot"] == task.read_text()
+        assert json.loads(proposal.output)["task"] == task.read_text()
+
+        repeat = invoke("intake", str(task), "--yes", "--json", data_dir=data_dir)
+        assert repeat.exit_code == 0, repeat.output
+        assert json.loads(repeat.output)["co_change_added"] == []
+        assert draft.extra["intake"] == {
+            "co_change_added": [self.PIN],
+            "related_tests_added": [self.RELATED],
+        }
+        again = parse_task(task.read_text(), task, {})
+        assert again.paths == saved.paths
+        assert again.extra["intake"]["co_change_added"] == [self.PIN]
+        assert again.extra["intake"]["related_tests_added"] == [self.RELATED]
+
+    def test_co_change_check_saves_provenance_without_approval(self, task, data_dir, monkeypatch):
+        TestIntakeCheck.preflight(monkeypatch, "green")
+        TestIntakeCheck.no_ledger(monkeypatch)
+        use_adapter(
+            monkeypatch,
+            ScriptedPiAdapter({"intake": PiScript(final_text="```yaml\nverify: ['true']\n```")}),
+        )
+        doc = parse_frontmatter(task.read_text())
+        fm = doc["frontmatter"]
+        del fm["verify"]
+        fm["paths"].append(self.PIN)
+        fm["intake"] = {"co_change_added": [self.PIN], "model": "old/model", "approved_at": "old"}
+        task.write_text(serialize_frontmatter(fm, doc["body"]))
+
+        result = invoke("intake", str(task), "--check", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output)
+        assert payload["proposal"]["verify"] == ["true"]
+        assert payload["task"] == task.read_text()
+        draft = parse_task(task.read_text(), task, {})
+        assert draft.status == "draft"
+        assert draft.extra["intake"] == {"co_change_added": [self.PIN]}
+        assert draft.paths == tuple(fm["paths"])
+
     @pytest.mark.parametrize("related_count", [1, 21])
     def test_co_change_check_then_queue_json(self, task, data_dir, monkeypatch, related_count):
         TestIntakeCheck.preflight(monkeypatch, "green")

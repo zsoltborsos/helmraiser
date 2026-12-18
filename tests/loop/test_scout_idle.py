@@ -8,8 +8,17 @@ from typing import Any
 import pytest
 
 from helmraiser.ledger.db import Ledger
+from helmraiser.loop import scout_state
 from helmraiser.loop.scout_idle import IdleSettings, idle_hours_for, idle_settings
-from helmraiser.loop.scout_state import ScoutError
+from helmraiser.loop.scout_state import ScoutError, head_commit, scout_gate
+from tests.cli.test_scout_requests import (
+    available_headroom,  # noqa: F401
+    config_for,
+    introduce_claim_blocker,
+)
+from tests.ledger.test_db import make_spec
+
+NOW = 200000.0
 
 
 def test_scout_idle_gate_settings_defaults() -> None:
@@ -124,3 +133,228 @@ def test_scout_idle_gate_marker_round_trip(ledger: Ledger) -> None:
         assert reader.idle_scout_marks("/a") == [
             {"scout_id": "later", "project": "/a", "head": "aa", "started_at": 30.0}
         ]
+
+
+@pytest.fixture
+def idle_config(tmp_project: Path, request: pytest.FixtureRequest) -> dict[str, Any]:
+    request.getfixturevalue("available_headroom")
+    config = config_for(tmp_project)
+    config["routing"]["scout"]["idle"] = {"enabled": True}
+    return config
+
+
+@pytest.fixture
+def observed_head(ledger: Ledger, tmp_project: Path) -> str:
+    head = head_commit(tmp_project)
+    ledger.observe_head(str(tmp_project), head, 170000.0)
+    return head
+
+
+def record_scout(
+    ledger: Ledger,
+    repo: Path,
+    scout_id: str,
+    lens: str,
+    head: str,
+    started: float,
+    ended: float,
+    outcome: str = "succeeded",
+) -> None:
+    ledger.create_scout(
+        {
+            "id": scout_id,
+            "project": str(repo),
+            "lens": lens,
+            "head_commit": head,
+            "started_at": started,
+            "ended_at": ended,
+            "outcome": outcome,
+            "model": "p/m",
+            "report_path": str(repo.parent / f"{scout_id}.md"),
+        }
+    )
+
+
+def forbid_git(*args: object) -> str:
+    pytest.fail("unexpected Git HEAD read")
+
+
+def test_scout_idle_gate_independent_switches(
+    tmp_project: Path, ledger: Ledger, idle_config: dict[str, Any], observed_head: str
+) -> None:
+    scout = idle_config["routing"]["scout"]
+    scout.update(enabled=True, lenses={"docs": {"auto": True}}, idle={"enabled": False})
+    with pytest.raises(ScoutError, match=r"^routing\.scout\.idle\.enabled is false$"):
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True, automatic=True)
+    scout.update(enabled=False, lenses={"docs": {"auto": False}}, idle={"enabled": True})
+    assert (
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True, automatic=True)
+        == "openai-codex/gpt-6.1-sol:high"
+    )
+
+
+def test_scout_idle_gate_ordinary_scout_unaffected(
+    tmp_project: Path, ledger: Ledger, idle_config: dict[str, Any]
+) -> None:
+    scout = idle_config["routing"]["scout"]
+    scout.update(enabled=True, idle="invalid")
+    assert (
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs")
+        == "openai-codex/gpt-6.1-sol:high"
+    )
+    scout.update(enabled=False, idle={"enabled": True})
+    with pytest.raises(ScoutError, match=r"^routing\.scout\.enabled is false$"):
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs")
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        (
+            {"idle": {"enabled": True, "lenses": ["tests"]}},
+            "lens is not in routing.scout.idle.lenses: docs",
+        ),
+        (
+            {"idle": {"enabled": True, "projects": {"/elsewhere": {}}}},
+            "project is not in routing.scout.idle.projects:",
+        ),
+        ({"focus_projects": []}, "project is not in routing.scout.focus_projects:"),
+    ],
+)
+def test_scout_idle_gate_filters(
+    tmp_project: Path,
+    ledger: Ledger,
+    idle_config: dict[str, Any],
+    changes: dict[str, Any],
+    message: str,
+) -> None:
+    idle_config["routing"]["scout"].update(changes)
+    with pytest.raises(ScoutError, match=message):
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True)
+
+
+def test_scout_idle_gate_project_paused(
+    tmp_project: Path, ledger: Ledger, idle_config: dict[str, Any]
+) -> None:
+    idle_config["routing"]["scout"]["paused_projects"] = [str(tmp_project)]
+    with pytest.raises(ScoutError, match="project is paused for scouting:"):
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True)
+
+
+@pytest.mark.parametrize(
+    ("observation", "message"),
+    [("missing", "wait 6 hours"), ("stale", "wait 6 hours"), ("young", "wait 4 more hours")],
+)
+def test_scout_idle_gate_waits_for_head_age(
+    tmp_project: Path, ledger: Ledger, idle_config: dict[str, Any], observation: str, message: str
+) -> None:
+    if observation == "stale":
+        ledger.observe_head(str(tmp_project), "stale-head", 170000.0)
+    elif observation == "young":
+        ledger.observe_head(str(tmp_project), head_commit(tmp_project), 192800.0)
+    with pytest.raises(ScoutError, match=message) as caught:
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True)
+    assert caught.value.wait_reason == "not idle"
+
+
+def test_scout_idle_gate_project_hours_override(
+    tmp_project: Path, ledger: Ledger, idle_config: dict[str, Any]
+) -> None:
+    idle_config["routing"]["scout"]["idle"]["projects"] = {str(tmp_project): {"idle_hours": 2}}
+    ledger.observe_head(str(tmp_project), head_commit(tmp_project), 192800.0)
+    assert (
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True)
+        == "openai-codex/gpt-6.1-sol:high"
+    )
+
+
+@pytest.mark.parametrize(
+    ("blocker", "reason", "message"),
+    [
+        ("pause", "queue paused", "queue is paused"),
+        ("queued", "project busy", "project has queued work"),
+        ("running", "project busy", "project has a non-terminal run: running"),
+        ("awaiting_approval", "project busy", "project has a non-terminal run: awaiting_approval"),
+    ],
+)
+def test_scout_idle_gate_project_busy(
+    tmp_project: Path,
+    ledger: Ledger,
+    idle_config: dict[str, Any],
+    observed_head: str,
+    blocker: str,
+    reason: str,
+    message: str,
+) -> None:
+    introduce_claim_blocker(ledger, tmp_project, blocker)
+    with pytest.raises(ScoutError, match=message) as caught:
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True)
+    assert caught.value.wait_reason == reason
+
+
+def test_scout_idle_gate_draft_cap(
+    tmp_project: Path, ledger: Ledger, idle_config: dict[str, Any], observed_head: str
+) -> None:
+    for task_id in ("first", "second", "third"):
+        ledger.upsert_task(make_spec(tmp_project, task_id, status="draft"), "draft")
+    with pytest.raises(ScoutError, match=r"3 pending drafts \(maximum 3\)") as caught:
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True)
+    assert caught.value.wait_reason == "draft cap"
+
+
+def test_scout_idle_gate_no_headroom(
+    tmp_project: Path,
+    ledger: Ledger,
+    idle_config: dict[str, Any],
+    observed_head: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(scout_state, "calculate_headroom", lambda *args: {})
+    with pytest.raises(ScoutError) as caught:
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True)
+    assert caught.value.wait_reason == "no headroom"
+
+
+def test_scout_idle_gate_keeps_cooldown(
+    tmp_project: Path, ledger: Ledger, idle_config: dict[str, Any], observed_head: str
+) -> None:
+    record_scout(ledger, tmp_project, "recent", "docs", observed_head, 199000.0, 199100.0)
+    with pytest.raises(
+        ScoutError, match="repository HEAD is unchanged and scout cooldown has not elapsed"
+    ):
+        scout_gate(
+            tmp_project,
+            ledger,
+            idle_config,
+            NOW,
+            lens="docs",
+            idle=True,
+            ignore_enabled_and_cooldown=True,
+        )
+
+
+def test_scout_idle_gate_supplied_head(
+    tmp_project: Path,
+    ledger: Ledger,
+    idle_config: dict[str, Any],
+    observed_head: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record_scout(ledger, tmp_project, "old", "docs", observed_head, 100000.0, 100100.0)
+    assert (
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True)
+        == "openai-codex/gpt-6.1-sol:high"
+    )
+    monkeypatch.setattr(scout_state, "head_commit", forbid_git)
+    assert (
+        scout_gate(
+            tmp_project,
+            ledger,
+            idle_config,
+            NOW,
+            lens="docs",
+            idle=True,
+            current_head=observed_head,
+        )
+        == "openai-codex/gpt-6.1-sol:high"
+    )

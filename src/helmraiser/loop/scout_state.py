@@ -209,30 +209,45 @@ def scout_gate(
     ignore_enabled_and_cooldown: bool = False,
     lens: str = "state",
     automatic: bool = False,
+    idle: bool = False,
+    own_scout_id: str | None = None,
+    current_head: str | None = None,
 ) -> str:
     """Return an eligible model if a scout may start for ``repo`` now, otherwise raise.
 
     ``refresh=False`` reads live usage from its cache (the worker checks every tick
     and must not call the usage APIs that often); a scout itself checks again with a
     fresh reading. Requested scouts may skip only the enabled and
-    unchanged-HEAD/cooldown checks.
+    unchanged-HEAD/cooldown checks. Idle scouts use their own switch and always
+    respect the cooldown. Supply ``current_head`` to avoid reading Git.
     """
+    from helmraiser.loop.scout_idle import idle_hours_for, idle_settings
     from helmraiser.loop.scout_lenses import lens_text, scout_lens_settings
 
-    lens_text(lens)
+    settings = idle_settings(config) if idle else None
+    if settings is None:
+        lens_text(lens)
+    else:
+        if not settings.enabled:
+            raise ScoutError("routing.scout.idle.enabled is false")
+        if lens not in settings.lenses:
+            raise ScoutError(f"lens is not in routing.scout.idle.lenses: {lens}")
     scout = _routing_scout(config)
     resolved = repo.expanduser().resolve()
-    enabled = (
-        scout_lens_settings(config, ledger)[lens]["auto"]
-        if automatic
-        else scout.get("enabled", False)
-    )
-    if not ignore_enabled_and_cooldown and not enabled:
-        raise ScoutError("routing.scout.enabled is false")
+    if settings is None:
+        enabled = (
+            scout_lens_settings(config, ledger)[lens]["auto"]
+            if automatic
+            else scout.get("enabled", False)
+        )
+        if not ignore_enabled_and_cooldown and not enabled:
+            raise ScoutError("routing.scout.enabled is false")
     if resolved in configured_paused_projects(config):
         raise ScoutError(f"project is paused for scouting: {resolved}")
     if resolved not in configured_focus_projects(config):
         raise ScoutError(f"project is not in routing.scout.focus_projects: {resolved}")
+    if settings is not None and settings.projects and resolved not in settings.projects:
+        raise ScoutError(f"project is not in routing.scout.idle.projects: {resolved}")
     check_project_free(ledger, resolved)
     maximum = _nonnegative_number(scout.get("max_pending_drafts", 3), "max_pending_drafts")
     pending = len(ledger.list_tasks(status="draft", project=str(resolved)))
@@ -241,8 +256,24 @@ def scout_gate(
             f"project already has {pending} pending drafts (maximum {maximum:g})",
             wait_reason="draft cap",
         )
-    if not ignore_enabled_and_cooldown:
-        if scout_due_at(resolved, ledger, config, lens=lens) > now:
+    if settings is not None:
+        observation = ledger.head_observation(str(resolved))
+        hours = idle_hours_for(settings, resolved)
+        if observation is not None and current_head is None:
+            current_head = head_commit(resolved)
+        if observation is None or observation["head"] != current_head:
+            raise ScoutError(
+                f"project must wait {hours:g} hours after its current HEAD is observed",
+                wait_reason="not idle",
+            )
+        remaining = hours * 3600 - (now - observation["since"])
+        if remaining > 0:
+            raise ScoutError(
+                f"project must wait {remaining / 3600:g} more hours to be idle",
+                wait_reason="not idle",
+            )
+    if idle or not ignore_enabled_and_cooldown:
+        if scout_due_at(resolved, ledger, config, lens=lens, current_head=current_head) > now:
             raise ScoutError("repository HEAD is unchanged and scout cooldown has not elapsed")
     live = spend.live_for(ledger, config, now, refresh=refresh)
     usage = spend.usage(ledger, config, now, live=live)

@@ -72,7 +72,7 @@ from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import admission
 from helmraiser.loop.batch_run import BATCH_OUTCOME_KEYS
 from helmraiser.loop.cleanup import clean_worktrees
-from helmraiser.loop.preflight_slot import active_check
+from helmraiser.loop.preflight_slot import active_checks
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile
 from helmraiser.loop.reworks import rethink_hint
 from helmraiser.loop.scout_idle import idle_settings, pick_idle_lens, project_idle
@@ -551,7 +551,7 @@ class Supervisor:
             not self.stopping
             and self.restart_to is None
             and not self._limit_reached()
-            and len(self.children) + (1 if active_check(self.data_dir) else 0) < self.max_parallel
+            and len(self.children) + len(active_checks(self.data_dir)) < self.max_parallel
         )
 
     # ── restarting on new code ────────────────────────────────────────

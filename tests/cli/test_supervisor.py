@@ -554,6 +554,38 @@ class TestSlots:
         assert 2 <= second["at"] < harness.children[0].finish_at
         assert [outcome["status"] for outcome in result.outcomes] == ["landed", "landed"]
 
+    def test_preflight_cap_two_checks_count_against_max_parallel(
+        self, ledger, data_dir, harness, tmp_path
+    ):
+        queue(ledger, tmp_path / "a", "a1")
+        queue(ledger, tmp_path / "b", "b1")
+        record = {
+            "pid": os.getpid(),
+            "process_start_token": process_start_token(os.getpid()),
+            "repo": str(tmp_path / "checking-one"),
+            "started_at": time.time(),
+            "task": None,
+        }
+        active = data_dir / "preflight.active.1.json"
+        remaining = data_dir / "preflight.active.2.json"
+        active.write_text(json.dumps(record))
+        remaining.write_text(json.dumps(dict(record, repo=str(tmp_path / "checking-two"))))
+
+        def release_check():
+            assert harness.spawned == []
+            active.unlink()
+
+        harness.hooks[1] = release_check
+        result, _ = supervise(
+            ledger, data_dir, harness, watch=True, max_parallel=2, max_runs=2, poll_s=1
+        )
+
+        first, second = harness.spawned
+        assert first["at"] > 0
+        assert second["at"] >= harness.children[0].finish_at
+        assert harness.max_alive == 1 and remaining.is_file()
+        assert [outcome["status"] for outcome in result.outcomes] == ["landed", "landed"]
+
     def test_disjoint_siblings_fill_two_slots(self, ledger, data_dir, harness, tmp_path):
         for id in ("a", "b", "c"):
             spec = make_spec(tmp_path, id, paths=(f"{id}/**",))

@@ -231,17 +231,6 @@ paths; rules marked warn-only only warn.
 **Acceptance:** lenses `cleanup` and `housekeeping` as in the design; housekeeping drafts
 carry the state files in scope and a format check.
 
-### T-27 Maintenance stats and draft drop reasons
-- Status: next
-- Updated: 2026-12-17
-
-**Evidence:** the idle-maintenance trial needs per-lens results to decide whether to widen.
-
-**Acceptance:** the per-lens and per-project figures under "Stats" of idle-time maintenance
-in the design, and `drafts drop --reason`.
-
-## Experiments and evaluation
-
 ### T-14 Evaluation pack
 - Status: next
 - Updated: 2026-12-16

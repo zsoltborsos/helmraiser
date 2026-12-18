@@ -103,3 +103,24 @@ def test_scout_idle_gate_head_observation(ledger: Ledger) -> None:
     assert ledger.observe_head("/project", "new-head", 300.0) == 300.0
     with Ledger(ledger.db_path) as reader:
         assert reader.head_observation("/project") == {"head": "new-head", "since": 300.0}
+
+
+def test_scout_idle_gate_marker_round_trip(ledger: Ledger) -> None:
+    ledger.mark_idle_scout("later", "/a", "aa", 30.0)
+    ledger.mark_idle_scout("second", "/b", "bb", 10.0)
+    ledger.mark_idle_scout("first", "/a", "ac", 10.0)
+    with Ledger(ledger.db_path) as reader:
+        assert reader.idle_scout_marks() == [
+            {"scout_id": "first", "project": "/a", "head": "ac", "started_at": 10.0},
+            {"scout_id": "second", "project": "/b", "head": "bb", "started_at": 10.0},
+            {"scout_id": "later", "project": "/a", "head": "aa", "started_at": 30.0},
+        ]
+        assert reader.idle_scout_marks("/a") == [
+            {"scout_id": "first", "project": "/a", "head": "ac", "started_at": 10.0},
+            {"scout_id": "later", "project": "/a", "head": "aa", "started_at": 30.0},
+        ]
+        ledger.clear_idle_scout("first")
+        ledger.clear_idle_scout("first")
+        assert reader.idle_scout_marks("/a") == [
+            {"scout_id": "later", "project": "/a", "head": "aa", "started_at": 30.0}
+        ]

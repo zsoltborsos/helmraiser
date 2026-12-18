@@ -2370,6 +2370,24 @@ class Ledger:
         raw = self._get_state(self._get_conn(), f"idle_head:{project}")
         return cast(dict[str, Any], json.loads(raw)) if raw is not None else None
 
+    def mark_idle_scout(self, scout_id: str, project: str, head: str, started_at: float) -> None:
+        """Record a start before the child creates its scout row."""
+        mark = {"scout_id": scout_id, "project": project, "head": head, "started_at": started_at}
+        with self._write() as conn:
+            self._set_state(conn, f"idle_scout:{scout_id}", json.dumps(mark))
+
+    def clear_idle_scout(self, scout_id: str) -> None:
+        with self._write() as conn:
+            conn.execute("DELETE FROM queue_state WHERE key = ?", (f"idle_scout:{scout_id}",))
+
+    def idle_scout_marks(self, project: str | None = None) -> list[dict[str, Any]]:
+        rows = self._get_conn().execute("SELECT value FROM queue_state WHERE key GLOB 'idle_scout:*'")
+        marks: list[dict[str, Any]] = [json.loads(row["value"]) for row in rows]
+        return sorted(
+            (mark for mark in marks if project is None or mark["project"] == project),
+            key=lambda mark: (mark["started_at"], mark["scout_id"]),
+        )
+
     def pause_queue(self, reason: str, until: float | None = None) -> None:
         """Pause dispatch until ``until`` (epoch seconds; None = until resumed)."""
         with self._write() as conn:

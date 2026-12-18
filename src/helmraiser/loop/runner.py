@@ -1933,18 +1933,15 @@ class GovernedRun:
                     name="worktree-clean", passed=False, exit_code=1, seconds=0, tail=detail
                 )
             ]
-        if not mechanical:
-            remote = run_remote_batch(
-                self._step_batch("verify", f"verify-{n}"),
-                self.config,
-                self.ledger.db_path.parent,
-                lambda kind, payload: self._event(
-                    kind, payload, stage=stage, session_id=session_id
-                ),
-            )
-            if remote is not None:
-                # The remote client decodes results according to the batch kind.
-                return cast(list[VerifyResult], remote)
+        remote = run_remote_batch(
+            self._step_batch("verify", f"verify-{n}"),
+            self.config,
+            self.ledger.db_path.parent,
+            lambda kind, payload: self._event(kind, payload, stage=stage, session_id=session_id),
+        )
+        if remote is not None:
+            # The remote client decodes results according to the batch kind.
+            return cast(list[VerifyResult], remote)
         results = run_verify(
             self.task.verify,
             self.worktree,

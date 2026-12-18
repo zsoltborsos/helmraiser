@@ -1,7 +1,9 @@
 """Governed runs through the checkout-backed fake SSH host."""
 
+import json
 import shlex
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -9,11 +11,17 @@ import pytest
 from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.loop import runner
 from helmraiser.loop.budget import BudgetGuard
+from helmraiser.loop.prompts import REBASE_NOTE
 from helmraiser.loop.remote_steps import project_key
 from helmraiser.loop.transitions import settle_run
+from helmraiser.task.loader import render_task
 from tests.loop.conftest import FakeClock
+from tests.loop.test_evidence_review_merge import _git
 from tests.loop.test_remote_steps import _fake_ssh_fixture, batch, ssh_log  # noqa: F401
 from tests.loop.test_remote_steps import remote_host as remote_host
+from tests.loop.test_rework import hand_back_rework, resume_rework
+from tests.loop.test_rework_rebase import park_run, rework_adapter
+from tests.loop.test_rework_rebase_mechanical import move_base_cleanly
 from tests.loop.test_services_run import REVIEW_PASS
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
@@ -29,7 +37,7 @@ EVIDENCE = {
 
 
 @pytest.fixture
-def runner_host(remote_host, config, make_task, make_run, monkeypatch):
+def runner_host(remote_host, config, make_task, make_run, ledger, monkeypatch):
     config["hosts"] = remote_host.config["hosts"]
     config["isolation"] = {
         **config.get("isolation", {}),
@@ -37,14 +45,23 @@ def runner_host(remote_host, config, make_task, make_run, monkeypatch):
     }
     monkeypatch.setattr(ProcessIsolation, "check_available", lambda self: None)
 
-    def create(*, opted_in=True, verify=VERIFY, **task_options):
+    def create(*, opted_in=True, verify=VERIFY, task_only=False, evidence=None, **task_options):
         config["remote_projects"] = remote_host.config["remote_projects"] if opted_in else {}
         task = replace(
             make_task(
-                verify=[("marker", verify)], setup=SETUP, evidence=[EVIDENCE], **task_options
+                verify=[("marker", verify)],
+                setup=SETUP,
+                evidence=[EVIDENCE] if evidence is None else evidence,
+                **task_options,
             ),
             isolation="process",
         )
+        if task_only:
+            # Resume loads the task from the ledger snapshot.
+            snapshot = render_task(task)
+            task.source_path.write_text(snapshot, encoding="utf-8")
+            ledger.upsert_task(task, snapshot)
+            return task
         adapter = ScriptedPiAdapter(
             {
                 "implement": PiScript(files=[("done.txt", "ok\n")]),
@@ -83,6 +100,49 @@ def _assert_evidence(run, worktree):
     assert "+++ b/done.txt\n" in run.rundir.diff_patch.read_text()
 
 
+@pytest.fixture
+def queue_mechanical_rework(runner_host, remote_host, make_run, ledger):
+    async def queue(*, opted_in=True, verify=VERIFY):
+        project = str(remote_host.batch.project.resolve())
+        remote_host.config["remote_projects"][project] = {"verify": ["lab"]}
+        task, run_id, parked = await park_run(
+            partial(runner_host, opted_in=opted_in, verify=verify, task_only=True), make_run
+        )
+        moved = move_base_cleanly(task.project)
+        hand_back_rework(ledger, run_id, task, note=REBASE_NOTE, rebase=True, mechanical=True)
+        return run_id, parked, moved, ledger.events(run_id)[-1]["id"]
+
+    return queue
+
+
+async def test_remote_mechanical_verify_runs_on_opted_in_host(
+    queue_mechanical_rework, remote_host, config, ledger, data_dir
+):
+    run_id, parked, moved, since_id = await queue_mechanical_rework()
+    adapter = rework_adapter(PiScript())
+    resumed = resume_rework(run_id, adapter, config, ledger, data_dir)
+    outcome = await resumed.run()
+
+    assert adapter.calls_for("implement") == []
+    assert outcome.iterations == parked.iterations
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert ledger.pending_approval(run_id)["kind"] == "merge"
+    (batch_event,) = ledger.events(run_id, since_id=since_id, types=("host_batch",))
+    assert batch_event["stage"] == "verify"
+    assert batch_event["payload"]["kind"] == "verify"
+    assert batch_event["payload"]["host"] == "lab"
+    (result,) = outcome.verify_results
+    worktree = _host_worktree(remote_host, resumed)
+    assert result["passed"] and result["tail"] == str(worktree)
+    (rebased,) = ledger.events(run_id, since_id=since_id, types=("rebased",))
+    assert rebased["payload"]["mechanical"] is True
+    assert rebased["payload"]["base_commit"] == moved
+    ref = f"refs/helmraiser/runs/{run_id}"
+    assert _git(remote_host.mirror, "rev-parse", f"{ref}/head") == outcome.head_commit
+    assert _git(remote_host.mirror, "rev-parse", f"{ref}/base") == moved
+    assert (worktree / ".venv/setup-calls").read_text() == "setup\n"
+
+
 async def test_opted_in_verify_and_evidence_run_on_host(runner_host, remote_host):
     run = runner_host()
     outcome = await run.run()
@@ -108,8 +168,13 @@ async def test_opted_in_verify_and_evidence_run_on_host(runner_host, remote_host
 
     calls = remote_host.ssh_log.read_text()
     (mechanical,) = run._run_verify(iteration["session_id"], 1, mechanical=True)
-    assert mechanical.passed and mechanical.tail == str(run.worktree)
-    assert remote_host.ssh_log.read_text() == calls
+    assert mechanical.passed and mechanical.tail == str(worktree)
+    updated_calls = remote_host.ssh_log.read_text()
+    assert updated_calls.startswith(calls)
+    commands = [
+        shlex.split(json.loads(line)[-1]) for line in updated_calls[len(calls) :].splitlines()
+    ]
+    assert sum(argv[1:3] == ["host-exec", "run"] for argv in commands) == 1
 
 
 async def test_remote_stage_verify_only_runner(runner_host, remote_host):

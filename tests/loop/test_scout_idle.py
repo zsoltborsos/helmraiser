@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -358,3 +359,71 @@ def test_scout_idle_gate_supplied_head(
         )
         == "openai-codex/gpt-6.1-sol:high"
     )
+
+
+def test_scout_idle_gate_window(
+    tmp_project: Path, ledger: Ledger, idle_config: dict[str, Any], observed_head: str
+) -> None:
+    record_scout(ledger, tmp_project, "failed", "docs", observed_head, 1000.0, 1001.0, "failed")
+    ledger.mark_idle_scout("failed", str(tmp_project), observed_head, 1000.0)
+    with pytest.raises(ScoutError) as caught:
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True)
+    assert caught.value.wait_reason == "window used"
+
+    subprocess.run(
+        ["git", "commit", "--allow-empty", "-m", "advance HEAD"],
+        cwd=tmp_project,
+        check=True,
+        capture_output=True,
+    )
+    ledger.observe_head(str(tmp_project), head_commit(tmp_project), NOW)
+    assert (
+        scout_gate(tmp_project, ledger, idle_config, 221600.0, lens="docs", idle=True)
+        == "openai-codex/gpt-6.1-sol:high"
+    )
+
+
+@pytest.mark.parametrize(
+    ("started_at", "reason"), [(113601.0, "daily cap"), (113600.0, None), (113599.0, None)]
+)
+def test_scout_idle_gate_daily_cap(
+    tmp_project: Path,
+    ledger: Ledger,
+    idle_config: dict[str, Any],
+    observed_head: str,
+    started_at: float,
+    reason: str | None,
+) -> None:
+    idle_config["routing"]["scout"]["idle"]["max_per_day"] = 1
+    ledger.mark_idle_scout("in-flight", "/another-project", "different-head", started_at)
+    if reason is None:
+        assert (
+            scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True)
+            == "openai-codex/gpt-6.1-sol:high"
+        )
+    else:
+        with pytest.raises(ScoutError) as caught:
+            scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True)
+        assert caught.value.wait_reason == reason
+
+
+def test_scout_idle_gate_own_marker(
+    tmp_project: Path, ledger: Ledger, idle_config: dict[str, Any], observed_head: str
+) -> None:
+    idle_config["routing"]["scout"]["idle"]["max_per_day"] = 1
+    ledger.mark_idle_scout("child", str(tmp_project), observed_head, 199999.0)
+    with pytest.raises(ScoutError) as caught:
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True)
+    assert caught.value.wait_reason == "window used"
+    assert (
+        scout_gate(
+            tmp_project, ledger, idle_config, NOW, lens="docs", idle=True, own_scout_id="child"
+        )
+        == "openai-codex/gpt-6.1-sol:high"
+    )
+    ledger.mark_idle_scout("other", "/another-project", "different-head", 199998.0)
+    with pytest.raises(ScoutError) as caught:
+        scout_gate(
+            tmp_project, ledger, idle_config, NOW, lens="docs", idle=True, own_scout_id="child"
+        )
+    assert caught.value.wait_reason == "daily cap"

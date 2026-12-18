@@ -272,6 +272,16 @@ def scout_gate(
                 f"project must wait {remaining / 3600:g} more hours to be idle",
                 wait_reason="not idle",
             )
+        marks = [mark for mark in ledger.idle_scout_marks() if mark["scout_id"] != own_scout_id]
+        if any(mark["project"] == str(resolved) and mark["head"] == current_head for mark in marks):
+            raise ScoutError(
+                "project already had an idle scout at this HEAD", wait_reason="window used"
+            )
+        if sum(mark["started_at"] > now - 86400 for mark in marks) >= settings.max_per_day:
+            raise ScoutError(
+                f"idle scout limit of {settings.max_per_day} starts in 24 hours reached",
+                wait_reason="daily cap",
+            )
     if idle or not ignore_enabled_and_cooldown:
         if scout_due_at(resolved, ledger, config, lens=lens, current_head=current_head) > now:
             raise ScoutError("repository HEAD is unchanged and scout cooldown has not elapsed")

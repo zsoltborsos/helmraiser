@@ -1,12 +1,16 @@
 """Idle scout dispatch and lifecycle through the watch supervisor, without a model."""
 
+import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from helmraiser.cli import supervisor
+from helmraiser.config import save_config
 from helmraiser.ledger.db import Ledger, ProjectScope
-from helmraiser.loop import scout_state
+from helmraiser.loop import scout_state, status
 from tests.cli.test_scout_requests import config_for
 from tests.cli.test_supervisor import FakeChild, Harness, events, make_supervisor, supervise
 from tests.ledger.test_db import make_spec
@@ -401,3 +405,26 @@ def test_scout_idle_worker_notifications(tmp_path, harness):
         "idle scout first (docs, 3 of first 3): 1 draft(s) — helmraiser drafts",
         "3 drafts for first — helmraiser drafts",
     ]
+
+
+def test_scout_idle_worker_observation_only_publishes_status(tmp_path, harness, heads, monkeypatch):
+    repo = tmp_path / "project"
+    config = idle_config(repo)
+    save_config(config)
+    monkeypatch.setattr(status, "time", SimpleNamespace(time=harness.clock))
+    monkeypatch.setattr(supervisor, "read_record", lambda data_dir: pytest.fail("full publication"))
+    worker = idle_worker(harness, config)
+    path = harness.ledger.db_path.parent / "status.json"
+
+    assert worker._fill() == 0
+    assert harness.scout_spawned == []
+    content = path.read_text()
+    [row] = json.loads(content)["scouts"]["idle"]["projects"]
+    assert (row["idle_since"], row["wait_reason"]) == ("1970-01-02T03:46:40+00:00", "not idle")
+
+    pinned = 100000_000_000_000
+    os.utime(path, ns=(pinned, pinned))
+    harness.now += 30
+    assert worker._fill() == 0
+    assert path.stat().st_mtime_ns == pinned
+    assert path.read_text() == content

@@ -933,6 +933,7 @@ class Supervisor:
             return 0
 
         spawned = 0
+        observed = False
         paused_projects = set(configured_paused_projects(config))
         for repo in configured_focus_projects(config):
             project = str(repo)
@@ -950,6 +951,7 @@ class Supervisor:
             except Exception as exc:
                 self._project_error(project, "scout", exc)
                 continue
+            observed = True
             if (
                 not self._may_start()
                 or any(child.project == project for child in self.children)
@@ -975,6 +977,8 @@ class Supervisor:
                 continue
             if self._start_scout(project, None, lens, idle=True):
                 spawned += 1
+        if observed:
+            self._publish(status_only=True)
         return spawned
 
     def _backing_off(self, projects: set[str]) -> set[str]:
@@ -1522,10 +1526,9 @@ class Supervisor:
     def _say(self, payload: dict[str, Any], text: str) -> None:
         typer.echo(json.dumps(payload) if self.as_json else text)
 
-    def _publish(self) -> None:
-        """List the children in ``worker.active.json`` when this process is the
-        recorded background worker, and rewrite ``status.json``."""
-        record = read_record(self.data_dir)
+    def _publish(self, *, status_only: bool = False) -> None:
+        """Refresh ``status.json`` and, unless status-only, the active worker record."""
+        record = None if status_only else read_record(self.data_dir)
         if record is not None and record.get("pid") == os.getpid():
             write_active(
                 {
@@ -1548,7 +1551,8 @@ class Supervisor:
                 raise
             self._ledger_busy("status", exc)
         else:
-            self._leeboard_holds_pending = False
+            if not status_only:
+                self._leeboard_holds_pending = False
 
     def _ledger_busy(self, stage: str, exc: sqlite3.OperationalError) -> None:
         self._say(

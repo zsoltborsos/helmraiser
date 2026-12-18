@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from helmraiser.config import DEFAULT_ROUTING
+from helmraiser.ledger.db import Ledger
 from helmraiser.loop.scout_lenses import LENSES
-from helmraiser.loop.scout_state import ScoutError
+from helmraiser.loop.scout_state import ScoutError, check_project_free, scout_due_at
 
 
 @dataclass(frozen=True)
@@ -91,3 +92,52 @@ def idle_hours_for(settings: IdleSettings, repo: Path) -> float:
     """Return the project's override or the global idle threshold."""
     override = settings.projects.get(repo.expanduser().resolve())
     return settings.idle_hours if override is None else override
+
+
+def pick_idle_lens(
+    repo: Path,
+    ledger: Ledger,
+    config: dict[str, Any],
+    now: float,
+    settings: IdleSettings,
+    current_head: str | None = None,
+) -> str:
+    """Choose the due lens least recently scouted successfully, in settings order on ties."""
+    resolved = repo.expanduser().resolve()
+    scouts = ledger.list_scouts(str(resolved))
+    due = [
+        lens
+        for lens in settings.lenses
+        if scout_due_at(
+            resolved, ledger, config, lens=lens, scouts=scouts, current_head=current_head
+        )
+        <= now
+    ]
+    if not due:
+        raise ScoutError("no idle scout lens is due", wait_reason="cooldown")
+
+    def last_success(lens: str) -> float:
+        return max(
+            (
+                float(row["ended_at"] if row["ended_at"] is not None else row["started_at"])
+                for row in scouts
+                if row["lens"] == lens and row["outcome"] == "succeeded"
+            ),
+            default=float("-inf"),
+        )
+
+    return min(due, key=last_success)
+
+
+def project_idle(ledger: Ledger, repo: Path, now: float, settings: IdleSettings) -> bool:
+    """Check recorded idle time and project work, without reading Git or checking scout caps."""
+    resolved = repo.expanduser().resolve()
+    try:
+        check_project_free(ledger, resolved)
+    except ScoutError:
+        return False
+    observation = ledger.head_observation(str(resolved))
+    return (
+        observation is not None
+        and now - float(observation["since"]) >= idle_hours_for(settings, resolved) * 3600
+    )

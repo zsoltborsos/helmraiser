@@ -10,7 +10,13 @@ import pytest
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import scout_state
-from helmraiser.loop.scout_idle import IdleSettings, idle_hours_for, idle_settings
+from helmraiser.loop.scout_idle import (
+    IdleSettings,
+    idle_hours_for,
+    idle_settings,
+    pick_idle_lens,
+    project_idle,
+)
 from helmraiser.loop.scout_state import ScoutError, head_commit, scout_gate
 from tests.cli.test_scout_requests import (
     available_headroom,  # noqa: F401
@@ -427,3 +433,64 @@ def test_scout_idle_gate_own_marker(
             tmp_project, ledger, idle_config, NOW, lens="docs", idle=True, own_scout_id="child"
         )
     assert caught.value.wait_reason == "daily cap"
+
+
+def test_scout_idle_gate_lens_rotation(
+    tmp_project: Path, ledger: Ledger, idle_config: dict[str, Any], observed_head: str
+) -> None:
+    scout = idle_config["routing"]["scout"]
+    settings = idle_settings(idle_config)
+    assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "docs"
+    record_scout(ledger, tmp_project, "docs-1", "docs", observed_head, 100000.0, 100100.0)
+    record_scout(
+        ledger, tmp_project, "failed", "tests", observed_head, 110000.0, 110100.0, "failed"
+    )
+    assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "tests"
+
+    record_scout(ledger, tmp_project, "tests-1", "tests", observed_head, 90000.0, 109000.0)
+    assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "docs"
+    record_scout(ledger, tmp_project, "docs-2", "docs", observed_head, 103000.0, 109000.0)
+    scout["idle"]["lenses"] = ["tests", "docs"]
+    assert (
+        pick_idle_lens(tmp_project, ledger, idle_config, NOW, idle_settings(idle_config)) == "tests"
+    )
+
+    scout["lenses"] = {"docs": {"cooldown_hours": 48}}
+    assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "tests"
+    record_scout(ledger, tmp_project, "tests-2", "tests", observed_head, 199000.0, 199100.0)
+    with pytest.raises(ScoutError) as caught:
+        pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings)
+    assert caught.value.wait_reason == "cooldown"
+
+
+def test_scout_idle_gate_lens_supplied_head(
+    tmp_project: Path,
+    ledger: Ledger,
+    idle_config: dict[str, Any],
+    observed_head: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record_scout(ledger, tmp_project, "recent", "docs", observed_head, 199000.0, 199100.0)
+    settings = idle_settings(idle_config)
+    assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "tests"
+    monkeypatch.setattr(scout_state, "head_commit", forbid_git)
+    assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings, observed_head) == "tests"
+
+
+def test_scout_idle_gate_project_idle(
+    tmp_project: Path, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scout_state, "head_commit", forbid_git)
+    settings = IdleSettings(False, 6.0, 1, ("docs",), {tmp_project: 2.0})
+    assert project_idle(ledger, tmp_project, NOW, settings) is False
+    ledger.observe_head(str(tmp_project), "recorded-head", 192800.0)
+    assert project_idle(ledger, tmp_project, 199999.0, settings) is False
+    for task_id in ("first", "second", "third"):
+        ledger.upsert_task(make_spec(tmp_project, task_id, status="draft"), "draft")
+    ledger.mark_idle_scout("capped", str(tmp_project), "recorded-head", 199999.0)
+    assert project_idle(ledger, tmp_project, NOW, settings) is True
+    ledger.pause_queue("maintenance")
+    assert project_idle(ledger, tmp_project, NOW, settings) is False
+    ledger.resume_queue()
+    introduce_claim_blocker(ledger, tmp_project, "queued")
+    assert project_idle(ledger, tmp_project, NOW, settings) is False

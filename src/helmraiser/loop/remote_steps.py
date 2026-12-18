@@ -617,6 +617,38 @@ def drop_remote_run(
             failed(host.name, _short_reason(exc, limit=DROP_REASON_LIMIT))
 
 
+def drop_ephemeral_remote_run(
+    config: Mapping[str, Any],
+    project: Path,
+    data_dir: Path,
+    run_id: str,
+    candidates: Iterable[hosts.Host],
+    on_event: _EVENT,
+) -> None:
+    """Drop a one-shot check on touched hosts and retire its successful markers."""
+    for host in {host.name: host for host in candidates}.values():
+        path = _run_lock_path(host, data_dir, run_id)
+        drop_failed = False
+
+        def forward(event: str, payload: dict[str, Any]) -> None:
+            nonlocal drop_failed
+            drop_failed |= event == "host_drop_failed"
+            on_event(event, payload)
+
+        try:
+            try:
+                lock = path.open("r+b")
+            except FileNotFoundError:
+                continue
+            with lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                drop_remote_run(config, project, run_id, [host.name], forward)
+                if not drop_failed:
+                    path.unlink(missing_ok=True)
+        except OSError as exc:
+            on_event("host_drop_failed", {"host": host.name, "reason": _short_reason(exc)})
+
+
 def _list_directories(host: hosts.Host, pattern: str, *, parents: bool = False) -> list[str]:
     """List basenames from a shell-quoted glob, optionally taking each match's parent."""
     parent = "entry=${entry%/*}; " if parents else ""
@@ -706,13 +738,22 @@ def prune_remote_runs(
                 continue
             try:
                 lock_path = _run_lock_path(host, data_dir, run_id)
-                if ledger.get_run(run_id) is None and not lock_path.exists():
-                    continue
-                with _open_run_lock(host, data_dir, run_id) as lock:
+                unknown = ledger.get_run(run_id) is None
+                if unknown:
+                    # One-shot checks can retire the marker after the host listing.
+                    try:
+                        lock = lock_path.open("r+b")
+                    except FileNotFoundError:
+                        continue
+                else:
+                    lock = _open_run_lock(host, data_dir, run_id)
+                with lock:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
                         continue  # Busy batch or another pruner; don't wait for it.
+                    if unknown and not lock_path.exists():
+                        continue  # The check removed it before we acquired the lock.
                     attempts_path = lock_path.with_name(f"drop-{run_id}.json")
                     attempts, abandoned = _read_drop_attempts(attempts_path)
                     if abandoned:

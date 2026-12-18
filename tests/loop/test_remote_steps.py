@@ -1100,6 +1100,63 @@ def test_drop_remote_run_reports_project_key_error_before_registry_error(tmp_pat
     ]
 
 
+def test_remote_checks_drop_only_touched_hosts(remote_host, monkeypatch):
+    remote = remote_host
+    lab = remote.host
+    broken = replace(lab, name="broken")
+    untouched = replace(lab, name="untouched")
+    for host in (lab, broken):
+        remote_steps._open_run_lock(host, remote.data_dir, RUN_ID).close()
+    calls = []
+
+    def drop(config, project, run_id, names, on_event):
+        assert (config, project, run_id) == (remote.config, remote.batch.project, RUN_ID)
+        (name,) = names
+        calls.append(name)
+        if name == broken.name:
+            on_event("host_drop_failed", {"host": name, "reason": "refused"})
+
+    monkeypatch.setattr(remote_steps, "drop_remote_run", drop)
+    remote_steps.drop_ephemeral_remote_run(
+        remote.config,
+        remote.batch.project,
+        remote.data_dir,
+        RUN_ID,
+        [lab, untouched, broken, lab],
+        remote.on_event,
+    )
+
+    assert calls == [lab.name, broken.name]
+    assert not remote_steps._run_lock_path(lab, remote.data_dir, RUN_ID).exists()
+    assert remote_steps._run_lock_path(broken, remote.data_dir, RUN_ID).is_file()
+    assert not remote_steps._run_lock_path(untouched, remote.data_dir, RUN_ID).exists()
+    assert remote.events == [("host_drop_failed", {"host": broken.name, "reason": "refused"})]
+
+
+def test_remote_checks_prune_does_not_recreate_removed_lock(remote_host, ledger, monkeypatch):
+    remote = remote_host
+    lock_path = remote_steps._run_lock_path(remote.host, ledger.db_path.parent, RUN_ID)
+    remote_steps._open_run_lock(remote.host, ledger.db_path.parent, RUN_ID).close()
+    open_path = Path.open
+
+    def open_after_cleanup(path, *args, **kwargs):
+        if path == lock_path:
+            lock_path.unlink()
+        return open_path(path, *args, **kwargs)
+
+    def list_stale_run(host, pattern, *, parents=False):
+        assert not parents, "prune should not look for the removed run's worktree"
+        return [RUN_ID]
+
+    monkeypatch.setattr(Path, "open", open_after_cleanup)
+    monkeypatch.setattr(remote_steps, "_list_directories", list_stale_run)
+    remote_steps.prune_remote_runs(remote.config, ledger, [remote.host.name], remote.on_event)
+
+    assert not lock_path.exists()
+    assert not remote.events
+    assert remote.ssh_log.read_text() == ""
+
+
 def test_prune_remote_runs_drops_finished_and_unknown_runs(remote_host, make_task, ledger):
     remote = remote_host
     remote.data_dir = ledger.db_path.parent

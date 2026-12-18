@@ -827,6 +827,49 @@ def test_no_opt_in_is_silent(remote_host):
     assert not (remote_host.data_dir / "hosts").exists()
 
 
+@pytest.mark.parametrize(
+    ("entry", "remote_kinds"),
+    [
+        ({"verify": ["lab"]}, {"verify"}),
+        ({"evidence": ["lab"]}, {"evidence"}),
+        (["lab"], {"verify", "evidence"}),
+    ],
+)
+def test_remote_stage_batch_dispatch(remote_host, entry, remote_kinds):
+    verify = remote_host.batch
+    remote_host.config["remote_projects"][str(verify.project.resolve())] = entry
+    step = EvidenceStep(
+        "collect",
+        'echo artifact > "$HELMRAISER_EVIDENCE_DIR/report.txt"',
+        ("report.txt",),
+        "report",
+    )
+    evidence = replace(verify, kind="evidence", log_prefix="evidence", steps=(step,))
+
+    for batch in (verify, evidence):
+        events = remote_host.events.copy()
+        ssh_log = remote_host.ssh_log.read_text()
+        results = remote_host.run(batch)
+        if batch.kind not in remote_kinds:
+            assert results is None
+            assert remote_host.events == events
+            assert remote_host.ssh_log.read_text() == ssh_log
+            continue
+
+        assert results is not None and len(results) == 1, remote_host.events
+        (result,) = results
+        if batch.kind == "verify":
+            assert isinstance(result, VerifyResult) and result.passed
+        else:
+            assert isinstance(result, EvidenceResult) and result.ok
+            assert result.artifacts == ["report.txt"]
+        assert [
+            (event, payload["kind"], payload["host"])
+            for event, payload in remote_host.events[len(events) :]
+        ] == [("host_batch", batch.kind, "lab")]
+        assert len(remote_host.ssh_log.read_text()) > len(ssh_log)
+
+
 @pytest.mark.parametrize("reason", ["GH_TOKEN", "sandbox: host", ".gitmodules"])
 def test_ineligible_batch_falls_back_without_ssh(remote_host, reason):
     batch = remote_host.batch

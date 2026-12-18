@@ -733,6 +733,42 @@ def test_human_reuse_notice_precedes_steps(draft, data_dir, preflight, cache_clo
     assert len(preflight.calls) == 1
 
 
+def test_remote_checks_intake_human_placement(draft, data_dir, preflight, verify_opt_in):
+    def lines_for(*options):
+        result = invoke(draft, data_dir, "--check", *options)
+        assert result.exit_code == 0, result.output
+        return result.output.splitlines()
+
+    def placement(lines):
+        return [line for line in lines if line.startswith(("ran on ", "ran locally:"))]
+
+    preflight.host = LAB_PLACEMENT
+    fresh = lines_for()
+    assert placement(fresh) == [
+        "ran on lab in 1.5s (sync 0.4s, setup 0.2s, services 0.1s, steps 0.6s)"
+    ]
+    assert fresh[:2] == [placement(fresh)[0], "tests: green"]
+    reused = lines_for()
+    assert reused[0].startswith("acceptance check reused from ")
+    assert not placement(reused)
+    assert len(preflight.calls) == 1
+
+    preflight.host = {"name": None, "fallback": "no free slot"}
+    fallback = lines_for("--recheck")
+    assert placement(fallback) == ["ran locally: no free slot"]
+    assert fallback[:2] == ["ran locally: no free slot", "tests: green"]
+    assert len(preflight.calls) == 2
+
+
+def test_remote_checks_fresh_queue_json_includes_host(draft, data_dir, preflight, verify_opt_in):
+    preflight.host = LAB_PLACEMENT
+    queued = check(draft, data_dir, "--yes")
+    assert queued["status"] == "queued"
+    assert queued["check"]["host"] == LAB_PLACEMENT
+    assert "reused" not in queued["check"]
+    assert len(preflight.calls) == 1
+
+
 def test_recheck_requires_check(draft, data_dir):
     draft.unlink()  # Invalid options are reported before looking for the task.
     result = invoke(draft, data_dir, "--yes", "--recheck", "--json")

@@ -36,6 +36,7 @@ from rich.table import Table
 
 from helmraiser import config as config_module
 from helmraiser.cli.model_setup import require_models, require_work_models
+from helmraiser.cli.preflight_commands import format_check_host
 from helmraiser.cli.resources import disable_core_dumps
 from helmraiser.cli.worker_commands import (
     exit_text,
@@ -410,6 +411,8 @@ def intake(
                     f"acceptance check reused from {reused['created_at']} "
                     f"(base {reused['commit'][:8]}); --recheck runs it again"
                 )
+            if placement := format_check_host(checked.get("host")):
+                typer.echo(placement)
             for step in checked["steps"]:
                 typer.echo(f"{step['name']}: {step['class']}")
                 if step["class"] in ("fail", "sandbox"):

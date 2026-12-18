@@ -75,7 +75,7 @@ from helmraiser.loop.cleanup import clean_worktrees
 from helmraiser.loop.preflight_slot import active_check
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile
 from helmraiser.loop.reworks import rethink_hint
-from helmraiser.loop.scout_idle import idle_settings, pick_idle_lens
+from helmraiser.loop.scout_idle import idle_settings, pick_idle_lens, project_idle
 from helmraiser.loop.scout_state import (
     ScoutError,
     configured_focus_projects,
@@ -439,6 +439,7 @@ class Supervisor:
         self.registered: set[int] = set()
         self.scout_config = scout_config
         self._last_idle_settings_error: str | None = None
+        self._idle_last_seen: dict[str, float] = {}
         self._pending_idle_mark_clears: set[str] = set()
         self.spawn_scout = spawn_scout
         self.spawn_batch = spawn_batch
@@ -794,6 +795,7 @@ class Supervisor:
             if self.paused is None:
                 self._say({"paused": paused}, f"queue paused: {paused.get('reason')}; waiting")
             self.paused = paused
+            self._idle_last_seen.clear()
             self._report_leeboard_holds([])
             return 0
         self.paused = None
@@ -932,6 +934,8 @@ class Supervisor:
         return spawned + self._fill_idle_scouts(config)
 
     def _fill_idle_scouts(self, config: dict[str, Any]) -> int:
+        previous = self._idle_last_seen
+        self._idle_last_seen = {}
         try:
             settings = idle_settings(config)
         except ScoutError as exc:
@@ -960,6 +964,12 @@ class Supervisor:
                 head = head_commit(repo)
                 now = self.wall_clock()
                 self.ledger.observe_head(project, head, now)
+                if project_idle(self.ledger, repo, now, settings):
+                    if project in previous:
+                        seconds = min(now - previous[project], max(120.0, 2 * self.poll_s))
+                        if seconds > 0:
+                            self.ledger.add_idle_seconds(project, now, seconds)
+                    self._idle_last_seen[project] = now
             except Exception as exc:
                 self._project_error(project, "scout", exc)
                 continue

@@ -2606,7 +2606,7 @@ host the next time the updated local process syncs code for a batch or a drop.
 | `helmraiser doctor` | Pi version and profile authentication, isolation availability, and data directory and ledger readiness. A missing ledger is informational and is created on first use, not by doctor; an existing ledger must open successfully. The reserved `vm` row is informational (`reserved; not implemented`). It includes informational [Leeboard diagnostics](#leeboard-optional). It also reports informational pnpm store filesystem and setup-write warnings without affecting readiness. It also lists the environment names stripped from runs, orphaned worktree metadata and phantom ledger runs for the current repository; phantom runs are informational until the next `work` reconciles them. When the repository declares `[[services]]`, it checks that `docker info` answers (not ready otherwise) and lists orphaned service containers |
 | `helmraiser doctor --exposure [repo]` | Emits 12 stable component/probe rows (pi session, command, setup and service container × loopback, `~/.ssh` and SSH agent), or one JSON object. Loopback is a listener on a random host `127.0.0.1` (and `::1`) port, tried directly, through every proxy in the component's environment (HTTP `CONNECT`, forwarded `GET`, SOCKS5) and, from the container, through `host.docker.internal` and its gateway. Each row carries a positive control (`control: ok\|failed\|n/a`, `[control …]` in text): an allowed listener, a readable token file, or the same probe run on the host; a failed control makes the row `error`, never `blocked`. Exit 0 means every available target was blocked; 1 means exposed/error; 2 means evidence is incomplete because srt or Docker was skipped. An absent host SSH agent is a neutral skip. |
 | `helmraiser status` | Queue depth, running runs, runs waiting for the worker to resume them, awaiting approvals, held tasks with their holder runs or unmet-dependency reasons, failures and landings in the last 24 h (`--json`: `failed` and `landed` lists, by when the run ended), provider spend and subscription routing headroom. It refreshes `status.json` only when its content changes |
-| `helmraiser stats [--since 24h\|7d\|30d\|90d\|all] [--project PATH] [--json]` | Read-only dashboard outcome, quality, cost, latency, scout funnel and weekly aggregates |
+| `helmraiser stats [--since 24h\|7d\|30d\|90d\|all] [--project PATH] [--json]` | Read-only run outcomes (including rejected pair arms), review breakdowns, cost, quality, latency, scout funnel and weekly trends |
 | `helmraiser report [--since 24h\|7d\|30d] [--models [--by model\|setup\|pool]] [--json]` | Morning report: Landed, Awaiting your approval, Failed, Cost; `--models` appends a table grouped by implement model, whole setup, or implement model, task size, risk and pool control |
 | `helmraiser preflight <repo> [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
@@ -3043,11 +3043,16 @@ helmraiser stats [--since 24h|7d|30d|90d|all] [--project PATH] [--json] [--data-
 ```
 
 The JSON is the contract for dashboards; dashboards need not read SQLite. Default
-window: `7d`. Unknown windows exit 2. Stats opens an existing current-schema ledger
-read-only (missing or old ledgers exit 1), never refreshes status files, and never
-reads run directories. Human output is a short plain-text summary. Project paths
-are expanded and resolved and filter every section. SQLite may create WAL reader
-sidecars; no ledger rows are changed.
+window: `7d`. Unknown windows exit 2. Stats opens an existing supported ledger
+read-only, without upgrading it (missing or unsupported ledgers exit 1). It never
+refreshes status files or reads run directories. Project paths are expanded and
+resolved and filter every section. SQLite may create WAL reader sidecars; no
+ledger rows are changed.
+
+Plain-text output covers every section: overall and per-project run counts, cost
+by stage, review and quality breakdowns, failure classes, latency, a weekly table,
+and a scout-cohort summary. Rates print as whole percentages, money to cents,
+and unavailable values as `-`.
 
 All sections are always present. Rates are fractions rounded to three decimal
 places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
@@ -3056,8 +3061,17 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
   `null` for `all`; `generated_at` is the captured computation time; `project` is
   the resolved filter or `null`. Run and scout cohorts use their `started_at`.
 - `runs`: `overall` and sorted `by_project` rows (each with `project`) contain
-  `landed`, `failed`, `aborted`, `awaiting_approval`, and `active` counts. Active
-  includes every other nonterminal status.
+  `landed`, `failed`, `aborted`, `awaiting_approval`, `active`, and `pair_rejected`
+  counts. Active includes every other nonterminal status. A run counts as
+  `pair_rejected` instead of `failed` only if it is the unchosen run of a decided
+  pair and is `failed` with `failure_reason` exactly `rejected`. For a tie, the
+  unchosen run is the sole arm with that outcome. An arm with a real failure
+  remains a failure even when the other arm won by failure; a plain reject of an
+  unpaired run also remains a failure.
+
+  Rejected arms are counted separately in `runs` and `weekly`. They are excluded
+  from failures, quality, latency, review, other weekly run outcomes, and the run
+  history used for first-time-right and draft outcomes. Their spend stays in `cost`.
 - `quality`:
   - `first_time_right`: `{count, rate}` among landed runs. A qualifying run has
     exactly one iteration, no merge `rework` decision, no scope approval row
@@ -3070,15 +3084,37 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
   - `retried_tasks`: task identities with more than one run in the window.
   - `review_verdicts`: counts of `pass`, `concerns`, `uncertain`, and `none`
     (no recorded verdict).
+- `review`: a session is one `review_verdict` event. `runs_reviewed` counts runs
+  with at least one such event. `rounds.mean` is sessions per reviewed run rounded
+  to two decimal places (or `null`), and `rounds.distribution` counts runs with
+  `1`, `2`, `3`, and `4+` sessions.
+  - `first_pass` contains `count` and `rate` among reviewed runs. Only a first
+    session with verdict `pass` counts, regardless of its trigger. `by_project`
+    and `by_model` give sorted `reviewed`, `passed`, and `rate` breakdowns by
+    project and the run's review model (`unknown` when missing).
+  - `by_trigger` always contains `first`, `feedback`, `rework`, `rebase`, and
+    `other`, each with `sessions` and `cost_usd`. Events are processed in ledger
+    ID order per run. `review_feedback` or an escalation with reason `review`
+    sets the next session's trigger to `feedback`; `review_round_abandoned`
+    clears a pending `feedback` trigger. A rework request sets `rebase` for a
+    rebase-only request (the rebase flag plus either the mechanical flag or the
+    fixed rebase note used by older requests) and `rework` otherwise. A rebase
+    with coordinator feedback is a `rework`. Each verdict consumes the pending
+    trigger, or counts as `first` if it is the first verdict and `other` if it
+    is a repeat without a trigger, for example after a park or retry.
+    Review `message_end` spend is joined to verdicts by session ID within each
+    run. Spend without a matching verdict goes to `other` without adding a session.
 - `failures`: failed and aborted runs grouped by class. The class is the trimmed
   prefix before the first colon in `failure_reason`, or the trimmed whole reason
   without a colon; empty reasons or prefixes become `unknown`. Each class contains
   `count` and up to three newest `run_ids`, ordered by start time then run ID.
 - `cost`: `total_usd` sums run costs; `plan_usd` sums plan costs;
-  `implement_usd` sums iteration costs; `other_usd` is total minus plan and
-  implement, floored at zero. Other covers review and anything not recorded
-  separately, **not** exclusively review. `per_landed_usd` is total cost divided
-  by landed count, or `null`.
+  `implement_usd` sums iteration costs; `review_usd` sums review `message_end`
+  costs, including spend without a matching verdict. These sums include rejected
+  arms. `pair_rejected_usd` is their share of `total_usd`, not an additional stage.
+  `other_usd` is the unattributed remainder (total minus plan, implement, and
+  review, floored at zero). `per_landed_usd` is total cost divided by landed
+  count, or `null`.
 - `latency`: `active_minutes` and `approval_wait_minutes.{plan,scope,merge}` each
   contain `median` and `p90`, or null values without samples. Active samples sum
   numeric `run_end.active_minutes` per landed run, not wall-clock time; missing
@@ -3129,10 +3165,15 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
     `scheduling_error`. Other projects' rows still return.
 - `weekly`: oldest-first UTC Monday ISO-week buckets, including zero weeks,
   capped at the newest 26 overlapping weeks. `week` is `YYYY-Www`; `landed`,
-  `failed`, and `first_time_right_rate` use run-start cohorts and the definitions
-  above. `drafts_written` and `drafts_landed` use originating scout-start cohorts;
-  landed is the current outcome, not the date of landing. `all` starts at the
-  earliest selected run/scout (current week on an empty ledger).
+  `failed`, `pair_rejected`, and `first_time_right_rate` use run-start cohorts and
+  the definitions above. `review_rounds_per_run`, `first_review_pass_rate`, and
+  `review_usd_per_run` give the mean review sessions, first-review pass rate,
+  and mean review spend for that week's reviewed runs, excluding rejected arms.
+  Spend includes unmatched review costs on those reviewed runs. All three
+  fields are `null` when no eligible run was reviewed. `drafts_written` and
+  `drafts_landed` use originating scout-start cohorts; landed is the current
+  outcome, not the date of landing. `all` starts at the earliest selected
+  run/scout (current week on an empty ledger).
 
 ## Status contract
 

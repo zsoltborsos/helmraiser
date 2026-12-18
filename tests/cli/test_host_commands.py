@@ -47,7 +47,7 @@ def test_host_registry_round_trip(isolated_config, tmp_project, tmp_path, git_in
     }
     saved = json.loads(isolated_config.read_text())
     assert saved["hosts"]["lab"] == {key: value for key, value in lab.items() if key != "name"}
-    assert invoke("list") == {"hosts": [{**lab, "projects": []}]}
+    assert invoke("list") == {"hosts": [{**lab, "projects": [], "stages": {}}]}
 
     project = str(tmp_project.resolve())
     linked = tmp_path / "linked 'worktree'"
@@ -57,7 +57,9 @@ def test_host_registry_round_trip(isolated_config, tmp_project, tmp_path, git_in
     enabled = {"name": "lab", "project": project, "enabled": True, "stages": ["verify", "evidence"]}
     assert invoke("enable", "lab", subdir) == enabled
     assert invoke("enable", "lab", tmp_project) == enabled
-    assert invoke("list") == {"hosts": [{**lab, "projects": [project]}]}
+    assert invoke("list") == {
+        "hosts": [{**lab, "projects": [project], "stages": {project: ["verify", "evidence"]}}]
+    }
     assert json.loads(isolated_config.read_text())["remote_projects"] == {project: ["lab"]}
     assert invoke("disable", "lab", subdir) == {**enabled, "enabled": False}
     assert json.loads(isolated_config.read_text())["remote_projects"] == {}
@@ -111,7 +113,10 @@ def test_host_add_validation_and_replace(isolated_config, tmp_project, tmp_path,
         "root": "/srv/remote cache",
         "identity": str(tmp_path / ".ssh/new key"),
     }
-    assert invoke("list") == {"hosts": [{**new, "projects": [str(tmp_project.resolve())]}]}
+    project = str(tmp_project.resolve())
+    assert invoke("list") == {
+        "hosts": [{**new, "projects": [project], "stages": {project: ["verify", "evidence"]}}]
+    }
 
 
 @pytest.mark.parametrize("bare_path", ["bare.git", "bare-project/.git"])
@@ -199,6 +204,47 @@ def test_remote_stage_invalid_option(isolated_config, tmp_project, command):
         "error": "invalid --stage 'deploy': expected verify, evidence or both"
     }
     assert isolated_config.read_bytes() == original
+
+
+def test_remote_stage_list(isolated_config, tmp_project, tmp_path, git_init):
+    other = tmp_path / "other project"
+    other.mkdir()
+    git_init(other)
+    project, both = str(tmp_project.resolve()), str(other.resolve())
+    lab = invoke("add", "lab", "--ssh", "dev@lab")["host"]
+    spare = invoke("add", "spare", "--ssh", "dev@spare")["host"]
+    invoke("enable", "lab", tmp_project, "--stage", "verify")
+    invoke("enable", "spare", tmp_project, "--stage", "evidence")
+    invoke("enable", "lab", other)
+
+    assert invoke("list") == {
+        "hosts": [
+            {
+                **lab,
+                "projects": [project, both],
+                "stages": {project: ["verify"], both: ["verify", "evidence"]},
+            },
+            {**spare, "projects": [project], "stages": {project: ["evidence"]}},
+        ]
+    }
+    result = runner.invoke(app, ["host", "list"])
+    assert result.exit_code == 0, result.output
+    assert [line for line in result.output.splitlines() if line.startswith("  projects:")] == [
+        f"  projects: {project} (verify), {both}",
+        f"  projects: {project} (evidence)",
+    ]
+
+
+def test_remote_stage_remove(isolated_config, tmp_project):
+    invoke("add", "lab", "--ssh", "dev@lab")
+    invoke("add", "spare", "--ssh", "dev@spare")
+    invoke("enable", "lab", tmp_project)
+    invoke("enable", "spare", tmp_project, "--stage", "evidence")
+
+    assert invoke("remove", "lab") == {"name": "lab", "removed": True}
+    saved = json.loads(isolated_config.read_text())
+    assert list(saved["hosts"]) == ["spare"]
+    assert saved["remote_projects"] == {str(tmp_project.resolve()): {"evidence": ["spare"]}}
 
 
 def test_host_list_invalid_config(isolated_config):

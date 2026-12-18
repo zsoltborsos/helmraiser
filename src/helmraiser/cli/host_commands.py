@@ -152,16 +152,22 @@ def host_list(as_json: bool = typer.Option(False, "--json")) -> None:
     entries = []
     lines = []
     for name, host in registry.items():
-        opted_in = [
-            project
-            for project, by_stage in projects.items()
-            if any(name in names for names in by_stage.values())
-        ]
-        entries.append({**host.as_dict(), "projects": opted_in})
+        stages_by_project: dict[str, list[str]] = {}
+        for project, by_stage in projects.items():
+            stages = [stage for stage in hosts.STAGES if name in by_stage[stage]]
+            if stages:
+                stages_by_project[project] = stages
+        entries.append(
+            {**host.as_dict(), "projects": list(stages_by_project), "stages": stages_by_project}
+        )
         lines.append(f"{name}: {host.ssh} (port {host.port}, slots {host.slots})")
         lines.append(f"  root: {host.root}")
         lines.append(f"  identity: {host.identity or '(default)'}")
-        lines.append(f"  projects: {', '.join(opted_in) or '(none)'}")
+        labels = [
+            f"{project} ({stages[0]})" if len(stages) == 1 else project
+            for project, stages in stages_by_project.items()
+        ]
+        lines.append(f"  projects: {', '.join(labels) or '(none)'}")
     _emit(as_json, {"hosts": entries}, "\n".join(lines) or "No remote hosts configured.")
 
 

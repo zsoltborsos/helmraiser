@@ -181,6 +181,48 @@ async def test_remote_mechanical_verify_without_opt_in_stays_local(
     assert not remote_host.ssh_log.read_text()
 
 
+async def test_remote_mechanical_verify_host_step_failure_reaches_implementer(
+    queue_mechanical_rework, remote_host, config, ledger, data_dir
+):
+    root = shlex.quote(str(remote_host.host.root))
+    verify = (
+        "if test -f upstream.txt && ! grep -q fixed done.txt; then "
+        f'case "$HELMRAISER_WORKTREE" in {root}/*) echo remote compatibility failure; exit 7;; '
+        "esac; touch .venv/local-rerun; fi; " + VERIFY
+    )
+    run_id, _, _, since_id = await queue_mechanical_rework(verify=verify)
+    adapter = rework_adapter(PiScript(files=[("done.txt", "task version fixed\n")]))
+    resumed = resume_rework(run_id, adapter, config, ledger, data_dir)
+    outcome = await resumed.run()
+
+    (batch_event,) = (
+        event
+        for event in ledger.events(run_id, since_id=since_id, types=("host_batch",))
+        if event["stage"] == "verify"
+    )
+    assert batch_event["payload"]["kind"] == "verify"
+    assert batch_event["payload"]["host"] == "lab"
+    (failure,) = (
+        event
+        for event in ledger.events(run_id, since_id=since_id, types=("verify_result",))
+        if event["stage"] == "verify"
+    )
+    assert not failure["payload"]["passed"]
+    (result,) = failure["payload"]["results"]
+    assert result["exit_code"] == 7 and result["tail"] == "remote compatibility failure"
+    (fallback,) = ledger.events(run_id, since_id=since_id, types=("rebase_mechanical_fallback",))
+    assert fallback["payload"]["reason"] == "verify_failed"
+    assert fallback["payload"]["detail"] == "marker"
+    assert not ledger.events(run_id, since_id=since_id, types=("host_fallback",))
+    assert not (resumed.worktree / ".venv/local-rerun").exists()
+    (implement,) = adapter.calls_for("implement")
+    assert "integrated the base without conflicts" in implement.prompt
+    assert "### marker (exit 7)" in implement.prompt
+    assert "remote compatibility failure" in implement.prompt
+    assert outcome.status == "awaiting_approval", outcome.failure_reason
+    assert ledger.pending_approval(run_id)["kind"] == "merge"
+
+
 async def test_opted_in_verify_and_evidence_run_on_host(runner_host, remote_host):
     run = runner_host()
     outcome = await run.run()

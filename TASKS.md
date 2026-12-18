@@ -168,20 +168,6 @@ From the December runtime review: findings and decisions are in
 [docs/design/runtime-review.md](docs/design/runtime-review.md).
 
 
-### T-28 Run preflight checks in parallel across projects
-- Status: next
-- Updated: 2026-12-17
-- Summary: Intake checks wait on one lock for the whole machine, so on a busy day queueing in one project waits an hour behind another project's checks.
-
-**Evidence:** on 2026-12-17 five checks from two projects queued behind one full-suite
-check; one waited over an hour while machine load stayed near 2 on 8 cores. `intake --check`
-prints no wait notice, so it looks hung.
-
-**Acceptance:** checks take a per-project lock plus a machine-wide cap (default 2,
-configurable) that the worker still counts as slots; `intake --check` reports a wait with the
-holder's project, task and start time (text and `--json`), and `--no-wait` fails fast with
-that notice.
-
 
 ### T-14 Evaluation pack
 - Status: next

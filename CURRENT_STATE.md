@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-18 (main @ 6002210)
+As of: 2026-12-18 (main @ e7a1e2a)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -155,6 +155,11 @@ unless `--note` gives the reason (`pick --no-deliver` is unaffected); the note i
 approval, `show` reports `approved_over_severe`, and `stats` counts approvals over severe
 findings with and without a note, including those made before this rule (24 in the 30 days to
 2026-12-18, 18 without a note).
+
+Preflight checks (`preflight`, `intake --check`, scout preparation) take a per-project lock and
+then a machine-wide cap, `max_preflight_checks` (default 2); the worker counts each running
+check as one slot. A waiting check prints who it waits for (project, task, start time), also in
+`--json`, and `--no-wait` exits 4 with that notice instead of waiting.
 
 **Remote hosts** (landed 2026-12-13; see `docs/reference.md` "Remote hosts"): a project opted in
 with `helmraiser host enable` sends each verify batch and the evidence batch of a

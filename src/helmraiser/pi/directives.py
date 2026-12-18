@@ -217,20 +217,51 @@ STATE_FILES_NOTE = (
 )
 
 
+def declared_state_files(paths: tuple[str, ...] | None) -> tuple[str, ...]:
+    """State files named literally, not merely covered by allowed patterns."""
+    names = {"TASKS.md", "CURRENT_STATE.md", "STATUS.md", "known-issues.md"}
+    return tuple(
+        dict.fromkeys(
+            path.removeprefix("./")
+            for path in paths or ()
+            if "*" not in path and "?" not in path and path.rsplit("/", 1)[-1] in names
+        )
+    )
+
+
+def state_files_note(paths: tuple[str, ...] | None) -> str:
+    files = ", ".join(f"`{path}`" for path in declared_state_files(paths))
+    if not files:
+        return STATE_FILES_NOTE
+    return (
+        f"{STATE_FILES_NOTE} This task's allowed paths name {files}, which it may edit as the "
+        "task says; every other plan or status file stays off limits."
+    )
+
+
 def _render_path_scope(paths: tuple[str, ...] | None, *, review: bool) -> str:
     if paths is None:
         return ""
-    instruction = (
-        "Check the diff against these allowed paths.\n"
-        f"Plan/status files ({STATE_FILES_LIST}) are the queueing session's to update "
-        "after landing; judge the diff without expecting updates to them."
-        if review
-        else "Out-of-scope changes fail before Helmraiser runs verify. Restore/remove forbidden "
-        "changes; do not broaden the declaration. If the task needs a file outside them,\n"
-        "do not edit it and do not answer `BLOCKED:`: commit your in-scope work and\n"
-        "answer with a first line `SCOPE: <path>[, <path>…] — <reason>`; the owner decides.\n"
-        + STATE_FILES_NOTE
-    )
+    if review:
+        instruction = (
+            "Check the diff against these allowed paths.\n"
+            f"Plan/status files ({STATE_FILES_LIST}) are the queueing session's to update "
+            "after landing; judge the diff without expecting updates to them."
+        )
+        files = ", ".join(f"`{path}`" for path in declared_state_files(paths))
+        if files:
+            instruction += (
+                f" Edits to the state files this task names ({files}) are expected and judged "
+                "like edits to any other allowed path."
+            )
+    else:
+        instruction = (
+            "Out-of-scope changes fail before Helmraiser runs verify. Restore/remove forbidden "
+            "changes; do not broaden the declaration. If the task needs a file outside them,\n"
+            "do not edit it and do not answer `BLOCKED:`: commit your in-scope work and\n"
+            "answer with a first line `SCOPE: <path>[, <path>…] — <reason>`; the owner decides.\n"
+            + state_files_note(paths)
+        )
     return "Allowed paths:\n" + "\n".join(f"- `{p}`" for p in paths) + f"\n{instruction}\n\n"
 
 
@@ -280,13 +311,13 @@ def render_plan_directives(
         next_step = (
             "Helmraiser waits for approval from the owner. List needed files outside the allowed "
             "paths under the plan's open questions, along with other questions for the owner. "
-            + STATE_FILES_NOTE
+            + state_files_note(paths)
             if wait_for_approval
             else "The implementer starts from the plan straight away. If the task needs a file "
             "outside the allowed paths, start the final message with one line "
             "`SCOPE: <path>[, <path>…] — <reason>`, followed by the full plan, written as if "
             "the paths were granted. Resolve other open questions yourself; answer `BLOCKED:` "
-            "only for other blockers. " + STATE_FILES_NOTE
+            "only for other blockers. " + state_files_note(paths)
         )
     return PLAN_TEMPLATE.format(
         run_id=run_id,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -15,9 +16,11 @@ from helmraiser.loop.runner import GovernedRun
 from helmraiser.pi.directives import (
     REVIEW_SEVERITY_RULE,
     STATE_FILES_NOTE,
+    declared_state_files,
     render_implement_directives,
     render_plan_directives,
     render_review_directives,
+    state_files_note,
 )
 from helmraiser.task.loader import parse_task
 from helmraiser.task.model import ModelSpec
@@ -145,6 +148,95 @@ def test_review_status_files_note():
         "after landing: never edit them or request scope for them."
     ) in implement
     assert review_note not in implement
+
+
+def test_state_files_scope_literal_declarations():
+    patterns = ("*.md", "docs/", "TASKS.md/", "src/tasks.md", "NOTES.md", "project?/STATUS.md")
+    assert declared_state_files(None) == ()
+    assert declared_state_files(patterns) == ()
+    assert state_files_note(patterns) == STATE_FILES_NOTE
+    assert declared_state_files(
+        (
+            "./TASKS.md",
+            "projects/x/TASKS.md",
+            *patterns,
+            "TASKS.md",
+            "CURRENT_STATE.md",
+            "docs/known-issues.md",
+            "STATUS.md",
+            "docs/known-issues.md",
+        )
+    ) == (
+        "TASKS.md",
+        "projects/x/TASKS.md",
+        "CURRENT_STATE.md",
+        "docs/known-issues.md",
+        "STATUS.md",
+    )
+    assert state_files_note(("docs/known-issues.md", "./TASKS.md", "TASKS.md")) == (
+        STATE_FILES_NOTE + " This task's allowed paths name `docs/known-issues.md`, `TASKS.md`, "
+        "which it may edit as the task says; every other plan or status file stays off limits."
+    )
+
+
+def _state_files_scope_directives(paths):
+    args = {"run_id": "r1", "title": "T", "worktree": WORKTREE, "paths": paths}
+    return (
+        _implement(paths=paths),
+        render_plan_directives(**args, task_id="abc", wait_for_approval=False),
+        render_plan_directives(**args, task_id="abc", wait_for_approval=True),
+        render_review_directives(**args),
+    )
+
+
+def test_state_files_scope_exception_in_stage_directives():
+    *write_directives, review = _state_files_scope_directives(("src/a.py", "TASKS.md"))
+    for text in write_directives:
+        assert (
+            STATE_FILES_NOTE + " This task's allowed paths name `TASKS.md`, which it may edit "
+            "as the task says; every other plan or status file stays off limits."
+        ) in text
+    assert (
+        "Plan/status files (TASKS.md, CURRENT_STATE.md, …) are the queueing session's to update "
+        "after landing; judge the diff without expecting updates to them. Edits to the state "
+        "files this task names (`TASKS.md`) are expected and judged like edits to any other "
+        "allowed path."
+    ) in review
+
+
+@pytest.mark.parametrize(
+    ("paths", "legacy_digests"),
+    [
+        (
+            ("src/", "*.md"),
+            (
+                "6d78f28154c819c2e27cbac51bf63592a57bf60c4127f4f70cd28a7a078f5c59",
+                "3ef1b3a0fdfb04cbe1fd0a240f35447e6e3d7cfc900624fed606fbc9b22a6419",
+                "591c76283b7e53e6b92dd357854223ecd95834d4158feec5f37345e65f87b871",
+                "398f6cde7d761f0336849b468660484abbc6cc0f9a8b41e1ee4c8564621097ba",
+            ),
+        ),
+        (
+            None,
+            (
+                "16cb562bf63837e464dd3f5f2d4d9dba6628e94e1269dcaca1609fa4dac60e77",
+                "f73b63ec238bc0d33d4bde739c9f5303bdc97117abcfb3aabf38c15392bcf724",
+                "43d83f3182854371ccb2debd243055e2c0047e56d363cb042e350dfe0dfe3fb7",
+                "8a4ff0de6c28630ee778df43b1b7be7a932ef8d522bd616392de4a8498beb661",
+            ),
+        ),
+    ],
+    ids=["glob-and-directory", "unscoped"],
+)
+def test_state_files_scope_legacy_output(paths, legacy_digests):
+    # Digests captured before the exception: implement, both plan modes, review.
+    assert (
+        tuple(
+            sha256(text.encode("utf-8")).hexdigest()
+            for text in _state_files_scope_directives(paths)
+        )
+        == legacy_digests
+    )
 
 
 class TestImplementDirectives:

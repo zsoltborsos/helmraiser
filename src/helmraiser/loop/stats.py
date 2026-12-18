@@ -396,6 +396,7 @@ def build_stats(
         wr = [r for r in cohort_runs if r["run_id"] not in pair_rejected]
         ws = [s for s in selected_scouts if start_ts <= s["started_at"] < end]
         wd = [d for s in ws for d in by_scout[s["id"]]]
+        reviewed = [r["run_id"] for r in wr if sessions[r["run_id"]]]
         weekly.append(
             {
                 "week": week.strftime("%G-W%V"),
@@ -404,6 +405,15 @@ def build_stats(
                 "pair_rejected": len(cohort_runs) - len(wr),
                 "first_time_right_rate": _rate(
                     sum(r["run_id"] in ftr for r in wr), sum(r["status"] == "landed" for r in wr)
+                ),
+                "review_rounds_per_run": _mean_rounds([len(sessions[rid]) for rid in reviewed]),
+                "first_review_pass_rate": _rate(
+                    sum(sessions[rid][0].passed for rid in reviewed), len(reviewed)
+                ),
+                "review_usd_per_run": (
+                    sum(review_costs.get(rid, 0.0) for rid in reviewed) / len(reviewed)
+                    if reviewed
+                    else None
                 ),
                 "drafts_written": sum(len(s["drafts_written"]) for s in ws),
                 "drafts_landed": sum(outcome(d) == "landed" for d in wd),

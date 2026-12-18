@@ -893,3 +893,68 @@ def test_window_week_boundary(ledger, make_task):
     assert [(w["week"], w["landed"]) for w in data["weekly"]] == [("2026-W01", 1), ("2026-W02", 1)]
     assert build(ledger, since="all")["runs"]["overall"]["landed"] == 3
     assert build(ledger, since="24h")["runs"]["overall"]["landed"] == 2
+
+
+def test_stats_breakdown_weekly_review(ledger, make_task, experiment):
+    task = make_task().task_id
+    for rid, day, status in [
+        ("sunday", 1, "landed"),
+        ("monday", 0, "landed"),
+        ("loser", 0, "failed"),
+        ("unreviewed", 0, "running"),
+    ]:
+        seed_run(
+            ledger,
+            task,
+            rid,
+            status,
+            started_at=NOW - day * 86400 - 10,
+            failure_reason="rejected" if rid == "loser" else None,
+        )
+    _pick_pair(ledger, experiment, task, "monday", "loser")
+    _review_verdict(ledger, "sunday", "s1", "concerns")
+    _review_verdict(ledger, "sunday", "s2")
+    _review_verdict(ledger, "monday", "s1")
+    _review_verdict(ledger, "loser", "s1", "uncertain")
+    for rid, sid, cost in [
+        ("sunday", "s1", 0.75),
+        ("sunday", "s2", 0.75),
+        ("sunday", "orphan", 0.50),
+        ("monday", "s1", 1),
+        ("loser", "s1", 4),
+        ("unreviewed", "orphan", 5),
+    ]:
+        _review_message(ledger, rid, sid, cost)
+
+    def weekly_review_rows(data):
+        return [
+            (
+                w["week"],
+                w["landed"],
+                w["failed"],
+                w["pair_rejected"],
+                w["review_rounds_per_run"],
+                w["first_review_pass_rate"],
+                w["review_usd_per_run"],
+            )
+            for w in data["weekly"]
+        ]
+
+    data = build(ledger)
+    assert weekly_review_rows(data) == [
+        ("2026-W01", 1, 0, 0, 2.0, 0.0, 2.0),
+        ("2026-W02", 1, 0, 1, 1.0, 1.0, 1.0),
+    ]
+    assert weekly_review_rows(build(ledger, since="30d"))[-3] == (
+        "2025-W52",
+        0,
+        0,
+        0,
+        None,
+        None,
+        None,
+    )
+    assert data["cost"]["review_usd"] == 12
+    assert data["review"]["runs_reviewed"] == 2
+    assert data["review"]["by_trigger"]["first"] == {"sessions": 2, "cost_usd": 1.75}
+    assert data["review"]["by_trigger"]["other"] == {"sessions": 1, "cost_usd": 6.25}

@@ -317,7 +317,7 @@ def build_stats(
     seconds = WINDOWS[since]
     cutoff = now - seconds if seconds is not None else float("-inf")
     with ledger.read_snapshot():
-        history = ledger.list_runs(project=project)
+        all_runs = ledger.list_runs(project=project)
         scouts = ledger.list_scouts(project=project)
         iterations = {r["run_id"]: r for r in ledger.stats_iterations(project)}
         detail = ledger.stats_history(project)
@@ -325,8 +325,13 @@ def build_stats(
             project, cutoff if seconds is not None else None
         )
         drafts = ledger.stats_drafts(project)
+        idle_marks = {r["scout_id"] for r in ledger.idle_scout_marks(project)}
+        idle_seconds = ledger.idle_seconds(
+            cutoff if seconds is not None else None, project, now=now
+        )
+        first_reviews = {r["run_id"]: r["verdict"] for r in ledger.stats_first_reviews(project)}
         settings = scout_lens_settings(config, ledger)
-    by_id = {r["run_id"]: r for r in history}
+    by_id = {r["run_id"]: r for r in all_runs}
     pair_rejected: set[str] = set()
     for pair in detail["pairs"]:
         loser = pair_loser(pair, by_id)
@@ -334,9 +339,9 @@ def build_stats(
             row = by_id[loser]
             if row["status"] == "failed" and row["failure_reason"] == "rejected":
                 pair_rejected.add(loser)
-    window_runs = [r for r in history if cutoff <= r["started_at"] <= now]
+    window_runs = [r for r in all_runs if cutoff <= r["started_at"] <= now]
     runs = [r for r in window_runs if r["run_id"] not in pair_rejected]
-    history = [r for r in history if r["run_id"] not in pair_rejected]
+    history = [r for r in all_runs if r["run_id"] not in pair_rejected]
     selected_scouts = [s for s in scouts if cutoff <= s["started_at"] <= now]
     approvals: dict[str, list[dict[str, Any]]] = defaultdict(list)
     events: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -533,6 +538,73 @@ def build_stats(
                 }
             )
 
+    idle_by_project: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    idle_by_lens: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for scout in selected_scouts:
+        if scout["id"] in idle_marks:
+            idle_by_project[scout["project"]].append(scout)
+            idle_by_lens[scout["project"], scout["lens"]].append(scout)
+
+    def idle_totals(cohort: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "idle_scouts": len(cohort),
+            "succeeded": sum(s["outcome"] == "succeeded" for s in cohort),
+            "failed": sum(s["outcome"] == "failed" for s in cohort),
+            "running": sum(s["outcome"] not in {"succeeded", "failed"} for s in cohort),
+            "drafts_written": sum(len(by_scout[s["id"]]) for s in cohort),
+            "scout_cost_usd": sum((s["cost_usd"] for s in cohort), 0.0),
+        }
+
+    idle_projects = focus | idle_by_project.keys() | idle_seconds.keys()
+    if project is not None:
+        idle_projects &= {project}
+    maintenance_projects = [
+        {
+            "project": proj,
+            "idle_hours_available": round(idle_seconds.get(proj, 0.0) / 3600, 2),
+            **idle_totals(idle_by_project.get(proj, [])),
+        }
+        for proj in sorted(idle_projects)
+    ]
+
+    first_run: dict[str, str] = {}
+    run_costs: dict[str, float] = defaultdict(float)
+    if idle_by_lens:
+        # Maintenance follows the draft's entire run history, including rejected pair arms.
+        for row in sorted(all_runs, key=lambda r: (r["started_at"], r["run_id"])):
+            task = row["task_id"]
+            first_run.setdefault(task, row["run_id"])
+            run_costs[task] += row["cost_usd"]
+    first_review_by_task = {task: first_reviews.get(rid) for task, rid in first_run.items()}
+    maintenance_lenses = []
+    for (proj, lens), cohort in sorted(idle_by_lens.items()):
+        ds = [d for s in cohort for d in by_scout[s["id"]]]
+        outcomes, queued_drafts = draft_funnel(ds)
+        verdicts_for_drafts = [first_review_by_task.get(d["task_id"]) for d in queued_drafts]
+        reviewed = sum(v is not None for v in verdicts_for_drafts)
+        passed = verdicts_for_drafts.count("pass")
+        totals = idle_totals(cohort)
+        run_cost = sum((run_costs.get(d["task_id"], 0.0) for d in ds), 0.0)
+        landed = outcomes["landed"]
+        maintenance_lenses.append(
+            {
+                "project": proj,
+                "lens": lens,
+                **totals,
+                "queued_ever": len(queued_drafts),
+                **outcomes,
+                "first_review": {
+                    "reviewed": reviewed,
+                    "passed": passed,
+                    "rate": _rate(passed, reviewed),
+                },
+                "run_cost_usd": run_cost,
+                "cost_per_landed_usd": (
+                    (totals["scout_cost_usd"] + run_cost) / landed if landed else None
+                ),
+            }
+        )
+
     def monday(ts: float) -> datetime:
         dt = datetime.fromtimestamp(ts, UTC)
         return dt.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=dt.weekday())
@@ -622,6 +694,7 @@ def build_stats(
             "approval_wait_minutes": {k: _distribution(v) for k, v in waits.items()},
         },
         "scouts": grid,
+        "maintenance": {"projects": maintenance_projects, "lenses": maintenance_lenses},
         "weekly": weekly,
     }
 

@@ -82,6 +82,7 @@ def test_empty(ledger):
         "cost",
         "latency",
         "scouts",
+        "maintenance",
         "weekly",
     }
     assert data["quality"]["first_time_right"] == {"count": 0, "rate": None}

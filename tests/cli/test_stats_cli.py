@@ -37,6 +37,7 @@ def test_json_read_only(tmp_path, monkeypatch):
             "cost",
             "latency",
             "scouts",
+            "maintenance",
             "weekly",
         }
         assert data["runs"]["overall"]["landed"] == 0

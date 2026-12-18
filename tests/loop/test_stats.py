@@ -567,6 +567,14 @@ def test_grid_and_unavailable(ledger, tmp_path, monkeypatch):
     config = {"routing": {"scout": {"focus_projects": [str(tmp_path)]}}}
     data = stats.build_stats(ledger, config=config, now=NOW)
     assert len(data["scouts"]) == len(LENSES)
+    assert [r["lens"] for r in data["scouts"]] == [
+        "state",
+        "docs",
+        "tests",
+        "guardrails",
+        "cleanup",
+        "housekeeping",
+    ]
     assert all(
         r["in_focus"]
         and r["scouts"] == r["succeeded"] == r["failed"] == r["running"] == 0

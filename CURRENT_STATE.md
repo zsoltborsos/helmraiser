@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-18 (main @ aae1045)
+As of: 2026-12-18 (main @ 1d75725)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -146,7 +146,7 @@ Intake adds an advisory note (`notes` in `--json`) when `budget.max_cost_usd` is
 New `intake --yes` queueing adds detected related tests to `paths:`: all up to 20; above that, the 20 most relevant (direct importers first) with a note naming how many were left out. Check-only previews the same selection, and recorded additions are marked as permitted test scope.
 
 **Remote hosts** (landed 2026-12-13; see `docs/reference.md` "Remote hosts"): a project opted in
-with `helmraiser host enable` sends each non-mechanical verify batch and the evidence batch of a
+with `helmraiser host enable` sends each verify batch and the evidence batch of a
 governed run to the first registered host with a free slot, over SSH (`helmraiser host-exec` on
 the host, same Helmraiser commit). Results, evidence and logs come back; any host problem runs the
 batch locally with a `host_fallback` event; `show` lists where each batch ran. A project can opt in per stage: `remote_projects` takes a list of hosts (both stages) or `{"verify": [...], "evidence": [...]}`, set with `host enable|disable --stage verify|evidence|both`; `host list` shows a project that uses one stage with that stage in brackets. A host drop that
@@ -155,7 +155,7 @@ five refused prunes the run is recorded once as `host_drop_abandoned` and skippe
 `intake --check`, `preflight` and scout preparation run their steps on the project's verify host
 too, with the same local fallback; `--json` reports where they ran (`host`), and a passing
 `--check` is reused only for the same hosts, endpoints and synced extra refs. A check that fell
-back to local for a host problem is not cached.
+back to local for a host problem is not cached. Mechanical-rebase verify (`rework --rebase`) uses the host too.
 
 Without `lb` on PATH, Leeboard is treated as not in use: runs and landing proceed silently, directives and reports omit its context, and doctor labels it optional.
 

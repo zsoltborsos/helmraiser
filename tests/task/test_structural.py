@@ -11,7 +11,6 @@ import pytest
 from helmraiser.task.loader import parse_task
 from helmraiser.task.model import VerifyStep
 from helmraiser.task.structural import (
-    _tracked_files,
     body_outside_paths_warnings,
     body_paths_outside_scope,
     large_budget_warnings,
@@ -21,6 +20,7 @@ from helmraiser.task.structural import (
     related_tests_warnings,
     split_ranked_related_tests,
     structural_reason,
+    tracked_files,
 )
 
 STRUCTURAL = [
@@ -324,7 +324,7 @@ def test_tracked_listing_preserves_nul_delimited_names(monkeypatch, tmp_path):
         return subprocess.CompletedProcess(args, 0, stdout="src/a file.py\0src/b.py\0")
 
     monkeypatch.setattr("helmraiser.task.structural.subprocess.run", run)
-    assert _tracked_files(tmp_path) == {"src/a file.py", "src/b.py"}
+    assert tracked_files(tmp_path) == {"src/a file.py", "src/b.py"}
 
 
 def test_body_outside_paths_warnings(body_paths_repo: Path):

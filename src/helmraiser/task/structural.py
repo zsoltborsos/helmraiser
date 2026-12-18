@@ -209,7 +209,7 @@ def outside_paths_warnings(task: TaskSpec) -> list[str]:
     ]
 
 
-def _tracked_files(repo: Path) -> set[str]:
+def tracked_files(repo: Path) -> set[str]:
     try:
         result = subprocess.run(
             ["git", "-C", str(repo), "ls-files", "-z"],
@@ -231,7 +231,7 @@ def body_paths_outside_scope(body: str, paths: tuple[str, ...] | None, repo: Pat
     """Sorted tracked mentions outside ``paths``, excluding notes and Evidence lists."""
     if not paths:
         return []
-    files = _tracked_files(repo)
+    files = tracked_files(repo)
     directories = {
         str(parent)
         for name in files
@@ -511,7 +511,7 @@ def related_tests_outside_scope(paths: tuple[str, ...] | None, repo: Path) -> li
     """Related tracked tests ranked by direct import, matched source count, then path."""
     if not paths:
         return []
-    files = _tracked_files(repo)
+    files = tracked_files(repo)
     sources = [
         path
         for path in files

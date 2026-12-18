@@ -1194,7 +1194,8 @@ class Ledger:
         events = self._stats_rows(
             "SELECT e.* FROM run_events e JOIN runs r ON r.run_id=e.run_id "
             "WHERE e.type IN ('run_end', 'scope_requested', 'review_verdict', 'review_feedback', "
-            "'escalated', 'rework_requested', 'review_round_abandoned')",
+            "'escalated', 'rework_requested', 'review_round_abandoned', "
+            "'host_batch', 'host_fallback', 'host_drop_failed')",
             project,
         )
         for event in events:

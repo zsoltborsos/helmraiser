@@ -214,6 +214,93 @@ def _scope_requests_summary(
     return {"total": total, "by_stage": by_stage}
 
 
+class _HostUsage(TypedDict):
+    host: str
+    batches: int
+    seconds_total: float
+    peak_busy_slots: int
+    drop_failures: int
+
+
+def _peak_busy_slots(intervals: list[tuple[float, float]]) -> int:
+    endpoints: list[tuple[float, int]] = []
+    for start, end in intervals:
+        if start < end:
+            endpoints.extend(((start, 1), (end, -1)))
+    busy = peak = 0
+    # The negative delta sorts first at a tie: touching intervals do not overlap.
+    for _, delta in sorted(endpoints):
+        busy += delta
+        peak = max(peak, busy)
+    return peak
+
+
+def _remote_hosts_summary(
+    runs: list[dict[str, Any]], events: dict[str, list[dict[str, Any]]]
+) -> dict[str, Any]:
+    remote = fallback_local = drop_failures = 0
+    durations: dict[str, list[float]] = {"verify": [], "evidence": []}
+    fallbacks_by_kind: Counter[str] = Counter()
+    reasons: Counter[str] = Counter()
+    by_host: dict[str, _HostUsage] = {}
+    intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for run in runs:
+        for event in events.get(run["run_id"], []):
+            event_type = event["type"]
+            if event_type not in {"host_batch", "host_fallback", "host_drop_failed"}:
+                continue
+            payload = event["payload"]
+            host, kind = payload.get("host"), payload.get("kind")
+            row = None
+            if host is not None:
+                row = by_host.setdefault(
+                    host,
+                    {
+                        "host": host,
+                        "batches": 0,
+                        "seconds_total": 0.0,
+                        "peak_busy_slots": 0,
+                        "drop_failures": 0,
+                    },
+                )
+            if event_type == "host_batch":
+                remote += 1
+                seconds, end = payload["seconds"], event["ts"]
+                if kind in durations:
+                    durations[kind].append(seconds)
+                if row is not None:
+                    row["batches"] += 1
+                    row["seconds_total"] += seconds
+                    intervals[host].append((end - seconds, end))
+            elif event_type == "host_fallback":
+                fallback_local += 1
+                if kind in durations:
+                    fallbacks_by_kind[kind] += 1
+                reason = (payload.get("reason") or "").split(":", 1)[0].strip() or "unknown"
+                reasons[reason] += 1
+            else:
+                drop_failures += 1
+                if row is not None:
+                    row["drop_failures"] += 1
+    for host, spans in intervals.items():
+        by_host[host]["peak_busy_slots"] = _peak_busy_slots(spans)
+    return {
+        "batches": {"remote": remote, "fallback_local": fallback_local},
+        "by_kind": {
+            kind: {
+                "remote": len(samples),
+                "fallback_local": fallbacks_by_kind[kind],
+                "seconds": _distribution(samples),
+            }
+            for kind, samples in durations.items()
+        },
+        "by_host": [by_host[host] for host in sorted(by_host)],
+        "peak_busy_slots": max((row["peak_busy_slots"] for row in by_host.values()), default=0),
+        "fallbacks": {"total": fallback_local, "by_reason": dict(reasons)},
+        "drop_failures": drop_failures,
+    }
+
+
 def build_stats(
     ledger: Ledger,
     since: str = "7d",
@@ -505,6 +592,7 @@ def build_stats(
         "review": _review_summary(runs, sessions, session_costs),
         "reworks": _reworks_summary(runs, events),
         "scope_requests": _scope_requests_summary(runs, events, approvals),
+        "remote_hosts": _remote_hosts_summary(window_runs, events),
         "failures": dict(sorted(failures.items())),
         "cost": {
             "total_usd": total,

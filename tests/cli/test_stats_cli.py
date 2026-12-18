@@ -32,6 +32,7 @@ def test_json_read_only(tmp_path, monkeypatch):
             "review",
             "reworks",
             "scope_requests",
+            "remote_hosts",
             "failures",
             "cost",
             "latency",

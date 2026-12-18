@@ -77,6 +77,7 @@ def test_empty(ledger):
         "review",
         "reworks",
         "scope_requests",
+        "remote_hosts",
         "failures",
         "cost",
         "latency",
@@ -404,6 +405,88 @@ def test_stats_sections_scope_requests_empty(ledger):
     assert build(ledger)["scope_requests"] == {
         "total": 0,
         "by_stage": {"plan": zeros, "implement": zeros},
+    }
+
+
+def test_stats_sections_remote_hosts(ledger, make_task, experiment, monkeypatch):
+    task = make_task().task_id
+    winner = seed_run(ledger, task, "winner", "landed", started_at=NOW - 100)
+    rejected = seed_run(
+        ledger, task, "rejected", "failed", started_at=NOW - 100, failure_reason="rejected"
+    )
+    _pick_pair(ledger, experiment, task, winner, rejected)
+    old = seed_run(ledger, task, "old", "landed", started_at=NOW - 8 * 86400)
+    for run, host, kind, start, end in (
+        (winner, "zeta", "verify", -50, -40),
+        (rejected, "zeta", "evidence", -46, -38),
+        (winner, "alpha", "verify", -50, -42),
+        (winner, "alpha", "verify", -42, -38),
+        (winner, "zeta", "other", -34, -28),
+        (old, "excluded", "verify", -34, -28),
+    ):
+        monkeypatch.setattr("helmraiser.ledger.db.time.time", lambda end=end: NOW + end)
+        ledger.append_event(
+            run, "helmraiser", "host_batch", {"host": host, "kind": kind, "seconds": end - start}
+        )
+    for host, kind, reason in (
+        ("zeta", "verify", " unreachable: SSH exit 255"),
+        ("alpha", "evidence", "unreachable: timeout"),
+        (None, "verify", " no free slot "),
+        ("beta", "other", ": detail"),
+    ):
+        ledger.append_event(
+            winner, "helmraiser", "host_fallback", {"host": host, "kind": kind, "reason": reason}
+        )
+    for host in ("zeta", "zeta", "gamma"):
+        ledger.append_event(
+            winner, "helmraiser", "host_drop_failed", {"host": host, "reason": "busy"}
+        )
+
+    assert build(ledger)["remote_hosts"] == {
+        "batches": {"remote": 5, "fallback_local": 4},
+        "by_kind": {
+            "verify": {
+                "remote": 3,
+                "fallback_local": 2,
+                "seconds": {"median": 8, "p90": pytest.approx(9.6)},
+            },
+            "evidence": {"remote": 1, "fallback_local": 1, "seconds": {"median": 8, "p90": 8}},
+        },
+        "by_host": [
+            {
+                "host": host,
+                "batches": batches,
+                "seconds_total": seconds,
+                "peak_busy_slots": peak,
+                "drop_failures": drops,
+            }
+            for host, batches, seconds, peak, drops in (
+                ("alpha", 2, 12, 1, 0),
+                ("beta", 0, 0, 0, 0),
+                ("gamma", 0, 0, 0, 1),
+                ("zeta", 3, 24, 2, 2),
+            )
+        ],
+        "peak_busy_slots": 2,
+        "fallbacks": {
+            "total": 4,
+            "by_reason": {"unreachable": 2, "no free slot": 1, "unknown": 1},
+        },
+        "drop_failures": 3,
+    }
+
+
+def test_stats_sections_remote_hosts_empty(ledger):
+    assert build(ledger)["remote_hosts"] == {
+        "batches": {"remote": 0, "fallback_local": 0},
+        "by_kind": {
+            kind: {"remote": 0, "fallback_local": 0, "seconds": {"median": None, "p90": None}}
+            for kind in ("verify", "evidence")
+        },
+        "by_host": [],
+        "peak_busy_slots": 0,
+        "fallbacks": {"total": 0, "by_reason": {}},
+        "drop_failures": 0,
     }
 
 
@@ -769,6 +852,13 @@ def test_bulk_query_count(ledger, make_task, experiment):
             seed_run(ledger, task.task_id, str(i), "landed", started_at=NOW - 100)
             _review_message(ledger, str(i), "s", 0.25)
             _review_verdict(ledger, str(i), "s")
+        ledger.append_event(
+            str(start),
+            "helmraiser",
+            "host_batch",
+            {"host": "alpha", "kind": "verify", "seconds": 5},
+        )
+        ledger.append_event(str(start), "helmraiser", "host_setup_failed", {"host": "ignored"})
         with ledger._write() as db:
             db.executemany(
                 "INSERT INTO run_events(run_id,ts,source,type,payload) VALUES (?,?,'pi','message',?)",
@@ -785,6 +875,7 @@ def test_bulk_query_count(ledger, make_task, experiment):
         data = build(ledger, since="all")
         conn.set_trace_callback(None)
         assert all("WHERE e.type IN" in q for q in queries if "FROM run_events" in q)
+        assert all("host_setup_failed" not in q for q in queries if "FROM run_events" in q)
         return len(queries), data
 
     populate(0, 10)
@@ -802,6 +893,7 @@ def test_bulk_query_count(ledger, make_task, experiment):
     large, data = count()
     assert small == large
     assert data["runs"]["overall"]["landed"] == 2000
+    assert data["remote_hosts"]["batches"]["remote"] == 2
 
 
 @pytest.mark.parametrize("outcome", ["running", "succeeded", "failed"])

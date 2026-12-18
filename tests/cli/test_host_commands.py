@@ -54,7 +54,7 @@ def test_host_registry_round_trip(isolated_config, tmp_project, tmp_path, git_in
     _git(tmp_project, "worktree", "add", "--detach", str(linked))
     subdir = linked / "nested"
     subdir.mkdir()
-    enabled = {"name": "lab", "project": project, "enabled": True}
+    enabled = {"name": "lab", "project": project, "enabled": True, "stages": ["verify", "evidence"]}
     assert invoke("enable", "lab", subdir) == enabled
     assert invoke("enable", "lab", tmp_project) == enabled
     assert invoke("list") == {"hosts": [{**lab, "projects": [project]}]}
@@ -142,14 +142,63 @@ def test_host_project_with_separate_git_dir(isolated_config, tmp_project, tmp_pa
     _git(tmp_project, "worktree", "add", "--detach", str(linked))
     invoke("add", "lab", "--ssh", "dev@lab")
     project = str(tmp_project.resolve())
-    assert invoke("enable", "lab", linked) == {"name": "lab", "project": project, "enabled": True}
+    assert invoke("enable", "lab", linked) == {
+        "name": "lab",
+        "project": project,
+        "enabled": True,
+        "stages": ["verify", "evidence"],
+    }
     assert json.loads(isolated_config.read_text())["remote_projects"] == {project: ["lab"]}
     assert invoke("disable", "lab", tmp_project) == {
         "name": "lab",
         "project": project,
         "enabled": False,
+        "stages": ["verify", "evidence"],
     }
     assert json.loads(isolated_config.read_text())["remote_projects"] == {}
+
+
+def test_remote_stage_enable_disable_canonical(isolated_config, tmp_project):
+    invoke("add", "lab", "--ssh", "dev@lab")
+    project = str(tmp_project.resolve())
+    enabled = {"name": "lab", "project": project, "enabled": True}
+    assert invoke("enable", "lab", tmp_project, "--stage", "verify") == {
+        **enabled,
+        "stages": ["verify"],
+    }
+    assert json.loads(isolated_config.read_text())["remote_projects"] == {
+        project: {"verify": ["lab"]}
+    }
+    assert invoke("enable", "lab", tmp_project, "--stage", "evidence") == {
+        **enabled,
+        "stages": ["evidence"],
+    }
+    assert json.loads(isolated_config.read_text())["remote_projects"] == {project: ["lab"]}
+    assert invoke("disable", "lab", tmp_project, "--stage", "evidence") == {
+        **enabled,
+        "enabled": False,
+        "stages": ["evidence"],
+    }
+    assert json.loads(isolated_config.read_text())["remote_projects"] == {
+        project: {"verify": ["lab"]}
+    }
+    assert invoke("disable", "lab", tmp_project) == {
+        **enabled,
+        "enabled": False,
+        "stages": ["verify", "evidence"],
+    }
+    assert json.loads(isolated_config.read_text())["remote_projects"] == {}
+
+
+@pytest.mark.parametrize("command", ["enable", "disable"])
+def test_remote_stage_invalid_option(isolated_config, tmp_project, command):
+    invoke("add", "lab", "--ssh", "dev@lab")
+    invoke("enable", "lab", tmp_project)
+    original = isolated_config.read_bytes()
+    assert invoke(command, "lab", tmp_project, "--stage", "deploy", exit_code=1) == {
+        "error": "invalid --stage 'deploy': expected verify, evidence or both"
+    }
+    assert isolated_config.read_bytes() == original
 
 
 def test_host_list_invalid_config(isolated_config):

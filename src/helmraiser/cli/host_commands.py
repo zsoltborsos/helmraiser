@@ -165,7 +165,10 @@ def host_list(as_json: bool = typer.Option(False, "--json")) -> None:
     _emit(as_json, {"hosts": entries}, "\n".join(lines) or "No remote hosts configured.")
 
 
-def _set_enabled(name: str, project_dir: Path, *, enabled: bool, as_json: bool) -> None:
+def _set_enabled(name: str, project_dir: Path, *, stage: str, enabled: bool, as_json: bool) -> None:
+    if stage not in (*hosts.STAGES, "both"):
+        _error(as_json, f"invalid --stage {stage!r}: expected verify, evidence or both")
+    stages = list(hosts.STAGES) if stage == "both" else [stage]
     data, registry, projects = _load_registry(as_json)
     _find_host(as_json, registry, name)
     try:
@@ -173,8 +176,8 @@ def _set_enabled(name: str, project_dir: Path, *, enabled: bool, as_json: bool) 
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         _error(as_json, str(exc))
 
-    by_stage = projects.setdefault(project, {stage: [] for stage in hosts.STAGES})
-    for stage in hosts.STAGES:
+    by_stage = projects.setdefault(project, {key: [] for key in hosts.STAGES})
+    for stage in stages:
         names = by_stage[stage]
         if enabled:
             if name not in names:
@@ -186,25 +189,31 @@ def _set_enabled(name: str, project_dir: Path, *, enabled: bool, as_json: bool) 
     verb = "Enabled" if enabled else "Disabled"
     _emit(
         as_json,
-        {"name": name, "project": project, "enabled": enabled},
+        {"name": name, "project": project, "enabled": enabled, "stages": stages},
         f"{verb} host {name} for {project}.",
     )
 
 
 @host_app.command("enable")
 def host_enable(
-    name: str, project_dir: Path, as_json: bool = typer.Option(False, "--json")
+    name: str,
+    project_dir: Path,
+    stage: str = typer.Option("both", help="Stage to enable: verify, evidence or both"),
+    as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Opt a project in to using a remote host."""
-    _set_enabled(name, project_dir, enabled=True, as_json=as_json)
+    _set_enabled(name, project_dir, stage=stage, enabled=True, as_json=as_json)
 
 
 @host_app.command("disable")
 def host_disable(
-    name: str, project_dir: Path, as_json: bool = typer.Option(False, "--json")
+    name: str,
+    project_dir: Path,
+    stage: str = typer.Option("both", help="Stage to disable: verify, evidence or both"),
+    as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Opt a project out of using a remote host."""
-    _set_enabled(name, project_dir, enabled=False, as_json=as_json)
+    _set_enabled(name, project_dir, stage=stage, enabled=False, as_json=as_json)
 
 
 def _show_check(report: hosts.HostCheck) -> str:

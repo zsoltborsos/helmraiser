@@ -2381,7 +2381,9 @@ class Ledger:
             conn.execute("DELETE FROM queue_state WHERE key = ?", (f"idle_scout:{scout_id}",))
 
     def idle_scout_marks(self, project: str | None = None) -> list[dict[str, Any]]:
-        rows = self._get_conn().execute("SELECT value FROM queue_state WHERE key GLOB 'idle_scout:*'")
+        rows = self._get_conn().execute(
+            "SELECT value FROM queue_state WHERE key GLOB 'idle_scout:*'"
+        )
         marks: list[dict[str, Any]] = [json.loads(row["value"]) for row in rows]
         return sorted(
             (mark for mark in marks if project is None or mark["project"] == project),

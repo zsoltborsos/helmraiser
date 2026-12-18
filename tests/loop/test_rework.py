@@ -6,6 +6,7 @@ import sqlite3
 import pytest
 
 from helmraiser.loop.prompts import review_feedback_prompt, rework_prompt
+from helmraiser.loop.reworks import rethink_hint
 from helmraiser.loop.runner import GovernedRun
 from helmraiser.storage.state import StateManager
 from tests.loop.test_evidence_review_merge import _git, verdict_text
@@ -45,6 +46,21 @@ def resume_rework(run_id, adapter, config, ledger, data_dir, **overrides):
         auth_check=lambda model: None,
         **overrides,
     )
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 3])
+def test_rework_tripwire_hint(count):
+    run_id = "e81a9196-8c87-4126-bee7-61c563d8ac16"
+    hint = rethink_hint(run_id, count)
+    if count < 2:
+        assert hint is None
+    else:
+        assert hint == (
+            f"reworked {count} times with feedback: rethink the task instead of reworking again. "
+            f'Reject this run (helmraiser reject {run_id} --note "<why>"), '
+            "rewrite or split the task file before queueing it again; "
+            f"helmraiser approve {run_id} still merges it as it is."
+        )
 
 
 def test_rework_prompt_rebase_block_comes_first(make_task):

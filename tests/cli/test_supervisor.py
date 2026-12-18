@@ -1664,6 +1664,30 @@ class TestAdoptedCompletion:
 
 
 class TestOutput:
+    @pytest.mark.parametrize(
+        "pending,count", [("merge", 2), ("merge", 1), ("plan", 2), ("merge", None)]
+    )
+    def test_rework_tripwire_outcome_text(self, pending, count):
+        run_id = "0123abcd-0000-4000-8000-000000000001"
+        child = {
+            "run_id": run_id,
+            "status": "awaiting_approval",
+            "iterations": 3,
+            "cost_usd": 0.25,
+            "pending_approval": pending,
+        }
+        if count is not None:
+            child["coordinator_reworks"] = count
+        decoded = json.loads(json.dumps(child))
+        assert supervisor.is_outcome(decoded)
+        lines = supervisor.outcome_text(decoded)
+        assert lines[1] == f"  next: helmraiser approve {run_id} (or reject)"
+        if pending == "merge" and count == 2:
+            assert lines[2].startswith("  next: reworked 2 times with feedback: rethink the task")
+            assert f'helmraiser reject {run_id} --note "<why>"' in lines[2]
+        else:
+            assert len(lines) == 2
+
     def test_human_lines(
         self,
         ledger: Ledger,

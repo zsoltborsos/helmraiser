@@ -74,6 +74,7 @@ from helmraiser.loop.batch_run import BATCH_OUTCOME_KEYS
 from helmraiser.loop.cleanup import clean_worktrees
 from helmraiser.loop.preflight_slot import active_check
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile
+from helmraiser.loop.reworks import rethink_hint
 from helmraiser.loop.scout_state import ScoutError, configured_focus_projects, scout_gate
 from helmraiser.loop.status import write_status
 from helmraiser.runner.process_control import PosixProcessController, ProcessController
@@ -361,6 +362,10 @@ def outcome_text(outcome: dict[str, Any]) -> list[str]:
         lines.append(f"  pr: {outcome['pr_url']}")
     if outcome.get("pending_approval"):
         lines.append(f"  next: helmraiser approve {outcome['run_id']} (or reject)")
+    if outcome.get("pending_approval") == "merge":
+        hint = rethink_hint(str(outcome["run_id"]), outcome.get("coordinator_reworks", 0))
+        if hint is not None:
+            lines.append(f"  next: {hint}")
     return lines
 
 

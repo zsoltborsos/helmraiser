@@ -40,7 +40,7 @@ from helmraiser.loop.preflight import (
     run_preflight,
     run_preflight_steps,
 )
-from helmraiser.loop.preflight_slot import active_check
+from helmraiser.loop.preflight_slot import active_check, active_checks
 from helmraiser.loop.shell import ShellResult
 from helmraiser.task.loader import TaskLoadError, parse_task, render_task
 from helmraiser.task.model import EvidenceStep, VerifyStep, project_slug
@@ -1696,6 +1696,27 @@ class TestRunPreflight:
             assert active_check(tmp_path) is None
             assert active.read_text() == record
 
+    def test_preflight_cap_active_checks(self, tmp_project, tmp_path):
+        older = {
+            "pid": os.getpid(),
+            "process_start_token": process_start_token(os.getpid()),
+            "repo": str(tmp_project),
+            "started_at": 100,
+        }
+        newer = dict(older, repo=str(tmp_path / "other"), started_at=200, task="another")
+        files = {
+            "preflight.active.1.json": json.dumps(newer),
+            "preflight.active.json": json.dumps(older),
+            "preflight.active.2.json": json.dumps(dict(older, process_start_token="stale")),
+            "preflight.active.3.json": "{",
+        }
+        for name, content in files.items():
+            (tmp_path / name).write_text(content)
+
+        assert active_checks(tmp_path) == [older, newer]
+        assert active_check(tmp_path) == older
+        assert {p.name: p.read_text() for p in tmp_path.glob("preflight*")} == files
+
     def test_check_slot_rejects_stale_record(self, tmp_project, tmp_path):
         # Reap a real, short-lived process; never signal it.
         with subprocess.Popen(["true"]) as child:
@@ -1732,6 +1753,7 @@ class TestRunPreflight:
             )
             active.write_text(record)
             assert active_check(tmp_path) is None
+            assert active_checks(tmp_path) == []
             assert active.read_text() == record
 
     def test_unavailable_sandbox_is_refused_before_a_worktree_exists(

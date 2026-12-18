@@ -22,10 +22,9 @@ class PreflightError(Exception):
     """Preflight cannot start."""
 
 
-def active_check(data_dir: Path) -> dict[str, Any] | None:
-    """Read the live check record without taking the slot or changing any files."""
+def _read_live_check(path: Path) -> dict[str, Any] | None:
     try:
-        record = json.loads((data_dir / _ACTIVE_CHECK).read_text(encoding="utf-8"))
+        record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(record, dict):
@@ -59,6 +58,22 @@ def active_check(data_dir: Path) -> dict[str, Any] | None:
         return record  # As with the liveness helper, unreadable metadata is not proof of exit.
     state = stat.rpartition(b")")[2].split(maxsplit=1)
     return None if state and state[0] in (b"Z", b"X") else record
+
+
+def active_checks(data_dir: Path) -> list[dict[str, Any]]:
+    """Read all live checks, oldest first, without taking a lock or changing files."""
+    checks = [
+        record
+        for path in sorted(data_dir.glob("preflight.active*.json"))
+        if (record := _read_live_check(path)) is not None
+    ]
+    return sorted(checks, key=lambda record: record["started_at"])
+
+
+def active_check(data_dir: Path) -> dict[str, Any] | None:
+    """Return the earliest live check, if any."""
+    checks = active_checks(data_dir)
+    return checks[0] if checks else None
 
 
 @contextmanager

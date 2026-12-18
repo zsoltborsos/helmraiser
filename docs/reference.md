@@ -1608,7 +1608,14 @@ whole nested dictionaries.
       "max_pending_drafts": 3,
       "max_drafts_per_run": 3,
       "cooldown_hours": 24,
-      "model": null
+      "model": null,
+      "idle": {
+        "enabled": false,
+        "idle_hours": 6,
+        "max_per_day": 6,
+        "lenses": ["docs", "tests"],
+        "projects": {}
+      }
     },
     "plan": {"enabled": false},
     "implement": {"enabled": false, "codex_headroom": 0.15}
@@ -1635,6 +1642,25 @@ whole nested dictionaries.
 
 - **Scout fallback.** `routing.scout.fallback` is an optional `provider/id[:thinking]`
   string with no default. It is tried only when `routing.scout.model` is unusable.
+
+- **Idle scout eligibility.** `routing.scout.idle` defines a separate rule from ordinary
+  scouting; it does not make the worker start idle scouts yet.
+  - `enabled`: boolean, default `false`, independent of `routing.scout.enabled` and lens `auto`.
+  - `idle_hours`: finite positive number, default `6`. Age is measured from when the
+    ledger first observed the current HEAD, not from the commit date.
+  - `max_per_day`: positive integer, default `6`. The gate counts marked starts across
+    all projects in the preceding 24 hours. A marked start uses the project's window
+    for that HEAD even if the scout fails.
+  - `lenses`: non-empty list of distinct known lenses, default `["docs", "tests"]`.
+    Among due lenses, one with no successful scout goes first, then the least recently
+    successful; ties follow list order. Per-lens cooldown still applies.
+  - `projects`: a map of non-empty project paths to `{}` or an `idle_hours` override
+    (the only allowed key, with the same validation as the default). Paths expand `~`
+    and are resolved. The default `{}` allows all focus projects; a non-empty map
+    restricts scouting to the listed focus projects.
+
+  The queue must be unpaused and the project must be unpaused for scouting, with no
+  queued task or non-terminal run. The pending-draft cap and model headroom still apply.
 
 - **Implement transport.** `pi_rpc_implement` (default `false`) runs implement-stage
   pi sessions over RPC when enabled; steering is not yet available.

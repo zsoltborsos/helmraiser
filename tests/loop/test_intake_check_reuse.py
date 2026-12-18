@@ -16,6 +16,7 @@ from helmraiser.cli.supervisor import code_version as resolve_code_version
 from helmraiser.code_snapshot import PACKAGE_PATH, SNAPSHOT_ENV, SOURCE_REPO_ENV
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import intake
+from helmraiser.task.loader import load_task
 from helmraiser.task.model import VerifyStep
 from helmraiser.utils.markdown import parse_frontmatter
 from tests.loop.conftest import FakeClock
@@ -46,6 +47,14 @@ def git(repo: Path, *args: str) -> str:
     return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
 
 
+OMIT_HOST = object()
+LAB_PLACEMENT = {
+    "name": "lab",
+    "seconds": 1.5,
+    "timings": {"sync": 0.4, "setup": 0.2, "services": 0.1, "steps": 0.6},
+}
+
+
 @dataclass
 class Preflight:
     calls: list[tuple[str, str, list[VerifyStep]]] = field(default_factory=list)
@@ -53,12 +62,14 @@ class Preflight:
     exit_code: int = 0
     output: str = "regression marker"
     tail: str = "shown output"
+    host: object = OMIT_HOST
 
     def run(self, repo: Path, steps: list[VerifyStep], *, config, data_dir, ref: str) -> dict:
         head = git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
         self.calls.append((ref, head, steps))
         return {
             "head": head,
+            **({"host": self.host} if self.host is not OMIT_HOST else {}),
             "error": self.error,
             "commands": [
                 {
@@ -571,6 +582,96 @@ def test_remote_checks_hosts_changed_during_preflight_do_not_publish(
     assert check(draft, data_dir)["check"]["summary"] == "green"
     assert len(preflight.calls) == 1
     assert not (data_dir / "intake-checks").exists()
+
+
+def test_remote_checks_success_reuses_and_queues(
+    draft, data_dir, preflight, verify_opt_in, cache_clock
+):
+    preflight.host = LAB_PLACEMENT
+    fresh = check(draft, data_dir)["check"]
+    assert fresh["host"] == LAB_PLACEMENT
+    assert "reused" not in fresh
+    assert len(preflight.calls) == 1
+    (entry,) = (data_dir / "intake-checks").glob("*.json")
+    stored = json.loads(entry.read_text())["result"]
+    assert stored == {
+        "summary": "green",
+        "error": None,
+        "steps": [{**step, "tail": ""} for step in fresh["steps"]],
+    }
+
+    cache_clock.advance(60)
+    assert check(draft, data_dir, "--recheck")["check"] == fresh
+    assert len(preflight.calls) == 2
+
+    queued = check(draft, data_dir, "--yes")
+    assert queued["status"] == "queued"
+    assert queued["check"] == {
+        **stored,
+        "reused": {
+            "created_at": datetime.fromtimestamp(cache_clock.now, UTC).isoformat(),
+            "commit": preflight.calls[1][1],
+        },
+    }
+    assert len(preflight.calls) == 2
+    assert Ledger(data_dir / "helmraiser.db").get_task(queued["task_id"])["status"] == "queued"
+
+
+@pytest.mark.parametrize(
+    ("reason", "cacheable"),
+    [("no free slot", False), ("ineligible: step uses sandbox: host", True)],
+)
+def test_remote_checks_fallback_cache_policy(
+    draft, data_dir, preflight, verify_opt_in, reason, cacheable
+):
+    preflight.host = {"name": None, "fallback": reason}
+    fresh = check(draft, data_dir)["check"]
+    assert fresh["host"] == preflight.host
+    assert fresh["summary"] == "green"
+    assert len(preflight.calls) == 1
+    entries = list((data_dir / "intake-checks").glob("*.json"))
+    assert len(entries) == int(cacheable)
+    if cacheable:
+        assert set(json.loads(entries[0].read_text())["result"]) == {"summary", "error", "steps"}
+
+    again = check(draft, data_dir)["check"]
+    assert ("reused" in again) is cacheable
+    assert ("host" in again) is not cacheable
+    assert len(preflight.calls) == (1 if cacheable else 2)
+
+
+def test_remote_checks_transient_recheck_keeps_prior_pass(
+    draft, data_dir, preflight, verify_opt_in, cache_clock
+):
+    preflight.host = LAB_PLACEMENT
+    check(draft, data_dir)
+    (entry,) = (data_dir / "intake-checks").glob("*.json")
+    proven = entry.read_bytes()
+    cache_clock.advance(60)
+
+    preflight.host = {"name": None, "fallback": "no free slot"}
+    result = check(draft, data_dir, "--recheck")["check"]
+    assert result["summary"] == "green" and result["host"] == preflight.host
+    assert len(preflight.calls) == 2
+    assert entry.read_bytes() == proven
+
+
+@pytest.mark.parametrize("host", [LAB_PLACEMENT, None])
+def test_remote_checks_uncached_return_and_scout_result(
+    draft, data_dir, preflight, configured_config, monkeypatch, host
+):
+    preflight.host = host
+    monkeypatch.setattr(supervisor, "code_version", lambda: None)
+    fresh = check(draft, data_dir)["check"]
+    assert fresh["host"] == host
+    assert "reused" not in fresh
+    assert not (data_dir / "intake-checks").exists()
+
+    spec = load_task(draft, configured_config)
+    checked = intake.run_acceptance_check(spec, config=configured_config, data_dir=data_dir)
+    assert checked.payload is not None and checked.payload["host"] == host
+    assert set(checked.result) == {"summary", "error", "steps"}
+    assert fresh == {**checked.result, "host": host}
 
 
 def test_recheck_refreshes_passing_entry(draft, data_dir, preflight, cache_clock):

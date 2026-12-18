@@ -759,29 +759,31 @@ def check_acceptance(
         _preflight_candidate_files(spec) if any(not step.red_on_base for step in steps) else ()
     )
     identity = _acceptance_cache_key(spec, steps, data_dir, config=config, candidates=candidates)
-    if identity is None:
-        return run_acceptance_check(spec, config=config, data_dir=data_dir).result
-
-    key, commit = identity
-    path = data_dir / "intake-checks" / f"{key}.json"
-    if not recheck:
-        cached = _read_acceptance_cache(path, commit, steps, has_candidates=bool(candidates))
-        if cached is not None:
-            return cached
+    if identity is not None:
+        key, commit = identity
+        path = data_dir / "intake-checks" / f"{key}.json"
+        if not recheck:
+            cached = _read_acceptance_cache(path, commit, steps, has_candidates=bool(candidates))
+            if cached is not None:
+                return cached
 
     checked = run_acceptance_check(spec, config=config, data_dir=data_dir)
-    if not _check_passed(checked.result):
-        if recheck:
-            with suppress(OSError):
-                path.unlink(missing_ok=True)
-    elif (
-        checked.payload is not None
-        and checked.payload.get("head") == commit
-        and _acceptance_cache_key(spec, steps, data_dir, config=config, candidates=candidates)
-        == identity
-    ):
-        _write_acceptance_cache(path, commit, checked.result)
-    return checked.result
+    payload = checked.payload or {}
+    host = payload.get("host")
+    if identity is not None:
+        fallback = host.get("fallback") if host is not None else None
+        if not _check_passed(checked.result):
+            if recheck:
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
+        elif (
+            (not fallback or fallback.startswith("ineligible:"))
+            and payload.get("head") == commit
+            and _acceptance_cache_key(spec, steps, data_dir, config=config, candidates=candidates)
+            == identity
+        ):
+            _write_acceptance_cache(path, commit, checked.result)
+    return {**checked.result, "host": host} if "host" in payload else checked.result
 
 
 def _scope_warnings(spec: TaskSpec) -> list[str]:

@@ -167,15 +167,6 @@ known issue.
 From the December runtime review: findings and decisions are in
 [docs/design/runtime-review.md](docs/design/runtime-review.md).
 
-### T-21 Opt projects into remote verify and evidence separately
-- Status: next
-- Updated: 2026-12-17
-
-**Evidence:** short evidence steps take about 5 s on the host and under 1 s locally.
-
-**Acceptance:** `remote_projects` can enable verify and evidence separately; today's
-setting keeps meaning both.
-
 ### T-22 Run checks and rebase verify on a host
 - Status: next
 - Updated: 2026-12-17

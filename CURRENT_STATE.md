@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-18 (main @ 9175882)
+As of: 2026-12-18 (main @ 0ead9de)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -149,7 +149,7 @@ New `intake --yes` queueing adds detected related tests to `paths:`: all up to 2
 with `helmraiser host enable` sends each non-mechanical verify batch and the evidence batch of a
 governed run to the first registered host with a free slot, over SSH (`helmraiser host-exec` on
 the host, same Helmraiser commit). Results, evidence and logs come back; any host problem runs the
-batch locally with a `host_fallback` event; `show` lists where each batch ran. A host drop that
+batch locally with a `host_fallback` event; `show` lists where each batch ran. A project can opt in per stage: `remote_projects` takes a list of hosts (both stages) or `{"verify": [...], "evidence": [...]}`, set with `host enable|disable --stage verify|evidence|both`; `host list` shows a project that uses one stage with that stage in brackets. A host drop that
 git refuses is unlocked and force-removed, its git error is kept in `host_drop_failed`, and after
 five refused prunes the run is recorded once as `host_drop_abandoned` and skipped.
 

@@ -904,6 +904,7 @@ def _select_co_change(
 class RelatedTestsPreview:
     count: int
     would_add: list[str]
+    co_change_would_add: list[str]
     notes: list[str]
 
 
@@ -923,24 +924,33 @@ class Prepared:
 
     @property
     def scope_notes(self) -> list[str]:
-        return _scope_warnings(self.spec) + related_tests_warnings(self.spec)
+        _, advisories = _select_co_change(_co_change_matches(self.spec), [], eligible=False)
+        return _scope_warnings(self.spec) + related_tests_warnings(self.spec) + advisories
 
     @property
     def preview(self) -> RelatedTestsPreview:
         candidates = related_tests_outside_scope(self.spec.paths, self.spec.project)
         notes = _scope_warnings(self.spec)
-        if candidates and not self.was_queued:
+        eligible = bool(self.spec.paths) and not self.was_queued and not self.edited
+        would_add: list[str] = []
+        if candidates and eligible:
             would_add, omitted = split_ranked_related_tests(candidates)
             notes.append("Would add related tests to paths: " + ", ".join(would_add))
             if omitted:
                 notes.append(related_tests_cut_note(len(would_add), omitted))
+        else:
+            notes += related_tests_warnings(self.spec, candidates)
+        co_change, advisories = _select_co_change(
+            _co_change_matches(self.spec), would_add, eligible=eligible
+        )
+        if co_change:
+            notes.append("Would add co-change paths to paths: " + ", ".join(co_change))
+        if would_add or co_change:
             notes.append(
                 "Preview only: additions require a task that is neither queued nor active "
                 "in the ledger; check-only does not inspect ledger state."
             )
-            return RelatedTestsPreview(len(candidates), would_add, notes)
-        notes += related_tests_warnings(self.spec, candidates)
-        return RelatedTestsPreview(len(candidates), [], notes)
+        return RelatedTestsPreview(len(candidates), would_add, co_change, notes + advisories)
 
 
 @dataclass(frozen=True)

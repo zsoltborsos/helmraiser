@@ -423,6 +423,59 @@ def test_prepare_preview(widget_project, configured_config, tmp_path, status):
     assert not data_dir.exists()
 
 
+@pytest.mark.parametrize("case", ["mixed", "queued", "edited", "co-change-only"])
+def test_prepare_co_change_preview(co_change_project, configured_config, tmp_path, case):
+    workflow_only = case == "co-change-only"
+    add_rule = CO_CHANGE_RULE
+    if not workflow_only:
+        add_rule = add_rule.replace(f'"{PIN_PATH}"', f'"{PIN_PATH}", "{TEST_PATH}"')
+    (co_change_project / ".helmraiser/project.toml").write_text(
+        add_rule
+        + '[[co_change]]\nwhen = "workflows/**"\nadd = ["docs/citations.md"]\nmode = "warn"\n',
+        encoding="utf-8",
+    )
+    spec = _task(
+        co_change_project,
+        configured_config,
+        status="queued" if case == "queued" else "draft",
+        paths=(WORKFLOW_PATH,) if workflow_only else ("src/widget.py", WORKFLOW_PATH),
+        acceptance=ACCEPTANCE.replace(f"pytest {TEST_PATH}", "pytest -q"),
+    )
+    source = spec.source_path.read_bytes()
+    prepared = replace(
+        _prepare_for_queue(spec, configured_config, tmp_path, approve=False),
+        edited=case == "edited",
+    )
+    warn_note = (
+        "co-change rule for workflows/**: also changes docs/citations.md"
+        " — add them to paths if the change may need to update them"
+    )
+    companions = PIN_PATH if workflow_only else f"{PIN_PATH}, {TEST_PATH}"
+    add_advisory = CO_CHANGE_NOTE.replace(PIN_PATH, companions)
+    related_notes = [] if workflow_only else [RELATED_NOTE]
+    assert prepared.scope_notes == [*related_notes, add_advisory, warn_note]
+
+    preview = prepared.preview
+    assert preview.count == (0 if workflow_only else 1)
+    if case in ("queued", "edited"):
+        assert preview.would_add == preview.co_change_would_add == []
+        assert preview.notes == [*related_notes, add_advisory, warn_note]
+    else:
+        related_add = [] if workflow_only else [f"Would add related tests to paths: {TEST_PATH}"]
+        assert preview.would_add == ([] if workflow_only else [TEST_PATH])
+        assert preview.co_change_would_add == [PIN_PATH]
+        assert preview.notes == [
+            *related_add,
+            f"Would add co-change paths to paths: {PIN_PATH}",
+            "Preview only: additions require a task that is neither queued nor active "
+            "in the ledger; check-only does not inspect ledger state.",
+            warn_note,
+        ]
+    assert prepared.spec.paths == spec.paths
+    assert spec.source_path.read_bytes() == source
+    assert not (tmp_path / "data").exists()
+
+
 def _prepare_for_queue(spec, config, tmp_path, *, approve=True, check=False) -> intake.Prepared:
     prepared = intake.prepare(
         spec,

@@ -81,6 +81,7 @@ from helmraiser.loop.prompts import REBASE_NOTE, initial_prompt
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile, remove_orphaned_services
 from helmraiser.loop.report import pending_scope_request
 from helmraiser.loop.review import parse_verdict
+from helmraiser.loop.reworks import rethink_hint
 from helmraiser.loop.spend import live_for, subscription_warnings, usage
 from helmraiser.loop.status import held_task_text, write_status
 from helmraiser.loop.transitions import settle_run
@@ -823,6 +824,10 @@ def _print_outcome(outcome: RunOutcome, task: TaskSpec, data_dir: Path) -> None:
                 f"{request['reason'] or '(no reason given)'}"
             )
         console.print(f"  next: helmraiser approve {outcome.run_id} (or reject)", markup=False)
+        if outcome.pending_approval == "merge":
+            hint = rethink_hint(outcome.run_id, outcome.coordinator_reworks)
+            if hint is not None:
+                console.print(f"  next: {hint}", markup=False, soft_wrap=True)
 
 
 def _batch_summary(

@@ -17,6 +17,7 @@ from helmraiser.loop import runner as runner_module
 from helmraiser.pi import skills
 from helmraiser.storage.state import StateManager
 from helmraiser.task.project import worktree_manager
+from tests.cli.test_approve_reject import queue_and_run
 from tests.cli.test_held_base_sync import seed_pr_dependency_chain
 from tests.conftest import FakePi
 
@@ -574,7 +575,62 @@ class TestCoreDumps:
         assert resources.disable_core_dumps() is False
 
 
+@pytest.mark.parametrize("pending,count", [("merge", 2), ("merge", 1), ("plan", 2)])
+def test_rework_tripwire_print_outcome(tmp_path, data_dir, capsys, pending, count):
+    from tests.ledger.test_db import make_spec
+
+    run_id = "0123abcd-0000-4000-8000-000000000001"
+    outcome = runner_module.RunOutcome(
+        run_id, "awaiting_approval", pending_approval=pending, coordinator_reworks=count
+    )
+    commands._print_outcome(outcome, make_spec(tmp_path), data_dir)
+    output = capsys.readouterr().out
+    approve = f"  next: helmraiser approve {run_id} (or reject)\n"
+    assert approve in output
+    if pending == "merge" and count == 2:
+        assert approve + "  next: reworked 2 times with feedback: rethink the task" in output
+    else:
+        assert "rethink the task" not in output
+
+
 class TestOnce:
+    def test_rework_tripwire_work_json(self, tmp_project, data_dir, fake_pi):
+        original = queue_and_run(tmp_project, data_dir, fake_pi, paths=("done.txt",))
+        assert original["coordinator_reworks"] == 0
+        run_id = original["run_id"]
+        for count in (1, 2):
+            result = runner.invoke(
+                app,
+                [
+                    "rework",
+                    run_id,
+                    "--note",
+                    f"Fix round {count}",
+                    "--json",
+                    "--data-dir",
+                    str(data_dir),
+                ],
+            )
+            assert result.exit_code == 0, result.output
+            fake_pi.write_script(
+                {
+                    "sessions": {
+                        "*-implement": {
+                            "text": "Done",
+                            "files": [["done.txt", f"fixed {count}\n"]],
+                        },
+                        "*-review*": {"text": REVIEW_PASS},
+                    }
+                }
+            )
+            result = work("--once", "--json", data_dir=data_dir)
+            assert result.exit_code == 0, result.output
+            outcome, summary = [json.loads(line) for line in result.stdout.splitlines()]
+            assert outcome["run_id"] == run_id
+            assert outcome["pending_approval"] == "merge"
+            assert outcome["coordinator_reworks"] == count
+            assert summary["runs"] == [outcome]
+
     def test_end_to_end_with_fake_pi(self, tmp_project: Path, data_dir: Path, fake_pi: FakePi):
         task_id = queue_task(tmp_project, data_dir)
         fake_pi.write_script(

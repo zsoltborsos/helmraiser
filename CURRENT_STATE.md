@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-18 (main @ b66c1ed)
+As of: 2026-12-18 (main @ 2e33979)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -137,7 +137,7 @@ Preflight checks (`intake --check`, `preflight`, scout preparation) run one at a
 `status` and `drafts list` load no runner, supervisor, scout execution or eval code: `helmraiser.loop` exports its runner names lazily, the scout state they read lives in `loop/scout_state.py`, and `tests/test_cli_imports.py` guards both commands (CLI import about 135 ms, from about 530 ms).
 `status.json` is rewritten only when its content changes (ignoring `updated_at` and the routing headroom's time-paced `elapsed` and `headroom`), so the widget's file watch and FunkyOctopus's mtime cache wake only on real changes; `add`, `intake`, `queue remove|pause|resume`, scope and plan approvals, `rework`, `retry` and `caps on|off|reset` publish it, as run settlement already did. Tests run with their own `XDG_RUNTIME_DIR`.
 Intake adds an advisory note (`notes` in `--json`) when `budget.max_cost_usd` is at least $20, suggesting smaller tasks linked with `depends_on`.
-New `intake --yes` queueing adds detected related tests to `paths:` (all up to 20, none above); check-only previews them, and recorded additions are marked as permitted test scope.
+New `intake --yes` queueing adds detected related tests to `paths:`: all up to 20; above that, the 20 most relevant (direct importers first) with a note naming how many were left out. Check-only previews the same selection, and recorded additions are marked as permitted test scope.
 
 **Remote hosts** (landed 2026-12-13; see `docs/reference.md` "Remote hosts"): a project opted in
 with `helmraiser host enable` sends each non-mechanical verify batch and the evidence batch of a

@@ -234,16 +234,6 @@ recall instead (see [docs/design/review-replay.md](docs/design/review-replay.md)
 unless `--note` is given; the note is stored with the approval, shown by `show`, and `stats`
 counts approvals over severe findings, with and without a note.
 
-### T-23 Add related tests above the cap
-- Status: next
-- Updated: 2026-12-17
-
-**Evidence:** in 23 of the 24 runs whose requested tests detection would have found, it
-found more than 20 candidates and so added none.
-
-**Acceptance:** above the cap intake adds the 20 most relevant tests, direct importers
-first, and warns that it cut the list.
-
 ### T-24 Files that change together
 - Status: next
 - Updated: 2026-12-17

@@ -512,6 +512,67 @@ def test_inputs_changing_during_preflight_do_not_publish(
     assert not (data_dir / "intake-checks").exists()
 
 
+@pytest.fixture
+def verify_opt_in(configured_config, tmp_project, tmp_path):
+    configured_config["hosts"] = {
+        name: {"ssh": f"dev@{name}", "root": str(tmp_path / name)} for name in ("lab", "second")
+    }
+    stages = {"verify": ["lab"]}
+    configured_config["remote_projects"] = {str(tmp_project): stages}
+    return stages
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "reuse"),
+    [
+        ({}, {"verify": ["lab"]}, False),
+        ({"verify": ["lab"]}, {}, False),
+        ({"verify": ["lab"]}, {"verify": ["second"]}, False),
+        ({"verify": ["lab", "second"]}, {"verify": ["second", "lab"]}, False),
+        ({}, {"evidence": ["second"]}, True),
+    ],
+    ids=["enabling", "disabling", "replacing", "reordering", "evidence-only"],
+)
+def test_remote_checks_host_order_is_part_of_cache_key(
+    draft, data_dir, preflight, verify_opt_in, before, after, reuse
+):
+    verify_opt_in.clear()
+    verify_opt_in.update(before)
+    assert "reused" not in check(draft, data_dir)["check"]
+    assert "reused" in check(draft, data_dir)["check"]
+
+    verify_opt_in.clear()
+    verify_opt_in.update(after)
+    assert ("reused" in check(draft, data_dir)["check"]) is reuse
+    assert len(preflight.calls) == (1 if reuse else 2)
+
+
+def test_remote_checks_malformed_hosts_bypass_cache(draft, data_dir, preflight, configured_config):
+    check(draft, data_dir)
+    (entry,) = (data_dir / "intake-checks").glob("*.json")
+    original = entry.read_bytes()
+    configured_config["hosts"] = "invalid"
+
+    assert "reused" not in check(draft, data_dir)["check"]
+    assert len(preflight.calls) == 2
+    assert list((data_dir / "intake-checks").iterdir()) == [entry]
+    assert entry.read_bytes() == original
+
+
+def test_remote_checks_hosts_changed_during_preflight_do_not_publish(
+    draft, data_dir, preflight, verify_opt_in, monkeypatch
+):
+    def run(repo, steps, **kwargs):
+        payload = preflight.run(repo, steps, **kwargs)
+        verify_opt_in["verify"] = ["second"]
+        return payload
+
+    monkeypatch.setattr(intake, "run_preflight_steps", run)
+    assert check(draft, data_dir)["check"]["summary"] == "green"
+    assert len(preflight.calls) == 1
+    assert not (data_dir / "intake-checks").exists()
+
+
 def test_recheck_refreshes_passing_entry(draft, data_dir, preflight, cache_clock):
     check(draft, data_dir)
     cache_clock.advance(60)

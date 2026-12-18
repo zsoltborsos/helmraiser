@@ -26,6 +26,7 @@ import yaml
 
 from helmraiser.code_snapshot import SNAPSHOT_ENV
 from helmraiser.config import CONFIG_FILE
+from helmraiser.hosts import hosts_for_project
 from helmraiser.isolation import ProcessIsolation
 from helmraiser.isolation.environment import command_environment
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger, TaskActive
@@ -575,7 +576,12 @@ def _acceptance_setup_write_roots(
 
 
 def _acceptance_cache_key(
-    spec: TaskSpec, steps: list[VerifyStep], data_dir: Path, *, candidates: tuple[str, ...]
+    spec: TaskSpec,
+    steps: list[VerifyStep],
+    data_dir: Path,
+    *,
+    config: dict[str, Any],
+    candidates: tuple[str, ...],
 ) -> tuple[str, str] | None:
     from helmraiser.cli.supervisor import code_version
     from helmraiser.loop.runner import helmraiser_env
@@ -613,6 +619,7 @@ def _acceptance_cache_key(
             "deny_read": defaults.deny_read,
             "worktree_dir": str(worktree_manager(project).worktree_dir),
             "code_tree": version.tree,
+            "hosts": [host.name for host in hosts_for_project(config, project, "verify")],
         }
         if candidates:
             # Implicit expected-red checks look for candidate files at checkout HEAD,
@@ -751,7 +758,7 @@ def check_acceptance(
     candidates = (
         _preflight_candidate_files(spec) if any(not step.red_on_base for step in steps) else ()
     )
-    identity = _acceptance_cache_key(spec, steps, data_dir, candidates=candidates)
+    identity = _acceptance_cache_key(spec, steps, data_dir, config=config, candidates=candidates)
     if identity is None:
         return run_acceptance_check(spec, config=config, data_dir=data_dir).result
 
@@ -770,7 +777,8 @@ def check_acceptance(
     elif (
         checked.payload is not None
         and checked.payload.get("head") == commit
-        and _acceptance_cache_key(spec, steps, data_dir, candidates=candidates) == identity
+        and _acceptance_cache_key(spec, steps, data_dir, config=config, candidates=candidates)
+        == identity
     ):
         _write_acceptance_cache(path, commit, checked.result)
     return checked.result

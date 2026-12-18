@@ -84,6 +84,55 @@ def test_human_output(tmp_project: Path, tmp_path: Path):
     assert lines[-1] == "1 of 1 commands failed; worktree removed"
 
 
+@pytest.mark.parametrize(
+    ("host", "line", "summary"),
+    [
+        (
+            {
+                "name": "lab",
+                "seconds": 2.5,
+                "timings": {"steps": 1.2, "sync": 0.3, "setup": 0.4, "services": 0.5},
+            },
+            "ran on lab in 2.5s (sync 0.3s, setup 0.4s, services 0.5s, steps 1.2s)",
+            "1 of 1 commands passed",
+        ),
+        (
+            {"name": None, "fallback": "no free slot"},
+            "ran locally: no free slot",
+            "1 of 1 commands passed; worktree removed",
+        ),
+        (None, None, "1 of 1 commands passed; worktree removed"),
+    ],
+    ids=["remote", "fallback", "local"],
+)
+def test_remote_checks_reports_placement(tmp_project, tmp_path, monkeypatch, host, line, summary):
+    run_preflight = preflight_commands.run_preflight
+
+    def with_placement(*args, **kwargs):
+        payload = run_preflight(*args, **kwargs)
+        if host and host["name"]:
+            payload["warnings"].append("lab: preflight cleanup failed (drop refused)")
+        return {**payload, "host": host}
+
+    monkeypatch.setattr(preflight_commands, "run_preflight", with_placement)
+    data_dir = tmp_path / "data"
+    result = preflight(str(tmp_project), "--json", "--run", "true", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["host"] == host
+
+    result = preflight(str(tmp_project), "--run", "true", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert [entry for entry in lines if entry.startswith(("ran on ", "ran locally:"))] == (
+        [line] if line else []
+    )
+    if line:
+        assert lines[1] == line
+    if host and host["name"]:
+        assert "[warn] lab: preflight cleanup failed (drop refused)" in lines
+    assert lines[-1] == summary
+
+
 def test_without_a_command_exits_2(tmp_project: Path, tmp_path: Path):
     result = preflight(str(tmp_project), "--json", data_dir=tmp_path / "d")
 

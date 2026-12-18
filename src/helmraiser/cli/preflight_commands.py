@@ -30,8 +30,23 @@ def _interrupt(_signum: int, _frame: FrameType | None) -> None:
     raise KeyboardInterrupt
 
 
+def format_check_host(host: dict[str, Any] | None) -> str | None:
+    if not host:
+        return None
+    if host["name"] is None:
+        return f"ran locally: {host['fallback']}"
+    timings = host["timings"]
+    phases = ", ".join(
+        f"{phase} {timings[phase]:.1f}s" for phase in ("sync", "setup", "services", "steps")
+    )
+    return f"ran on {host['name']} in {host['seconds']:.1f}s ({phases})"
+
+
 def _print(payload: dict[str, Any]) -> None:
     typer.echo(f"preflight {payload['repo']} at {payload['head'][:12]} in {payload['worktree']}")
+    host = payload.get("host")
+    if placement := format_check_host(host):
+        typer.echo(placement)
     setup = payload["setup"]
     if setup is not None:
         state = "ok" if setup["ok"] else f"exit {setup['exit_code']}"
@@ -55,17 +70,19 @@ def _print(payload: dict[str, Any]) -> None:
             typer.echo(f"  hint: {hint}")
     for warning in payload["warnings"]:
         typer.echo(f"[warn] {warning}")
-    cleanup = "worktree removed" if not Path(payload["worktree"]).exists() else "worktree left"
-    if payload["services"]:
-        cleanup += ", services stopped"
+    cleanup = ""
+    if not host or host["name"] is None:
+        cleanup = "; worktree left" if Path(payload["worktree"]).exists() else "; worktree removed"
+        if payload["services"]:
+            cleanup += ", services stopped"
     total = len(payload["commands"])
     failed = sum(not command["passed"] for command in payload["commands"])
     if payload["error"]:
-        typer.echo(f"stopped: {payload['error']}; {cleanup}")
+        typer.echo(f"stopped: {payload['error']}{cleanup}")
     elif failed:
-        typer.echo(f"{failed} of {total} commands failed; {cleanup}")
+        typer.echo(f"{failed} of {total} commands failed{cleanup}")
     else:
-        typer.echo(f"{total} of {total} commands passed; {cleanup}")
+        typer.echo(f"{total} of {total} commands passed{cleanup}")
 
 
 def preflight(

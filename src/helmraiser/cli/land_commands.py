@@ -35,6 +35,9 @@ def land_event(result: landing.LandingResult) -> dict[str, str | None]:
 
 def land(
     run: list[str] = typer.Argument(..., help="One or more run IDs or unique prefixes, in order"),
+    note: str | None = typer.Option(
+        None, "--note", help="Recorded with the decision; - reads stdin"
+    ),
     timeout: float = typer.Option(1800, "--timeout", help="CI deadline in seconds"),
     interval: float = typer.Option(
         10, "--interval", help="CI polling interval in seconds (0 allowed)"
@@ -49,7 +52,13 @@ def land(
     if len(run) > 1:
         raise typer.Exit(
             _land_series(
-                run, data_dir, timeout=timeout, interval=interval, no_ci=no_ci, as_json=as_json
+                run,
+                data_dir,
+                note=note,
+                timeout=timeout,
+                interval=interval,
+                no_ci=no_ci,
+                as_json=as_json,
             )
         )
 
@@ -63,16 +72,20 @@ def land(
 
     if error := _duration_error(timeout, interval):
         fail(error)
+    note = commands._resolve_note(note, as_json=as_json, failure=fail)
     config = commands.load_config()
     ledger = commands._ledger(data_dir)
     row = commands._find_run(ledger, run[0], as_json=as_json, failure=fail)
-    row, task, pending = _eligible_run(ledger, row, config, as_json=as_json, failure=fail)
+    row, task, pending = _eligible_run(
+        ledger, row, config, as_json=as_json, failure=fail, note=note
+    )
     result = _land_one(
         ledger,
         row,
         task,
         pending,
         data_dir,
+        note=note,
         timeout=timeout,
         interval=interval,
         no_ci=no_ci,
@@ -96,6 +109,7 @@ def _eligible_run(
     *,
     as_json: bool,
     failure: Callable[..., NoReturn],
+    note: str | None = None,
 ) -> tuple[dict[str, Any], TaskSpec, dict[str, Any] | None]:
     run_id = str(row["run_id"])
     if row["delivery"] != "pr":
@@ -106,6 +120,9 @@ def _eligible_run(
             kind = pending["kind"] if pending else "none"
             failure(f"run {run_id} is awaiting_approval with pending approval {kind}, not merge")
         commands._refuse_pair_arm(ledger, run_id, as_json=as_json, failure=failure)
+        commands._require_severe_approval_note(
+            ledger, run_id, note, command="land", as_json=as_json, failure=failure
+        )
     elif row["status"] != "landed" or not row.get("pr_url"):
         failure(
             f"run {run_id} has status {row['status']}; requires awaiting_approval with merge approval or landed with pr_url"
@@ -136,6 +153,7 @@ def _land_one(
     no_ci: bool,
     as_json: bool,
     guard_approval_overlap: bool = False,
+    note: str | None = None,
 ) -> landing.LandingResult:
     run_id = str(row["run_id"])
     manager = commands.worktree_manager(task.project)
@@ -149,7 +167,7 @@ def _land_one(
             row,
             task,
             pending,
-            None,
+            note,
             commands._data_dir(data_dir),
             manager=manager,
             push=landing.push_branch,
@@ -217,6 +235,7 @@ def _land_series(
     refs: list[str],
     data_dir: Path | None,
     *,
+    note: str | None,
     timeout: float,
     interval: float,
     no_ci: bool,
@@ -259,6 +278,8 @@ def _land_series(
         return row, task, pending
 
     try:
+        if note is not None:
+            fail("--note is only supported when landing one run")
         if error := _duration_error(timeout, interval) or lookup_error:
             fail(error)
         config = commands.load_config()

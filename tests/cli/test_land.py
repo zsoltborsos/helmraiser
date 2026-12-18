@@ -118,7 +118,7 @@ def env(tmp_project, tmp_path, fake_pi, monkeypatch, clock, cli_env):  # noqa: F
     def new(**kwargs):
         return queue_and_run(tmp_project, data, fake_pi, delivery="pr", **kwargs)
 
-    def land_refs(refs, *args, json_output=True):
+    def land_refs(refs, *args, json_output=True, stdin=None):
         return runner.invoke(
             app,
             [
@@ -133,10 +133,11 @@ def env(tmp_project, tmp_path, fake_pi, monkeypatch, clock, cli_env):  # noqa: F
                 *(["--json"] if json_output else []),
                 *args,
             ],
+            input=stdin,
         )
 
-    def land(outcome, *args, json_output=True):
-        return land_refs([outcome["run_id"]], *args, json_output=json_output)
+    def land(outcome, *args, json_output=True, stdin=None):
+        return land_refs([outcome["run_id"]], *args, json_output=json_output, stdin=stdin)
 
     return SimpleNamespace(
         project=tmp_project,
@@ -194,6 +195,70 @@ def test_checks_and_recovery(env, monkeypatch, mode):
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["steps"][2]["status"] == "skipped"
     assert sum(c.startswith("pr create") for c in env.calls()) == 1
+
+
+def _seed_severe_review(env, run_id):
+    env.ledger.append_event(
+        run_id,
+        "helmraiser",
+        "review_verdict",
+        {"verdict": "concerns", "findings": [{"severity": "severe", "note": "double charge"}]},
+    )
+
+
+def test_land_severe_note_required_only_when_approving(env):
+    out = env.new()
+    run_id = out["run_id"]
+    _seed_severe_review(env, run_id)
+    row = env.ledger.get_run(run_id)
+    approvals = env.ledger.approvals(run_id)
+    local, remote = (git(repo, "show-ref") for repo in (env.project, env.origin))
+
+    for args, stdin in (([], None), (["--note", " \t"], None), (["--note", "-"], " \n")):
+        result = env.land(out, *args, stdin=stdin)
+        assert result.exit_code == 2, result.output
+        payload = json.loads(result.stdout)
+        error = payload["error"]
+        assert payload == {"landed": False, "error": error, "steps": []}
+        if stdin is not None:
+            assert error == "note read from stdin was empty"
+        else:
+            assert f"run {run_id} has 1 severe finding(s) in its last review" in error
+            assert f"land it alone with `helmraiser land {run_id} --note" in error
+            assert f"helmraiser show {run_id} --json" in error and "rework" in error
+        assert env.ledger.get_run(run_id) == row and row["status"] == "awaiting_approval"
+        assert env.ledger.approvals(run_id) == approvals and approvals[0]["decision"] == "pending"
+        assert env.ledger.events(run_id, types=("land",)) == []
+        assert git(env.project, "show-ref") == local
+        assert git(env.origin, "show-ref") == remote
+        assert env.calls() == []
+
+    env.checks.write_text("1|test failed\n")
+    note = "The charge is idempotent.\nThe test covers replay."
+    result = env.land(out, "--note", "-", stdin=note + "\n")
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert payload["steps"][-1]["name"] == "ci"
+    landed = env.ledger.get_run(run_id)
+    assert landed["status"] == "landed" and landed["pr_url"] == "https://example.test/pr/1"
+    assert landing.pr_state(env.project, landed["pr_url"]) == "OPEN"
+    assert git(env.origin, "rev-parse", "main") != landed["head_commit"]
+    (approved,) = env.ledger.approvals(run_id)
+    assert (approved["id"], approved["decision"], approved["note"]) == (
+        approvals[0]["id"],
+        "approved",
+        note,
+    )
+
+    env.checks.write_text("0|passed\n")
+    result = env.land(out)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["landed"] and payload["pr_url"] == landed["pr_url"]
+    assert (payload["steps"][2]["name"], payload["steps"][2]["status"]) == ("approve", "skipped")
+    assert env.ledger.approvals(run_id) == [approved]
+    assert git(env.origin, "rev-parse", "main") == landed["head_commit"]
+    assert sum(call.startswith("pr create") for call in env.calls()) == 1
 
 
 @pytest.mark.parametrize("approve_first", [False, True])
@@ -1186,6 +1251,35 @@ def test_land_series_refuses_upfront(env, series, case, message, tmp_path, git_i
     assert [env.ledger.get_run(run_id) for run_id in ids] == rows
     assert [env.ledger.approvals(run_id) for run_id in ids] == approvals
     assert git(env.origin, "show-ref") == refs_before
+
+
+@pytest.mark.parametrize("supplied_note", [False, True])
+def test_land_series_severe_note_refuses_upfront(env, series, supplied_note):
+    ids = [run["run_id"] for run in series]
+    args = ["--note", "-"] if supplied_note else []
+    if not supplied_note:
+        _seed_severe_review(env, ids[1])
+    rows = [env.ledger.get_run(rid) for rid in ids]
+    approvals = [env.ledger.approvals(rid) for rid in ids]
+    local, remote = (git(repo, "show-ref") for repo in (env.project, env.origin))
+
+    result = env.land_refs([ids[0][:12], ids[1]], *args)
+
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.stdout)
+    error = payload["error"]
+    assert payload == {"landed": False, "error": error, "runs": [], "remaining": ids}
+    if supplied_note:
+        assert error == "--note is only supported when landing one run"
+    else:
+        assert f"run {ids[1]} has 1 severe finding(s)" in error
+        assert f"land it alone with `helmraiser land {ids[1]} --note" in error
+    assert env.calls() == []
+    assert [env.ledger.get_run(rid) for rid in ids] == rows
+    assert [env.ledger.approvals(rid) for rid in ids] == approvals
+    assert all(env.ledger.events(rid, types=("land",)) == [] for rid in ids)
+    assert git(env.project, "show-ref") == local
+    assert git(env.origin, "show-ref") == remote
 
 
 def test_land_series_overlap_keeps_pending(env, cli_env):  # noqa: F811

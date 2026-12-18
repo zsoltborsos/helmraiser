@@ -172,12 +172,14 @@ def _fail(
     raise typer.Exit(code=code)
 
 
-def _resolve_note(note: str | None, *, as_json: bool) -> str | None:
+def _resolve_note(
+    note: str | None, *, as_json: bool, failure: Callable[..., NoReturn] | None = None
+) -> str | None:
     if note != "-":
         return note
     text = sys.stdin.read().removesuffix("\n")
     if not text.strip():
-        _fail("note read from stdin was empty", as_json=as_json, code=EXIT_VALIDATION)
+        (failure or _fail)("note read from stdin was empty", as_json=as_json, code=EXIT_VALIDATION)
     return text
 
 

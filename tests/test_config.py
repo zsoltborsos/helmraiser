@@ -65,7 +65,10 @@ def test_example_config_loads_as_is(isolated_config):
 class TestLoadConfig:
     def test_creates_default_config_if_missing(self, isolated_config):
         """load_config should create a default config if the file doesn't exist."""
+        from helmraiser.loop.scout_idle import idle_settings
+
         config = isolated_config.load_config()
+        assert idle_settings(config).lenses == ("docs", "tests", "cleanup", "housekeeping")
 
         assert config["profiles"] == isolated_config.DEFAULT_PROFILES
         written = json.loads(isolated_config.CONFIG_FILE.read_text())
@@ -76,7 +79,7 @@ class TestLoadConfig:
                 "enabled": False,
                 "idle_hours": 6,
                 "max_per_day": 6,
-                "lenses": ["docs", "tests"],
+                "lenses": ["docs", "tests", "cleanup", "housekeeping"],
                 "projects": {},
             }
             assert value["hosts"] == {}
@@ -374,7 +377,17 @@ class TestLoadConfig:
                     "enabled": True,
                     "idle_hours": 2.5,
                     "max_per_day": 6,
-                    "lenses": ["docs", "tests"],
+                    "lenses": ["docs", "tests", "cleanup", "housekeeping"],
+                    "projects": {},
+                },
+            ),
+            (
+                {"lenses": ["tests", "docs"]},
+                {
+                    "enabled": False,
+                    "idle_hours": 6,
+                    "max_per_day": 6,
+                    "lenses": ["tests", "docs"],
                     "projects": {},
                 },
             ),

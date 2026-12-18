@@ -7,6 +7,8 @@ import pytest
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import stats
+from helmraiser.loop.prompts import REBASE_NOTE
+from helmraiser.loop.reworks import is_rebase_only
 from helmraiser.loop.scout import draft_acceptance_scope_hash
 from helmraiser.loop.scout_lenses import LENSES
 from tests.cli.test_status_report_log import seed_run
@@ -241,6 +243,21 @@ def test_stats_breakdown_pair_draft_outcomes(ledger, make_task, experiment, tmp_
     assert row["landed"] == row["queued"] == 1
     assert row["failed_drafts"] == 0
     assert data["runs"]["overall"]["pair_rejected"] == 2
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"note": "Fix the findings"}, False),
+        ({"rebase": True, "mechanical": True}, True),
+        ({"rebase": True, "note": "Fix the findings"}, False),
+        ({"rebase": True, "note": REBASE_NOTE}, True),
+        ({"note": REBASE_NOTE}, False),
+        ({"mechanical": True}, False),
+    ],
+)
+def test_stats_breakdown_is_rebase_only(payload, expected):
+    assert is_rebase_only(payload) is expected
 
 
 def test_stats_breakdown_without_experiment_tables(tmp_path):

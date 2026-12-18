@@ -1187,6 +1187,18 @@ class Ledger:
         sql += " GROUP BY e.run_id, e.session_id"
         return [dict(row) for row in self._get_conn().execute(sql, params)]
 
+    def stats_first_reviews(self, project: str | None = None) -> list[dict[str, Any]]:
+        """Read each run's first review verdict in event order, regardless of date."""
+        return self._stats_rows(
+            "WITH first_reviews AS ("
+            "SELECT MIN(e.id) AS id FROM run_events e JOIN runs r ON r.run_id = e.run_id "
+            "WHERE e.type IN ('review_verdict')",
+            project,
+            " GROUP BY e.run_id) "
+            "SELECT e.run_id, json_extract(e.payload, '$.verdict') AS verdict "
+            "FROM first_reviews f JOIN run_events e ON e.id = f.id",
+        )
+
     def stats_history(self, project: str | None = None) -> dict[str, list[dict[str, Any]]]:
         approvals = self._stats_rows(
             "SELECT a.* FROM approvals a JOIN runs r ON r.run_id=a.run_id WHERE 1=1", project
@@ -2404,7 +2416,9 @@ class Ledger:
         now = time.time() if now is None else now
         if since is not None and since > now:
             return {}
-        first = datetime.fromtimestamp(since, UTC).strftime("%Y%m%dT%H") if since is not None else ""
+        first = (
+            datetime.fromtimestamp(since, UTC).strftime("%Y%m%dT%H") if since is not None else ""
+        )
         last = datetime.fromtimestamp(now, UTC).strftime("%Y%m%dT%H")
         totals: dict[str, float] = {}
         rows = self._get_conn().execute(

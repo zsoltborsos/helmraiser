@@ -1,0 +1,270 @@
+"""Idle scout dispatch and lifecycle through the watch supervisor, without a model."""
+
+from pathlib import Path
+
+import pytest
+
+from helmraiser.cli import supervisor
+from helmraiser.ledger.db import Ledger, ProjectScope
+from helmraiser.loop import scout_state
+from tests.cli.test_scout_requests import config_for
+from tests.cli.test_supervisor import Harness, events, make_supervisor, supervise
+from tests.ledger.test_db import make_spec
+
+
+@pytest.fixture
+def harness(tmp_path, monkeypatch):
+    monkeypatch.setattr(supervisor, "_read_child_stat", lambda pid: ("S", str(pid)))
+    harness = Harness(Ledger(tmp_path / "data" / "helmraiser.db"))
+    harness.now = 100000.0
+    return harness
+
+
+@pytest.fixture
+def heads(monkeypatch):
+    heads = {}
+    monkeypatch.setattr(supervisor, "head_commit", lambda repo: heads.get(repo, "head-1"))
+    monkeypatch.setattr(scout_state, "head_commit", lambda repo: pytest.fail("extra Git read"))
+    return heads
+
+
+@pytest.fixture(autouse=True)
+def cached_usage(monkeypatch):
+    calls = []
+
+    def live_for(ledger, config, now, *, refresh):
+        calls.append(refresh)
+        return {}
+
+    monkeypatch.setattr(scout_state.spend, "live_for", live_for)
+    monkeypatch.setattr(scout_state.spend, "usage", lambda *args, **kwargs: {})
+    monkeypatch.setattr(
+        scout_state,
+        "calculate_headroom",
+        lambda *args: {"openai-codex": {"has_headroom": True}},
+    )
+    return calls
+
+
+def idle_config(*projects):
+    config = config_for(*projects)
+    config["routing"]["scout"]["idle"].update(
+        enabled=True, idle_hours=1, max_per_day=10, lenses=["docs", "tests"]
+    )
+    return config
+
+
+def worker_options(harness, config, **overrides):
+    return {
+        "watch": True,
+        "scout_config": config,
+        "spawn_scout": harness.spawn_scout,
+        "wall_clock": harness.clock,
+        **overrides,
+    }
+
+
+def idle_worker(harness, config, **overrides):
+    worker, _ = make_supervisor(
+        harness.ledger,
+        harness.ledger.db_path.parent,
+        harness,
+        **worker_options(harness, config, **overrides),
+    )
+    return worker
+
+
+def test_scout_idle_worker_observes_before_starting(tmp_path, harness, heads, cached_usage):
+    project = str(tmp_path / "project")
+    worker = idle_worker(harness, idle_config(Path(project)))
+
+    assert worker._fill() == 0
+    assert harness.scout_spawned == []
+    assert harness.ledger.head_observation(project) == {"head": "head-1", "since": 100000.0}
+    harness.now = 103601.0
+    assert worker._fill() == 1
+    assert [(s["lens"], s["idle"], s["request_id"]) for s in harness.scout_spawned] == [
+        ("docs", True, None)
+    ]
+    assert harness.ledger.head_observation(project) == {"head": "head-1", "since": 100000.0}
+    assert harness.ledger.idle_scout_marks() == [
+        {
+            "scout_id": harness.scout_spawned[0]["scout_id"],
+            "project": project,
+            "head": "head-1",
+            "started_at": 103601.0,
+        }
+    ]
+    assert cached_usage == [False]
+
+
+def test_scout_idle_worker_marks_before_spawn_and_caps_the_pass(
+    tmp_path, harness, heads, monkeypatch
+):
+    first, second = tmp_path / "a", tmp_path / "b"
+    config = idle_config(second, first)
+    config["routing"]["scout"]["idle"]["max_per_day"] = 1
+    ledger = harness.ledger
+    for project in (first, second):
+        ledger.observe_head(str(project), "head-1", 96000.0)
+    observed = []
+    observe_head = ledger.observe_head
+
+    def observe(project, head, now):
+        observed.append((project, head, now))
+        return observe_head(project, head, now)
+
+    def spawn(project, output, scout_id, request_id, lens, *, idle):
+        assert ledger.get_scout(scout_id) is None
+        assert ledger.idle_scout_marks() == [
+            {"scout_id": scout_id, "project": str(first), "head": "head-1", "started_at": 100000.0}
+        ]
+        return harness.spawn_scout(project, output, scout_id, request_id, lens, idle=idle)
+
+    worker = idle_worker(harness, config, spawn_scout=spawn, max_parallel=2)
+    monkeypatch.setattr(ledger, "observe_head", observe)
+    assert worker._fill() == 1
+    assert [s["project"] for s in harness.scout_spawned] == [str(first)]
+    assert observed == [(str(first), "head-1", 100000.0), (str(second), "head-1", 100000.0)]
+
+
+def test_scout_idle_worker_spawn_failure_releases_mark(tmp_path, harness, heads, capsys):
+    repo = tmp_path / "project"
+    project = str(repo)
+    harness.ledger.observe_head(project, "head-1", 96000.0)
+
+    def spawn(project, output, scout_id, request_id, lens, *, idle):
+        raise RuntimeError("spawn failed")
+
+    worker = idle_worker(harness, idle_config(repo), spawn_scout=spawn)
+    assert worker._fill() == 0
+    assert harness.ledger.idle_scout_marks() == []
+    assert events(capsys.readouterr().out) == [
+        {
+            "project_error": {
+                "project": project,
+                "stage": "scout",
+                "error": "RuntimeError: spawn failed",
+                "since": 100000.0,
+                "retry_at": 100300.0,
+            }
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "blocker,observed",
+    [
+        ("disabled", False),
+        ("allowlist", False),
+        ("non-focus", False),
+        ("scout-paused", False),
+        ("outside-scope", False),
+        ("draft cap", True),
+        ("no headroom", True),
+    ],
+)
+def test_scout_idle_worker_waits_or_filters(
+    tmp_path, harness, heads, monkeypatch, blocker, observed
+):
+    repo, other = tmp_path / "project", tmp_path / "other"
+    project = str(repo)
+    config = idle_config(repo)
+    scout = config["routing"]["scout"]
+    scope = ProjectScope.of()
+    if blocker == "disabled":
+        scout["idle"]["enabled"] = False
+    elif blocker == "allowlist":
+        scout["idle"]["projects"] = {str(other): {}}
+    elif blocker == "non-focus":
+        scout["focus_projects"] = []
+    elif blocker == "scout-paused":
+        scout["paused_projects"] = [project]
+    elif blocker == "outside-scope":
+        scope = ProjectScope.of([other])
+    elif blocker == "draft cap":
+        scout["max_pending_drafts"] = 1
+        task_id = harness.ledger.upsert_task(make_spec(repo), "")
+        harness.ledger.set_task_status(task_id, "draft")
+    else:
+        monkeypatch.setattr(scout_state, "calculate_headroom", lambda *args: {})
+
+    worker = idle_worker(harness, config, scope=scope)
+    assert worker._fill() == 0
+    assert harness.ledger.head_observation(project) == (
+        {"head": "head-1", "since": 100000.0} if observed else None
+    )
+    if observed:
+        harness.now = 104000.0
+        assert worker._fill() == 0
+    assert harness.scout_spawned == []
+
+
+def test_scout_idle_worker_observation_error_is_project_local(
+    tmp_path, harness, heads, monkeypatch
+):
+    first, second = tmp_path / "a", tmp_path / "b"
+    harness.ledger.observe_head(str(second), "head-1", 96000.0)
+
+    def read_head(repo):
+        if repo == first:
+            raise scout_state.ScoutError("HEAD missing")
+        return "head-1"
+
+    monkeypatch.setattr(supervisor, "head_commit", read_head)
+    worker = idle_worker(harness, idle_config(first, second))
+    assert worker._fill() == 1
+    assert worker.errors[str(first)]["stage"] == "scout"
+    assert worker.errors[str(first)]["error"] == "ScoutError: HEAD missing"
+    assert harness.ledger.head_observation(str(first)) is None
+    assert [s["project"] for s in harness.scout_spawned] == [str(second)]
+
+
+def test_scout_idle_worker_observes_with_only_slot_taken_by_request(tmp_path, harness, heads):
+    requested, idle = tmp_path / "requested", tmp_path / "idle"
+    harness.ledger.request_scouts([str(requested)])
+    harness.ledger.observe_head(str(idle), "head-1", 96000.0)
+    worker = idle_worker(harness, idle_config(requested, idle), max_parallel=1)
+
+    assert worker._fill() == 1
+    assert harness.ledger.head_observation(str(requested)) == {"head": "head-1", "since": 100000.0}
+    assert harness.ledger.head_observation(str(idle)) == {"head": "head-1", "since": 96000.0}
+    assert [(s["project"], s["idle"]) for s in harness.scout_spawned] == [(str(requested), False)]
+    assert harness.ledger.idle_scout_marks() == []
+    heads[idle] = "head-2"
+    assert worker._fill() == 0
+    assert harness.ledger.head_observation(str(idle)) == {"head": "head-2", "since": 100000.0}
+
+
+def test_scout_idle_worker_queue_pause_stops_observing(tmp_path, harness, heads):
+    repo = tmp_path / "project"
+    harness.ledger.pause_queue("paused for tests")
+    worker = idle_worker(harness, idle_config(repo))
+
+    assert worker._fill() == 0
+    assert harness.ledger.head_observation(str(repo)) is None
+    assert harness.scout_spawned == []
+
+
+def test_scout_idle_worker_invalid_settings_report_once_and_serve_request(
+    tmp_path, harness, capsys
+):
+    repo = tmp_path / "project"
+    config = idle_config(repo)
+    config["routing"]["scout"]["idle"] = True
+    ledger = harness.ledger
+    ledger.request_scouts([str(repo)])
+    request_id = ledger.list_scout_requests()[0]["id"]
+    data_dir = ledger.db_path.parent
+    harness.hooks[12] = (data_dir / "worker.stop").touch
+
+    result, _ = supervise(ledger, data_dir, harness, **worker_options(harness, config, poll_s=2.0))
+    assert result.stopped
+    assert [
+        event["idle_scout_error"]
+        for event in events(capsys.readouterr().out)
+        if "idle_scout_error" in event
+    ] == ["routing.scout.idle must be an object"]
+    assert [(s["request_id"], s["idle"]) for s in harness.scout_spawned] == [(request_id, False)]
+    assert ledger.get_scout(harness.scout_spawned[0]["scout_id"])["outcome"] == "succeeded"
+    assert ledger.head_observation(str(repo)) is None

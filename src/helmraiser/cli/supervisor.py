@@ -75,7 +75,14 @@ from helmraiser.loop.cleanup import clean_worktrees
 from helmraiser.loop.preflight_slot import active_check
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile
 from helmraiser.loop.reworks import rethink_hint
-from helmraiser.loop.scout_state import ScoutError, configured_focus_projects, scout_gate
+from helmraiser.loop.scout_idle import idle_settings, pick_idle_lens
+from helmraiser.loop.scout_state import (
+    ScoutError,
+    configured_focus_projects,
+    configured_paused_projects,
+    head_commit,
+    scout_gate,
+)
 from helmraiser.loop.status import write_status
 from helmraiser.runner.process_control import PosixProcessController, ProcessController
 from helmraiser.storage.state import StateManager
@@ -154,8 +161,9 @@ class AdoptedProcess:
 
 # (project, file for the child's stdout) → the started child
 Spawn = Callable[[str, Path], ChildProcess]
-# (project, stdout file, assigned scout id, optional request id) → child
-ScoutSpawn = Callable[[str, Path, str, int | None, str], ChildProcess]
+# (project, stdout file, assigned scout id, optional request id, lens) → child.
+# Only idle scouts also get the keyword idle=True.
+ScoutSpawn = Callable[..., ChildProcess]
 # (the new code, announce called just before the exec) → why the process could not be
 # replaced; it returns only then
 Reexec = Callable[["CodeVersion", Callable[[], None]], str]
@@ -430,6 +438,7 @@ class Supervisor:
         self.run_config = load_config() if run_config is None else run_config
         self.registered: set[int] = set()
         self.scout_config = scout_config
+        self._last_idle_settings_error: str | None = None
         self.spawn_scout = spawn_scout
         self.spawn_batch = spawn_batch
         self.no_caps = no_caps
@@ -908,6 +917,64 @@ class Supervisor:
                 continue
             if self._start_scout(project, None, lens):
                 spawned += 1
+        return spawned + self._fill_idle_scouts(config)
+
+    def _fill_idle_scouts(self, config: dict[str, Any]) -> int:
+        try:
+            settings = idle_settings(config)
+        except ScoutError as exc:
+            text = str(exc)
+            if text != self._last_idle_settings_error:
+                self._say({"idle_scout_error": text}, f"idle scout settings: {text}")
+                self._last_idle_settings_error = text
+            return 0
+        self._last_idle_settings_error = None
+        if not settings.enabled:
+            return 0
+
+        spawned = 0
+        paused_projects = set(configured_paused_projects(config))
+        for repo in configured_focus_projects(config):
+            project = str(repo)
+            if (
+                repo in paused_projects
+                or not self.scope.matches(project)
+                or (settings.projects and repo not in settings.projects)
+            ):
+                continue
+            # Keep observing even while all slots are occupied.
+            try:
+                head = head_commit(repo)
+                now = self.wall_clock()
+                self.ledger.observe_head(project, head, now)
+            except Exception as exc:
+                self._project_error(project, "scout", exc)
+                continue
+            if (
+                not self._may_start()
+                or any(child.project == project for child in self.children)
+                or project in self._backing_off(set(self.backoff))
+            ):
+                continue
+            try:
+                lens = pick_idle_lens(repo, self.ledger, config, now, settings, current_head=head)
+                scout_gate(
+                    repo,
+                    self.ledger,
+                    config,
+                    now,
+                    refresh=False,
+                    lens=lens,
+                    idle=True,
+                    current_head=head,
+                )
+            except ScoutError:
+                continue
+            except Exception as exc:
+                self._project_error(project, "scout", exc)
+                continue
+            if self._start_scout(project, None, lens, idle=True):
+                spawned += 1
         return spawned
 
     def _backing_off(self, projects: set[str]) -> set[str]:
@@ -1038,7 +1105,9 @@ class Supervisor:
         self._publish()
         return True
 
-    def _start_scout(self, project: str, request_id: int | None, lens: str = "state") -> bool:
+    def _start_scout(
+        self, project: str, request_id: int | None, lens: str = "state", *, idle: bool = False
+    ) -> bool:
         assert self.spawn_scout is not None
         request = self.ledger.get_scout_request(request_id) if request_id is not None else None
         lens = request["lens"] if request else lens
@@ -1046,10 +1115,23 @@ class Supervisor:
         # The child consumes the request atomically with its scout record. Until
         # then it stays pending, including if this worker dies before spawning.
         output = self.data_dir / "worker-children" / f"{uuid.uuid4().hex}.jsonl"
+        marked = False
         try:
             output.parent.mkdir(parents=True, exist_ok=True)
-            process = self.spawn_scout(project, output, scout_id, request_id, lens)
+            if idle:
+                observation = self.ledger.head_observation(project)
+                if observation is None:
+                    raise ScoutError("no HEAD observation for idle scout")
+                self.ledger.mark_idle_scout(
+                    scout_id, project, observation["head"], self.wall_clock()
+                )
+                marked = True
+                process = self.spawn_scout(project, output, scout_id, request_id, lens, idle=True)
+            else:
+                process = self.spawn_scout(project, output, scout_id, request_id, lens)
         except Exception as exc:
+            if marked:
+                self.ledger.clear_idle_scout(scout_id)
             output.unlink(missing_ok=True)
             self._project_error(project, "scout", exc)
             return False

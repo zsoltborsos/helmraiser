@@ -231,7 +231,14 @@ class Harness:
         return child
 
     def spawn_scout(
-        self, project: str, output: Path, scout_id: str, request_id: int | None, lens: str = "state"
+        self,
+        project: str,
+        output: Path,
+        scout_id: str,
+        request_id: int | None,
+        lens: str = "state",
+        *,
+        idle: bool = False,
     ) -> FakeChild:
         """A model-free ``helmraiser scout --json`` child."""
         assert project not in [child.project for child in self.alive()]
@@ -241,8 +248,14 @@ class Harness:
             "scout_id": scout_id,
             "request_id": request_id,
             "lens": lens,
+            "idle": idle,
         }
         request = self.ledger.get_scout_request(request_id) if request_id is not None else None
+        idle_fields: dict[str, Any] = {}
+        if idle:
+            observation = self.ledger.head_observation(project)
+            assert observation is not None
+            idle_fields = {"head_commit": observation["head"], "started_at": self.now}
         self.ledger.create_scout(
             {
                 "lens": request["lens"] if request else lens,
@@ -251,6 +264,7 @@ class Harness:
                 "model": "p/m",
                 "request_id": request_id,
                 "report_path": "/report",
+                **idle_fields,
             }
         )
 
@@ -266,6 +280,7 @@ class Harness:
                 tokens_in=0,
                 tokens_out=0,
                 drafts_written=drafts,
+                ended_at=self.now if idle else None,
             )
             payload = {
                 "scout_id": scout_id,

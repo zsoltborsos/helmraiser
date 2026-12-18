@@ -558,6 +558,31 @@ def test_remote_checks_host_order_is_part_of_cache_key(
     assert len(preflight.calls) == (1 if reuse else 2)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("ssh", "dev@replacement"),
+        ("port", 2222),
+        ("root", "/other-root"),
+        ("identity", "/other-key"),
+    ],
+)
+def test_remote_checks_replaced_endpoint_cannot_reuse_pass(
+    draft, data_dir, preflight, verify_opt_in, configured_config, field, value
+):
+    preflight.host = LAB_PLACEMENT
+    assert "reused" not in check(draft, data_dir)["check"]
+    assert "reused" in check(draft, data_dir)["check"]
+    registry = configured_config["hosts"]
+    registry["lab"] = {**registry["lab"], field: value}
+
+    queued = check(draft, data_dir, "--yes")
+    assert queued["status"] == "queued"
+    assert queued["check"]["host"] == LAB_PLACEMENT
+    assert "reused" not in queued["check"]
+    assert len(preflight.calls) == 2
+
+
 def test_remote_checks_malformed_hosts_bypass_cache(draft, data_dir, preflight, configured_config):
     check(draft, data_dir)
     (entry,) = (data_dir / "intake-checks").glob("*.json")

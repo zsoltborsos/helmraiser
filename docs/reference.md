@@ -763,7 +763,8 @@ leaves the file and ledger unchanged.
 
 Both `--check` and `--check --yes` reuse a passing result less than 24 hours old when
 the project, base commit, ordered steps, project defaults used by the check, ordered verify
-hosts, Helmraiser package tree, and inputs to `expected red` classification match. The check
+hosts and their registered endpoints, Helmraiser package tree, and inputs to `expected red`
+classification match. The check
 uses the resolved setup write roots and worktree directory for this comparison. When running
 from a code snapshot, intake uses that snapshot's package tree, not the source checkout's
 HEAD. Intake skips caching when it cannot identify the package tree, read the host

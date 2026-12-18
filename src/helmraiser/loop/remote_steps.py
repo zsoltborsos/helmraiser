@@ -25,7 +25,6 @@ from typing import Any, BinaryIO, Literal, TypedDict
 
 from helmraiser import hosts
 from helmraiser.ledger.db import IDLE_RUN_STATUSES, LIVE_RUN_STATUSES, Ledger
-from helmraiser.loop import host_exec
 from helmraiser.loop.evidence import EvidenceResult
 from helmraiser.loop.verify import VerifyResult
 from helmraiser.pipeline.run_identity import resolve_run_id
@@ -77,6 +76,8 @@ class StepBatch:
     remote_refs: tuple[str, ...] = ()
 
     def request(self) -> dict[str, Any]:
+        from helmraiser.loop.host_exec import PROTOCOL
+
         steps = []
         for step in self.steps:
             raw = asdict(step)
@@ -85,7 +86,7 @@ class StepBatch:
             steps.append(raw)
         setup = self.setup
         return {
-            "protocol": host_exec.PROTOCOL,
+            "protocol": PROTOCOL,
             "run_id": self.run_id,
             "project": project_key(self.project),
             "head": self.head,

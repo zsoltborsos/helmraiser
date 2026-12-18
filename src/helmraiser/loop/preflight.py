@@ -14,10 +14,14 @@ from __future__ import annotations
 import hashlib
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
+from threading import current_thread, main_thread
+from types import FrameType
 from typing import Any, cast
 
 from helmraiser import hosts
@@ -301,6 +305,28 @@ def remove_throwaway_worktree(repo: Path, worktree: Path) -> str | None:
     return None if not worktree.exists() else f"could not remove the worktree {worktree}"
 
 
+@contextmanager
+def _interrupt_on_sigterm() -> Iterator[None]:
+    """Let CLI checks unwind before termination, without changing the caller's handler."""
+    if current_thread() is not main_thread():
+        yield  # Only the main thread can install signal handlers.
+        return
+
+    interrupted = False
+
+    def interrupt(_signum: int, _frame: FrameType | None) -> None:
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def run_preflight_steps(
     repo: Path,
     steps: Sequence[VerifyStep],
@@ -325,7 +351,7 @@ def run_preflight_steps(
     reason = isolation.check_available()
     if reason is not None:
         raise PreflightError(f"process isolation is unavailable: {reason}")
-    with _check_slot(data_dir, repo, progress):
+    with _interrupt_on_sigterm(), _check_slot(data_dir, repo, progress):
         return _run_preflight_in_slot(
             repo,
             steps,

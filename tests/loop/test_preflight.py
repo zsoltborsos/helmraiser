@@ -8,6 +8,7 @@ import copy
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ from unittest.mock import Mock
 import pytest
 
 from helmraiser import hosts
+from helmraiser.cli.scout_commands import _acceptance_callback
 from helmraiser.config import DEFAULT_CONFIG
 from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.loop import intake, preflight, remote_steps, services, verify
@@ -951,6 +953,46 @@ def test_remote_checks_failed_output_is_read_from_log(
     _assert_remote_check_removed(remote, remote_check_config, payload["run_id"])
 
 
+def test_remote_checks_scout_retry_redacts_service_values(remote_host, remote_check_config):
+    remote = remote_host
+    repo = remote.batch.project
+    # Use the fake host's real service pipeline with fake Docker and no sockets or relays.
+    sitecustomize = remote.host.root.parent / "sitecustomize.py"
+    with sitecustomize.open("a") as stream:
+        stream.write(
+            'if sys.orig_argv[1:3] == ["-m", "helmraiser"]:\n'
+            "    from helmraiser.loop import services\n"
+            "    from helmraiser.isolation import process\n"
+            "    services.port_ready = lambda port: True\n"
+            "    services.free_port = lambda: 54321\n"
+            "    process.relay_argv = lambda argv, ports: argv\n"
+        )
+    project_toml(
+        repo,
+        '[[services]]\nname = "redis"\nimage = "redis:7"\nport = 6379\n'
+        'provides = { FIXED_TOKEN = "fixed-secret", '
+        'DYNAMIC_TOKEN = "secret-{{redis}}-{host}-{port}-{port}" }\n',
+    )
+    command = 'printf "%s\\n" "diagnostic" "$FIXED_TOKEN" "$DYNAMIC_TOKEN"; exit 5'
+    spec = replace(
+        parse_task(f"---\nid: check\ntitle: Check\nproject: {repo}\n---\n", repo / "task.md", {}),
+        verify=(VerifyStep("verify", command),),
+    )
+    checked = _acceptance_callback(remote_check_config, remote.data_dir)(spec)
+
+    assert checked.payload is not None and checked.payload["host"]["name"] == "lab"
+    assert checked.payload["services"] == []
+    assert set(checked.result) == {"summary", "error", "steps"}
+    assert checked.failed == ["verify"]
+    assert checked.result["steps"][0]["tail"] == (
+        "diagnostic\nfixed-secret\nsecret-{redis}-127.0.0.1-54321-54321"
+    )
+    assert checked.feedback() == (
+        f"Step: verify\nCommand: {command}\n"
+        "Output:\ndiagnostic\n<redacted:FIXED_TOKEN>\n<redacted:DYNAMIC_TOKEN>"
+    )
+
+
 def _check_location(remote, config, *, sandbox=None):
     return run_preflight_steps(
         remote.batch.project,
@@ -1061,7 +1103,10 @@ def test_remote_checks_failed_drop_warns_and_keeps_lock(
     ).exists()
 
 
-def test_remote_checks_interruption_still_drops(remote_host, remote_check_config, monkeypatch):
+@pytest.mark.parametrize("sigterm", [False, True], ids=["keyboard-interrupt", "sigterm"])
+def test_remote_checks_interruption_still_drops(
+    remote_host, remote_check_config, monkeypatch, sigterm
+):
     remote = remote_host
     interrupted = []
 
@@ -1070,13 +1115,27 @@ def test_remote_checks_interruption_still_drops(remote_host, remote_check_config
         assert remote_steps._run_lock_path(remote.host, data_dir, check_batch.run_id).is_file()
         assert check_batch.logs_dir.is_dir()
         interrupted.append(check_batch.run_id)
-        raise KeyboardInterrupt
+        if sigterm:
+            installed = signal.getsignal(signal.SIGTERM)
+            assert callable(installed) and installed is not original_handler
+            installed(signal.SIGTERM, None)  # Simulate delivery without signalling the host.
+        else:
+            raise KeyboardInterrupt
+
+    def original_handler(_signum, _frame):
+        pytest.fail("the check did not install its own SIGTERM handler")
 
     monkeypatch.setattr(preflight, "run_remote_batch", interrupt)
     monkeypatch.setattr(preflight, "create_throwaway_worktree", _no_local_worktree)
-    with pytest.raises(KeyboardInterrupt):
-        _check_location(remote, remote_check_config)
+    previous = signal.signal(signal.SIGTERM, original_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _check_location(remote, remote_check_config)
+        assert signal.getsignal(signal.SIGTERM) is original_handler
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
+    assert active_check(remote.data_dir) is None
     (run_id,) = interrupted
     (drop,) = _drop_calls(remote)
     assert drop[4] == run_id

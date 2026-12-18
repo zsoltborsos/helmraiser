@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path, PurePosixPath
 from stat import S_ISREG
-from string import Template
+from string import Formatter, Template
 from time import time
 from typing import Any, TypeGuard
 
@@ -36,7 +36,8 @@ from helmraiser.loop.preflight import (
     normalize_scout_preflight,
     run_preflight_steps,
 )
-from helmraiser.loop.redact import redact_output, step_environment_values
+from helmraiser.loop.redact import MIN_SECRET_LENGTH, redact_output, step_environment_values
+from helmraiser.loop.services import HOST
 from helmraiser.loop.spend import caps_enforcement, never_startable, never_startable_text
 from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest
@@ -53,6 +54,7 @@ from helmraiser.task.loader import (
 from helmraiser.task.model import ISOLATIONS, RISKS, ModelSpec, TaskSpec, VerifyStep, project_slug
 from helmraiser.task.project import (
     ProjectDefaults,
+    ServiceSpec,
     effective_env,
     effective_setup,
     expand_env,
@@ -463,6 +465,31 @@ def _preflight_candidate_files(spec: TaskSpec) -> tuple[str, ...]:
     return tuple(files)
 
 
+def _redact_remote_service_values(output: str, services: tuple[ServiceSpec, ...]) -> str:
+    """Match the host's rendered provides templates without needing its published ports."""
+    matches: dict[str, str] = {}
+    for service in services:
+        for name, template in service.provides.items():
+            parts = []
+            has_port = False
+            # host-exec accepts only literal text, {host}, and {port}.
+            for literal, field, _, _ in Formatter().parse(template):
+                parts.append(re.escape(literal))
+                if field == "host":
+                    parts.append(re.escape(HOST))
+                elif field == "port":
+                    parts.append(r"(?P=port)" if has_port else r"(?P<port>[1-9][0-9]{0,4})")
+                    has_port = True
+            pattern = "".join(parts)
+            if pattern:
+                for match in re.finditer(pattern, output):
+                    if len(value := match[0]) >= MIN_SECRET_LENGTH:
+                        matches[value] = name
+    for value in sorted(matches, key=len, reverse=True):
+        output = output.replace(value, f"<redacted:{matches[value]}>")
+    return output
+
+
 @dataclass(frozen=True)
 class AcceptanceCheck:
     result: dict[str, Any]
@@ -478,8 +505,10 @@ class AcceptanceCheck:
 
     def feedback(self) -> str:
         failed = [
-            (step, check)
-            for step, check in zip(self.result["steps"], self.steps, strict=False)
+            (index, step, check)
+            for index, (step, check) in enumerate(
+                zip(self.result["steps"], self.steps, strict=False)
+            )
             if step["class"] in {"fail", "sandbox"}
         ]
         if not failed or self.payload is None:
@@ -490,11 +519,19 @@ class AcceptanceCheck:
             defaults.services,
             self.payload.get("services") or [],
         )
-        return "\n\n".join(
-            f"Step: {step['name']}\nCommand: {check.run}\n"
-            f"Output:\n{redact_output(step['tail'], secrets)[-2000:]}"
-            for step, check in failed
-        )
+        remote = bool((self.payload.get("host") or {}).get("name"))
+        feedback = []
+        for index, step, check in failed:
+            output = step["tail"]
+            if remote and defaults.services:
+                # Redact before truncating: the display tail may already have split a value.
+                output = self.payload["commands"][index].get("output", output).rstrip()
+                output = _redact_remote_service_values(output, defaults.services)
+            feedback.append(
+                f"Step: {step['name']}\nCommand: {check.run}\n"
+                f"Output:\n{redact_output(output, secrets)[-2000:]}"
+            )
+        return "\n\n".join(feedback)
 
 
 def _acceptance_steps(spec: TaskSpec) -> list[VerifyStep]:
@@ -599,6 +636,7 @@ def _acceptance_cache_key(
         # NUL marks per-run values that cannot be resolved to a stable path.
         run_env = helmraiser_env("\0", Path("\0"), Path("\0"), commit)
         template_env = {name: value for name, value in host_env.items() if name not in run_env}
+        verify_hosts = hosts_for_project(config, project, "verify")
         inputs = {
             "project": str(project),
             "commit": commit,
@@ -619,7 +657,11 @@ def _acceptance_cache_key(
             "deny_read": defaults.deny_read,
             "worktree_dir": str(worktree_manager(project).worktree_dir),
             "code_tree": version.tree,
-            "hosts": [host.name for host in hosts_for_project(config, project, "verify")],
+            "hosts": [host.name for host in verify_hosts],
+            "host_endpoints": [
+                (host.ssh, host.port, str(host.root), str(host.identity) if host.identity else None)
+                for host in verify_hosts
+            ],
         }
         if candidates:
             # Implicit expected-red checks look for candidate files at checkout HEAD,

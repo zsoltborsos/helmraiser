@@ -29,12 +29,25 @@ def _error(as_json: bool, message: str) -> NoReturn:
 
 def _load_registry(
     as_json: bool,
-) -> tuple[dict[str, Any], dict[str, hosts.Host], dict[str, list[str]]]:
+) -> tuple[dict[str, Any], dict[str, hosts.Host], dict[str, dict[str, list[str]]]]:
     try:
         data = config.load_config()
         return data, hosts.load_hosts(data), hosts.load_remote_projects(data)
     except (OSError, ValueError) as exc:
         _error(as_json, str(exc))
+
+
+def _canonical_remote_projects(
+    projects: dict[str, dict[str, list[str]]],
+) -> dict[str, list[str] | dict[str, list[str]]]:
+    result: dict[str, list[str] | dict[str, list[str]]] = {}
+    for project, by_stage in projects.items():
+        if by_stage["verify"] == by_stage["evidence"]:
+            if by_stage["verify"]:
+                result[project] = by_stage["verify"]
+        else:
+            result[project] = {stage: by_stage[stage] for stage in hosts.STAGES if by_stage[stage]}
+    return result
 
 
 def _save(as_json: bool, data: dict[str, Any]) -> None:
@@ -124,11 +137,10 @@ def host_remove(name: str, as_json: bool = typer.Option(False, "--json")) -> Non
     data, registry, projects = _load_registry(as_json)
     _find_host(as_json, registry, name)
     del data["hosts"][name]
-    data["remote_projects"] = {
-        project: remaining
-        for project, names in projects.items()
-        if (remaining := [host for host in names if host != name])
-    }
+    for by_stage in projects.values():
+        for stage, names in by_stage.items():
+            by_stage[stage] = [host for host in names if host != name]
+    data["remote_projects"] = _canonical_remote_projects(projects)
     _save(as_json, data)
     _emit(as_json, {"name": name, "removed": True}, f"Removed host {name}.")
 
@@ -140,7 +152,11 @@ def host_list(as_json: bool = typer.Option(False, "--json")) -> None:
     entries = []
     lines = []
     for name, host in registry.items():
-        opted_in = [project for project, names in projects.items() if name in names]
+        opted_in = [
+            project
+            for project, by_stage in projects.items()
+            if any(name in names for names in by_stage.values())
+        ]
         entries.append({**host.as_dict(), "projects": opted_in})
         lines.append(f"{name}: {host.ssh} (port {host.port}, slots {host.slots})")
         lines.append(f"  root: {host.root}")
@@ -157,17 +173,15 @@ def _set_enabled(name: str, project_dir: Path, *, enabled: bool, as_json: bool) 
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         _error(as_json, str(exc))
 
-    names = projects.get(project, [])
-    if enabled:
-        if name not in names:
-            projects[project] = [*names, name]
-    else:
-        remaining = [host for host in names if host != name]
-        if remaining:
-            projects[project] = remaining
+    by_stage = projects.setdefault(project, {stage: [] for stage in hosts.STAGES})
+    for stage in hosts.STAGES:
+        names = by_stage[stage]
+        if enabled:
+            if name not in names:
+                names.append(name)
         else:
-            projects.pop(project, None)
-    data["remote_projects"] = projects
+            by_stage[stage] = [host for host in names if host != name]
+    data["remote_projects"] = _canonical_remote_projects(projects)
     _save(as_json, data)
     verb = "Enabled" if enabled else "Disabled"
     _emit(

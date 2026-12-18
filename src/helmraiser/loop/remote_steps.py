@@ -472,7 +472,7 @@ def run_remote_batch(
         on_event("host_fallback", {"host": host_name, "kind": batch.kind, "reason": reason})
 
     try:
-        candidates = hosts.hosts_for_project(config, batch.project)
+        candidates = hosts.hosts_for_project(config, batch.project, batch.kind)
         if not candidates:
             return None
         reason = ineligible_reason(batch)

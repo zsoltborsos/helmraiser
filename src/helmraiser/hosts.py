@@ -15,6 +15,8 @@ from urllib.parse import quote
 
 from helmraiser import code_snapshot
 
+STAGES = ("verify", "evidence")
+
 
 @dataclass(frozen=True)
 class Host:
@@ -87,30 +89,35 @@ def load_hosts(config: Mapping[str, object]) -> dict[str, Host]:
     return hosts
 
 
-def load_remote_projects(config: Mapping[str, object]) -> dict[str, list[str]]:
+def load_remote_projects(config: Mapping[str, object]) -> dict[str, dict[str, list[str]]]:
     projects = config.get("remote_projects", {})
     if not isinstance(projects, dict):
         raise ValueError("remote_projects must be an object")
 
     result = {}
-    for project, names in projects.items():
-        if (
-            not isinstance(project, str)
-            or not isinstance(names, list)
-            or not all(isinstance(name, str) for name in names)
-        ):
-            raise ValueError(
-                f"remote_projects: expected a project path and a list of names at {project!r}"
-            )
-        result[project] = list(names)
+    for project, entry in projects.items():
+        label = f"remote_projects: {project!r}"
+        if not isinstance(project, str) or not isinstance(entry, (list, dict)):
+            raise ValueError(f"{label}: expected a project path and a list or stage object")
+        if isinstance(entry, dict) and any(stage not in STAGES for stage in entry):
+            raise ValueError(f"{label}: expected only verify and evidence stage keys")
+        by_stage = {}
+        for stage in STAGES:
+            names = entry.get(stage, []) if isinstance(entry, dict) else entry
+            if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+                raise ValueError(f"{label}: {stage} must have a list of host names")
+            by_stage[stage] = list(names)
+        result[project] = by_stage
     return result
 
 
-def hosts_for_project(config: Mapping[str, object], project: Path) -> list[Host]:
-    """Look up the hosts opted in for a primary checkout, in opt-in order."""
+def hosts_for_project(config: Mapping[str, object], project: Path, stage: str) -> list[Host]:
+    """Look up a primary checkout's hosts for a stage, in opt-in order."""
     hosts = load_hosts(config)
-    names = load_remote_projects(config).get(str(project.expanduser().resolve()), [])
-    return [hosts[name] for name in names if name in hosts]
+    by_stage = load_remote_projects(config).get(str(project.expanduser().resolve()))
+    if by_stage is None:
+        return []
+    return [hosts[name] for name in by_stage[stage] if name in hosts]
 
 
 def ssh_bin() -> str:

@@ -101,10 +101,13 @@ def test_hosts_for_project(tmp_path):
         },
         "remote_projects": {str(project.resolve()): ["second", "stale", "first"]},
     }
-    assert [host.name for host in hosts.hosts_for_project(config, alias)] == ["second", "first"]
-    assert hosts.hosts_for_project(config, tmp_path) == []
+    assert [host.name for host in hosts.hosts_for_project(config, alias, "verify")] == [
+        "second",
+        "first",
+    ]
+    assert hosts.hosts_for_project(config, tmp_path, "verify") == []
     copy = hosts.load_remote_projects(config)
-    copy[str(project.resolve())].clear()
+    copy[str(project.resolve())]["verify"].clear()
     assert config["remote_projects"][str(project.resolve())] == ["second", "stale", "first"]
 
 
@@ -112,6 +115,46 @@ def test_hosts_for_project(tmp_path):
 def test_invalid_remote_projects(projects):
     with pytest.raises(ValueError, match="remote_projects"):
         hosts.load_remote_projects({"remote_projects": projects})
+
+
+def test_remote_stage_normalization_and_copy():
+    projects = {"/legacy": ["second", "first"], "/split": {"evidence": ["first"]}}
+    normalized = hosts.load_remote_projects({"remote_projects": projects})
+    assert normalized == {
+        "/legacy": {"verify": ["second", "first"], "evidence": ["second", "first"]},
+        "/split": {"verify": [], "evidence": ["first"]},
+    }
+    normalized["/legacy"]["verify"].clear()
+    assert normalized["/legacy"]["evidence"] == ["second", "first"]
+    normalized["/split"]["evidence"].append("second")
+    normalized["/split"].pop("verify")
+    normalized.pop("/legacy")
+    assert projects == {"/legacy": ["second", "first"], "/split": {"evidence": ["first"]}}
+
+
+def test_remote_stage_host_order_skips_stale_names(tmp_path):
+    config = {
+        "hosts": {
+            "first": {"ssh": "dev@first", "root": "/srv/cache"},
+            "second": {"ssh": "dev@second", "root": "/srv/cache"},
+        },
+        "remote_projects": {
+            str(tmp_path.resolve()): {"verify": ["first"], "evidence": ["second", "stale", "first"]}
+        },
+    }
+    assert [host.name for host in hosts.hosts_for_project(config, tmp_path, "evidence")] == [
+        "second",
+        "first",
+    ]
+    assert [host.name for host in hosts.hosts_for_project(config, tmp_path, "verify")] == ["first"]
+
+
+@pytest.mark.parametrize(
+    "entry", [{"deploy": ["lab"]}, {"verify": "lab"}, {"evidence": [False]}, "lab"]
+)
+def test_remote_stage_invalid_entry(entry):
+    with pytest.raises(ValueError, match="remote_projects.*'/project'"):
+        hosts.load_remote_projects({"remote_projects": {"/project": entry}})
 
 
 @pytest.fixture

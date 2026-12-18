@@ -1023,7 +1023,13 @@ def _child_argv(project: str, *, data_dir: Path, no_caps: bool) -> list[str]:
 
 
 def _scout_child_argv(
-    project: str, *, data_dir: Path, scout_id: str, request_id: int | None, lens: str = "state"
+    project: str,
+    *,
+    data_dir: Path,
+    scout_id: str,
+    request_id: int | None,
+    lens: str = "state",
+    idle: bool = False,
 ) -> list[str]:
     """One supervised scout using the worker's current code snapshot."""
     argv = [
@@ -1038,7 +1044,11 @@ def _scout_child_argv(
         "--scout-id",
         scout_id,
     ]
-    if request_id is not None:
+    if idle:
+        argv += ["--idle", "--max", "3"]
+        if lens != "state":
+            argv += ["--lens", lens]
+    elif request_id is not None:
         argv += ["--request-id", str(request_id)]
     else:
         argv += ["--automatic"]
@@ -1444,11 +1454,21 @@ def _supervise(
         return _spawn_child(argv, output)
 
     def spawn_scout(
-        project: str, output: Path, scout_id: str, request_id: int | None, lens: str = "state"
+        project: str,
+        output: Path,
+        scout_id: str,
+        request_id: int | None,
+        lens: str = "state",
+        idle: bool = False,
     ) -> subprocess.Popen[bytes]:
         return _spawn_child(
             _scout_child_argv(
-                project, data_dir=base, scout_id=scout_id, request_id=request_id, lens=lens
+                project,
+                data_dir=base,
+                scout_id=scout_id,
+                request_id=request_id,
+                lens=lens,
+                idle=idle,
             ),
             output,
         )

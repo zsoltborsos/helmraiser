@@ -2568,8 +2568,9 @@ host over SSH. The host runs setup for that batch's worktree, reusing a successf
 setup for the same run and command on that host. It starts and stops project services
 for each batch. The local run still does its own setup and service lifecycle. Pi
 sessions (including plan and review), the ledger, the primary checkout, path-scope
-checks, approvals and delivery stay local, as do mechanical-rebase verify, scout sessions
-and batch jobs.
+checks, approvals and delivery stay local, as do scout sessions and batch jobs.
+Verify after `rework --rebase` is an ordinary verify batch: it uses an opted-in host
+when eligible and falls back locally with `host_fallback` if the host is unavailable.
 
 ### Register and enable a host
 

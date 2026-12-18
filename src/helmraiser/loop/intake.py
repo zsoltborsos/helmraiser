@@ -564,7 +564,12 @@ def _acceptance_ref(spec: TaskSpec) -> str:
 
 
 def run_acceptance_check(
-    spec: TaskSpec, *, config: dict[str, Any], data_dir: Path
+    spec: TaskSpec,
+    *,
+    config: dict[str, Any],
+    data_dir: Path,
+    wait: bool = True,
+    on_wait: Callable[[dict[str, Any]], None] | None = None,
 ) -> AcceptanceCheck:
     """Preflight verify then evidence on the task's base branch (HEAD without one),
     as a run would start from it, without pi or ledger access."""
@@ -576,6 +581,9 @@ def run_acceptance_check(
             config=config,
             data_dir=data_dir,
             ref=_acceptance_ref(spec),
+            task=spec.id,
+            wait=wait,
+            on_wait=on_wait,
         )
     except PreflightError as exc:
         return AcceptanceCheck(failed_scout_preflight(str(exc)), tuple(steps), spec, None)
@@ -826,7 +834,13 @@ def _write_acceptance_cache(path: Path, commit: str, result: dict[str, Any]) -> 
 
 
 def check_acceptance(
-    spec: TaskSpec, *, config: dict[str, Any], data_dir: Path, recheck: bool = False
+    spec: TaskSpec,
+    *,
+    config: dict[str, Any],
+    data_dir: Path,
+    recheck: bool = False,
+    wait: bool = True,
+    on_wait: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Return the normalized acceptance check without preparing retry feedback."""
     steps = _acceptance_steps(spec)
@@ -842,7 +856,9 @@ def check_acceptance(
             if cached is not None:
                 return cached
 
-    checked = run_acceptance_check(spec, config=config, data_dir=data_dir)
+    checked = run_acceptance_check(
+        spec, config=config, data_dir=data_dir, wait=wait, on_wait=on_wait
+    )
     payload = checked.payload or {}
     host = payload.get("host")
     if identity is not None:
@@ -858,7 +874,7 @@ def check_acceptance(
             == identity
         ):
             _write_acceptance_cache(path, commit, checked.result)
-    return {**checked.result, "host": host} if "host" in payload else checked.result
+    return {**checked.result, **{key: payload[key] for key in ("host", "wait") if key in payload}}
 
 
 def _scope_warnings(spec: TaskSpec) -> list[str]:
@@ -1015,8 +1031,10 @@ def prepare(
     check: bool = False,
     recheck: bool = False,
     on_proposal: Callable[[TaskSpec], None] | None = None,
+    wait: bool = True,
+    on_wait: Callable[[dict[str, Any]], None] | None = None,
 ) -> Prepared | Refused:
-    """Prepare without saving; notify the caller of a valid proposal before checking it."""
+    """Prepare without saving; defer the proposal callback when a busy check must not save."""
     source_text = spec.source_path.read_bytes().decode("utf-8")
     was_queued = spec.status == "queued"
     requires_approval = load_project_defaults(spec.project).require_approval
@@ -1043,10 +1061,21 @@ def prepare(
         was_queued,
         scope_additions=_scope_additions(spec),
     )
-    if outcome.proposal is not None and on_proposal is not None:
-        on_proposal(prepared.spec_for_save)
+    notify = on_proposal if outcome.proposal is not None else None
+    defer_proposal = check and not wait
+    if notify is not None and not defer_proposal:
+        notify(prepared.spec_for_save)
     if check:
-        checked = check_acceptance(outcome.spec, config=config, data_dir=data_dir, recheck=recheck)
+        checked = check_acceptance(
+            outcome.spec,
+            config=config,
+            data_dir=data_dir,
+            recheck=recheck,
+            wait=wait,
+            on_wait=on_wait,
+        )
+        if notify is not None and defer_proposal:
+            notify(prepared.spec_for_save)
         return replace(prepared, check=checked)
     return prepared
 

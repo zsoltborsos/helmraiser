@@ -47,7 +47,7 @@ def git(repo: Path, *args: str) -> str:
     return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
 
 
-OMIT_HOST = object()
+OMIT_METADATA = object()
 LAB_PLACEMENT = {
     "name": "lab",
     "seconds": 1.5,
@@ -62,14 +62,29 @@ class Preflight:
     exit_code: int = 0
     output: str = "regression marker"
     tail: str = "shown output"
-    host: object = OMIT_HOST
+    host: object = OMIT_METADATA
+    wait: object = OMIT_METADATA
+    tasks: list[str | None] = field(default_factory=list)
 
-    def run(self, repo: Path, steps: list[VerifyStep], *, config, data_dir, ref: str) -> dict:
+    def run(
+        self,
+        repo: Path,
+        steps: list[VerifyStep],
+        *,
+        config,
+        data_dir,
+        ref: str,
+        task: str | None,
+        wait: bool,
+        on_wait,
+    ) -> dict:
         head = git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
         self.calls.append((ref, head, steps))
+        self.tasks.append(task)
         return {
             "head": head,
-            **({"host": self.host} if self.host is not OMIT_HOST else {}),
+            **({"host": self.host} if self.host is not OMIT_METADATA else {}),
+            **({"wait": self.wait} if self.wait is not OMIT_METADATA else {}),
             "error": self.error,
             "commands": [
                 {
@@ -147,6 +162,34 @@ def test_passing_check_stores_normalized_result(
         },
     }
     assert "reused" not in payload["check"]
+
+
+@pytest.mark.parametrize(
+    "wait_metadata", [{"seconds": 0.25, "reason": "project", "holder": None}, None]
+)
+def test_preflight_cap_fresh_wait_is_not_cached(
+    draft, data_dir, preflight, configured_config, monkeypatch, wait_metadata
+):
+    preflight.wait = wait_metadata
+    spec = load_task(draft, configured_config)
+    options = {"config": configured_config, "data_dir": data_dir}
+    fresh = intake.check_acceptance(spec, **options)
+    assert fresh["wait"] == wait_metadata and "reused" not in fresh
+    (entry,) = (data_dir / "intake-checks").glob("*.json")
+    stored = json.loads(entry.read_text())
+    assert set(stored["result"]) == {"summary", "error", "steps"}
+    checked = intake.run_acceptance_check(spec, **options)
+    assert checked.payload is not None and checked.payload["wait"] == wait_metadata
+    assert set(checked.result) == {"summary", "error", "steps"}
+    assert preflight.tasks == ["fix-widget", "fix-widget"]
+
+    def must_not_run(*args, **kwargs):
+        pytest.fail("a cached check has no slot to contend for")
+
+    monkeypatch.setattr(intake, "run_preflight_steps", must_not_run)
+    reused = intake.check_acceptance(spec, wait=False, **options)
+    assert "reused" in reused and "wait" not in reused
+    assert reused == {**stored["result"], "reused": reused["reused"]}
 
 
 @pytest.mark.parametrize("failure", ["command", "preflight"])

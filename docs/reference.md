@@ -927,12 +927,16 @@ but not model eligibility, output validation, or the per-run cap. `--max` must b
 positive, defaults to `max_drafts_per_run`, and is capped by it.
 
 Scouts use `routing.scout.model` if usable, otherwise `routing.scout.fallback` if set
-and usable. A model's provider must be a configured subscription with routing headroom
-and no active provider hold in the ledger, manual or automatic. If neither model is
-usable, the scout cannot start and the error names each configured model and why it
-was rejected. Pending requests show `no headroom`. The scout's ledger row records the
-model actually used. A quota failure holds that model's provider for 30 minutes and
-fails the current scout without retrying it.
+and usable. A model's provider must be a configured subscription with no active provider
+hold in the ledger, manual or automatic. It also needs pacing headroom unless
+`routing.scout.max_used` is set (for example, to `0.85`) and at least one window is
+reported, with known usage strictly below that fraction in every reported window.
+`routing.scout.max_used` is unset by default and also applies to idle scouts. Usage at
+or above the threshold fails the bypass but does not override available pacing headroom.
+If neither model is usable, the scout cannot start and the error names each configured
+model and why it was rejected. Pending requests show `no headroom`. The scout's ledger
+row records the model actually used. A quota failure holds that model's provider for
+30 minutes and fails the current scout without retrying it.
 
 `helmraiser drafts request <repo> [<repo>…] [--lens NAME] [--json]` asks the background worker to scout
 specific focus projects. Every argument is normalized to its git root. Validation is
@@ -1773,7 +1777,7 @@ whole nested dictionaries.
     restricts scouting to the listed focus projects.
 
   The queue must be unpaused and the project must be unpaused for scouting, with no
-  queued task or non-terminal run. The pending-draft cap and model headroom still apply.
+  queued task or non-terminal run. The pending-draft cap and scout model eligibility still apply.
 
 - **Implement transport.** `pi_rpc_implement` (default `false`) runs implement-stage
   pi sessions over RPC when enabled; steering is not yet available.
@@ -1872,7 +1876,8 @@ whole nested dictionaries.
   headroom is instead `target − used`. A subscription has headroom only when every
   reported window is strictly greater than `routing.margin` (0.02 by default); missing
   or incomplete readings fail closed. Manual and worker-driven scouts use this
-  headroom test when choosing the first eligible model, primary then fallback.
+  headroom test or the optional `routing.scout.max_used` bypass when choosing the
+  first eligible model, primary then fallback.
   When `routing.scout.enabled` is true, `work --watch` uses
   spare child slots to scout idle `focus_projects` in worker scope, excluding
   `paused_projects`, while respecting `max_pending_drafts`, `cooldown_hours`, and the
@@ -1883,6 +1888,7 @@ whole nested dictionaries.
   subscription has headroom. Pacing keeps bursty use from ever showing headroom, so
   `routing.plan.max_used` (unset by default) also plans while every reported window of
   that subscription is used below that fraction, recorded as `plan_under_max_used`.
+  Scouts have an independent `routing.scout.max_used` setting.
   Explicit `plan: false` (or `true`) is preserved; routing adds no plan approval and does
   not change the task's policy.
   When implementation routing is enabled, a task without its own `models.implement`

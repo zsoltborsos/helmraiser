@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-19 (main @ 8dde27c)
+As of: 2026-12-19 (main @ f033ca5)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -28,7 +28,7 @@ While an experiment is active, a queued task forks into a pair when a worker cla
 
 Tasks with `experiment: false`, plan-approval-first tasks, excluded projects and tasks that already have a pair do not fork; at or above the quota brake (or without a codex weekly reading) a task runs unpaired on arm A.
 
-A pair reaches a decision (`loop/pairs.py`, `cli/pick_commands.py`): `helmraiser pick <task> X|Y|tie` records the pick, rejects the other arm, delivers the picked one (or, with `--no-deliver` or when its last review still names severe findings, leaves it awaiting merge approval for `rework` then `approve`) and reveals the arms; an arm whose other arm failed is picked automatically (by failure) and left awaiting merge approval; `approve` and `land` refuse an arm of an unpicked pair, a paired run never lands by policy `auto`, `retry <task>` runs a failed pair again as the same pair, `abort` aborts both arms, the experiment ends at `end_pairs` decided pairs or at `end_at`, a dependent of a picked task is judged by the picked run, and `status` carries each paired run's label and `awaiting_pick_count`.
+A pair reaches a decision (`loop/pairs.py`, `cli/pick_commands.py`): `helmraiser pick <task> X|Y|tie` records the pick, rejects the other arm, delivers the picked one (or, with `--no-deliver`, leaves it awaiting merge approval for `rework` then `approve`; when its last review still names severe findings it refuses unless `--note` gives the reason or `--no-deliver` is set) and reveals the arms; an arm whose other arm failed is picked automatically (by failure) and left awaiting merge approval; `approve` and `land` refuse an arm of an unpicked pair, a paired run never lands by policy `auto`, `retry <task>` runs a failed pair again as the same pair, `abort` aborts both arms, the experiment ends at `end_pairs` decided pairs or at `end_at`, a dependent of a picked task is judged by the picked run, and `status` carries each paired run's label and `awaiting_pick_count`.
 
 Until its pick a pair is blind (`loop/blinding.py`): `show`, `log`, `status`, `wait`, `report`, `compare` and `attach` hide which arm, models and skills a run used, `--reveal` on `show`, `log` and `attach` shows them and marks the pair unblinded (`pick` and `experiment report` say so), `wait <task>`, `show <task>` and `diff <task> X|Y` take the task as the unit, `pick-packet <task>` writes the judge's file without models, skills, arms, run IDs or paths (`loop/packet.py`), `rework` is refused on an arm of an unpicked pair, and `pick` reports a `delivery: pr` winner as a pull request opened.
 
@@ -139,7 +139,6 @@ Open PR-delivered runs can be reworked and approved back onto the same PR, with 
 
 A fresh install has no models and refuses model work until the required roles are configured.
 `intake --check` preflights verify/evidence on the task's local `base:` branch (committed HEAD without one) without ledger writes; `--check --yes` queues only after green/expected-red results. A passing check is kept for 24 h under `<data dir>/intake-checks/` (results only, no step output), keyed by the base commit, steps, project defaults with their env expanded, and the running Helmraiser code tree; a later `--check` with the same inputs reuses it and says so, and `--recheck` runs it again.
-Preflight checks (`intake --check`, `preflight`, scout preparation) run one at a time host-wide: an exclusive lock on `<data dir>/preflight.lock`, with the live check recorded in `preflight.active.json` (`loop/preflight_slot.py`). A waiting check reports it through its progress callback, where the caller passes one. The worker counts a live check as one occupied slot, and status shows it as `preflight_check`.
 `status` and `drafts list` load no runner, supervisor, scout execution or eval code: `helmraiser.loop` exports its runner names lazily, the scout state they read lives in `loop/scout_state.py`, and `tests/test_cli_imports.py` guards both commands (CLI import about 135 ms, from about 530 ms).
 `status.json` is rewritten only when its content changes (ignoring `updated_at` and the routing headroom's time-paced `elapsed` and `headroom`), so the widget's file watch and FunkyOctopus's mtime cache wake only on real changes; `add`, `intake`, `queue remove|pause|resume`, scope and plan approvals, `rework`, `retry` and `caps on|off|reset` publish it, as run settlement already did. Tests run with their own `XDG_RUNTIME_DIR`.
 Intake adds an advisory note (`notes` in `--json`) when `budget.max_cost_usd` is at least $20, suggesting smaller tasks linked with `depends_on`.
@@ -230,7 +229,6 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
   - `report` lists an arm of an unpicked pair as any awaiting run, with `approve` and `rework` hints that are refused for it.
   - `pick-packet` leaves the brief and the content of the diffs as written: a model name or an absolute path in the task's own text or code stays.
   - A pair that stays undecided (both arms failed and its experiment ended) keeps its runs blinded; `--reveal` shows them.
-  - `pick` always delivers: under merge delivery, a chosen arm whose pre-pick review finds a defect cannot be picked and then reworked, because the pick merges it. The skill says to ask the owner first.
   - An arm rejected by hand at its merge approval leaves the pair unpicked: pick the other arm, or reject both and `retry <task>`.
   - A failed pair that is retried after its experiment ended (or above the quota brake) runs once, unpaired, and the pair stays undecided.
   - A tie's delivered arm is not stored on the pair: it is the arm that `pick` did not reject.

@@ -274,3 +274,17 @@ folder with mode 0700 before running or dispatching any step. Raised by run revi
 
 Fixed: the check creates its folder with mode 0700 before any step runs or batch is
 dispatched, refuses a folder that already exists, and removes only one it created.
+
+## KI-22 — A proposed verify step can silently replace a project verify step
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-19
+- **Updated:** 2026-12-19
+- **Summary:** An intake-proposed verify step named like a project `[[verify]]` step (say `lint`) replaces it, and nothing notes the change.
+
+`effective_verify` (`task/project.py`) keeps a task step and drops the project step of the
+same name, as documented. Steps the intake model proposes pick their own names, and intake
+prints nothing when a proposed name matches a project step; the run then records the step as
+`source: task`, so `show` cannot tell it replaced one. A deliberate override by the owner is
+fine. Proposed: note (or refuse) a proposed step whose name matches a project step. Raised by
+a security review on 2026-12-19.

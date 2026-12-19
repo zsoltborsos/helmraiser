@@ -226,7 +226,7 @@ def _check_keys(table: dict[str, Any], known: set[str], where: str) -> None:
         raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}")
 
 
-def _project_verify(raw: object, path: Path, *, require_approval: bool) -> tuple[VerifyStep, ...]:
+def _project_verify(raw: object, path: Path) -> tuple[VerifyStep, ...]:
     if not isinstance(raw, list):
         raise ValueError(f"{path}: verify must be an array of tables ([[verify]])")
     steps: list[VerifyStep] = []
@@ -235,7 +235,13 @@ def _project_verify(raw: object, path: Path, *, require_approval: bool) -> tuple
         where = f"{path}: verify[{index}]"
         if not isinstance(step, dict):
             raise ValueError(f"{where} must be a table")
-        _check_keys(step, {"name", "run", "timeout", "sandbox"}, where)
+        if "sandbox" in step:
+            # Project steps run after a task's steps in the same checkout, so an unconfined
+            # one would run whatever a model-written step left there.
+            raise ValueError(
+                f"{where}.sandbox is not allowed: project verify steps always run sandboxed"
+            )
+        _check_keys(step, {"name", "run", "timeout"}, where)
         name = step.get("name")
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"{where}.name must be a non-empty string")
@@ -249,12 +255,7 @@ def _project_verify(raw: object, path: Path, *, require_approval: bool) -> tuple
         timeout = step.get("timeout", 300)
         if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
             raise ValueError(f"{where}.timeout must be a positive integer (seconds)")
-        sandbox = step.get("sandbox")
-        if sandbox is not None and sandbox != "host":
-            raise ValueError(f'{where}.sandbox must be "host" when set')
-        if sandbox == "host" and not require_approval:
-            raise ValueError(f'{where}.sandbox = "host" requires defaults.require_approval = true')
-        steps.append(VerifyStep(name=name, run=run, timeout=timeout, sandbox=sandbox))
+        steps.append(VerifyStep(name=name, run=run, timeout=timeout))
         seen.add(name)
     return tuple(steps)
 
@@ -435,7 +436,7 @@ def load_project_defaults(project: Path) -> ProjectDefaults:
         models=models,
         remote_refs=_remote_refs(data.get("remote", {}), path),
         co_change=_co_change_rules(data.get("co_change", []), path),
-        verify=_project_verify(data.get("verify", []), path, require_approval=require_approval),
+        verify=_project_verify(data.get("verify", []), path),
     )
 
 

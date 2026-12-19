@@ -147,7 +147,7 @@ def test_a_variable_is_provided_by_one_service_only(tmp_path: Path):
         load_project_defaults(tmp_path)
 
 
-def test_project_verify_parses_in_order_and_allows_approved_host(tmp_path: Path):
+def test_project_verify_parses_in_order(tmp_path: Path):
     write(
         tmp_path,
         """[defaults]
@@ -159,13 +159,12 @@ run = "  make lint  "
 name = "Lint"
 run = "make host-lint"
 timeout = 12
-sandbox = "host"
 """,
     )
 
     assert load_project_defaults(tmp_path).verify == (
         VerifyStep("lint", "  make lint  ", timeout=300),
-        VerifyStep("Lint", "make host-lint", timeout=12, sandbox="host"),
+        VerifyStep("Lint", "make host-lint", timeout=12),
     )
 
 
@@ -198,10 +197,10 @@ VERIFY = '[[verify]]\nname = "lint"\nrun = "make lint"\n'
         ],
         (VERIFY + VERIFY, "verify[1]: duplicate verify step name 'lint'"),
         (VERIFY.replace('"lint"', '"task-paths"'), "verify[0].name 'task-paths' is reserved"),
-        (VERIFY + 'sandbox = "process"\n', 'verify[0].sandbox must be "host"'),
+        (VERIFY + 'sandbox = "process"\n', "verify[0].sandbox is not allowed"),
         (
-            VERIFY + 'sandbox = "host"\n',
-            'verify[0].sandbox = "host" requires defaults.require_approval = true',
+            "[defaults]\nrequire_approval = true\n" + VERIFY + 'sandbox = "host"\n',
+            "verify[0].sandbox is not allowed",
         ),
     ],
 )

@@ -2134,7 +2134,7 @@ def approve(
         None,
         "--note",
         help="Recorded with the decision; a plan or scope approval or decline's note reaches "
-        "the implementer; - reads stdin",
+        "the implementer, and a merge note reaches the findings scout lens; - reads stdin",
     ),
     paths: str | None = typer.Option(
         None,

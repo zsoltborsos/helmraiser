@@ -1663,9 +1663,10 @@ run = ".venv/bin/python -m pytest -q --no-cov -p no:cacheprovider -m import_weig
 
 Each entry needs a non-blank string `name` and `run`. Names must be unique within the
 project list; `task-paths` is reserved for the path scope check. `timeout` is a positive
-integer in seconds (default 300). Omit `sandbox` for normal isolation; the only explicit
-value is `"host"`, which requires `[defaults] require_approval = true`. Unknown fields,
-including `red_on_base` and `red_output`, are rejected.
+integer in seconds (default 300). Project steps always run sandboxed: `sandbox` is refused,
+even `"host"` with `require_approval`, because they run after a task's steps in the same
+checkout and would otherwise run unconfined whatever a model-written step left there. Unknown
+fields, including `red_on_base` and `red_output`, are rejected.
 
 A task's own verify steps come first, followed by the project steps in declaration order.
 A task step with the exact same name (case-sensitive) replaces the project step and keeps

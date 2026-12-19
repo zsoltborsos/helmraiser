@@ -152,7 +152,7 @@ projects declare rules (seven in all, six of them `warn`), chosen from the scope
 history; replayed against it, they cover about a quarter of past scope requests.
 
 A project can also declare `[[verify]]` steps in `.helmraiser/project.toml` (`name`, `run`,
-`timeout`, `sandbox`). Every task's run, `intake --check` and implement prompt use them after
+`timeout`; always sandboxed). Every task's run, `intake --check` and implement prompt use them after
 the task's own steps; a task step with the same name replaces the project step. They count in
 the acceptance cache key, never reach a saved task file, and `show` lists each run's
 `verify_steps` with their source. Tests that keep CLI start-up light carry the

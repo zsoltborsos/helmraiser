@@ -2483,6 +2483,32 @@ class TestRunsAndEvents:
         assert events[1]["session_id"] == "r1-implement"
         assert [e["type"] for e in ledger.events("r1", since_id=first)] == ["message_end"]
 
+    def test_log_filter_excludes_sources_before_decoding(self, ledger: Ledger, tmp_path: Path):
+        key = ledger.upsert_task(make_spec(tmp_path), "")
+        ledger.create_run(run_row("r1", key, str(tmp_path)))
+        first = ledger.append_event("r1", "helmraiser", "verify_result", {"passed": True})
+        session = ledger.append_event("r1", "pi", "verify_result", {})
+        evidence = ledger.append_event("r1", "worker", "evidence_result", {})
+        stage = ledger.append_event("r1", "helmraiser", "stage_start", {})
+        last = ledger.append_event("r1", "helmraiser", "verify_result", {"passed": False})
+
+        assert ledger.events("r1", exclude_sources=()) == ledger.events("r1")
+        without_pi = ledger.events("r1", exclude_sources=("pi",))
+        assert [e["id"] for e in without_pi] == [first, evidence, stage, last]
+        filters = {"since_id": first, "types": ("verify_result", "evidence_result")}
+        assert [e["id"] for e in ledger.events("r1", **filters, exclude_sources=("pi",))] == [
+            evidence,
+            last,
+        ]
+        assert [
+            e["id"] for e in ledger.events("r1", **filters, exclude_sources=("pi", "worker"))
+        ] == [last]
+
+        # An excluded row need not have a decodable payload.
+        with closing(sqlite3.connect(ledger.db_path, isolation_level=None)) as conn:
+            conn.execute("UPDATE run_events SET payload = ? WHERE id = ?", ("not JSON", session))
+        assert ledger.events("r1", exclude_sources=("pi",)) == without_pi
+
     def test_iterations_evidence_approvals(self, ledger: Ledger, tmp_path: Path):
         key = ledger.upsert_task(make_spec(tmp_path), "")
         ledger.create_run(run_row("r1", key, str(tmp_path)))

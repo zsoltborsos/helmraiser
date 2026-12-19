@@ -2168,13 +2168,20 @@ class Ledger:
         return [e["payload"] for e in self.events(run_id, types=("rework_requested",))]
 
     def events(
-        self, run_id: str, since_id: int = 0, types: tuple[str, ...] = ()
+        self,
+        run_id: str,
+        since_id: int = 0,
+        types: tuple[str, ...] = (),
+        exclude_sources: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
-        """A run's events in order; ``types`` filters in SQL, so others are never decoded."""
+        """A run's events in order, filtered by type and source before decoding payloads."""
         sql = "SELECT * FROM run_events WHERE run_id = ? AND id > ?"
         if types:
             sql += f" AND type IN ({', '.join('?' * len(types))})"
-        rows = self._get_conn().execute(f"{sql} ORDER BY id", (run_id, since_id, *types)).fetchall()
+        if exclude_sources:
+            sql += f" AND source NOT IN ({', '.join('?' * len(exclude_sources))})"
+        params = (run_id, since_id, *types, *exclude_sources)
+        rows = self._get_conn().execute(f"{sql} ORDER BY id", params).fetchall()
         result = []
         for row in rows:
             event = dict(row)

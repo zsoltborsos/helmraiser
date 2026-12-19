@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-37
+Next free ID: T-38
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -135,6 +135,15 @@ with tests.
 **Evidence:** `wait` handles errors only when opening the ledger and polling a batch; reference resolution, history and run polling read the ledger unguarded, against the documented `{"error": …}` and exit 2.
 
 **Acceptance:** read errors at each of those points give the error object and exit 2, and a closed output pipe is not reported as a ledger error.
+
+### T-37 Steer scout drafts to defects that matter (`scout-draft-value`)
+- Status: doing
+- Updated: 2026-12-19
+- Summary: Scouts and intake are told to propose only defects normal use reaches, confirmed in the code, with acceptance that tests behaviour.
+
+**Evidence:** KI-23 in [docs/known-issues.md](docs/known-issues.md): 3 of 15 drafts reviewed on 2026-12-19 were worth running; one premise was false and eight were theoretical or cosmetic.
+
+**Acceptance:** the scout directive and intake prompt carry the new guidance with tests; after it lands, the share of dropped drafts in `helmraiser stats` falls over the next 15 drafts.
 
 ## Runs and the widget
 

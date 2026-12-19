@@ -31,6 +31,7 @@ from helmraiser.loop.scout import (
     render_draft,
     render_scout_report,
 )
+from helmraiser.loop.scout_findings import collect_review_findings
 from helmraiser.pi.directives import render_scout_directives
 from helmraiser.task.loader import parse_task
 from helmraiser.task.model import VerifyStep, project_slug
@@ -88,7 +89,218 @@ def project_file(repo: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+FINDINGS_LENS_NOW = 1_700_000_000.0
+FINDINGS_LENS_FINDING = {
+    "severity": "minor",
+    "file": "src/parser.py",
+    "line": 12,
+    "note": "Parser still accepts an invalid value.",
+}
+
+
+def _seed_findings_lens_run(
+    ledger: Ledger,
+    project: Path,
+    run_id: str,
+    *,
+    ended_at: float | None = FINDINGS_LENS_NOW,
+    started_at: float | None = None,
+    status: str = "landed",
+    delivery: str = "merge",
+    reviews: tuple[dict[str, object], ...] = ({"findings": [FINDINGS_LENS_FINDING]},),
+    land_results: tuple[str, ...] = (),
+) -> None:
+    from tests.ledger.test_db import make_spec, run_row
+
+    task = ledger.upsert_task(make_spec(project, f"task-{run_id}"), "snapshot")
+    initial_status = status if ended_at is None else "running"
+    if started_at is None:
+        started_at = (FINDINGS_LENS_NOW if ended_at is None else ended_at) - 60
+    ledger.create_run(
+        {
+            **run_row(run_id, task, str(project.resolve()), initial_status),
+            "started_at": started_at,
+            "delivery": delivery,
+        }
+    )
+    for review in reviews:
+        ledger.append_event(run_id, "helmraiser", "review_verdict", review)
+    for result in land_results:
+        ledger.append_event(run_id, "helmraiser", "land", {"result": result})
+    if ended_at is not None:
+        ledger.finish_run(run_id, status, ended_at=ended_at)
+
+
 class TestScoutInputs:
+    def test_findings_lens_window_and_metadata(self, tmp_path: Path):
+        project = tmp_path / "repo"
+        now = FINDINGS_LENS_NOW
+        with Ledger(tmp_path / "ledger.db") as ledger:
+            _seed_findings_lens_run(
+                ledger, project, "recent", ended_at=now - 13 * 86400, started_at=now - 30 * 86400
+            )
+            _seed_findings_lens_run(ledger, project, "cutoff", ended_at=now - 14 * 86400)
+            _seed_findings_lens_run(ledger, project, "old", ended_at=now - 15 * 86400)
+            _seed_findings_lens_run(ledger, project, "failed", status="failed")
+            _seed_findings_lens_run(ledger, project, "waiting", status="awaiting_approval")
+            _seed_findings_lens_run(ledger, project, "no-end", ended_at=None)
+            _seed_findings_lens_run(ledger, tmp_path / "other", "other")
+
+            result = collect_review_findings(ledger, str(project), now)
+
+        assert result == {
+            "window_days": 14,
+            "max_findings": 40,
+            "total_findings": 2,
+            "omitted": 0,
+            "runs": [
+                {
+                    "run_id": "recent",
+                    "task": "task-recent",
+                    "title": "Task task-recent",
+                    "ended_at": "2023-11-01T22:13:20+00:00",
+                    "approval_note": None,
+                    "findings": [FINDINGS_LENS_FINDING],
+                },
+                {
+                    "run_id": "cutoff",
+                    "task": "task-cutoff",
+                    "title": "Task task-cutoff",
+                    "ended_at": "2023-10-31T22:13:20+00:00",
+                    "approval_note": None,
+                    "findings": [FINDINGS_LENS_FINDING],
+                },
+            ],
+        }
+
+    def test_findings_lens_last_review_and_merged_runs_only(self, tmp_path: Path):
+        project = tmp_path / "repo"
+        earlier = {"findings": [{"note": "Superseded after rework"}]}
+        with Ledger(tmp_path / "ledger.db") as ledger:
+            _seed_findings_lens_run(
+                ledger, project, "local", reviews=(earlier, {"findings": [FINDINGS_LENS_FINDING]})
+            )
+            _seed_findings_lens_run(
+                ledger, project, "merged", delivery="pr", land_results=("blocked", "merged")
+            )
+            for run_id, results in (
+                ("open", ()),
+                ("blocked", ("merged", "blocked")),
+                ("failed", ("merged", "failed")),
+            ):
+                _seed_findings_lens_run(
+                    ledger, project, run_id, delivery="pr", land_results=results
+                )
+            _seed_findings_lens_run(ledger, project, "no-review", reviews=())
+            for run_id, last in (
+                ("empty", {"findings": []}),
+                ("missing", {}),
+                ("malformed", {"findings": FINDINGS_LENS_FINDING}),
+            ):
+                _seed_findings_lens_run(ledger, project, run_id, reviews=(earlier, last))
+
+            result = collect_review_findings(ledger, str(project), FINDINGS_LENS_NOW)
+
+        assert result["total_findings"] == 2
+        assert [(row["run_id"], row["findings"]) for row in result["runs"]] == [
+            ("local", [FINDINGS_LENS_FINDING]),
+            ("merged", [FINDINGS_LENS_FINDING]),
+        ]
+
+    def test_findings_lens_approval_notes(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        project = tmp_path / "repo"
+        now = FINDINGS_LENS_NOW
+        long_note = " " + "x" * 699
+        ineligible = [
+            ("merge", "approved", None),
+            ("merge", "approved", " \t\n"),
+            ("merge", "declined", "Not approved"),
+            ("scope", "approved", "Scope note"),
+            ("rework", "approved", "Rework note"),
+        ]
+        with Ledger(tmp_path / "ledger.db") as ledger:
+            _seed_findings_lens_run(ledger, project, "approved")
+            _seed_findings_lens_run(ledger, project, "no-note")
+            with monkeypatch.context() as clock:
+                clock.setattr(time, "time", lambda: now - 3)
+                pending = ledger.record_approval("approved", "merge", "pending")
+                ledger.record_approval("approved", "merge", "approved", "Older decision")
+                clock.setattr(time, "time", lambda: now - 2)
+                assert ledger.decide_approval(pending, "approved", long_note)
+                clock.setattr(time, "time", lambda: now - 1)
+                for kind, decision, note in ineligible:
+                    ledger.record_approval("approved", kind, decision, note)
+                    ledger.record_approval("no-note", kind, decision, note)
+
+            result = collect_review_findings(ledger, str(project), now)
+
+        assert {row["run_id"]: row["approval_note"] for row in result["runs"]} == {
+            "approved": " " + "x" * 599,
+            "no-note": None,
+        }
+
+    def test_findings_lens_cap_and_order(self, tmp_path: Path):
+        project = tmp_path / "repo"
+        now = FINDINGS_LENS_NOW
+        with Ledger(tmp_path / "ledger.db") as ledger:
+            for run_id, end, count in (
+                ("oldest", now - 2, 3),
+                ("same-time-z", now, 15),
+                ("cut", now - 1, 12),
+                ("same-time-a", now, 15),
+            ):
+                findings = [
+                    {"severity": "severe" if i in (3, 6) else "minor", "note": str(i)}
+                    for i in range(count)
+                ]
+                _seed_findings_lens_run(
+                    ledger, project, run_id, ended_at=end, reviews=({"findings": findings},)
+                )
+
+            result = collect_review_findings(ledger, str(project), now)
+            empty = collect_review_findings(ledger, str(project), now + 15 * 86400)
+
+        assert result["total_findings"] == 45
+        assert result["omitted"] == 5
+        assert [row["run_id"] for row in result["runs"]] == ["same-time-a", "same-time-z", "cut"]
+        assert [len(row["findings"]) for row in result["runs"]] == [15, 15, 10]
+        ordered = ["3", "6", "0", "1", "2", "4", "5", "7", "8", "9", "10", "11", "12", "13", "14"]
+        assert [[finding["note"] for finding in row["findings"]] for row in result["runs"]] == [
+            ordered,
+            ordered,
+            ordered[:10],
+        ]
+        assert empty == {
+            "window_days": 14,
+            "max_findings": 40,
+            "total_findings": 0,
+            "omitted": 0,
+            "runs": [],
+        }
+
+    def test_findings_lens_normalization(self, tmp_path: Path):
+        project = tmp_path / "repo"
+        with Ledger(tmp_path / "ledger.db") as ledger:
+            findings = [
+                "not a finding",
+                {"severity": "unknown", "file": 42, "line": True, "note": 1},
+                {"severity": "severe", "file": "src/a.py", "line": "8", "note": "x" * 699 + "!"},
+                {"line": 9, "note": "Keep this"},
+                {},
+            ]
+            _seed_findings_lens_run(ledger, project, "dirty", reviews=({"findings": findings},))
+
+            result = collect_review_findings(ledger, str(project), FINDINGS_LENS_NOW)
+
+        assert result["total_findings"] == 4
+        (run,) = result["runs"]
+        assert run["findings"] == [
+            {"severity": "severe", "file": "src/a.py", "line": None, "note": "x" * 600},
+            {"severity": "minor", "file": None, "line": None, "note": ""},
+            {"severity": "minor", "file": None, "line": 9, "note": "Keep this"},
+            {"severity": "minor", "file": None, "line": None, "note": ""},
+        ]
+
     def test_project_exclusions_are_normalized_and_validated(self, tmp_project: Path):
         project_file(tmp_project, '[scout]\nexclude = ["docs/private/", "projects\\\\paused"]\n')
         assert load_project_defaults(tmp_project).scout_exclude == (

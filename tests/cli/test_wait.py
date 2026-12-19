@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import sqlite3
 from datetime import datetime
 
 import pytest
@@ -361,6 +362,44 @@ def test_command_resolution_errors(ledger, data_dir, tmp_path, clock, ref):
     assert ref in json.loads(result.stdout)["error"]
     assert result.stderr == ""
     assert not clock.sleeps
+
+
+@pytest.mark.parametrize("human", [False, True], ids=["json", "human"])
+@pytest.mark.parametrize(
+    "ref,method,fail_at,sleeps",
+    [
+        pytest.param("run", "get_run", 1, [], id="resolution"),
+        pytest.param("widget", "read_snapshot", 1, [], id="queued-history"),
+    ],
+)
+def test_wait_ledger_read_error(
+    ledger, data_dir, tmp_path, clock, monkeypatch, human, ref, method, fail_at, sleeps
+):
+    seed_run(ledger, seed_task(ledger, tmp_path))
+    original = getattr(Ledger, method)
+    calls = 0
+    detail = f"{method} call {fail_at} failed"
+
+    def read(self, *args, **kwargs):
+        nonlocal calls
+        assert self.read_only
+        calls += 1
+        if calls == fail_at:
+            raise sqlite3.OperationalError(detail)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Ledger, method, read)
+    monkeypatch.setenv("COLUMNS", "120")
+    result = invoke(ref, data_dir, "--timeout", "2", "--interval", "1", human=human)
+    assert calls == fail_at
+    assert clock.sleeps == sleeps
+    assert result.exit_code == 2, result.exception
+    message = f"{ref}: cannot read ledger: {detail}"
+    if human:
+        assert message in re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    else:
+        assert json.loads(result.stdout) == {"error": message}
+        assert not result.stderr
 
 
 @pytest.mark.parametrize("status", ["draft", "dropped", "intake"])

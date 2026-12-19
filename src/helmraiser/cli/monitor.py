@@ -11,6 +11,8 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -491,9 +493,11 @@ def _wait_pair(
     }
 
 
-def _resolve_wait_ref(
-    ledger: Ledger, ref: str, *, as_json: bool, error_code: int = EXIT_VALIDATION
-) -> tuple[str, str]:
+class _WaitRefError(Exception):
+    pass
+
+
+def _lookup_wait_ref(ledger: Ledger, ref: str) -> tuple[str, str]:
     guidance = "expected run id, task id (short id or <project-key>:<id>), or unique run prefix"
     if ledger.get_run(ref):
         return "run", ref
@@ -504,25 +508,36 @@ def _resolve_wait_ref(
     ]
     if len(tasks) > 1:
         matches = ", ".join(sorted(str(task["task_id"]) for task in tasks))
-        _fail(
-            f"ambiguous task id: {ref}; matches: {matches}; {guidance}",
-            as_json=as_json,
-            code=error_code,
-        )
+        raise _WaitRefError(f"ambiguous task id: {ref}; matches: {matches}; {guidance}")
     if tasks:
         return "task", str(tasks[0]["task_id"])
     runs = sorted(
         str(run["run_id"]) for run in ledger.list_runs() if str(run["run_id"]).startswith(ref)
     )
     if len(runs) > 1:
-        _fail(
-            f"ambiguous run prefix: {ref}; matches: {', '.join(runs)}; {guidance}",
-            as_json=as_json,
-            code=error_code,
-        )
+        raise _WaitRefError(f"ambiguous run prefix: {ref}; matches: {', '.join(runs)}; {guidance}")
     if runs:
         return "run", runs[0]
-    _fail(f"unknown ref: {ref}; {guidance}", as_json=as_json, code=error_code)
+    raise _WaitRefError(f"unknown ref: {ref}; {guidance}")
+
+
+def _resolve_wait_ref(
+    ledger: Ledger, ref: str, *, as_json: bool, error_code: int = EXIT_VALIDATION
+) -> tuple[str, str]:
+    try:
+        return _lookup_wait_ref(ledger, ref)
+    except _WaitRefError as exc:
+        _fail(str(exc), as_json=as_json, code=error_code)
+
+
+@contextmanager
+def _wait_ledger_read(ref: str, *, as_json: bool) -> Iterator[None]:
+    try:
+        yield
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        _fail(f"{ref}: cannot read ledger: {exc}", as_json=as_json, code=EXIT_VALIDATION)
+    except _WaitRefError as exc:
+        _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
 
 
 def _awaiting_rows(ledger: Ledger, data_dir: Path) -> list[dict[str, Any]]:
@@ -1060,10 +1075,8 @@ def wait(
                 )
             durations[option] = seconds
         deadline = time.monotonic() + durations["timeout"] if timeout is not None else None
-        try:
+        with _wait_ledger_read(ref, as_json=as_json):
             ledger = open_ledger(data_dir, read_only=True)
-        except (OSError, sqlite3.Error, ValueError) as exc:
-            _fail(f"{ref}: cannot read ledger: {exc}", as_json=as_json, code=2)
         with ledger:
             if JOB_ID_PATTERN.fullmatch(ref):
                 if not ledger.batches_available:
@@ -1082,12 +1095,13 @@ def wait(
                         )
                 except (OSError, sqlite3.Error, ValueError) as exc:
                     _fail(f"{ref}: cannot read ledger: {exc}", as_json=as_json, code=2)
-            kind, canonical_id = _resolve_wait_ref(ledger, ref, as_json=as_json)
+            with _wait_ledger_read(ref, as_json=as_json):
+                kind, canonical_id = _lookup_wait_ref(ledger, ref)
             history: set[str] = set()
             if kind == "task":
                 # A worker may claim the task between these reads. Its new run
                 # must not be excluded as history after observing queued.
-                with ledger.read_snapshot():
+                with _wait_ledger_read(ref, as_json=as_json), ledger.read_snapshot():
                     task = ledger.get_task(canonical_id)
                     assert task is not None
                     if task["status"] == "queued":

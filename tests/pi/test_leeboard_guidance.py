@@ -60,8 +60,8 @@ EXPECTED_SHA256 = {
     "plan_approval": "d9b057b06a3a0395566facec0853e02ee9659620db978629349def1a67510bd2",
     "review": "94821beda3cb00c29683bdf4ded47db69e05a293418a290e25d3c53e6e9bd64d",
     "review_context": "f01ba0648cf4331a1c6e6255eb05156877ee31cd21c09720cad0ed9e3dd34047",
-    "scout": "0db1b6dbde4aa379c665de4d36ca34381d0757a204c97817f886d9de8fd65ad2",
-    "scout_exclusions": "ffd54090efbc49778def7a18b44d05f7c3ef616d0709946538235d192be15560",
+    "scout": "b307cc60b90bd0a4f1812ae88e1d9cb46e6f4c337d3873af52165dde227993e0",
+    "scout_exclusions": "47945b63142dda3f57ce7917136d07c6e5bfbc6c6f0dccfd66990291dee7142c",
 }
 
 

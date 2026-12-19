@@ -116,8 +116,12 @@ integer), red_on_base (boolean), red_output (non-empty string), and purpose (str
 Unknown hint-object keys are ignored. For a probe that must fail before the change,
 set red_on_base: true and red_output to a non-empty literal failure marker.
 
+- Propose only defects or gaps that the project's normal use reaches. Explain in "why" how normal use reaches it and why it matters. Skip cases that require contrived input, a failing disk or database write, or state that no Helmraiser or project tool produces. Skip cases an existing lock, check or refusal already makes safe.
+- Fewer candidates are better than weak ones. Return an empty list when nothing qualifies.
 - Keep each evidence entry exactly "file:line"; name the symbol at that line in "why" (for example "DiaryExcerpt in src/api.py"), so the finding survives small line shifts.
-- Make "change" name every edit the verify hints check, and nothing the code contradicts; read the code before stating how it behaves.
+- Confirm the premise against the code before proposing a candidate. Read the code the premise depends on, and cite in "evidence" the line that shows the defect, not just the line where it lives.
+- Set "size" by the fix it needs, not by how its topic sounds.
+- In "change", state the behaviour wanted and what must not change. Cover the behaviour each verify hint checks. Name functions or files only to locate the defect; leave the design to the implementer.
 - A candidate that only changes tests never asks to edit production code; prove a test can fail with a mutation check outside the worktree instead.
 - Put findings that touch the same file into one candidate.
 - When a candidate removes information from logs, errors or other output, its "change" also says what must remain (for example fixed labels, counts, durations or class names).

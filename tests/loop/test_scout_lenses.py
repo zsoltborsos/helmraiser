@@ -5,7 +5,7 @@ from helmraiser.loop.scout_lenses import LENSES, lens_text
 from helmraiser.pi.directives import render_scout_directives
 from tests.cli.test_scout_requests import available_headroom  # noqa: F401
 
-BASE = '# Helmraiser scout id — read-only task discovery\n\nScout project repo in the detached worktree at tree. This is strictly\nread-only: never modify, create, or delete files. Propose only code or documentation\nwork that can be verified by local commands. Do not propose host, cloud, provider,\ndeployment, credential, or external-service work. Do not reopen recorded owner\ndecisions. Do not propose work touching these excluded path prefixes: (none).\n\nReturn only one strict JSON list, with no Markdown fence or prose. Every object must\nhave exactly these keys: "id", "title", "why", "evidence", "files", "change",\n"verify_hints", "size", "needs_owner_ruling", and "ruling_question". Evidence is\na non-empty list of relative "file:line" strings; files is a non-empty list of\nrelative paths; size is "S", "M", or "L". Set needs_owner_ruling true and provide\na non-empty ruling_question whenever the work requires an owner decision.\n\nverify_hints is a list of non-empty strings or objects. Each object requires a\nnon-empty string command (run is a synonym); optional keys are timeout (positive\ninteger), red_on_base (boolean), red_output (non-empty string), and purpose (string).\nUnknown hint-object keys are ignored. For a probe that must fail before the change,\nset red_on_base: true and red_output to a non-empty literal failure marker.\n\n- Keep each evidence entry exactly "file:line"; name the symbol at that line in "why" (for example "DiaryExcerpt in src/api.py"), so the finding survives small line shifts.\n- Make "change" name every edit the verify hints check, and nothing the code contradicts; read the code before stating how it behaves.\n- A candidate that only changes tests never asks to edit production code; prove a test can fail with a mutation check outside the worktree instead.\n- Put findings that touch the same file into one candidate.\n- When a candidate removes information from logs, errors or other output, its "change" also says what must remain (for example fixed labels, counts, durations or class names).\n'
+BASE = '# Helmraiser scout id — read-only task discovery\n\nScout project repo in the detached worktree at tree. This is strictly\nread-only: never modify, create, or delete files. Propose only code or documentation\nwork that can be verified by local commands. Do not propose host, cloud, provider,\ndeployment, credential, or external-service work. Do not reopen recorded owner\ndecisions. Do not propose work touching these excluded path prefixes: (none).\n\nReturn only one strict JSON list, with no Markdown fence or prose. Every object must\nhave exactly these keys: "id", "title", "why", "evidence", "files", "change",\n"verify_hints", "size", "needs_owner_ruling", and "ruling_question". Evidence is\na non-empty list of relative "file:line" strings; files is a non-empty list of\nrelative paths; size is "S", "M", or "L". Set needs_owner_ruling true and provide\na non-empty ruling_question whenever the work requires an owner decision.\n\nverify_hints is a list of non-empty strings or objects. Each object requires a\nnon-empty string command (run is a synonym); optional keys are timeout (positive\ninteger), red_on_base (boolean), red_output (non-empty string), and purpose (string).\nUnknown hint-object keys are ignored. For a probe that must fail before the change,\nset red_on_base: true and red_output to a non-empty literal failure marker.\n\n- Propose only defects or gaps that the project\'s normal use reaches. Explain in "why" how normal use reaches it and why it matters. Skip cases that require contrived input, a failing disk or database write, or state that no Helmraiser or project tool produces. Skip cases an existing lock, check or refusal already makes safe.\n- Fewer candidates are better than weak ones. Return an empty list when nothing qualifies.\n- Keep each evidence entry exactly "file:line"; name the symbol at that line in "why" (for example "DiaryExcerpt in src/api.py"), so the finding survives small line shifts.\n- Confirm the premise against the code before proposing a candidate. Read the code the premise depends on, and cite in "evidence" the line that shows the defect, not just the line where it lives.\n- Set "size" by the fix it needs, not by how its topic sounds.\n- In "change", state the behaviour wanted and what must not change. Cover the behaviour each verify hint checks. Name functions or files only to locate the defect; leave the design to the implementer.\n- A candidate that only changes tests never asks to edit production code; prove a test can fail with a mutation check outside the worktree instead.\n- Put findings that touch the same file into one candidate.\n- When a candidate removes information from logs, errors or other output, its "change" also says what must remain (for example fixed labels, counts, durations or class names).\n'
 TEXTS = {
     "docs": 'Find documentation that disagrees with the code. Read the project\'s user-facing and\nagent-facing documents (README, docs/, AGENTS.md, CLAUDE.md, CURRENT_STATE.md, TASKS.md,\nskill files) and the help strings of its commands. Check each concrete claim, such as a\ncommand, flag, option, default, file path, config key, limit, behaviour or status, against\nthe code. Report a claim only when the code contradicts it, or when a document describes a\nbehaviour but omits a part of it that would make a reader act wrongly.\n\nEvidence must always pair the document line with the code line that contradicts it, for\nexample "README.md:40" and "src/cli.py:112". Do not report style, tone, wording\npreferences, or missing documentation for internal code.\n\nIn "change", give the corrected text, describing only what the code does. If the code\nlooks wrong rather than the document, set needs_owner_ruling and ask which one is\nintended. Group the findings for one document area into one candidate, size S or M.\nVerify hints: the project\'s existing documentation checks (link checker, doc tests,\nmarkdown lint) if it has them, and a check that the stale text is gone, such as\n"! grep -n \'old-flag\' README.md".\n',
     "tests": """Find tests that give no real assurance, and behaviour that no test protects. Look for:
@@ -218,6 +218,34 @@ def test_lens_section(lens):
     )
 
 
+def test_scout_draft_value_normal_use():
+    directive = render_scout_directives(
+        scout_id="id", project="repo", worktree="tree", exclusions=()
+    )
+    assert "how normal use reaches it" in directive
+
+
+def test_scout_draft_value_confirm_premise():
+    directive = render_scout_directives(
+        scout_id="id", project="repo", worktree="tree", exclusions=()
+    )
+    assert "Confirm the premise against the code" in directive
+
+
+def test_scout_draft_value_size_by_fix():
+    directive = render_scout_directives(
+        scout_id="id", project="repo", worktree="tree", exclusions=()
+    )
+    assert 'Set "size" by the fix it needs' in directive
+
+
+def test_scout_draft_value_behaviour_level_change():
+    directive = render_scout_directives(
+        scout_id="id", project="repo", worktree="tree", exclusions=()
+    )
+    assert "state the behaviour wanted and what must not change" in directive
+
+
 LENS_NAMES = ["state", "docs", "tests", "guardrails", "cleanup", "housekeeping", "findings"]
 
 
@@ -283,8 +311,12 @@ def test_findings_lens_text():
 CONSISTENCY_RULES = (
     'Keep each evidence entry exactly "file:line"; name the symbol at that line in "why" '
     '(for example "DiaryExcerpt in src/api.py"), so the finding survives small line shifts.',
-    'Make "change" name every edit the verify hints check, and nothing the code '
-    "contradicts; read the code before stating how it behaves.",
+    "Confirm the premise against the code before proposing a candidate. Read the code the "
+    'premise depends on, and cite in "evidence" the line that shows the defect, not just the line '
+    "where it lives.",
+    'In "change", state the behaviour wanted and what must not change. Cover the behaviour each '
+    "verify hint checks. Name functions or files only to locate the defect; leave the design to "
+    "the implementer.",
     "A candidate that only changes tests never asks to edit production code; prove a test "
     "can fail with a mutation check outside the worktree instead.",
     "Put findings that touch the same file into one candidate.",

@@ -258,10 +258,10 @@ It was abandoned on 2026-12-18 and removed by hand on 2026-12-19: the folder hel
 cache file that a build step had written after git dropped the worktree.
 
 ## KI-21 — Check logs fetched from a host can be readable by other local users
-- **Status:** open
+- **Status:** fixed, on main (2026-12-19)
 - **Severity:** low
 - **Discovered:** 2026-12-18
-- **Updated:** 2026-12-18
+- **Updated:** 2026-12-19
 - **Summary:** A preflight or intake check's temporary folder is created with default permissions, so on a shared machine its logs, which can hold service credentials, are readable until cleanup.
 
 `_run_preflight_in_slot` (`loop/preflight.py`) creates `helmraiser-preflight-<id>` under the
@@ -271,3 +271,6 @@ folder is 0755 and the logs 0644 until the check removes them. The local check p
 same pattern. Not exposed when `isolation.tmpdir` is a 0700 directory. Proposed: create the
 folder with mode 0700 before running or dispatching any step. Raised by run review on
 2026-12-18.
+
+Fixed: the check creates its folder with mode 0700 before any step runs or batch is
+dispatched, refuses a folder that already exists, and removes only one it created.

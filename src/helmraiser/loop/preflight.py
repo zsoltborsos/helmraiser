@@ -308,8 +308,8 @@ def remove_throwaway_worktree(repo: Path, worktree: Path) -> str | None:
 
 
 @contextmanager
-def _interrupt_on_sigterm() -> Iterator[None]:
-    """Let CLI checks unwind before termination, without changing the caller's handler."""
+def interrupt_on_sigterm() -> Iterator[None]:
+    """Let preflight and scout unwind on SIGTERM, then restore the caller's handler."""
     if current_thread() is not main_thread():
         yield  # Only the main thread can install signal handlers.
         return
@@ -358,7 +358,7 @@ def run_preflight_steps(
     if reason is not None:
         raise PreflightError(f"process isolation is unavailable: {reason}")
     with (
-        _interrupt_on_sigterm(),
+        interrupt_on_sigterm(),
         _check_slot(
             data_dir,
             repo,

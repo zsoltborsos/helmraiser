@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -1236,6 +1237,59 @@ class TestScoutInterruption:
         assert row["report_path"] == payload["report_path"]
         report = Path(row["report_path"]).read_text()
         assert f"## Drafted\n\n- `{task_id}`\n" in report
+        assert "## Failure\n\ninterrupted" in report
+
+    def test_scout_interrupt_sigterm_active_session(
+        self, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        class Adapter:
+            worktree: Path | None = None
+            second_call_returned = False
+
+            async def run(self, request, *_):
+                assert request.cwd != tmp_project and request.cwd.is_dir()
+                self.worktree = request.cwd
+                handler = signal.getsignal(signal.SIGTERM)
+                assert callable(handler), "active scout did not install a SIGTERM handler"
+                with pytest.raises(KeyboardInterrupt):
+                    handler(signal.SIGTERM, None)
+                handler(signal.SIGTERM, None)
+                self.second_call_returned = True
+                raise KeyboardInterrupt
+
+        adapter = Adapter()
+        monkeypatch.setattr(scout_commands, "get_scout_adapter", lambda *_: adapter)
+        data_dir = tmp_path / "data"
+        previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            result = run_scout(
+                tmp_project,
+                data_dir,
+                "--force",
+                "--scout-id",
+                INTERRUPTED_SCOUT_ID,
+                "--lens",
+                "docs",
+            )
+            assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+        assert adapter.second_call_returned, result.output
+        assert adapter.worktree is not None and not adapter.worktree.exists()
+        assert result.exit_code == 1, result.output
+        payload = json.loads(result.output)
+        assert (payload["outcome"], payload["error"]) == ("failed", "interrupted")
+        assert (payload["scout_id"], payload["lens"]) == (INTERRUPTED_SCOUT_ID, "docs")
+        assert payload["written_task_ids"] == payload["written_paths"] == []
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            row = ledger.get_scout(INTERRUPTED_SCOUT_ID)
+        assert row is not None and row["ended_at"] is not None
+        assert (row["outcome"], row["error"], row["lens"]) == ("failed", "interrupted", "docs")
+        assert row["drafts_written"] == []
+        assert row["report_path"] == payload["report_path"]
+        report = Path(row["report_path"]).read_text()
+        assert "## Drafted\n\n- None.\n" in report
         assert "## Failure\n\ninterrupted" in report
 
 

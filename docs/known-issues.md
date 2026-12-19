@@ -254,6 +254,8 @@ The first drop after the fix reported the stuck tree's cause: `git worktree remo
 with "is not a working tree", so git had already dropped its record of it, and the tree has no
 `.git` file naming the mirror. Recovery refuses it as unproven, by design; it will be abandoned
 after five passes, and the owner removes it by hand on the host.
+It was abandoned on 2026-12-18 and removed by hand on 2026-12-19: the folder held only a build
+cache file that a build step had written after git dropped the worktree.
 
 ## KI-21 — Check logs fetched from a host can be readable by other local users
 - **Status:** open

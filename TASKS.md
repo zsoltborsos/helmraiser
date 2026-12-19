@@ -109,33 +109,6 @@ Service-provided variables such as database URLs reach those models only through
 **Acceptance:** a decision, and if yes, implementer and reviewer prompts carry redacted tails
 with tests.
 
-### T-34 Settle a scout interrupted by SIGTERM or Ctrl-C (`scout-unwind-on-sigterm`)
-- Status: doing
-- Updated: 2026-12-19
-- Summary: A killed scout leaves its throwaway worktree and a ledger row stuck at running, which stalls idle scouting for that project.
-
-**Evidence:** `execute_scout` catches only `Exception` and the scout command installs no SIGTERM handler, so neither the failed-outcome path nor the `finally` cleanup runs; nothing reconciles a scout row left `running`, and idle scouting skips a project that has one.
-
-**Acceptance:** an interrupted scout ends `failed` with an `interrupted` diagnostic, keeps recorded drafts, removes its worktree and restores the caller's handler.
-
-### T-35 Refuse to queue a task edited during intake (`intake-check-preserve-concurrent-task-edits`)
-- Status: doing
-- Updated: 2026-12-19
-- Summary: An edit to a brief made while `intake --check --yes` runs is silently overwritten by the queued document.
-
-**Evidence:** `queue` in `loop/intake.py` writes the rendered document without comparing the file with the text `prepare` read, and the check can wait minutes for the preflight lock.
-
-**Acceptance:** a changed or deleted brief makes queueing refuse with a rerun message and leaves the file and the task row untouched.
-
-### T-36 Report ledger read errors from `wait` as errors (`wait-report-ledger-read-errors-after-open`)
-- Status: doing
-- Updated: 2026-12-19
-- Summary: A ledger read error during a long `wait` ends in a traceback with exit 1, which scripts read as a failed run.
-
-**Evidence:** `wait` handles errors only when opening the ledger and polling a batch; reference resolution, history and run polling read the ledger unguarded, against the documented `{"error": …}` and exit 2.
-
-**Acceptance:** read errors at each of those points give the error object and exit 2, and a closed output pipe is not reported as a ledger error.
-
 ### T-37 Steer scout drafts to defects that matter (`scout-draft-value`)
 - Status: doing
 - Updated: 2026-12-19

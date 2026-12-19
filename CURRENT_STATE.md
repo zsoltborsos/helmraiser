@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-19 (main @ f033ca5)
+As of: 2026-12-19 (main @ 6d21b04)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -42,7 +42,7 @@ The unfiltered worker (`work --watch` / `--max-parallel`, no `--project`) starts
 
 It rereads subscription settings read-only each pass (skipping the pass if the config cannot be parsed), requeues `quota` pauses once the provider hold expires and `usage` pauses once usage is below `stop_at`, and pauses a claimed job whose child died (kind `system`). Restarted workers adopt batch children with their job ids.
 
-`status` and `status.json` show jobs under `batches` (counts, `active` jobs with a `wait_reason` for queued ones, jobs ended in the last 24 h under `recent`), and `helmraiser wait <job>` waits on a job (attention ignores `quota` and `usage` pauses, which the worker resumes).
+`status` and `status.json` show jobs under `batches` (counts, `active` jobs with a `wait_reason` for queued ones, jobs ended in the last 24 h under `recent`), and `helmraiser wait <job>` waits on a job; a ledger read error at any point of `wait` gives the `{"error": …}` object and exit 2, never a traceback (attention ignores `quota` and `usage` pauses, which the worker resumes).
 
 The bar widget shows running plus queued batch jobs as a `≣` count, marks a job paused for a reason other than quota or usage as urgent, and lists active jobs and those ended in the last 24 h in a read-only BATCH JOBS panel section.
 
@@ -106,6 +106,7 @@ Intake prompts list declared services and their sorted provided variable names w
 Verify/evidence steps preserve `red_on_base` and optional nonempty `red_output`; intake/scout base acceptance requires literal captured-output matching for completed nonzero marked checks (legacy missing markers fail), preserving sandbox precedence and rejecting marked passes, timeouts and launch failures.
 The tests scout lens looks for twelve kinds of weak test (cannot fail, tautological expected values, same- and cross-level duplicates, fan-out, false concurrency, change detectors, spy lists, implementation pinning, harness tests, incidental snapshots, false names), titles each candidate by kind (`Gap:`, `False picture:`, `Duplicate:`, `Cosmetic:`), requires a named keeper for every deletion and a boundary mutation before folding a table, and requests per-test mutation checks marked `red_on_base`, without worktree edits, each in its own copy of the git-tracked files (symlinks kept, dependency directories linked in) after a passing unmutated baseline (load errors, empty runs and unrelated throws are errors, not kills), with an evidence-only whole-suite run of the same mutation for gaps and false pictures that reruns any other failing test once, alone, on the mutant and unmutated copies and counts it only when it fails on the mutant alone, plus changed-test verification and full-suite/coverage evidence.
 The guardrails scout lens finds unenforced project-stated rules and ineffective guards, requesting outside-worktree violation probes marked `red_on_base`.
+A scout stopped by SIGTERM or Ctrl-C (`helmraiser scout`, also when the worker started it) ends `failed` with an `interrupted` diagnostic, keeps the drafts it recorded, removes its throwaway worktree and restores the caller's signal handler. A pi session unwound by cancellation or an interrupt stops its child process group (`runner/engine.py`).
 
 - Scout drafts omit delivery and inherit the project default (fallback: merge); intake prompts show effective setup, environment variable names only, explicit-tool-path guidance, and a documentation-only stale-text check exception.
 
@@ -149,6 +150,10 @@ rule's companions to `paths:` the same way, or only notes them for a `warn` rule
 trigger on the owner's declared paths only, never on paths intake added. Since 2026-12-19 three
 projects declare rules (seven in all, six of them `warn`), chosen from the scope-request
 history; replayed against it, they cover about a quarter of past scope requests.
+
+`intake` refuses to queue (or save a draft) when the task file changed or disappeared since
+it read it, for example while waiting for a preflight check, and leaves the file and task row
+untouched; a refused queue's rollback no longer overwrites a file changed meanwhile.
 
 A project can also declare `[[verify]]` steps in `.helmraiser/project.toml` (`name`, `run`,
 `timeout`; always sandboxed). Every task's run, `intake --check` and implement prompt use them after

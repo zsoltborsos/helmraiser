@@ -4,15 +4,16 @@ Rules that every change to Helmraiser keeps, with their reasons. Reviews of past
 each one as severe, so a brief that touches the area should name the rule and a change should
 test it.
 
-## Command output reaches a model only after redaction
+## Redact secrets in one pass
 
-Any command output that a model can read passes through `loop/redact.py` first. This includes
-verify, evidence and preflight tails, scout retry feedback, and output fetched from a remote
-host. Gather every secret value into one map, then redact it in a single
-`redact_output` pass. That function replaces longer values first, so a secret that contains
-another is hidden whole. Two passes in sequence can break a longer secret apart before the
-second pass sees it. Keep any diagnostics that Helmraiser adds to a tail, such as
-`red_on_base` notes, when you redact.
+Where Helmraiser redacts command output before a model reads it, it uses `loop/redact.py`.
+Today that covers scout retry feedback, including output fetched from a remote host. Verify
+and evidence tails are not redacted yet; `CURRENT_STATE.md` records this gap. Gather every
+secret value into one map, then redact it in a single `redact_output` pass. That function
+replaces longer values first, so a secret that contains another is hidden whole. Two passes
+in sequence can break a longer secret apart before the second pass sees it. Keep any
+diagnostics that Helmraiser adds to a tail, such as `red_on_base` notes, when you redact.
+New code that sends command output to a model redacts it the same way.
 
 Why: briefs, prompts and PR bodies go to hosted models, and step output can print service
 credentials or project secrets.

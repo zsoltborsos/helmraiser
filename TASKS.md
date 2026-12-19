@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-32
+Next free ID: T-34
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -108,6 +108,29 @@ Service-provided variables such as database URLs reach those models only through
 
 **Acceptance:** a decision, and if yes, implementer and reviewer prompts carry redacted tails
 with tests.
+
+### T-32 Project-level verify steps (`project-verify-steps`)
+- Status: doing
+- Updated: 2026-12-19
+- Summary: A project declares verify steps once in `project.toml`; every task runs them after its own.
+
+**Evidence:** a run spent a review round on a broken start-up-weight test that its brief's
+verify steps did not select; the full suite found it only after 8.6 minutes. A check every
+task needs must currently be copied into each brief.
+
+**Acceptance:** `[[verify]]` in `project.toml` is validated, appended to every task's verify
+(a same-named task step wins), covered by the acceptance cache key and listed in `show`.
+
+### T-33 Filter `helmraiser log` (`log-filters`)
+- Status: doing
+- Updated: 2026-12-19
+- Summary: `log --type` and `log --no-session` show a run's own events without the model session stream.
+
+**Evidence:** reading a run's verify, evidence and review events from `log --json` needs a
+hand-written filter, because model session events dominate the output.
+
+**Acceptance:** both options work for the timeline, `--json` and `--follow`, and leave
+blinded runs as blinded as before.
 
 ## Runs and the widget
 

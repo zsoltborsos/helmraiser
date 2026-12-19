@@ -1040,7 +1040,11 @@ class GovernedRun:
                         plan,
                         plan_approved=approved,
                         prompt=retry_restart_prompt(
-                            self._prompt_task(), self.retried_from or "", plan, approved
+                            task,
+                            self.retried_from or "",
+                            plan,
+                            approved,
+                            verify_steps=self.verify_steps,
                         ),
                     )
             elif stage == "verify":
@@ -2222,7 +2226,9 @@ class GovernedRun:
             else None
         )
         if prompt is None:
-            prompt = initial_prompt(self._prompt_task(), plan, approved=plan_approved)
+            prompt = initial_prompt(
+                task, plan, approved=plan_approved, verify_steps=self.verify_steps
+            )
 
         while True:
             if attempt == 2 and (held := self._pool_fallback_hold(model)):

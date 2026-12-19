@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 from helmraiser.loop.verify import VerifyResult
-from helmraiser.task.model import TaskSpec
+from helmraiser.task.model import TaskSpec, VerifyStep
+from helmraiser.task.project import effective_verify, load_project_defaults
 
 HISTORY_LINES_PER_ITERATION = 20
 REBASE_NOTE = "Rebase the run branch onto the current base branch."
@@ -50,9 +51,9 @@ def paths_block(task: TaskSpec) -> str:
     )
 
 
-def acceptance_block(task: TaskSpec) -> str:
+def acceptance_block(task: TaskSpec, *, verify_steps: tuple[VerifyStep, ...] | None = None) -> str:
     lines = ["## Acceptance", "", "Verify (all must exit 0; Helmraiser runs them after you stop):"]
-    for step in task.verify:
+    for step in task.verify if verify_steps is None else verify_steps:
         lines.append(f"- {step.name}: `{step.run}`")
     if task.evidence:
         lines += ["", "Evidence (collected by Helmraiser after verify passes):"]
@@ -61,8 +62,18 @@ def acceptance_block(task: TaskSpec) -> str:
     return "\n".join(lines)
 
 
-def initial_prompt(task: TaskSpec, plan: str | None = None, approved: bool = True) -> str:
-    prompt = f"{paths_block(task)}{task.body.strip()}\n\n{acceptance_block(task)}"
+def initial_prompt(
+    task: TaskSpec,
+    plan: str | None = None,
+    approved: bool = True,
+    *,
+    verify_steps: tuple[VerifyStep, ...] | None = None,
+) -> str:
+    """Render the first implement prompt; a preview uses the current project defaults."""
+    if verify_steps is None:
+        verify_steps = effective_verify(task, load_project_defaults(task.project))
+    acceptance = acceptance_block(task, verify_steps=verify_steps)
+    prompt = f"{paths_block(task)}{task.body.strip()}\n\n{acceptance}"
     if plan:
         if approved:
             heading = "## Approved plan"
@@ -162,14 +173,19 @@ def retry_implement_prompt(results: list[VerifyResult], reason: str) -> str:
 
 
 def retry_restart_prompt(
-    task: TaskSpec, reason: str, plan: str | None = None, approved: bool = True
+    task: TaskSpec,
+    reason: str,
+    plan: str | None = None,
+    approved: bool = True,
+    *,
+    verify_steps: tuple[VerifyStep, ...] | None = None,
 ) -> str:
     """The first prompt when retry restarts a run with no committed work."""
     return (
         f"The owner handed this run back to you after it ended failed ({reason}). "
         "Nothing is committed on the branch. The task file may have changed since: read it "
         "again. Start the task from the beginning.\n\n"
-        + initial_prompt(task, plan, approved=approved)
+        + initial_prompt(task, plan, approved=approved, verify_steps=verify_steps)
     )
 
 

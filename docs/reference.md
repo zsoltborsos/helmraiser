@@ -983,19 +983,21 @@ first conflict is chosen by pending task ID, then same-run acceptance order.
 
 Each generated draft then receives the same acceptance proposal as `intake --propose`
 and remains `status: draft` without an approval stamp or queueing. Helmraiser preflights
-its proposed verify steps first, followed by evidence steps, serially in one preflight
-on unchanged committed code, using project setup and services, the verify sandbox
-settings, a throwaway worktree, and each step's own timeout. Results are classified as
+the draft's proposed verify steps first, then any [project verify steps](#project-verify-steps)
+not overridden by name, then evidence. It runs them serially in one preflight on unchanged
+committed code, using project setup and services, the verify sandbox settings, a throwaway
+worktree, and each step's own timeout. Results are classified as
 `green`, `expected red` (a missing path the task says it creates, or an explicitly
 `red_on_base: true` step with a completed nonzero exit and its literal `red_output`
 in captured output, without a sandbox hint), `sandbox`, or `fail`. Missing/mismatched
 markers fail with a tail diagnostic; marked passes, timeouts and launch failures are
 not expected red. Sandbox hints retain precedence.
 Marked passing steps are `fail` with the same diagnostic as intake checks.
-If any step is `fail` or `sandbox`, scout asks intake once more using the original
-acceptance-free draft and those steps' names, commands, and real diagnostics (the last
-2,000 characters per output tail, after redaction: values of the project and task `env`
-and of the variables running services provide, when six characters or more, show as
+If any step, including a project verify step, is `fail` or `sandbox`, scout asks intake
+once more using the original acceptance-free draft and those steps' names, commands,
+and real diagnostics (the last 2,000 characters per output tail, after redaction: values
+of the project and task `env` and of the variables running services provide, when six
+characters or more, show as
 `<redacted:NAME>`, and the password of a `scheme://user:password@host` URL as `<redacted>`). Green and expected-red steps do not trigger a retry.
 The second proposal and preflight replace the first even if still failing. Intake notes
 retain `re-proposed after a failed acceptance check: <step names>` from the first attempt,

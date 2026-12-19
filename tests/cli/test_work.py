@@ -376,6 +376,32 @@ class TestDryRun:
         assert not Path(plan["run_dir"]).exists()
         assert Ledger(data_dir / "helmraiser.db").get_task(task_id)["status"] == "queued"
 
+    def test_project_verify_in_dry_run_prompt(
+        self, tmp_project: Path, data_dir: Path, fake_pi: FakePi
+    ):
+        task_id = queue_task(tmp_project, data_dir)
+        ledger = Ledger(data_dir / "helmraiser.db")
+        queued = ledger.get_task(task_id)
+        project_file = tmp_project / ".helmraiser" / "project.toml"
+        project_file.parent.mkdir(exist_ok=True)
+        project_file.write_text(
+            '[[verify]]\nname = "marker"\nrun = "false"\n'
+            '[[verify]]\nname = "import-weight"\nrun = "echo project"\n'
+        )
+
+        result = work("--dry-run", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 0, result.output
+        prompt = json.loads(result.output)["prompt"]
+        assert (
+            "- marker: `test -f done.txt`\n"
+            "- content: `grep -q ok done.txt`\n"
+            "- import-weight: `echo project`"
+        ) in prompt
+        assert "- marker: `false`" not in prompt
+        assert ledger.get_task(task_id) == queued
+        assert fake_pi.calls() == []
+
     def test_project_notes_are_in_dry_run_directives(
         self, tmp_project: Path, data_dir: Path, fake_pi: FakePi
     ):

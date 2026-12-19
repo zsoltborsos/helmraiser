@@ -85,6 +85,8 @@ async def test_project_verify_runs_in_task_then_project_order(
     monkeypatch.setattr(runner, "run_remote_batch", remote)
     pi = adapter(PiScript(files=[("done.txt", "ok")]))
     run, _ = make_run(task, pi)
+    # A run's prompt and execution both use the steps captured at construction.
+    project_config.write_text('[[verify]]\nname = "later"\nrun = "false"\n')
 
     outcome = await run.run()
 
@@ -98,6 +100,7 @@ async def test_project_verify_runs_in_task_then_project_order(
     prompt = pi.calls_for("implement")[0].prompt
     assert "\n".join(f"- {step.name}: `{step.run}`" for step in steps) in prompt
     assert "- marker: `false`" not in prompt
+    assert "- later: `false`" not in prompt
     assert run.task.verify == task_steps
     (started,) = ledger.events(run.run_id, types=("run_start",))
     assert started["payload"]["verify_steps"] == [

@@ -736,7 +736,7 @@ class GovernedRun:
                 pair=self._pair_claim(),
             )
             self.state.create_run(self.run_id, self.lock_topic)
-            self._event("run_start", {"task_id": task.task_id, "pi_version": self.pi_version})
+            self._record_run_start()
             if self.arm is not None:
                 self._event("experiment_arm", arm_event(self.arm, self._arm_replaced))
             for decision in self.routing_decisions:
@@ -769,6 +769,20 @@ class GovernedRun:
             ],
         }
 
+    def _record_run_start(self) -> None:
+        task_names = {step.name for step in self.task.verify}
+        self._event(
+            "run_start",
+            {
+                "task_id": self.task.task_id,
+                "pi_version": self.pi_version,
+                "verify_steps": [
+                    {"name": step.name, "source": "task" if step.name in task_names else "project"}
+                    for step in self.verify_steps
+                ],
+            },
+        )
+
     async def _run_new(self) -> RunOutcome:
         """Start a pair's second run, which its first run's claim recorded as
         ``resuming`` at stage ``new``: a fresh pipeline run, not a resume."""
@@ -785,7 +799,7 @@ class GovernedRun:
             )
             self.ledger.set_task_status(task.task_id, "running", run_id=self.run_id)
             self.state.create_run(self.run_id, self.lock_topic)
-            self._event("run_start", {"task_id": task.task_id, "pi_version": self.pi_version})
+            self._record_run_start()
             write_status(self.ledger, self.data_dir)
         except Exception:  # as for a claimed run: reconcile closes it
             self.state.release_lock(self.run_id, self.lock_topic)

@@ -70,7 +70,7 @@ async def test_in_scope_reaches_verify_and_review(make_task, make_run, ledger, v
 
 
 async def test_project_verify_runs_in_task_then_project_order(
-    make_task, make_run, monkeypatch, verify_spy
+    make_task, make_run, ledger, monkeypatch, verify_spy
 ):
     task = make_task(
         verify=[("marker", "test -f done.txt"), ("types", "true")], paths=("done.txt",)
@@ -99,6 +99,12 @@ async def test_project_verify_runs_in_task_then_project_order(
     assert "\n".join(f"- {step.name}: `{step.run}`" for step in steps) in prompt
     assert "- marker: `false`" not in prompt
     assert run.task.verify == task_steps
+    (started,) = ledger.events(run.run_id, types=("run_start",))
+    assert started["payload"]["verify_steps"] == [
+        {"name": "marker", "source": "task"},
+        {"name": "types", "source": "task"},
+        {"name": "import-weight", "source": "project"},
+    ]
 
 
 async def test_out_of_scope_feedback_then_repair(make_task, make_run, ledger, verify_spy):

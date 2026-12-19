@@ -370,6 +370,8 @@ def test_command_resolution_errors(ledger, data_dir, tmp_path, clock, ref):
     [
         pytest.param("run", "get_run", 1, [], id="resolution"),
         pytest.param("widget", "read_snapshot", 1, [], id="queued-history"),
+        pytest.param("run", "read_snapshot", 2, [1], id="run-poll"),
+        pytest.param("widget", "read_snapshot", 3, [1], id="task-poll"),
     ],
 )
 def test_wait_ledger_read_error(
@@ -400,6 +402,21 @@ def test_wait_ledger_read_error(
     else:
         assert json.loads(result.stdout) == {"error": message}
         assert not result.stderr
+
+
+def test_wait_does_not_relabel_output_error(ledger, data_dir, tmp_path, clock, monkeypatch):
+    run_id = seed_run(ledger, seed_task(ledger, tmp_path), status="landed")
+    error = BrokenPipeError("closed stdout")
+    writes = []
+
+    def echo(*args, **kwargs):
+        writes.append((args, kwargs))
+        raise error
+
+    monkeypatch.setattr(monitor.typer, "echo", echo)
+    result = invoke(run_id, data_dir, "--timeout", "0")
+    assert result.exception is error
+    assert len(writes) == 1
 
 
 @pytest.mark.parametrize("status", ["draft", "dropped", "intake"])

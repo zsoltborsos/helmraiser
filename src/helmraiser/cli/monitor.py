@@ -1114,18 +1114,18 @@ def wait(
             while True:
                 # One snapshot per poll: a pick must not land between the reads of a
                 # pair and of its runs.
-                with ledger.read_snapshot():
+                with _wait_ledger_read(ref, as_json=as_json), ledger.read_snapshot():
                     task_id, task_status = canonical_id, "queued"
                     pair: dict[str, Any] | None = None
                     states: dict[str, pairs.Arm] | None = None
                     if kind == "run":
                         run = ledger.get_run(canonical_id)
                         if run is None:
-                            _fail(f"{ref}: run no longer exists", as_json=as_json, code=2)
+                            raise _WaitRefError(f"{ref}: run no longer exists")
                     else:
                         task = ledger.get_task(canonical_id)
                         if task is None:
-                            _fail(f"{ref}: task no longer exists", as_json=as_json, code=2)
+                            raise _WaitRefError(f"{ref}: task no longer exists")
                         task_status = str(task["status"])
                         runs = [
                             r
@@ -1134,11 +1134,7 @@ def wait(
                         ]
                         run = max(runs, key=lambda r: (r["started_at"], r["run_id"]), default=None)
                         if run is None and task_status != "queued":
-                            _fail(
-                                f"{ref}: task in status {task_status} has no run",
-                                as_json=as_json,
-                                code=2,
-                            )
+                            raise _WaitRefError(f"{ref}: task in status {task_status} has no run")
                         # The task is the unit of a pair: an unpicked pair is waited
                         # for as one, a picked pair as the run its pick chose.
                         pair = ledger.pair_for_run(str(run["run_id"])) if run else None

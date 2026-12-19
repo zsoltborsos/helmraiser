@@ -994,6 +994,25 @@ def test_scout_fallback_selects_and_records_model(
     assert row["model"] == expected
 
 
+def test_findings_lens_uses_scout_fallback(
+    scout_fallback_config, tmp_project, tmp_path, fake_pi, scout_srt_log
+):
+    scout, _ = scout_fallback_config
+    data_dir = tmp_path / "data"
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        ledger.hold_provider("openai-codex", time.time() + 3600, "maintenance", manual=True)
+        fake_pi.write_script({"sessions": {"*-scout": {"text": "[]"}}})
+
+        result = run_scout(tmp_project, data_dir, "--lens", "findings")
+
+        assert result.exit_code == 0, result.output
+        (row,) = ledger.list_scouts()
+    (call,) = fake_pi.calls()
+    assert call["argv"][call["argv"].index("--model") + 1] == scout["fallback"]
+    assert row["model"] == scout["fallback"]
+    assert row["lens"] == "findings"
+
+
 @pytest.mark.parametrize(
     ("max_used", "primary_used", "fallback_used", "model_key"),
     [

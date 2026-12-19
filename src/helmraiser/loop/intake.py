@@ -1215,7 +1215,8 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
     try:
         key = ledger.upsert_task(spec, document)
     except TaskActive as exc:
-        spec.source_path.write_bytes(source_bytes)
+        if _task_file_matches(spec.source_path, document_bytes):
+            spec.source_path.write_bytes(source_bytes)
         _, advisories = _select_co_change(matches, [], eligible=False)
         return Refused(str(exc), check=prepared.check, notes=advisories)
     notes += advisories

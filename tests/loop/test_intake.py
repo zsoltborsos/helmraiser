@@ -986,6 +986,41 @@ def test_queue_task_active_restores_only_queued_writes(
     assert ledger.get_task(spec.task_id) == before
 
 
+@pytest.mark.parametrize("change", ["edit", "delete"])
+def test_queue_task_active_preserves_concurrent_file_change(
+    widget_project, configured_config, tmp_path, monkeypatch, green_check, change
+):
+    spec = _task(widget_project, configured_config)
+    path = spec.source_path
+    source = path.read_bytes()
+    edited = source + b"\nOwner edited the task file during queueing.\n"
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path, check=True)
+    assert prepared.check is not None and prepared.check["summary"] == "green"
+    ledger = Ledger(tmp_path / "ledger.db")
+    ledger.upsert_task(spec, source.decode("utf-8"))
+    before = ledger.get_task(spec.task_id)
+    assert before is not None and before["status"] == "draft"
+
+    def refuse(queued, snapshot):
+        assert queued.status == "queued"
+        assert path.read_bytes() == snapshot.encode("utf-8") != source
+        if change == "edit":
+            path.write_bytes(edited)
+        else:
+            path.unlink()
+        raise TaskActive("task already active")
+
+    monkeypatch.setattr(ledger, "upsert_task", refuse)
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    if change == "edit":
+        assert path.read_bytes() == edited
+    else:
+        assert not path.exists()
+    assert result == intake.Refused("task already active", check=prepared.check)
+    assert ledger.get_task(spec.task_id) == before
+
+
 def test_queue_saves_draft_without_an_intake_stamp(widget_project, configured_config, tmp_path):
     spec = _task(widget_project, configured_config)
     prepared = _prepare_for_queue(spec, configured_config, tmp_path, approve=False)

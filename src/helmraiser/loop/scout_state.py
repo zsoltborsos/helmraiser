@@ -10,7 +10,7 @@ from typing import Any
 
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
 from helmraiser.loop import spend
-from helmraiser.loop.routing import calculate_headroom
+from helmraiser.loop.routing import _under_max_used, calculate_headroom
 from helmraiser.task.loader import TaskLoadError, origin_from_text
 from helmraiser.utils.markdown import parse_frontmatter
 
@@ -157,6 +157,7 @@ def select_scout_model(
 ) -> str:
     """Return the first usable scout model, or explain why none can start."""
     scout = _routing_scout(config)
+    max_used = scout.get("max_used")
     candidates = [str(scout.get("model") or "").strip()]
     fallback = scout.get("fallback")
     if isinstance(fallback, str) and (fallback := fallback.strip()):
@@ -172,12 +173,17 @@ def select_scout_model(
             reasons.append(
                 f"scout subscription is not configured: {model or 'routing.scout.model (unset)'}"
             )
-        elif provider in holds:
+            continue
+        if provider in holds:
             reasons.append(f"scout subscription is held: {model}")
-        elif not headroom.get(provider, {}).get("has_headroom"):
-            reasons.append(f"scout subscription has no headroom: {model}")
-        else:
+            continue
+        figures = headroom.get(provider, {})
+        if figures.get("has_headroom") or _under_max_used(figures, max_used):
             return model
+        reason = "scout subscription has no headroom"
+        if max_used is not None:
+            reason += f" and is used at or above max_used {max_used}"
+        reasons.append(f"{reason}: {model}")
     raise ScoutError("; ".join(reasons), wait_reason="no headroom")
 
 

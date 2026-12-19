@@ -757,6 +757,40 @@ def test_scout_fallback_selects_and_records_model(
     assert row["model"] == expected
 
 
+@pytest.mark.parametrize(
+    ("max_used", "primary_used", "fallback_used", "model_key"),
+    [
+        (0.85, 0.60, 0.60, "model"),
+        (0.85, 0.90, 0.60, "fallback"),
+        (0.10, 0.10, 0.90, "model"),
+    ],
+)
+def test_scout_max_used_selects_and_records_model(
+    scout_fallback_config,
+    tmp_project,
+    tmp_path,
+    fake_pi,
+    scout_srt_log,
+    max_used,
+    primary_used,
+    fallback_used,
+    model_key,
+):
+    scout, fractions = scout_fallback_config
+    scout["max_used"] = max_used
+    fractions.update({"openai-codex": primary_used, "opencode-go": fallback_used})
+    data_dir = tmp_path / "data"
+    fake_pi.write_script({"sessions": {"*-scout": {"text": "[]"}}})
+
+    result = run_scout(tmp_project, data_dir)
+
+    assert result.exit_code == 0, result.output
+    (call,) = fake_pi.calls()
+    assert call["argv"][call["argv"].index("--model") + 1] == scout[model_key]
+    (row,) = Ledger(data_dir / "helmraiser.db").list_scouts()
+    assert row["model"] == scout[model_key]
+
+
 def test_scout_fallback_force_still_requires_usable_model(
     scout_fallback_config, tmp_project, tmp_path, fake_pi, scout_srt_log
 ):

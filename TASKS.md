@@ -60,17 +60,6 @@ review, which nothing tracks. The routine-checks trial and the scout fallback mo
 held or out of headroom, reports only findings that are still open in the code and not
 recorded anywhere, as drafts.
 
-### T-5 Decide the remote host's slot count
-- Status: waiting
-- Updated: 2026-12-16
-- Summary: Review how loaded the remote test machine gets, then keep or change how many batches it runs at once.
-
-**Evidence:** several heavy batches at once made timing-sensitive tests fail on the host
-(such as `test_retry_uses_remaining_timeout`, KI-11). Its load is reviewed on 2026-12-20
-([remote hosts](docs/design/remote-hosts.md)).
-
-**Acceptance:** the host's slot count is kept or changed, with the reason recorded in
-CURRENT_STATE.md.
 
 ### T-6 Decide the live implement effort
 - Status: waiting

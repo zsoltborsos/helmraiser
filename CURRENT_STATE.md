@@ -161,6 +161,12 @@ then a machine-wide cap, `max_preflight_checks` (default 2); the worker counts e
 check as one slot. A waiting check prints who it waits for (project, task, start time), also in
 `--json`, and `--no-wait` exits 4 with that notice instead of waiting.
 
+The remote host keeps 4 slots (decided 2026-12-19). In the 7 days before, it ran 414 batches
+and was busy 17 of 168 hours: one batch at a time for 15.3 h, two for 1.6 h, three for 0.2 h,
+never four, with no fallback for want of a slot. The slot count does not limit its use; the
+amount of work sent to it does. Revisit if timing-sensitive tests start failing only on the
+host (KI-11).
+
 **Remote hosts** (landed 2026-12-13; see `docs/reference.md` "Remote hosts"): a project opted in
 with `helmraiser host enable` sends each verify batch and the evidence batch of a
 governed run to the first registered host with a free slot, over SSH (`helmraiser host-exec` on

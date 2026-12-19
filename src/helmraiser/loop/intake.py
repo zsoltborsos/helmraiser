@@ -1129,9 +1129,17 @@ def _with_scope_additions(spec: TaskSpec, key: str, additions: list[str]) -> Tas
     )
 
 
+def _task_file_matches(path: Path, expected: bytes) -> bool:
+    try:
+        return path.read_bytes() == expected
+    except FileNotFoundError:
+        return False
+
+
 def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queued | Refused:
     """Save the prepared draft or queued task to its file and the ledger."""
     spec = prepared.spec_for_save
+    source_bytes = prepared.source_text.encode("utf-8")
     notes: list[str] = []
     never = never_startable(config, spec)
     if never is not None:
@@ -1147,8 +1155,19 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
         else:
             notes.append(_never_startable_warning(never))
     matches = prepared.co_change_matches()
+
+    def stale_task_file() -> Refused:
+        _, advisories = _select_co_change(matches, [], eligible=False)
+        return Refused(
+            f"task file for {spec.id} changed or disappeared during intake; rerun intake",
+            check=prepared.check,
+            notes=notes + advisories,
+        )
+
     if spec.status == "draft":
         _, advisories = _select_co_change(matches, [], eligible=False)
+        if not _task_file_matches(spec.source_path, source_bytes):
+            return stale_task_file()
         write_task(spec, spec.source_path)
         try:
             key = ledger.upsert_task(spec, spec.source_path.read_text(encoding="utf-8"))
@@ -1188,15 +1207,18 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
             return Refused("augmented task is not valid", errors)
     if not prepared.edited:
         notes += _scope_warnings(spec)
-    notes += advisories
     document = render_task(spec)
-    spec.source_path.write_bytes(document.encode("utf-8"))
+    document_bytes = document.encode("utf-8")
+    if not _task_file_matches(spec.source_path, source_bytes):
+        return stale_task_file()
+    spec.source_path.write_bytes(document_bytes)
     try:
         key = ledger.upsert_task(spec, document)
     except TaskActive as exc:
-        spec.source_path.write_bytes(prepared.source_text.encode("utf-8"))
+        spec.source_path.write_bytes(source_bytes)
         _, advisories = _select_co_change(matches, [], eligible=False)
         return Refused(str(exc), check=prepared.check, notes=advisories)
+    notes += advisories
     if additions:
         notes.append("Added related tests to paths: " + ", ".join(additions))
         if omitted:

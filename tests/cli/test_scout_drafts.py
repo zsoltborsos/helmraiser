@@ -132,6 +132,31 @@ def _seed_findings_lens_run(
 
 
 class TestScoutInputs:
+    def test_findings_lens_scout_inputs(
+        self, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("helmraiser.loop.scout._leeboard_brief", lambda repo: None)
+        with Ledger(tmp_path / "ledger.db") as ledger:
+            _seed_findings_lens_run(ledger, tmp_project, "recent")
+            default = collect_scout_inputs(tmp_project, ledger, ())
+            docs = collect_scout_inputs(tmp_project, ledger, (), lens="docs")
+            inputs = collect_scout_inputs(
+                tmp_project, ledger, (), lens="findings", now=FINDINGS_LENS_NOW
+            )
+            with monkeypatch.context() as clock:
+                clock.setattr(time, "time", lambda: FINDINGS_LENS_NOW)
+                assert collect_scout_inputs(tmp_project, ledger, (), lens="findings") == inputs
+
+        assert "review_findings" not in default
+        assert docs == default
+        review_findings = inputs["review_findings"]
+        assert inputs == {**default, "review_findings": review_findings}
+        (run,) = review_findings["runs"]
+        assert run["run_id"] == "recent"
+        assert run["findings"] == [FINDINGS_LENS_FINDING]
+        prompt = build_scout_prompt(inputs, 3)
+        assert json.loads(prompt.split("Scout inputs:\n", 1)[1]) == inputs
+
     def test_findings_lens_window_and_metadata(self, tmp_path: Path):
         project = tmp_path / "repo"
         now = FINDINGS_LENS_NOW

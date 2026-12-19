@@ -23,6 +23,7 @@ from helmraiser.loop.preflight import classify_preflight_step as classify_prefli
 from helmraiser.loop.preflight import create_throwaway_worktree, remove_throwaway_worktree
 from helmraiser.loop.preflight import failed_scout_preflight as failed_scout_preflight
 from helmraiser.loop.preflight import normalize_scout_preflight as normalize_scout_preflight
+from helmraiser.loop.scout_findings import collect_review_findings
 from helmraiser.loop.scout_state import DROP_CLASSES as DROP_CLASSES
 from helmraiser.loop.scout_state import ScoutError as ScoutError
 from helmraiser.loop.scout_state import _routing_scout, select_scout_model
@@ -203,6 +204,9 @@ def collect_scout_inputs(
     ledger: Ledger,
     exclusions: tuple[str, ...],
     project_notes: str | None = None,
+    *,
+    lens: str = "state",
+    now: float | None = None,
 ) -> dict[str, Any]:
     project = str(repo.resolve())
     tasks = ledger.list_tasks(project=project)
@@ -224,7 +228,7 @@ def collect_scout_inputs(
                 "class": draft_drop_class(frontmatter),
             }
         )
-    return {
+    inputs: dict[str, Any] = {
         "project": project,
         "state_documents": _state_documents(repo),
         "recent_commits": _recent_log(repo),
@@ -234,6 +238,11 @@ def collect_scout_inputs(
         "leeboard": _leeboard_brief(repo),
         "project_notes": project_notes,
     }
+    if lens == "findings":
+        inputs["review_findings"] = collect_review_findings(
+            ledger, project, time.time() if now is None else now
+        )
+    return inputs
 
 
 def build_scout_prompt(inputs: dict[str, Any], cap: int) -> str:
@@ -771,7 +780,9 @@ def execute_scout(
         defaults = load_project_defaults(repo)
         notes = read_project_notes(repo)
         project_notes = notes.text if notes is not None else None
-        inputs = collect_scout_inputs(repo, ledger, defaults.scout_exclude, project_notes)
+        inputs = collect_scout_inputs(
+            repo, ledger, defaults.scout_exclude, project_notes, lens=lens, now=current_time
+        )
         prompt = build_scout_prompt(inputs, limit)
         expected_worktree = worktree_manager(repo).path_for("scout", scout_id)
         worktree = expected_worktree

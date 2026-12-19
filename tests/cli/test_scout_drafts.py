@@ -920,6 +920,16 @@ def cli_config(monkeypatch: pytest.MonkeyPatch, configured_config: dict) -> dict
     return config
 
 
+INTERRUPTED_SCOUT_ID = "00000000-0000-4000-8000-000000000001"
+
+
+@pytest.fixture
+def interrupted_scout_config(cli_config: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cli_config["worktree_root"] = str(tmp_path / "worktrees")
+    monkeypatch.setattr("helmraiser.task.project.load_config", lambda: cli_config)
+    monkeypatch.setattr("helmraiser.loop.scout.find_lb", lambda: None)
+
+
 def run_scout(repo: Path, data_dir: Path, *args: str):
     return runner.invoke(
         app,
@@ -1146,6 +1156,87 @@ def test_scout_fallback_session_failure_holds_only_on_quota(
         }
     else:
         assert holds == {}
+
+
+@pytest.mark.usefixtures("interrupted_scout_config")
+class TestScoutInterruption:
+    @pytest.mark.parametrize("point", ["draft-committed", "intake-uncommitted"])
+    def test_scout_interrupt_preserves_recorded_draft(
+        self, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, point: str
+    ):
+        from helmraiser.loop.intake import IntakeOutcome
+        from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
+
+        data_dir = tmp_path / "data"
+        worktrees: list[Path] = []
+
+        def capture_worktree(path: Path) -> None:
+            assert path != tmp_project and path.is_dir()
+            worktrees.append(path)
+
+        script = PiScript(final_text=json.dumps([candidate()]), action=capture_worktree)
+        adapter = ScriptedPiAdapter({"scout": script})
+        monkeypatch.setattr(scout_commands, "get_scout_adapter", lambda *_: adapter)
+
+        def propose(spec, **kwargs):
+            assert point == "intake-uncommitted"
+            return IntakeOutcome(spec=spec, proposal={}, notes=[], errors=[])
+
+        monkeypatch.setattr(scout_commands, "run_intake", propose)
+        monkeypatch.setattr(
+            scout_commands,
+            "run_acceptance_check",
+            lambda *a, **kw: pytest.fail("unexpected preflight"),
+        )
+        if point == "draft-committed":
+            create = Ledger.create_scout_draft
+
+            def interrupted_create(ledger, *args, **kwargs):
+                create(ledger, *args, **kwargs)
+                raise KeyboardInterrupt
+
+            monkeypatch.setattr(Ledger, "create_scout_draft", interrupted_create)
+        else:
+
+            def interrupted_intake(ledger, task_id, *, status, **kwargs):
+                assert status == "proposed"
+                with ledger._write() as conn:
+                    conn.execute(
+                        "UPDATE scout_drafts SET intake_status = ? WHERE task_id = ?",
+                        (status, task_id),
+                    )
+                    raise KeyboardInterrupt
+
+            monkeypatch.setattr(Ledger, "set_scout_draft_intake", interrupted_intake)
+
+        result = run_scout(
+            tmp_project, data_dir, "--force", "--scout-id", INTERRUPTED_SCOUT_ID, "--lens", "docs"
+        )
+
+        (worktree,) = worktrees
+        assert not worktree.exists()
+        assert result.exit_code == 1, result.output
+        payload = json.loads(result.output)
+        assert (payload["outcome"], payload["error"]) == ("failed", "interrupted")
+        assert (payload["scout_id"], payload["lens"]) == (INTERRUPTED_SCOUT_ID, "docs")
+        path = tmp_project / ".helmraiser/tasks/tighten-parser.md"
+        assert path.is_file()
+        assert payload["written_paths"] == [str(path)]
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            (task,) = ledger.list_tasks(status="draft")
+            task_id = task["task_id"]
+            draft = ledger.get_scout_draft(task_id)
+            row = ledger.get_scout(INTERRUPTED_SCOUT_ID)
+        assert payload["written_task_ids"] == [task_id]
+        assert draft is not None and draft["scout_id"] == INTERRUPTED_SCOUT_ID
+        assert draft["intake_status"] == "pending"
+        assert row is not None and row["ended_at"] is not None
+        assert (row["outcome"], row["error"], row["lens"]) == ("failed", "interrupted", "docs")
+        assert row["drafts_written"] == [task_id]
+        assert row["report_path"] == payload["report_path"]
+        report = Path(row["report_path"]).read_text()
+        assert f"## Drafted\n\n- `{task_id}`\n" in report
+        assert "## Failure\n\ninterrupted" in report
 
 
 class TestScoutCommand:

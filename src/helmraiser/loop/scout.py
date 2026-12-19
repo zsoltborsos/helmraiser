@@ -773,6 +773,7 @@ def execute_scout(
     skipped: list[str] = []
     rejected: list[str] = []
     preparations: list[dict[str, Any]] = []
+    prepared: list[tuple[ScoutCandidate, Path, str, TaskSpec]] = []
     usage = _usage_dict(0, 0, 0.0)
     raw_tail: str | None = None
     worktree: Path | None = None
@@ -833,7 +834,6 @@ def execute_scout(
                 if declarations:
                     pending.append((str(row["id"]), parse_paths(declarations)))
         accepted: list[tuple[str, tuple[str, ...]]] = []
-        prepared = []
         for candidate in candidates:
             if candidate.needs_owner_ruling:
                 continue
@@ -982,8 +982,21 @@ def execute_scout(
             report_path=str(report_path),
             usage=usage,
         )
-    except Exception as exc:  # persist every started-scout failure before returning
-        error = str(exc)
+    except (Exception, KeyboardInterrupt) as exc:
+        if isinstance(exc, KeyboardInterrupt):
+            error = "interrupted"
+            # Roll back any write interrupted before commit; the next call reopens the ledger.
+            ledger.close()
+            if len(written_paths) < len(prepared):
+                # A draft can commit before both pieces of bookkeeping are appended.
+                _, path, _, spec = prepared[len(written_paths)]
+                draft = ledger.get_scout_draft(spec.task_id)
+                if draft is not None and draft["scout_id"] == scout_id:
+                    if spec.task_id not in written_ids:
+                        written_ids.append(spec.task_id)
+                    written_paths.append(str(path))
+        else:
+            error = str(exc)
         report_path.write_text(
             render_scout_report(
                 scout_id=scout_id,

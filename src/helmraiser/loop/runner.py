@@ -129,6 +129,7 @@ from helmraiser.task.project import (
     ServiceSpec,
     effective_env,
     effective_setup,
+    effective_verify,
     expand_env,
     load_project_defaults,
     worktree_manager,
@@ -479,6 +480,7 @@ class GovernedRun:
         self.review_min_minutes = int(config.get("review_min_minutes", 10))
         self.setup_timeout = int(config.get("setup_timeout", DEFAULT_SETUP_TIMEOUT))
         self.setup = effective_setup(task, defaults)
+        self.verify_steps = effective_verify(task, defaults)
         self.setup_config = defaults.setup_config
         self.setup_sandbox = (
             None
@@ -1023,7 +1025,9 @@ class GovernedRun:
                     status, reason = await self._finish_from_implement(
                         plan,
                         plan_approved=approved,
-                        prompt=retry_restart_prompt(task, self.retried_from or "", plan, approved),
+                        prompt=retry_restart_prompt(
+                            self._prompt_task(), self.retried_from or "", plan, approved
+                        ),
                     )
             elif stage == "verify":
                 status, reason = await self._finish_from_verify(plan)
@@ -1118,7 +1122,7 @@ class GovernedRun:
         assert self.rework_request is not None
         approved = self._plan_approved()
         prompt = rework_prompt(
-            self.task,
+            self._prompt_task(),
             self.rework_request["note"] if note is None else note,
             self.rework_request["findings"],
             rebase_onto=self.rebase_onto,
@@ -1194,7 +1198,9 @@ class GovernedRun:
                     stage="implement",
                 )
                 assert self.base_commit is not None
-                prompt = pool_review_fix_prompt(self.task, self.verdict.findings, self.base_commit)
+                prompt = pool_review_fix_prompt(
+                    self._prompt_task(), self.verdict.findings, self.base_commit
+                )
             elif needs_feedback:
                 prompt = review_feedback_prompt(self.verdict.findings)
             else:
@@ -1233,7 +1239,7 @@ class GovernedRun:
                 stage="implement",
             )
             prompt = escalation_prompt(
-                self.task, self.ledger.iterations(self.run_id), self.base_commit or "HEAD"
+                self._prompt_task(), self.ledger.iterations(self.run_id), self.base_commit or "HEAD"
             )
             prompt += "\n\n" + review_feedback_prompt(self.verdict.findings)
             completed = await self._run_review_round(
@@ -1886,7 +1892,7 @@ class GovernedRun:
             base=self.base_commit,
             kind=kind,
             log_prefix=log_prefix,
-            steps=self.task.verify if kind == "verify" else self.task.evidence,
+            steps=self.verify_steps if kind == "verify" else self.task.evidence,
             env=self.task_env,
             setup=setup,
             services=self.service_specs,
@@ -1943,7 +1949,7 @@ class GovernedRun:
             # The remote client decodes results according to the batch kind.
             return cast(list[VerifyResult], remote)
         results = run_verify(
-            self.task.verify,
+            self.verify_steps,
             self.worktree,
             self.run_id,
             self.tail_lines,
@@ -2060,6 +2066,10 @@ class GovernedRun:
 
     # ── step 5: plan stage (spec §4.6) ──────────────────────────────────
 
+    def _prompt_task(self) -> TaskSpec:
+        """Give acceptance prompts the effective gates without changing the saved task."""
+        return replace(self.task, verify=self.verify_steps)
+
     async def _plan(self, *, wait_for_approval: bool) -> str | None:
         task = self.task
         assert self.worktree is not None
@@ -2080,7 +2090,7 @@ class GovernedRun:
             encoding="utf-8",
         )
         res = await self._spawn(
-            plan_prompt(task, wait_for_approval=wait_for_approval),
+            plan_prompt(self._prompt_task(), wait_for_approval=wait_for_approval),
             session_id,
             model,
             1,
@@ -2198,7 +2208,7 @@ class GovernedRun:
             else None
         )
         if prompt is None:
-            prompt = initial_prompt(task, plan, approved=plan_approved)
+            prompt = initial_prompt(self._prompt_task(), plan, approved=plan_approved)
 
         while True:
             if attempt == 2 and (held := self._pool_fallback_hold(model)):
@@ -2396,14 +2406,14 @@ class GovernedRun:
                     escalation_payload["reason"] = escalation_reason
                 self._event("escalated", escalation_payload, stage="implement")
                 prompt = escalation_prompt(
-                    task, self.ledger.iterations(self.run_id), self.base_commit
+                    self._prompt_task(), self.ledger.iterations(self.run_id), self.base_commit
                 )
                 if self.rework_request is not None:
                     # The fallback has a separate session: carry the owner's request
                     # explicitly rather than relying on the primary's conversation.
                     prompt = (
                         rework_prompt(
-                            task,
+                            self._prompt_task(),
                             self.rework_request["note"],
                             self.rework_request["findings"],
                             rebase_onto=self.rebase_onto,

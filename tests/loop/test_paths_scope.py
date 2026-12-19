@@ -9,6 +9,7 @@ import pytest
 
 from helmraiser.loop import runner
 from helmraiser.loop.report import build_report, render_report
+from helmraiser.task.model import VerifyStep
 from tests.loop.test_evidence_review_merge import verdict_text
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
@@ -66,6 +67,38 @@ async def test_in_scope_reaches_verify_and_review(make_task, make_run, ledger, v
         0
     ].prompt.index("## Goal")
     assert "src/**" in pi.calls_for("review")[0].prompt
+
+
+async def test_project_verify_runs_in_task_then_project_order(
+    make_task, make_run, monkeypatch, verify_spy
+):
+    task = make_task(
+        verify=[("marker", "test -f done.txt"), ("types", "true")], paths=("done.txt",)
+    )
+    project_config = task.project / ".helmraiser" / "project.toml"
+    project_config.parent.mkdir(exist_ok=True)
+    project_config.write_text(
+        '[[verify]]\nname = "marker"\nrun = "false"\n'
+        '[[verify]]\nname = "import-weight"\nrun = "echo project"\n'
+    )
+    remote = Mock(return_value=None)
+    monkeypatch.setattr(runner, "run_remote_batch", remote)
+    pi = adapter(PiScript(files=[("done.txt", "ok")]))
+    run, _ = make_run(task, pi)
+
+    outcome = await run.run()
+
+    task_steps = (VerifyStep("marker", "test -f done.txt"), VerifyStep("types", "true"))
+    steps = (*task_steps, VerifyStep("import-weight", "echo project"))
+    assert outcome.status == "awaiting_approval"
+    assert [
+        call.args[0].steps for call in remote.call_args_list if call.args[0].kind == "verify"
+    ] == [steps]
+    assert [call.args[0] for call in verify_spy.call_args_list] == [steps]
+    prompt = pi.calls_for("implement")[0].prompt
+    assert "\n".join(f"- {step.name}: `{step.run}`" for step in steps) in prompt
+    assert "- marker: `false`" not in prompt
+    assert run.task.verify == task_steps
 
 
 async def test_out_of_scope_feedback_then_repair(make_task, make_run, ledger, verify_spy):

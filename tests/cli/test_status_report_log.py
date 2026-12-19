@@ -2065,6 +2065,62 @@ class TestLog:
         assert events[0]["payload"]["message"]["role"] == "assistant"
         assert events[1]["type"] == "run_end" and events[1]["stage"] is None
 
+    @pytest.mark.parametrize("as_json", [False, True], ids=["timeline", "jsonl"])
+    def test_log_filter_timeline_and_jsonl(
+        self, ledger: Ledger, data_dir: Path, tmp_project: Path, as_json: bool
+    ):
+        task_id = seed_task(ledger, tmp_project)
+        run_id = seed_run(
+            ledger, task_id, "r-1", "landed", started_at=time.time(), ended_at=time.time()
+        )
+        first = ledger.append_event(run_id, "helmraiser", "verify_result", {"passed": False})
+        message = ledger.append_event(run_id, "pi", "message_end", {}, session_id="r-1-implement")
+        future = ledger.append_event(run_id, "pi", "pi_future_event", {"type": "verify_result"})
+        session_verify = ledger.append_event(run_id, "pi", "verify_result", {})
+        extra = ledger.append_event(run_id, "helmraiser", "verify_result_extra", {})
+        evidence = ledger.append_event(run_id, "helmraiser", "evidence_result", {})
+        last = ledger.append_event(run_id, "helmraiser", "verify_result", {"passed": True})
+        ids = [first, message, future, session_verify, extra, evidence, last]
+
+        if as_json:
+            unfiltered = {event["id"]: event for event in ledger.events(run_id)}
+        else:
+            baseline = invoke("log", run_id, data_dir=data_dir)
+            assert baseline.exit_code == 0, baseline.output
+            lines = baseline.output.splitlines()
+            assert [int(line.split()[1]) for line in lines] == ids
+            unfiltered = dict(zip(ids, lines))
+
+        cases = [
+            (["--type", "verify_result"], [first, session_verify, last]),
+            (
+                ["--type", "evidence_result", "--type", "verify_result"],
+                [first, session_verify, evidence, last],
+            ),
+            (["--no-session"], [first, extra, evidence, last]),
+            (["--type", "verify_result", "--no-session"], [first, last]),
+            (["--type", "never_recorded"], []),
+            (["--type", "verify"], []),
+            (["--type", "message_end", "--no-session"], []),
+            (["--since-id", str(first), "--type", "verify_result", "--no-session"], [last]),
+        ]
+        output_args = ["--json"] if as_json else []
+        for options, expected_ids in cases:
+            result = invoke("log", run_id, *output_args, *options, data_dir=data_dir)
+            assert result.exit_code == 0, (options, result.output)
+            if not expected_ids:
+                assert result.output == "", options
+            lines = result.output.splitlines()
+            actual = [json.loads(line) for line in lines] if as_json else lines
+            assert actual == [unfiltered[event_id] for event_id in expected_ids], options
+
+    def test_log_filter_help(self, data_dir: Path, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("COLUMNS", "120")
+        result = invoke("log", "--help", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        help_text = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+        assert "--type" in help_text and "--no-session" in help_text
+
     def test_follow_stops_on_terminal_run(
         self, ledger: Ledger, data_dir: Path, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
     ):

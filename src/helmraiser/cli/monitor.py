@@ -1260,21 +1260,36 @@ def log(
         False, "--follow", "-f", help="Poll until the run is terminal or awaiting approval"
     ),
     since_id: int = typer.Option(0, "--since-id", help="Only events with id > N"),
+    event_types: list[str] = typer.Option(
+        [], "--type", help="Only this exact event type; repeatable"
+    ),
+    no_session: bool = typer.Option(
+        False, "--no-session", help="Exclude pi session events (source: pi)"
+    ),
     interval: float = typer.Option(2.0, "--interval", help="Poll interval for --follow (s)"),
     as_json: bool = typer.Option(False, "--json", help="JSONL, one event per line"),
     reveal: bool = typer.Option(False, "--reveal", help=REVEAL_HELP),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
-    """Print a run's ledger events as a timeline (or JSONL with --json). Until its pair
-    is picked, a paired run's events show ``hidden`` for its arm, models and provider,
-    and for everything a pi session recorded but the event's type."""
+    """Print a run's ledger events as a timeline (or JSONL with --json).
+
+    Repeat --type to match any of the exact types listed. --no-session excludes
+    pi session events by source.
+
+    Until its pair is picked, a paired run's events show ``hidden`` for its arm,
+    models and provider, and for everything a pi session recorded but the event's type.
+    """
     ledger = open_ledger(data_dir)
     row = _find_run(ledger, run, as_json=as_json)
     run_id = str(row["run_id"])
     blind = _blind(ledger, row, reveal=reveal)
+    types = tuple(event_types)
+    exclude_sources = ("pi",) if no_session else ()
     last = since_id
     while True:
-        for event in ledger.events(run_id, since_id=last):
+        for event in ledger.events(
+            run_id, since_id=last, types=types, exclude_sources=exclude_sources
+        ):
             last = int(event["id"])
             if blind is not None:
                 event = blind.event(event)

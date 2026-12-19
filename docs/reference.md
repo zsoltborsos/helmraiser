@@ -1363,7 +1363,7 @@ punctuation-only input prints an empty line. Leave `test_slug.py` unchanged.
 | `delivery` | no | `merge` (default) or `pr`; new PR runs safely synchronize the base from its configured upstream (see [Policies](#policies)) |
 | `base` | no | Local branch from which to create the run worktree and target delivery; defaults to the primary checkout's current branch; PR synchronization never resets an ahead/diverged base |
 | `isolation` | no | `process` (default), `none` or `vm`; intake keeps the file's isolation unless the proposal is stronger |
-| `verify` | to queue | List of `{name, run, timeout, sandbox, red_on_base, red_output}` (`red_on_base` is an optional boolean, default false; optional `red_output` must be a non-whitespace string and is allowed only with `red_on_base: true`; timeout defaults to 300 s); a bare string is also accepted |
+| `verify` | to queue | List of `{name, run, timeout, sandbox, red_on_base, red_output}` (`red_on_base` is an optional boolean, default false; optional `red_output` must be a non-whitespace string and is allowed only with `red_on_base: true`; timeout defaults to 300 s); a bare string is also accepted. See [Project verify steps](#project-verify-steps) for additional steps. |
 | `evidence` | for `auto` | List of `{name, run, artifacts, criteria, timeout, sandbox, red_on_base, red_output}` (`red_on_base` is an optional boolean, default false; optional `red_output` must be a non-whitespace string and is allowed only with `red_on_base: true`; timeout defaults to 600 s); commands write into `$HELMRAISER_EVIDENCE_DIR`. Both red fields affect base acceptance checks only, never implementation-run success criteria (also true for verify) |
 | `models` | no | Per-task profile override, e.g. `implement: provider/id:thinking`; overrides the project's `[models]` and the config's `profiles` |
 | `budget` | no | Per-task override of `max_cost_usd`, `max_minutes`, `max_iterations` |
@@ -1646,6 +1646,32 @@ npm_config_store_dir = "/data/.pnpm-store"
 write = ["$npm_config_store_dir"]
 allowed_domains = ["registry.npmjs.org"]
 ```
+
+### Project verify steps
+
+Use `[[verify]]` for checks shared by the project's tasks:
+
+```toml
+[[verify]]
+name = "import-weight"
+run = ".venv/bin/python -m pytest -q --no-cov -p no:cacheprovider -m import_weight"
+```
+
+Each entry needs a non-blank string `name` and `run`. Names must be unique within the
+project list; `task-paths` is reserved for the path scope check. `timeout` is a positive
+integer in seconds (default 300). Omit `sandbox` for normal isolation; the only explicit
+value is `"host"`, which requires `[defaults] require_approval = true`. Unknown fields,
+including `red_on_base` and `red_output`, are rejected.
+
+A task's own verify steps come first, followed by the project steps in declaration order.
+A task step with the exact same name (case-sensitive) replaces the project step and keeps
+its position in the task's list. A queued task still needs at least one step of its own.
+`intake` still proposes and saves only the task's own steps. The runner reads the project
+steps when it builds the run, not from the task snapshot.
+
+`intake --check` and scout acceptance checks run this effective verify list, then evidence.
+Changing the effective list invalidates cached intake passes, including changes to its order.
+Standalone `preflight` still runs only the commands explicitly supplied to it.
 
 ### Co-change rules
 
@@ -3037,6 +3063,12 @@ latest rework: `{result, step, error, at}`, with `result` `merged`, `failed` or 
 reviewer recorded them, `[]` when none), or null before a review; it is JSON only.
 `warnings` lists why a limit is unknown: an unreadable snapshot leaves each `limit` null.
 `hosts` reports [remote batches and local fallbacks](#batch-placement-and-results).
+`verify_steps` is the ordered list of `{name, source}` objects (`source` is `task` or
+`project`) recorded in the latest `run_start` event. It lists the steps selected at start,
+not the current `project.toml` or changes on later resumes. JSON returns `null` if the
+latest start did not record the list or there is no start event; text omits the line in
+either case. Otherwise text prints, for example, `verify_steps: lint, types, import-weight (project)`.
+The list is also visible in a blinded single-run view.
 
 | `limits` key | `used` | `limit` |
 |--------------|--------|---------|

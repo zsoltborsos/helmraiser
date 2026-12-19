@@ -60,6 +60,11 @@ PYTHONDONTWRITEBYTECODE = "1"
 # implement = "opencode-go/deepseek-v4.1-flash:medium"
 # fallback = "openai-codex/gpt-6.1-sol:high"
 
+# Optional: project verify runs after task verify; a same-named task step wins.
+# [[verify]]
+# name = "import-weight"
+# run = ".venv/bin/python -m pytest -q --no-cov -p no:cacheprovider -m import_weight"
+
 # Optional: include a workflow's hash-pin test when intake first queues a task.
 # [[co_change]]
 # when = "workflows/*.yaml"

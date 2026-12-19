@@ -1259,25 +1259,33 @@ class TestRunPreflight:
         assert_cleaned_up(tmp_project, tmp_path / "data", payload)
 
     @pytest.mark.parametrize("configured", [False, True])
-    def test_temporary_run_directory(
+    def test_private_tmp_local(
         self, tmp_project, tmp_path, config, srt_log, monkeypatch, configured
     ):
         root = tmp_path / "temporary"
-        root.mkdir()
         monkeypatch.setattr(tempfile, "gettempdir", lambda: str(root))
         if configured:
             config.setdefault("isolation", {})["tmpdir"] = str(root)
         else:
+            root.mkdir()
             config.setdefault("isolation", {}).pop("tmpdir", None)
-        payload = run_preflight(
-            tmp_project,
-            ['test -d "$HELMRAISER_EVIDENCE_DIR" && echo "$HELMRAISER_EVIDENCE_DIR"'],
-            config=config,
-            data_dir=tmp_path / "data",
-        )
+        previous = os.umask(0o022)
+        try:
+            payload = run_preflight(
+                tmp_project,
+                [
+                    'test -d "$HELMRAISER_EVIDENCE_DIR" && '
+                    "stat -c '%a' -- \"${HELMRAISER_EVIDENCE_DIR%/*}\" && "
+                    'echo "$HELMRAISER_EVIDENCE_DIR"'
+                ],
+                config=config,
+                data_dir=tmp_path / "data",
+            )
+        finally:
+            os.umask(previous)
         folder = root / f"helmraiser-preflight-{payload['run_id']}"
         assert payload["ok"]
-        assert payload["commands"][0]["tail"] == str(folder / "evidence")
+        assert payload["commands"][0]["tail"].splitlines() == ["700", str(folder / "evidence")]
         assert Path(srt_calls(srt_log)[0]["argv"][1]).parent == folder
         assert not folder.exists()
         assert root.exists()

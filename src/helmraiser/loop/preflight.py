@@ -12,6 +12,7 @@ Ctrl-C. Nothing is written to the ledger.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
 import signal
@@ -514,7 +515,15 @@ def _run_preflight_in_slot(
     candidates: list[hosts.Host] | None = []
     running: list[RunningService] = []
     local = worktree_created = False
+    rundir_created = False
     try:
+        try:
+            temp_root.mkdir(parents=True, exist_ok=True)
+            os.mkdir(rundir.path, 0o700)
+        except OSError as exc:
+            payload["error"] = f"could not create preflight temporary directory: {exc}"
+            return payload
+        rundir_created = True
         try:
             candidates = hosts.hosts_for_project(config, repo, "verify")
         except (OSError, RuntimeError, ValueError):
@@ -638,7 +647,8 @@ def _run_preflight_in_slot(
                     config, repo, data_dir, run_id, candidates or (), on_event
                 )
         finally:
-            shutil.rmtree(rundir.path, ignore_errors=True)
+            if rundir_created:
+                shutil.rmtree(rundir.path, ignore_errors=True)
 
 
 def run_preflight(

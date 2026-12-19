@@ -169,6 +169,9 @@ known issue.
 - Updated: 2026-12-19
 - Summary: Fixes KI-21: create the check's temporary folder as owner-only before any step runs.
 
+**Evidence:** run review on 2026-12-18 found the folder created with default permissions
+(KI-21); the local check path has the same pattern.
+
 **Acceptance:** the folder is 0700 while local steps run and while fetched host logs exist, and
 a pre-existing folder of the same name is refused.
 

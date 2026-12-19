@@ -109,18 +109,6 @@ Service-provided variables such as database URLs reach those models only through
 **Acceptance:** a decision, and if yes, implementer and reviewer prompts carry redacted tails
 with tests.
 
-### T-32 Project-level verify steps (`project-verify-steps`)
-- Status: doing
-- Updated: 2026-12-19
-- Summary: A project declares verify steps once in `project.toml`; every task runs them after its own.
-
-**Evidence:** a run spent a review round on a broken start-up-weight test that its brief's
-verify steps did not select; the full suite found it only after 8.6 minutes. A check every
-task needs must currently be copied into each brief.
-
-**Acceptance:** `[[verify]]` in `project.toml` is validated, appended to every task's verify
-(a same-named task step wins), covered by the acceptance cache key and listed in `show`.
-
 ### T-33 Filter `helmraiser log` (`log-filters`)
 - Status: doing
 - Updated: 2026-12-19

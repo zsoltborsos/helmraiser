@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-39
+Next free ID: T-40
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -176,6 +176,16 @@ them unpaired, with a test.
 
 ## Scouts
 
+
+### T-39 Scout a project at most once an hour after its HEAD moves (`scout-min-gap`)
+- Status: doing
+- Updated: 2026-12-19
+
+**Evidence:** a moved HEAD makes a project due for another scout at once, so a busy day of
+landings starts a scout after every merge.
+
+**Acceptance:** `routing.scout.min_gap_hours` (default 1) keeps a lens from scouting the same
+project again within that gap, even after HEAD moves; requested and forced scouts are exempt.
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

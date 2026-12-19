@@ -324,6 +324,39 @@ def test_scout_idle_gate_no_headroom(
     assert caught.value.wait_reason == "no headroom"
 
 
+def test_scout_max_used_allows_idle_gate(
+    tmp_project: Path,
+    ledger: Ledger,
+    observed_head: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = config_for(tmp_project)
+    scout = config["routing"]["scout"]
+    scout.update(idle={"enabled": True}, max_used=0.85)
+    monkeypatch.setattr(
+        scout_state.spend,
+        "live_for",
+        lambda ledger, config, now, *, refresh: {
+            "openai-codex": {
+                "week": {"fraction": 0.60, "resets_at": now + scout_state.spend.WEEK_SECONDS / 2}
+            }
+        },
+    )
+
+    model = scout_gate(
+        tmp_project,
+        ledger,
+        config,
+        NOW,
+        lens="docs",
+        idle=True,
+        refresh=False,
+        current_head=observed_head,
+    )
+
+    assert model == scout["model"]
+
+
 def test_scout_idle_gate_keeps_cooldown(
     tmp_project: Path, ledger: Ledger, idle_config: dict[str, Any], observed_head: str
 ) -> None:

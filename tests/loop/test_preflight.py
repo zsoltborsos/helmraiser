@@ -1006,16 +1006,16 @@ def test_remote_checks_private_tmp_with_fetched_logs(remote_host, remote_check_c
     remote_check_config.update(verify_tail_lines=2, verify_excerpt_lines=2, verify_excerpt_chars=80)
     monkeypatch.setattr(preflight, "create_throwaway_worktree", _no_local_worktree)
 
-    def check_excerpt(batch, *args):
-        assert stat.S_IMODE(batch.logs_dir.stat().st_mode) == 0o700
-        results = remote_steps.run_remote_batch(batch, *args)
+    def check_excerpt(check_batch, *args):
+        assert stat.S_IMODE(check_batch.logs_dir.stat().st_mode) == 0o700
+        results = remote_steps.run_remote_batch(check_batch, *args)
         assert results is not None
         assert marker not in results[0].tail
         assert results[0].log
         log = Path(results[0].log)
-        assert log.parent == batch.logs_dir and log.is_file()
+        assert log.parent == check_batch.logs_dir and log.is_file()
         assert marker in log.read_text(encoding="utf-8")
-        assert stat.S_IMODE(batch.logs_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(check_batch.logs_dir.stat().st_mode) == 0o700
         return results
 
     monkeypatch.setattr(preflight, "run_remote_batch", check_excerpt)

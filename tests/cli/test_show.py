@@ -17,6 +17,7 @@ from helmraiser.cli import app, monitor
 from helmraiser.config import DEFAULT_CONFIG
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop.blinding import Blind, hidden_setup
 from helmraiser.loop.prompts import REBASE_NOTE
 from helmraiser.loop.stats import build_stats
 from helmraiser.task.loader import parse_task
@@ -66,6 +67,7 @@ SHOW_KEYS = {
     "worktree_path",
     "worktree_exists",
     "hosts",
+    "verify_steps",
     "started_at",
     "ended_at",
     "pending_approval",
@@ -207,6 +209,7 @@ def test_a_fresh_failed_run_reports_its_state_and_limits(
         "worktree_path": str(worktree),
         "worktree_exists": True,
         "hosts": [],
+        "verify_steps": None,
         "started_at": "2027-01-15T06:00:00+00:00",
         "ended_at": "2027-01-15T07:00:00+00:00",
         "pending_approval": None,
@@ -257,6 +260,47 @@ def test_text_output_is_short_labelled_lines(ledger: Ledger, data_dir: Path, tmp
     )
     assert not any(line.startswith("hosts:") for line in lines)
     assert all(len(line) < 200 for line in lines)
+
+
+def test_project_verify_show(ledger: Ledger, data_dir: Path, tmp_path: Path):
+    seed(ledger, data_dir, tmp_path / "project")
+
+    def displayed() -> tuple[Any, list[str]]:
+        json_result = show(RUN_ID, "--json", data_dir=data_dir)
+        text_result = show(RUN_ID, data_dir=data_dir)
+        assert json_result.exit_code == 0, json_result.output
+        assert text_result.exit_code == 0, text_result.output
+        return json.loads(json_result.output)["verify_steps"], [
+            line for line in text_result.output.splitlines() if line.startswith("verify_steps:")
+        ]
+
+    assert displayed() == (None, [])
+
+    steps = [
+        {"name": "lint", "source": "task"},
+        {"name": "types", "source": "task"},
+        {"name": "import\nweight", "source": "project"},
+    ]
+    event(
+        ledger,
+        RUN_ID,
+        NOW - 7200,
+        "run_start",
+        {"verify_steps": [{"name": "older", "source": "task"}]},
+    )
+    event(ledger, RUN_ID, NOW - 7000, "run_start", {"verify_steps": steps})
+    event(ledger, RUN_ID, NOW - 6900, "run_resume", {"from": "plan"})
+    assert displayed() == (steps, ["verify_steps: lint, types, import weight (project)"])
+
+    row = ledger.get_run(RUN_ID)
+    assert row is not None
+    blind = Blind(ledger, {"run_x": RUN_ID, "run_y": None, "experiment_id": 1})
+    blinded = monitor.build_show(ledger, row, data_dir, NOW, blind=blind)
+    assert blinded["verify_steps"] == steps
+    assert {key: blinded[key] for key in ("models", "arm")} == hidden_setup()
+
+    event(ledger, RUN_ID, NOW - 4000, "run_start", {})
+    assert displayed() == (None, [])
 
 
 def test_show_reports_host_events_in_order(ledger: Ledger, data_dir: Path, tmp_path: Path):

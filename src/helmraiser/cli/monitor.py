@@ -1391,6 +1391,9 @@ def build_show(
         limit, limit_source = iteration_limit(budget.max_iterations, reworks, resume_events)
 
     segments = ledger.events(run_id, types=("run_start", "run_resume", "run_end"))
+    latest_start = next(
+        (event for event in reversed(segments) if event["type"] == "run_start"), None
+    )
     minutes_used = completed_active_minutes(
         segments, started_at=float(row["started_at"]), ended_at=row["ended_at"]
     )
@@ -1429,6 +1432,7 @@ def build_show(
         "worktree_path": worktree,
         "worktree_exists": bool(worktree) and Path(str(worktree)).is_dir(),
         "hosts": _show_hosts(ledger, run_id, blind, host_text=host_text),
+        "verify_steps": latest_start["payload"].get("verify_steps") if latest_start else None,
         "started_at": _iso(row["started_at"]),
         "ended_at": _iso(row["ended_at"]),
         "pending_approval": pending["kind"] if pending else None,
@@ -1508,6 +1512,13 @@ def _print_show(data: dict[str, Any]) -> None:
     for key in SHOW_FIELDS:
         if data[key] is not None:
             typer.echo(f"{key}: {data[key]}")
+    if data["verify_steps"] is not None:
+        names = [
+            " ".join(step["name"].splitlines())
+            + (" (project)" if step["source"] == "project" else "")
+            for step in data["verify_steps"]
+        ]
+        typer.echo("verify_steps: " + ", ".join(names))
     if approval := data["approved_over_severe"]:
         note = approval["note"]
         reason = "no note" if note is None else f"note: {' '.join(note.split())}"

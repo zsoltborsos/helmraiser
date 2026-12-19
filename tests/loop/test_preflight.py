@@ -1095,6 +1095,29 @@ def _check_location(remote, config, *, sandbox=None):
     )
 
 
+def test_private_tmp_refuses_existing_directory(remote_host, remote_check_config, monkeypatch):
+    run_id = preflight.resolve_run_id(None)
+    monkeypatch.setattr(preflight, "resolve_run_id", lambda _: run_id)
+    root = Path(remote_check_config["isolation"]["tmpdir"])
+    folder = root / f"helmraiser-preflight-{run_id}"
+    folder.mkdir(parents=True)
+    folder.chmod(0o755)
+    sentinel = folder / "sentinel"
+    sentinel.write_text("leave me alone", encoding="utf-8")
+
+    payload = _check_location(remote_host, remote_check_config)
+
+    assert payload["ok"] is False
+    assert "could not create preflight temporary directory:" in payload["error"]
+    assert str(folder) in payload["error"]
+    assert payload["commands"] == []
+    assert payload["host"] is None
+    assert remote_host.ssh_log.read_text() == ""
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o755
+    assert list(folder.iterdir()) == [sentinel]
+    assert sentinel.read_text(encoding="utf-8") == "leave me alone"
+
+
 def _drop_calls(remote):
     commands = [
         shlex.split(json.loads(line)[-1]) for line in remote.ssh_log.read_text().splitlines()

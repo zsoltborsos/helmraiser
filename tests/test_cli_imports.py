@@ -4,6 +4,7 @@ import subprocess
 import sys
 from textwrap import dedent
 
+import pytest
 from typer.testing import CliRunner
 
 from helmraiser.cli.app import app
@@ -23,6 +24,7 @@ def test_root_help_lists_base_commands(monkeypatch):
         """.split())
 
 
+@pytest.mark.import_weight
 def test_light_commands_do_not_load_heavy_modules(tmp_path, tmp_project):
     config_dir, data_dir, runtime_dir = (tmp_path / name for name in ("config", "data", "runtime"))
     for directory in (config_dir, data_dir, runtime_dir):

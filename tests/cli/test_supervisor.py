@@ -1949,6 +1949,7 @@ class TestHandoff:
 
 
 class TestPublish:
+    @pytest.mark.import_weight
     def test_check_slot_status_import_does_not_load_runner(self):
         probe = """
 import sys

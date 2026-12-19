@@ -21,6 +21,7 @@ def test_version():
     assert result.stderr == ""
 
 
+@pytest.mark.import_weight
 def test_host_exec_registration_and_version_stay_light():
     script = dedent("""
         import sys

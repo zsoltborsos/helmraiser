@@ -9,6 +9,10 @@ Name Helmraiser concepts in code, docs, directives and output with the words in
 Current state and next moves: [CURRENT_STATE.md](CURRENT_STATE.md) and [TASKS.md](TASKS.md).
 Update them in the commit that lands a slice.
 
+Changing code that handles command output, caches results, writes temporary files, handles
+signals or saves intake state: read [docs/invariants.md](docs/invariants.md) first, and name
+the rules it touches in a task brief.
+
 `TASKS.md`, `CURRENT_STATE.md` and `docs/known-issues.md` carry a `<!-- state-files: 1 -->`
 line and fixed fields, so tools can read them. A task is a heading that starts with its ID,
 with `Status` (`next`, `doing`, `blocked` or `waiting`), `Updated` (`YYYY-MM-DD`), an
@@ -107,6 +111,9 @@ The pre-commit hooks run black, `ruff --fix` and mypy on commit. Stage explicit 
   `qdrant/qdrant:latest` are already pulled and the real srt is usable; it removes
   them afterwards.
 - For a bug fix, add a regression test that fails without the fix.
+- Tests marked `import_weight` check that CLI start-up stays light. A module-level import
+  anywhere can break them, so every task's verify includes
+  `.venv/bin/python -m pytest -q --no-cov -m import_weight` (about a second).
 
 ## Rules
 

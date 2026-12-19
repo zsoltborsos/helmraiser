@@ -116,6 +116,9 @@ asyncio_mode = "auto"
 # A full run leaves ~110K files under /tmp; keep only failed tests' directories so
 # parallel sessions do not exhaust the tmpfs inodes (2026-10-27).
 tmp_path_retention_policy = "failed"
+markers = [
+    "import_weight: checks that CLI start-up stays light; every task's focused verify runs -m import_weight",
+]
 addopts = [
     "-v",
     "--tb=short",

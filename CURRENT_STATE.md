@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-19 (main @ de79bec)
+As of: 2026-12-19 (main @ f20ba46)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -171,6 +171,12 @@ host (KI-11).
 Scouts start when their subscription has pacing headroom or, with `routing.scout.max_used`
 set, while every reported window is used below that share. Before this, steady use at pace
 held every scout back from 2026-11-30 to 2026-12-19; the owner's config sets 0.85.
+
+A `findings` scout lens follows up review findings on landed work: it is given up to 40
+findings from runs landed in the last 14 days (severe first, with any approval note) and
+drafts only those still open in the code and not recorded elsewhere. It is off by default;
+the owner's config runs it as an idle-maintenance lens. Running it on OpenCode Go with a
+Codex fallback is configuration (`routing.scout.model` and `fallback`), not code.
 
 **Remote hosts** (landed 2026-12-13; see `docs/reference.md` "Remote hosts"): a project opted in
 with `helmraiser host enable` sends each verify batch and the evidence batch of a

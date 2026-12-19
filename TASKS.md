@@ -47,19 +47,6 @@ default.
 before. Later, and not part of this task: let a Codex implementer or an escalation wait out
 a provider hold too.
 
-### T-4 Leftover review findings as a routine check
-- Status: next
-- Updated: 2026-12-16
-- Summary: Findings the reviewer raised on landed work are never followed up; a cheap routine check should turn real ones into drafts.
-
-**Evidence:** in 14 days, 71 of 154 landed runs still listed 115 findings in their last
-review, which nothing tracks. The routine-checks trial and the scout fallback model are in
-[the pool design](docs/design/implementer-pool.md).
-
-**Acceptance:** a routine check on an OpenCode Go model, with a fallback model while Go is
-held or out of headroom, reports only findings that are still open in the code and not
-recorded anywhere, as drafts.
-
 
 ### T-6 Decide the live implement effort
 - Status: waiting

@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -997,9 +998,7 @@ def test_remote_checks_verify_runs_without_local_worktree(
     assert not (remote.data_dir / "helmraiser.db").exists()
 
 
-def test_remote_checks_failed_output_is_read_from_log(
-    remote_host, remote_check_config, monkeypatch
-):
+def test_remote_checks_private_tmp_with_fetched_logs(remote_host, remote_check_config, monkeypatch):
     remote = remote_host
     repo = remote.batch.project
     marker = "red marker only in the full log"
@@ -1007,23 +1006,33 @@ def test_remote_checks_failed_output_is_read_from_log(
     remote_check_config.update(verify_tail_lines=2, verify_excerpt_lines=2, verify_excerpt_chars=80)
     monkeypatch.setattr(preflight, "create_throwaway_worktree", _no_local_worktree)
 
-    def check_excerpt(*args):
-        results = remote_steps.run_remote_batch(*args)
+    def check_excerpt(batch, *args):
+        assert stat.S_IMODE(batch.logs_dir.stat().st_mode) == 0o700
+        results = remote_steps.run_remote_batch(batch, *args)
         assert results is not None
         assert marker not in results[0].tail
+        assert results[0].log
+        log = Path(results[0].log)
+        assert log.parent == batch.logs_dir and log.is_file()
+        assert marker in log.read_text(encoding="utf-8")
+        assert stat.S_IMODE(batch.logs_dir.stat().st_mode) == 0o700
         return results
 
     monkeypatch.setattr(preflight, "run_remote_batch", check_excerpt)
-    payload = run_preflight_steps(
-        repo,
-        [
-            VerifyStep("red", red_command, red_on_base=True, red_output=marker),
-            VerifyStep("denied", "printf 'EACCES: permission denied\\n' >&2; exit 8"),
-        ],
-        config=remote_check_config,
-        data_dir=remote.data_dir,
-        tail=1,
-    )
+    previous = os.umask(0o022)
+    try:
+        payload = run_preflight_steps(
+            repo,
+            [
+                VerifyStep("red", red_command, red_on_base=True, red_output=marker),
+                VerifyStep("denied", "printf 'EACCES: permission denied\\n' >&2; exit 8"),
+            ],
+            config=remote_check_config,
+            data_dir=remote.data_dir,
+            tail=1,
+        )
+    finally:
+        os.umask(previous)
 
     assert payload["host"]["name"] == "lab" and not payload["ok"]
     red, denied = payload["commands"]

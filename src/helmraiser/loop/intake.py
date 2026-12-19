@@ -60,6 +60,7 @@ from helmraiser.task.project import (
     ServiceSpec,
     effective_env,
     effective_setup,
+    effective_verify,
     expand_env,
     load_project_defaults,
     setup_write_paths,
@@ -547,9 +548,9 @@ class AcceptanceCheck:
         return "\n\n".join(feedback)
 
 
-def _acceptance_steps(spec: TaskSpec) -> list[VerifyStep]:
+def _acceptance_steps(spec: TaskSpec, defaults: ProjectDefaults) -> list[VerifyStep]:
     return [
-        *spec.verify,
+        *effective_verify(spec, defaults),
         *(
             VerifyStep(
                 step.name, step.run, step.timeout, step.sandbox, step.red_on_base, step.red_output
@@ -571,10 +572,12 @@ def run_acceptance_check(
     wait: bool = True,
     on_wait: Callable[[dict[str, Any]], None] | None = None,
     on_admitted: Callable[[], None] | None = None,
+    steps: list[VerifyStep] | None = None,
 ) -> AcceptanceCheck:
     """Preflight verify then evidence on the task's base branch (HEAD without one),
     as a run would start from it, without pi or ledger access."""
-    steps = _acceptance_steps(spec)
+    if steps is None:
+        steps = _acceptance_steps(spec, load_project_defaults(spec.project))
     try:
         payload = run_preflight_steps(
             spec.project,
@@ -672,6 +675,9 @@ def _acceptance_cache_key(
         ref = _acceptance_ref(spec)
         commit = _acceptance_commit(project, ref)
         defaults = load_project_defaults(project)
+        # Do not publish or reuse a cache entry for a stale list of steps.
+        if _acceptance_steps(spec, defaults) != steps:
+            return None
         host_env = dict(os.environ)
         # NUL marks per-run values that cannot be resolved to a stable path.
         run_env = helmraiser_env("\0", Path("\0"), Path("\0"), commit)
@@ -846,7 +852,7 @@ def check_acceptance(
     on_admitted: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Return the normalized acceptance check without preparing retry feedback."""
-    steps = _acceptance_steps(spec)
+    steps = _acceptance_steps(spec, load_project_defaults(spec.project))
     candidates = (
         _preflight_candidate_files(spec) if any(not step.red_on_base for step in steps) else ()
     )
@@ -860,7 +866,13 @@ def check_acceptance(
                 return cached
 
     checked = run_acceptance_check(
-        spec, config=config, data_dir=data_dir, wait=wait, on_wait=on_wait, on_admitted=on_admitted
+        spec,
+        config=config,
+        data_dir=data_dir,
+        wait=wait,
+        on_wait=on_wait,
+        on_admitted=on_admitted,
+        steps=steps,
     )
     payload = checked.payload or {}
     host = payload.get("host")

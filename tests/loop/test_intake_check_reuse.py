@@ -259,7 +259,44 @@ def test_check_then_check_yes_reuses_and_queues(
     assert Ledger(data_dir / "helmraiser.db").get_task(queued["task_id"])["status"] == "queued"
 
 
-@pytest.mark.parametrize("changed", ["verify", "evidence", "base", "setup", "env", "code tree"])
+PROJECT_VERIFY = '[[verify]]\nname = "import-weight"\nrun = "echo project"\n'
+EXTRA_PROJECT_VERIFY = '[[verify]]\nname = "lint"\nrun = "echo lint"\n'
+
+
+def test_project_verify_is_checked_but_not_saved(draft, data_dir, preflight, tmp_project):
+    project_config = tmp_project / ".helmraiser" / "project.toml"
+    project_config.parent.mkdir()
+    project_config.write_text(
+        '[[verify]]\nname = "tests"\nrun = "false"\n' + PROJECT_VERIFY + "timeout = 56\n"
+    )
+    own_steps = parse_frontmatter(draft.read_text())["frontmatter"]["verify"]
+
+    preview = check(draft, data_dir)
+    assert preview["status"] == "draft"
+    assert "reused" not in preview["check"]
+    queued = check(draft, data_dir, "--yes")
+
+    assert queued["status"] == "queued"
+    assert "reused" in queued["check"]
+    assert preflight.calls == [
+        (
+            "HEAD",
+            git(tmp_project, "rev-parse", "HEAD"),
+            [
+                VerifyStep("tests", "echo verify", 12),
+                VerifyStep("import-weight", "echo project", 56),
+                VerifyStep("evidence", "echo evidence", 34),
+            ],
+        )
+    ]
+    assert parse_frontmatter(draft.read_text())["frontmatter"]["verify"] == own_steps
+    snapshot = Ledger(data_dir / "helmraiser.db").get_task(queued["task_id"])["snapshot"]
+    assert parse_frontmatter(snapshot)["frontmatter"]["verify"] == own_steps
+
+
+@pytest.mark.parametrize(
+    "changed", ["verify", "evidence", "base", "setup", "env", "code tree", "project_verify"]
+)
 def test_changed_inputs_run_again(draft, data_dir, preflight, changed, tmp_project, monkeypatch):
     project_config = tmp_project / ".helmraiser" / "project.toml"
     if changed == "base":
@@ -272,6 +309,9 @@ def test_changed_inputs_run_again(draft, data_dir, preflight, changed, tmp_proje
         project_config.write_text(
             '[defaults]\nsetup = "echo init"\n[defaults.env]\nMODE = "test"\n'
         )
+    elif changed == "project_verify":
+        project_config.parent.mkdir()
+        project_config.write_text(PROJECT_VERIFY)
     check(draft, data_dir)
     assert len(preflight.calls) == 1
 
@@ -287,6 +327,10 @@ def test_changed_inputs_run_again(draft, data_dir, preflight, changed, tmp_proje
     elif changed in ("setup", "env"):
         old, new = ("echo init", "echo setup") if changed == "setup" else ('"test"', '"new"')
         project_config.write_text(project_config.read_text().replace(old, new))
+    elif changed == "project_verify":
+        assert "reused" in check(draft, data_dir)["check"]
+        updated_project_verify = PROJECT_VERIFY.replace("echo project", "echo updated")
+        project_config.write_text(updated_project_verify)
     else:
         monkeypatch.setattr(
             supervisor, "code_version", lambda: supervisor.CodeVersion("def", "new")
@@ -296,6 +340,25 @@ def test_changed_inputs_run_again(draft, data_dir, preflight, changed, tmp_proje
     assert len(preflight.calls) == 2
     if changed == "base":
         assert preflight.calls[1][:2] == (ref, new_head)
+    elif changed == "project_verify":
+        first = VerifyStep("import-weight", "echo updated")
+        second = VerifyStep("lint", "echo lint")
+        head = git(tmp_project, "rev-parse", "HEAD")
+        task_step = VerifyStep("tests", "echo verify", 12)
+        evidence_step = VerifyStep("evidence", "echo evidence", 34)
+        assert preflight.calls[-1] == ("HEAD", head, [task_step, first, evidence_step])
+        for count, (body, steps) in enumerate(
+            (
+                (updated_project_verify + EXTRA_PROJECT_VERIFY, [first, second]),
+                (EXTRA_PROJECT_VERIFY + updated_project_verify, [second, first]),
+                (EXTRA_PROJECT_VERIFY, [second]),
+            ),
+            start=3,
+        ):
+            project_config.write_text(body)
+            assert "reused" not in check(draft, data_dir)["check"]
+            assert len(preflight.calls) == count
+            assert preflight.calls[-1] == ("HEAD", head, [task_step, *steps, evidence_step])
 
 
 @pytest.mark.parametrize("snapshot_available", [True, False])
@@ -550,7 +613,7 @@ def test_missing_code_version_runs_uncached(draft, data_dir, preflight, monkeypa
     assert not (data_dir / "intake-checks").exists()
 
 
-@pytest.mark.parametrize("changed", ["base", "setup"])
+@pytest.mark.parametrize("changed", ["base", "setup", "project_verify"])
 def test_inputs_changing_during_preflight_do_not_publish(
     draft, data_dir, preflight, tmp_project, monkeypatch, changed
 ):
@@ -558,10 +621,12 @@ def test_inputs_changing_during_preflight_do_not_publish(
         if changed == "base":
             git(repo, "commit", "--allow-empty", "-m", "Move HEAD before preflight resolves it")
         payload = preflight.run(repo, steps, **kwargs)
-        if changed == "setup":
+        if changed in ("setup", "project_verify"):
             config = tmp_project / ".helmraiser" / "project.toml"
             config.parent.mkdir()
-            config.write_text('[defaults]\nsetup = "echo new setup"\n')
+            config.write_text(
+                '[defaults]\nsetup = "echo new setup"\n' if changed == "setup" else PROJECT_VERIFY
+            )
         return payload
 
     monkeypatch.setattr(intake, "run_preflight_steps", run)

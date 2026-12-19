@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from helmraiser.task.model import VerifyStep
 from helmraiser.task.project import (
     ProjectDefaults,
     ServiceSpec,
@@ -59,7 +60,7 @@ def test_top_level_setup_command_has_hint(tmp_path: Path):
         load_project_defaults(tmp_path)
 
 
-def test_all_known_keys_load(tmp_path: Path):
+def test_all_known_keys_load_with_project_verify(tmp_path: Path):
     write_project(
         tmp_path,
         """max_runs_per_project = 2
@@ -94,6 +95,9 @@ command = ["postgres"]
 ready_timeout = 30
 ready = ["pg_isready"]
 provides = { DATABASE_URL = "postgres://{host}:{port}/postgres" }
+[[verify]]
+name = "lint"
+run = "true"
 """,
     )
 
@@ -125,4 +129,5 @@ provides = { DATABASE_URL = "postgres://{host}:{port}/postgres" }
                 provides={"DATABASE_URL": "postgres://{host}:{port}/postgres"},
             ),
         ),
+        verify=(VerifyStep("lint", "true"),),
     )

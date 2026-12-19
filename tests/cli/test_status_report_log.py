@@ -2143,6 +2143,56 @@ class TestLog:
         ]
         assert polls == [0.5]
 
+    @pytest.mark.parametrize("as_json", [False, True], ids=["timeline", "jsonl"])
+    @pytest.mark.parametrize("selection", ["verify_result", "never_recorded"])
+    def test_log_filter_follow(
+        self,
+        ledger: Ledger,
+        data_dir: Path,
+        tmp_project: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        as_json: bool,
+        selection: str,
+    ):
+        task_id = seed_task(ledger, tmp_project)
+        run_id = seed_run(ledger, task_id, "r-1", "running", started_at=time.time())
+        verify_ids = [ledger.append_event(run_id, "helmraiser", "verify_result", {})]
+        polls: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            polls.append(seconds)
+            if len(polls) == 1:
+                ledger.append_event(run_id, "pi", "verify_result", {})
+                ledger.append_event(run_id, "helmraiser", "evidence_result", {})
+            elif len(polls) == 2:
+                verify_ids.append(ledger.append_event(run_id, "helmraiser", "verify_result", {}))
+                ledger.finish_run(run_id, "landed")
+            else:
+                pytest.fail("log kept polling after the run ended")
+
+        monkeypatch.setattr(monitor.time, "sleep", fake_sleep)
+        output_args = ["--json"] if as_json else []
+        result = invoke(
+            "log",
+            run_id,
+            "--follow",
+            "--interval",
+            "0.5",
+            "--no-session",
+            "--type",
+            selection,
+            *output_args,
+            data_dir=data_dir,
+        )
+        assert result.exit_code == 0, result.output
+        assert polls == [0.5, 0.5]
+        if selection == "never_recorded":
+            assert result.output == ""
+        else:
+            lines = result.output.splitlines()
+            ids = [json.loads(line)["id"] if as_json else int(line.split()[1]) for line in lines]
+            assert ids == verify_ids
+
     def test_unknown_run(self, data_dir: Path, ledger: Ledger):
         result = invoke("log", "nope", "--json", data_dir=data_dir)
         assert result.exit_code == 1 and "unknown run" in json.loads(result.output)["error"]

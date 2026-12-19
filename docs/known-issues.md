@@ -290,7 +290,7 @@ fine. Proposed: note (or refuse) a proposed step whose name matches a project st
 a security review on 2026-12-19.
 
 ## KI-23 — Scout drafts overbuild: design-level acceptance, wording-driven risk, routine visual evidence
-- **Status:** open
+- **Status:** open (prompt fix on main 2026-12-19; effect not yet measured)
 - **Severity:** medium
 - **Discovered:** 2026-12-19
 - **Updated:** 2026-12-19
@@ -310,3 +310,9 @@ intake writes `risk`, verify and evidence (`loop/intake.py`). Proposed: tell sco
 how often a defect hits in normal use and to drop theoretical cases, and tell intake to rate
 size and risk by the fix, state acceptance as observable behaviour, and add evidence only
 when it can show something the verify steps cannot.
+
+Addressed in the prompts on 2026-12-19: the scout directive asks for defects normal use
+reaches, confirmed in the code, sized by the fix, with behaviour-level changes and an empty
+list when nothing qualifies; the intake prompt asks for behaviour-level criteria, evidence
+only where verify cannot show it, and risk by what the change edits. Whether drafts improve
+is measured on the next drafts' drop classes in `helmraiser stats`.

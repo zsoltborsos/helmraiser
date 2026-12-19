@@ -109,15 +109,6 @@ Service-provided variables such as database URLs reach those models only through
 **Acceptance:** a decision, and if yes, implementer and reviewer prompts carry redacted tails
 with tests.
 
-### T-37 Steer scout drafts to defects that matter (`scout-draft-value`)
-- Status: doing
-- Updated: 2026-12-19
-- Summary: Scouts and intake are told to propose only defects normal use reaches, confirmed in the code, with acceptance that tests behaviour.
-
-**Evidence:** KI-23 in [docs/known-issues.md](docs/known-issues.md): 3 of 15 drafts reviewed on 2026-12-19 were worth running; one premise was false and eight were theoretical or cosmetic.
-
-**Acceptance:** the scout directive and intake prompt carry the new guidance with tests; after it lands, the share of dropped drafts in `helmraiser stats` falls over the next 15 drafts.
-
 ## Runs and the widget
 
 ### T-11 Steer live runs (`steer-live-runs`)

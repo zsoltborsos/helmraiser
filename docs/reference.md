@@ -705,8 +705,11 @@ Only when intake asks the model for an acceptance block does it also ask for a r
 assessment. The model is told to propose `risk: high` for authentication and permissions,
 payments, data migration or deletion, concurrency and locking, security, or secrets and
 sandboxing. Further high-risk areas in owner-maintained project notes also count. The model
-should propose `normal` otherwise, or `high` when unsure, with a short `risk_reason` naming
-the category or explaining why the task is ordinary.
+applies these categories to what the change edits, not to words in the task description. A
+change whose failure mode is a refusal, an error message or a display string is `normal`
+unless it edits code in a high-risk category. The model should propose `normal` otherwise,
+or `high` when unsure, with a short `risk_reason` naming the category or explaining why the
+task is ordinary.
 
 Intake keeps the owner's risk and reason if the file sets `risk`, even if the owner omitted
 the reason. It drops an invalid proposed risk and its reason with a note; if only the
@@ -730,6 +733,9 @@ never read, grep, parse or check the existence of source files. For documentatio
 Markdown or plain-text tasks, one step may check that removed stale wording no longer
 appears in the affected document; this excludes help strings and other text embedded in code.
 The intake prompt also requests `$HELMRAISER_BASE_SHA` rather than literal base commit IDs, suitable step timeouts following project notes (defaults: 300 seconds for verify and 600 for evidence), only configured lint and type commands, and checks covering every part of the described change.
+Verify steps and evidence criteria should describe observable results, such as outputs,
+exit codes, resulting files or state, not prescribe functions, modes or callers unless the
+task names them.
 Intake is instructed to set `red_on_base: true` only on steps that check the task's
 change against an existing file, such as that stale-text check or an assertion on current
 command output, so the step must fail before the change. Each such step must name
@@ -746,7 +752,10 @@ Notes are printed before the editor opens, and `--json` output carries them.
 The prompt instructs the intake model to keep verify fast because it runs after every
 implementation attempt: use tests covering the changed code, plus the project's lint or
 type checks when code changes. Put the full test suite and its coverage gate only in
-evidence, which runs once after verify passes; do not duplicate checks in both.
+evidence, which runs once after verify passes; do not duplicate checks in both. Apart from
+the full suite, propose evidence only when it can show something verify cannot, such as
+rendered output after a markup or style change. Changes that render nothing should get no
+screenshots or visual review.
 When frontmatter supplies `size`, the task section shows `Task size: S` (or the supplied
 value) before the task body; without size, no line is added. Proposed budgets for size S
 should be $3, 60 minutes and 3 iterations; for M, $6, 120 minutes and
@@ -970,7 +979,17 @@ Verify hints accept strings or structured command objects carrying purpose, time
 red-on-base/output markers, with multiline commands preserved in drafts.
 Invalid candidates are skipped and listed under “Rejected candidates”; malformed JSON
 or non-list responses still fail scouting.
-The scout directive requests exact `file:line` evidence entries with symbol names in `why`, code-grounded changes covering every verify hint, outside-worktree mutation checks without production edits for test-only candidates, and one candidate for findings touching the same file.
+The scout directive asks the model to propose only defects or gaps that normal use reaches,
+and to explain in `why` how normal use reaches each one and why it matters. Skip cases
+that require contrived input, a failing disk or database write, or state no Helmraiser or
+project tool produces, and cases an existing lock, check or refusal already makes safe.
+Return an empty list when nothing qualifies. Confirm the premise against the code and cite
+the line that shows the defect, not just where it lives. Each `evidence` entry is exactly
+`file:line`, with the symbol at that line named in `why`. Set `size` by the fix needed.
+In `change`, describe the wanted behaviour and what must not change, covering what each
+verify hint checks. Name functions or files only to locate the defect, leaving the design
+to the implementer. For test-only candidates, use mutation checks outside the worktree
+without production edits. Group findings touching the same file into one candidate.
 
 Valid non-ruling candidates become `.helmraiser/tasks/<id>.md` files with `status: draft`,
 `policy: review`, `isolation: process`, size, `tags: [scout]`, and

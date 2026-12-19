@@ -109,17 +109,6 @@ Service-provided variables such as database URLs reach those models only through
 **Acceptance:** a decision, and if yes, implementer and reviewer prompts carry redacted tails
 with tests.
 
-### T-33 Filter `helmraiser log` (`log-filters`)
-- Status: doing
-- Updated: 2026-12-19
-- Summary: `log --type` and `log --no-session` show a run's own events without the model session stream.
-
-**Evidence:** reading a run's verify, evidence and review events from `log --json` needs a
-hand-written filter, because model session events dominate the output.
-
-**Acceptance:** both options work for the timeline, `--json` and `--follow`, and leave
-blinded runs as blinded as before.
-
 ## Runs and the widget
 
 ### T-11 Steer live runs (`steer-live-runs`)

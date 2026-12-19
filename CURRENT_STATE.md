@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-19 (main @ bc85da4)
+As of: 2026-12-19 (main @ 8dde27c)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -416,4 +416,4 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
 
 `config.json` is saved atomically (temp file, then rename; an existing file keeps its mode), and a missing file is created with the defaults. A file that cannot be parsed as a JSON object raises `ConfigError` naming it and is never overwritten. Creating the default file uses a hard link, so the config directory must be on a filesystem that supports them.
 
-New pi tool results are stored in the ledger (`run_events`) and `runs/<run>/events.jsonl` as their size (text characters and image count), not their content; pi's session file under `runs/<run>/sessions/` keeps the content. `helmraiser log` shows the sizes. Rows recorded earlier keep their content until `helmraiser ledger compact` is run by hand (worker stopped).
+New pi tool results are stored in the ledger (`run_events`) and `runs/<run>/events.jsonl` as their size (text characters and image count), not their content; pi's session file under `runs/<run>/sessions/` keeps the content. `helmraiser log` shows the sizes. `log --type <t>` (repeatable) keeps only those event types and `log --no-session` drops the pi session's events, for the timeline, `--json` and `--follow`; a blinded run stays as blinded. Rows recorded earlier keep their content until `helmraiser ledger compact` is run by hand (worker stopped).

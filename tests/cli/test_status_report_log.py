@@ -2089,7 +2089,7 @@ class TestLog:
             assert baseline.exit_code == 0, baseline.output
             lines = baseline.output.splitlines()
             assert [int(line.split()[1]) for line in lines] == ids
-            unfiltered = dict(zip(ids, lines))
+            unfiltered = dict(zip(ids, lines, strict=True))
 
         cases = [
             (["--type", "verify_result"], [first, session_verify, last]),

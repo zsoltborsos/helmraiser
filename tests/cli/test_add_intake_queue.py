@@ -753,6 +753,21 @@ class TestIntakeProportionateAcceptance:
             assert guidance in prompt
             assert prompt.index(guidance) > prompt.index("## Answer format")
 
+    def test_draft_value_observable_criteria(self, tmp_project: Path):
+        spec = parse_task(DRAFT.format(project=tmp_project), tmp_project / "t.md", {})
+        answer_format = build_intake_prompt(spec, {}).split("## Answer format\n\n", 1)[1]
+        assert "describe observable behaviour" in answer_format
+
+    def test_draft_value_evidence_adds_coverage(self, tmp_project: Path):
+        spec = parse_task(DRAFT.format(project=tmp_project), tmp_project / "t.md", {})
+        answer_format = build_intake_prompt(spec, {}).split("## Answer format\n\n", 1)[1]
+        assert "only when it can show something verify cannot" in answer_format
+
+    def test_draft_value_risk_by_edit(self, tmp_project: Path):
+        spec = parse_task(DRAFT.format(project=tmp_project), tmp_project / "t.md", {})
+        answer_format = build_intake_prompt(spec, {}).split("## Answer format\n\n", 1)[1]
+        assert "Apply high-risk categories to what the change edits" in answer_format
+
     @pytest.mark.parametrize("size", ["S", "M", "L"])
     def test_prompt_shows_task_size_before_body(self, tmp_project: Path, size: str):
         spec = parse_task(

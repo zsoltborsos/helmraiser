@@ -501,6 +501,71 @@ def green_check(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("mode", ["checked", "unchecked", "draft"])
+@pytest.mark.parametrize("change", ["edit", "delete"])
+def test_queue_refuses_task_file_changed_during_prepare(
+    co_change_project, configured_config, tmp_path, monkeypatch, mode, change
+):
+    spec = _task(co_change_project, configured_config, paths=("src/widget.py", WORKFLOW_PATH))
+    path = spec.source_path
+    source = path.read_bytes()
+    edited = source.replace(b"\n", b"\r\n")
+    ledger = Ledger(tmp_path / "ledger.db")
+    before = None
+    if mode != "unchecked":
+        ledger.upsert_task(spec, source.decode("utf-8"))
+        before = ledger.get_task(spec.task_id)
+        assert before is not None and before["status"] == "draft"
+
+    def change_file(_cwd):
+        if change == "edit":
+            path.write_bytes(edited)
+        else:
+            path.unlink()
+
+    def run_preflight(repo, steps, **kwargs):
+        assert mode == "checked", "unchecked intake ran preflight"
+        change_file(repo)
+        return {"commands": [{"name": step.name, "exit_code": 0} for step in steps]}
+
+    monkeypatch.setattr(intake, "run_preflight_steps", run_preflight)
+    adapter = ScriptedPiAdapter(
+        {
+            "intake": PiScript(
+                final_text=f"```yaml\n{ACCEPTANCE}```",
+                action=None if mode == "checked" else change_file,
+            )
+        }
+    )
+    prepared = intake.prepare(
+        spec,
+        adapter=adapter,
+        model=spec.models["intake"],
+        config=configured_config,
+        data_dir=tmp_path / "data",
+        approve=mode != "draft",
+        check=mode == "checked",
+    )
+    assert isinstance(prepared, intake.Prepared), prepared
+    assert len(adapter.calls_for("intake")) == 1
+    if mode == "checked":
+        assert prepared.check is not None and prepared.check["summary"] == "green"
+    else:
+        assert prepared.check is None
+
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    if change == "edit":
+        assert path.read_bytes() == edited
+    else:
+        assert not path.exists()
+    assert isinstance(result, intake.Refused), result
+    assert "rerun intake" in result.message
+    assert result.check == prepared.check
+    assert result.notes == [CO_CHANGE_NOTE]
+    assert ledger.get_task(spec.task_id) == before
+
+
 @pytest.mark.parametrize("command", ["add", "intake"])
 def test_cli_renders_shared_task_loader_refusals(
     tmp_project, configured_config, tmp_path, monkeypatch, command
@@ -534,7 +599,8 @@ def test_queue_cannot_be_overwritten_by_a_checked_proposal(
     def run_in_slot(repo, steps, **kwargs):
         saved = load_task(path, configured_config)
         assert saved.status == "draft" and saved.verify == approved.spec.verify
-        assert isinstance(intake.queue(approved, ledger, config=configured_config), intake.Queued)
+        fresh = _prepare_for_queue(saved, configured_config, tmp_path)
+        assert isinstance(intake.queue(fresh, ledger, config=configured_config), intake.Queued)
         return {"commands": [{"name": step.name, "exit_code": 0} for step in steps]}
 
     monkeypatch.setattr(preflight.ProcessIsolation, "check_available", lambda _isolation: None)
@@ -917,6 +983,41 @@ def test_queue_task_active_restores_only_queued_writes(
     )
     expected = source if approve else render_task(prepared.spec).encode("utf-8")
     assert spec.source_path.read_bytes() == expected
+    assert ledger.get_task(spec.task_id) == before
+
+
+@pytest.mark.parametrize("change", ["edit", "delete"])
+def test_queue_task_active_preserves_concurrent_file_change(
+    widget_project, configured_config, tmp_path, monkeypatch, green_check, change
+):
+    spec = _task(widget_project, configured_config)
+    path = spec.source_path
+    source = path.read_bytes()
+    edited = source + b"\nOwner edited the task file during queueing.\n"
+    prepared = _prepare_for_queue(spec, configured_config, tmp_path, check=True)
+    assert prepared.check is not None and prepared.check["summary"] == "green"
+    ledger = Ledger(tmp_path / "ledger.db")
+    ledger.upsert_task(spec, source.decode("utf-8"))
+    before = ledger.get_task(spec.task_id)
+    assert before is not None and before["status"] == "draft"
+
+    def refuse(queued, snapshot):
+        assert queued.status == "queued"
+        assert path.read_bytes() == snapshot.encode("utf-8") != source
+        if change == "edit":
+            path.write_bytes(edited)
+        else:
+            path.unlink()
+        raise TaskActive("task already active")
+
+    monkeypatch.setattr(ledger, "upsert_task", refuse)
+    result = intake.queue(prepared, ledger, config=configured_config)
+
+    if change == "edit":
+        assert path.read_bytes() == edited
+    else:
+        assert not path.exists()
+    assert result == intake.Refused("task already active", check=prepared.check)
     assert ledger.get_task(spec.task_id) == before
 
 

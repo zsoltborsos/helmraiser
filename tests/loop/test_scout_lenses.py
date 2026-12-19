@@ -420,6 +420,53 @@ def test_maintenance_lens_execution(tmp_project, tmp_path, monkeypatch, lens, fa
             assert frontmatter["paths"] == ["TASKS.md", "docs/known-issues.md"]
 
 
+@pytest.mark.parametrize("lens", ["findings", "docs"])
+@pytest.mark.usefixtures("available_headroom")
+def test_findings_lens_adapter_prompt(tmp_project, tmp_path, monkeypatch, lens):
+    import json
+
+    from helmraiser.ledger.db import Ledger
+    from helmraiser.loop.scout import execute_scout
+    from tests.cli.test_scout_drafts import (
+        FINDINGS_LENS_FINDING,
+        FINDINGS_LENS_NOW,
+        _seed_findings_lens_run,
+    )
+    from tests.cli.test_scout_requests import config_for
+    from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
+
+    monkeypatch.setattr("helmraiser.loop.scout._leeboard_brief", lambda repo: None)
+    adapter = ScriptedPiAdapter({"scout": PiScript(final_text="[]")})
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("intake and acceptance must not run for an empty candidate list")
+
+    with Ledger(tmp_path / "ledger.db") as ledger:
+        _seed_findings_lens_run(ledger, tmp_project, "recent")
+        outcome = execute_scout(
+            tmp_project,
+            ledger,
+            config_for(tmp_project),
+            tmp_path / "data",
+            adapter,
+            unexpected,
+            unexpected,
+            force=True,
+            lens=lens,
+            now=FINDINGS_LENS_NOW,
+        )
+
+    assert outcome.outcome == "succeeded"
+    (request,) = adapter.calls_for("scout")
+    inputs = json.loads(request.prompt.split("Scout inputs:\n", 1)[1])
+    if lens == "findings":
+        (run,) = inputs["review_findings"]["runs"]
+        assert run["run_id"] == "recent"
+        assert run["findings"] == [FINDINGS_LENS_FINDING]
+    else:
+        assert "review_findings" not in inputs
+
+
 def test_settings_precedence_and_validation(tmp_path):
     from helmraiser.ledger.db import Ledger
     from helmraiser.loop.scout_lenses import scout_lens_settings

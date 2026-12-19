@@ -1,7 +1,8 @@
-"""Tests for ExecutionEngine — subprocess calls mocked, except run_pty's own spawn."""
+"""Tests for ExecutionEngine with mocked and short-lived real subprocesses."""
 
 import asyncio
 import os
+import signal
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -10,6 +11,7 @@ import pytest
 from helmraiser.runner.engine import ExecResult, ExecutionEngine, StdinHandle
 from helmraiser.runner.process_control import ProcessIdentity
 from helmraiser.storage.state import StateManager
+from tests.mocks.leader_only_controller import LeaderOnlyController
 
 # ──────────────────────────────────────────────
 # Helpers
@@ -386,6 +388,49 @@ class TestRunPtyExec:
 
 
 class TestProcessLeases:
+    @pytest.mark.parametrize("interruption", [asyncio.CancelledError, KeyboardInterrupt])
+    def test_stdin_interrupt_reaps_leased_child(self, tmp_path, monkeypatch, interruption):
+        spawn = asyncio.create_subprocess_exec
+        proc: asyncio.subprocess.Process | None = None
+
+        async def interrupt_drain():
+            # run_stdin reaches drain only after publishing the child's lease.
+            if interruption is KeyboardInterrupt:
+                raise KeyboardInterrupt
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await asyncio.sleep(0)
+
+        async def spawn_sleep(*args, **kwargs):
+            nonlocal proc
+            proc = await spawn(*args, **kwargs)
+            assert proc.stdin is not None
+            monkeypatch.setattr(proc.stdin, "drain", interrupt_drain)
+            return proc
+
+        async def run():
+            with StateManager(tmp_path / "state.db") as state:
+                state.create_run("run", "topic")
+                # Signal only the test's own child, not its process group.
+                engine = ExecutionEngine(state, LeaderOnlyController())
+                try:
+                    with pytest.raises(interruption):
+                        await engine.run_stdin(["sleep", "5"], "", 10, str(tmp_path), run_id="run")
+                    assert proc is not None and proc.returncode == -signal.SIGTERM
+                    assert state.request_abort("run").lease is None
+                finally:
+                    # Don't leave the child behind if the regression fails.
+                    if proc is not None and proc.returncode is None:
+                        try:
+                            proc.terminate()
+                        except ProcessLookupError:
+                            pass
+                        await proc.wait()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn_sleep)
+        asyncio.run(run())
+
     def test_stdin_starts_new_session_and_clears_its_lease(self, tmp_path):
         state = StateManager(tmp_path / "state.db")
         state.create_run("run", "topic")

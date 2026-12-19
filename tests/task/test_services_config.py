@@ -1,4 +1,4 @@
-"""``[[services]]`` in ``.helmraiser/project.toml``: parsing and strict validation."""
+"""``[[services]]`` and ``[[verify]]`` in ``.helmraiser/project.toml``."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from helmraiser.task.project import ServiceSpec, load_project_defaults
+from helmraiser.task.loader import parse_task
+from helmraiser.task.model import VerifyStep
+from helmraiser.task.project import ServiceSpec, effective_verify, load_project_defaults
 
 POSTGRES = """
 [[services]]
@@ -143,3 +145,93 @@ def test_a_variable_is_provided_by_one_service_only(tmp_path: Path):
     )
     with pytest.raises(ValueError, match="duplicate provided variable URL"):
         load_project_defaults(tmp_path)
+
+
+def test_project_verify_parses_in_order_and_allows_approved_host(tmp_path: Path):
+    write(
+        tmp_path,
+        """[defaults]
+require_approval = true
+[[verify]]
+name = "lint"
+run = "  make lint  "
+[[verify]]
+name = "Lint"
+run = "make host-lint"
+timeout = 12
+sandbox = "host"
+""",
+    )
+
+    assert load_project_defaults(tmp_path).verify == (
+        VerifyStep("lint", "  make lint  ", timeout=300),
+        VerifyStep("Lint", "make host-lint", timeout=12, sandbox="host"),
+    )
+
+
+def test_project_verify_is_empty_by_default(tmp_path: Path):
+    assert load_project_defaults(tmp_path).verify == ()
+    write(tmp_path, "[defaults]\nsetup = 'true'\n")
+    assert load_project_defaults(tmp_path).verify == ()
+
+
+VERIFY = '[[verify]]\nname = "lint"\nrun = "make lint"\n'
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("[verify]\n", "verify must be an array of tables ([[verify]])"),
+        ("verify = [1]\n", "verify[0] must be a table"),
+        ('[[verify]]\nrun = "true"\n', "verify[0].name must be a non-empty string"),
+        (VERIFY.replace('"lint"', '" "'), "verify[0].name must be a non-empty string"),
+        (VERIFY.replace('"lint"', "1"), "verify[0].name must be a non-empty string"),
+        ('[[verify]]\nname = "lint"\n', "verify[0].run must be a non-empty string"),
+        (VERIFY.replace('"make lint"', '" "'), "verify[0].run must be a non-empty string"),
+        (VERIFY.replace('"make lint"', "true"), "verify[0].run must be a non-empty string"),
+        (VERIFY + 'other = "x"\n', "verify[0]: unknown key(s) other"),
+        (VERIFY + "red_on_base = true\n", "verify[0]: unknown key(s) red_on_base"),
+        (VERIFY + 'red_output = "expected"\n', "verify[0]: unknown key(s) red_output"),
+        *[
+            (VERIFY + f"timeout = {value}\n", "verify[0].timeout must be a positive integer")
+            for value in ("0", "-1", "1.5", '"10"', "true")
+        ],
+        (VERIFY + VERIFY, "verify[1]: duplicate verify step name 'lint'"),
+        (VERIFY.replace('"lint"', '"task-paths"'), "verify[0].name 'task-paths' is reserved"),
+        (VERIFY + 'sandbox = "process"\n', 'verify[0].sandbox must be "host"'),
+        (
+            VERIFY + 'sandbox = "host"\n',
+            'verify[0].sandbox = "host" requires defaults.require_approval = true',
+        ),
+    ],
+)
+def test_project_verify_rejects_invalid_entries(tmp_path: Path, body: str, message: str):
+    write(tmp_path, body)
+    with pytest.raises(ValueError) as exc:
+        load_project_defaults(tmp_path)
+    assert str(exc.value).startswith(f"{tmp_path / '.helmraiser/project.toml'}: {message}")
+
+
+def test_project_verify_merge_keeps_task_steps_and_order(tmp_path: Path):
+    write(tmp_path, VERIFY + VERIFY.replace("lint", "types") + VERIFY.replace("lint", "Lint"))
+    defaults = load_project_defaults(tmp_path)
+    frontmatter = f"---\nid: demo\nproject: {tmp_path}\n"
+    task = parse_task(
+        frontmatter + "verify:\n- {name: lint, run: make task-lint, timeout: 10}\n"
+        "- {name: test, run: make test, red_on_base: true, red_output: failed}\n---\n",
+        tmp_path / "task.md",
+        {},
+    )
+    empty_task = parse_task(frontmatter + "---\n", tmp_path / "task.md", {})
+    task_steps = (
+        VerifyStep("lint", "make task-lint", timeout=10),
+        VerifyStep("test", "make test", red_on_base=True, red_output="failed"),
+    )
+
+    assert effective_verify(task, defaults) == (
+        *task_steps,
+        VerifyStep("types", "make types"),
+        VerifyStep("Lint", "make Lint"),
+    )
+    assert effective_verify(empty_task, defaults) == defaults.verify
+    assert task.verify == task_steps

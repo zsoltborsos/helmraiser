@@ -50,7 +50,7 @@ from typing import Any
 from helmraiser.config import load_config, validate_run_limit
 from helmraiser.pipeline.worktree import WorktreeManager
 from helmraiser.task.cochange import CoChangeRule
-from helmraiser.task.model import PROFILE_NAMES, TaskSpec
+from helmraiser.task.model import PROFILE_NAMES, TaskSpec, VerifyStep
 from helmraiser.task.paths import parse_paths, srt_protected_errors
 
 PROJECT_FILE = Path(".helmraiser") / "project.toml"
@@ -109,6 +109,7 @@ class ProjectDefaults:
     models: dict[str, str] = field(default_factory=dict)
     remote_refs: tuple[str, ...] = ()
     co_change: tuple[CoChangeRule, ...] = ()
+    verify: tuple[VerifyStep, ...] = ()
 
 
 def _string_table(value: object, where: str) -> dict[str, str]:
@@ -225,6 +226,39 @@ def _check_keys(table: dict[str, Any], known: set[str], where: str) -> None:
         raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}")
 
 
+def _project_verify(raw: object, path: Path, *, require_approval: bool) -> tuple[VerifyStep, ...]:
+    if not isinstance(raw, list):
+        raise ValueError(f"{path}: verify must be an array of tables ([[verify]])")
+    steps: list[VerifyStep] = []
+    seen: set[str] = set()
+    for index, step in enumerate(raw):
+        where = f"{path}: verify[{index}]"
+        if not isinstance(step, dict):
+            raise ValueError(f"{where} must be a table")
+        _check_keys(step, {"name", "run", "timeout", "sandbox"}, where)
+        name = step.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{where}.name must be a non-empty string")
+        if name == "task-paths":
+            raise ValueError(f"{where}.name 'task-paths' is reserved for the path scope check")
+        if name in seen:
+            raise ValueError(f"{where}: duplicate verify step name {name!r}")
+        run = step.get("run")
+        if not isinstance(run, str) or not run.strip():
+            raise ValueError(f"{where}.run must be a non-empty string")
+        timeout = step.get("timeout", 300)
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
+            raise ValueError(f"{where}.timeout must be a positive integer (seconds)")
+        sandbox = step.get("sandbox")
+        if sandbox is not None and sandbox != "host":
+            raise ValueError(f'{where}.sandbox must be "host" when set')
+        if sandbox == "host" and not require_approval:
+            raise ValueError(f'{where}.sandbox = "host" requires defaults.require_approval = true')
+        steps.append(VerifyStep(name=name, run=run, timeout=timeout, sandbox=sandbox))
+        seen.add(name)
+    return tuple(steps)
+
+
 def _co_change_rules(raw: object, path: Path) -> tuple[CoChangeRule, ...]:
     if not isinstance(raw, list):
         raise ValueError(f"{path}: co_change must be an array of tables ([[co_change]])")
@@ -303,6 +337,7 @@ def load_project_defaults(project: Path) -> ProjectDefaults:
         "models",
         "remote",
         "co_change",
+        "verify",
     }
     defaults_keys = {"setup", "worktree_dir", "delivery", "base", "env", "require_approval"}
     unknown = sorted(set(data) - top_keys)
@@ -400,6 +435,7 @@ def load_project_defaults(project: Path) -> ProjectDefaults:
         models=models,
         remote_refs=_remote_refs(data.get("remote", {}), path),
         co_change=_co_change_rules(data.get("co_change", []), path),
+        verify=_project_verify(data.get("verify", []), path, require_approval=require_approval),
     )
 
 
@@ -539,6 +575,11 @@ def effective_setup(task: TaskSpec, defaults: ProjectDefaults) -> str | None:
 
 def effective_env(task: TaskSpec, defaults: ProjectDefaults) -> dict[str, str]:
     return {**defaults.env, **task.env}
+
+
+def effective_verify(task: TaskSpec, defaults: ProjectDefaults) -> tuple[VerifyStep, ...]:
+    task_names = {step.name for step in task.verify}
+    return task.verify + tuple(step for step in defaults.verify if step.name not in task_names)
 
 
 def expand_env(env: dict[str, str], base: dict[str, str]) -> dict[str, str]:

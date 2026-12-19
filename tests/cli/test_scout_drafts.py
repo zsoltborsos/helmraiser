@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import signal
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from typer.testing import CliRunner
@@ -1291,6 +1294,73 @@ class TestScoutInterruption:
         report = Path(row["report_path"]).read_text()
         assert "## Drafted\n\n- None.\n" in report
         assert "## Failure\n\ninterrupted" in report
+
+    @pytest.mark.parametrize("delivery", ["engine-task", "event-loop"])
+    def test_scout_interrupt_stops_pi_child(
+        self, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivery: str
+    ):
+        from helmraiser.pi.adapter import PiJsonAdapter
+        from helmraiser.runner.engine import ExecutionEngine
+        from helmraiser.runner.process_control import ProcessController, ProcessIdentity
+
+        class Adapter(PiJsonAdapter):
+            worktree: Path | None = None
+
+            async def run(self, req, on_event, run_id):
+                assert req.cwd != tmp_project and req.cwd.is_dir()
+                self.worktree = req.cwd
+                return await super().run(replace(req, timeout_s=2), on_event, run_id)
+
+        identity = ProcessIdentity(4242, 4242, "start-token")
+        events: list[tuple[str, ProcessIdentity]] = []
+
+        def terminate(child: ProcessIdentity) -> bool:
+            events.append(("terminate", child))
+            return True
+
+        controller = Mock(spec=ProcessController)
+        controller.identify.return_value = identity
+        controller.terminate.side_effect = terminate
+        adapter = Adapter(engine=ExecutionEngine(process_controller=controller))
+        monkeypatch.setattr(scout_commands, "get_scout_adapter", lambda *_: adapter)
+
+        async def drain():
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            if delivery == "engine-task":
+                handler(signal.SIGTERM, None)
+            else:
+                asyncio.get_running_loop().call_soon(handler, signal.SIGTERM, None)
+
+        async def spawn(*args, **kwargs):
+            async def wait():
+                assert events == [("terminate", identity)]
+                assert adapter.worktree is not None and adapter.worktree.is_dir()
+                events.append(("wait", identity))
+                proc.returncode = -signal.SIGTERM
+                return proc.returncode
+
+            proc = SimpleNamespace(
+                pid=identity.leader_pid,
+                returncode=None,
+                stdin=SimpleNamespace(write=Mock(), close=Mock(), drain=drain),
+                # Empty, open pipes keep the engine awaiting output when the loop is interrupted.
+                stdout=asyncio.StreamReader(),
+                stderr=asyncio.StreamReader(),
+                wait=wait,
+            )
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        result = run_scout(tmp_project, tmp_path / "data", "--force")
+
+        assert events == [("terminate", identity), ("wait", identity)]
+        controller.identify.assert_called_once_with(identity.leader_pid)
+        controller.kill.assert_not_called()
+        assert adapter.worktree is not None and not adapter.worktree.exists()
+        assert result.exit_code == 1, result.output
+        payload = json.loads(result.output)
+        assert (payload["outcome"], payload["error"]) == ("failed", "interrupted")
 
 
 class TestScoutCommand:

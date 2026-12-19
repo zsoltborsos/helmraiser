@@ -189,6 +189,10 @@ class ExecutionEngine:
             )
         except FileNotFoundError as exc:
             return ExecResult(False, stderr=str(exc), returncode=-1)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            if leased and proc is not None and proc.returncode is None:
+                await self._stop_process_group(proc, identity)
+            raise
         except Exception as exc:
             if leased and proc is not None and proc.returncode is None:
                 await self._stop_process_group(proc, identity)

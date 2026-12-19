@@ -147,8 +147,9 @@ New `intake --yes` queueing adds detected related tests to `paths:`: all up to 2
 A project can declare `[[co_change]]` rules in `.helmraiser/project.toml` (files that change
 together, such as a workflow and the test that pins its hash): intake adds each triggered
 rule's companions to `paths:` the same way, or only notes them for a `warn` rule. Rules
-trigger on the owner's declared paths only, never on paths intake added. No project
-declares rules yet.
+trigger on the owner's declared paths only, never on paths intake added. Since 2026-12-19 three
+projects declare rules (seven in all, six of them `warn`), chosen from the scope-request
+history; replayed against it, they cover about a quarter of past scope requests.
 
 `approve`, `land` and `pick` refuse to deliver a run whose last review names a severe finding
 unless `--note` gives the reason (`pick --no-deliver` is unaffected); the note is stored with the

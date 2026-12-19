@@ -941,7 +941,15 @@ class TestStatus:
                     "cooldown_hours": 24,
                     "source": {"auto": "default", "cooldown_hours": "default"},
                 }
-                for lens in ("state", "docs", "tests", "guardrails", "cleanup", "housekeeping")
+                for lens in (
+                    "state",
+                    "docs",
+                    "tests",
+                    "guardrails",
+                    "cleanup",
+                    "housekeeping",
+                    "findings",
+                )
             },
             "focus_projects": [],
             "paused_projects": [],

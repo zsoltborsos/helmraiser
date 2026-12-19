@@ -74,7 +74,15 @@ def test_settings(tmp_path, lens):
     result = runner.invoke(app, ["drafts", "settings", *args])
     assert result.exit_code == 0, result.output
     lenses = json.loads(result.output)["lenses"]
-    assert list(lenses) == ["state", "docs", "tests", "guardrails", "cleanup", "housekeeping"]
+    assert list(lenses) == [
+        "state",
+        "docs",
+        "tests",
+        "guardrails",
+        "cleanup",
+        "housekeeping",
+        "findings",
+    ]
     assert lenses[lens]["auto"] is False
     assert lenses[lens]["source"]["auto"] == "default"
     result = runner.invoke(app, ["drafts", "settings", "--data-dir", str(tmp_path)])

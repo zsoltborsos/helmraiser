@@ -677,6 +677,7 @@ def test_grid_and_unavailable(ledger, tmp_path, monkeypatch):
         "guardrails",
         "cleanup",
         "housekeeping",
+        "findings",
     ]
     assert all(
         r["in_focus"]

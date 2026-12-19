@@ -810,6 +810,45 @@ def test_scout_fallback_force_still_requires_usable_model(
 
 
 @pytest.mark.parametrize(
+    ("max_used", "used", "held", "reason"),
+    [
+        (0.85, 0.85, False, "has no headroom and is used at or above max_used 0.85"),
+        (0.85, 0.90, False, "has no headroom and is used at or above max_used 0.85"),
+        (None, 0.60, False, "has no headroom"),
+        (0.85, 0.60, True, "is held"),
+    ],
+)
+def test_scout_max_used_refuses_ineligible_model(
+    scout_fallback_config,
+    tmp_project,
+    tmp_path,
+    fake_pi,
+    scout_srt_log,
+    max_used,
+    used,
+    held,
+    reason,
+):
+    scout, fractions = scout_fallback_config
+    scout.pop("fallback")
+    if max_used is not None:
+        scout["max_used"] = max_used
+    fractions["openai-codex"] = used
+    data_dir = tmp_path / "data"
+    ledger = Ledger(data_dir / "helmraiser.db")
+    if held:
+        ledger.hold_provider("openai-codex", time.time() + 3600, "maintenance", manual=True)
+    fake_pi.write_script({"sessions": {"*-scout": {"text": "[]"}}})
+
+    result = run_scout(tmp_project, data_dir)
+
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.output)["error"] == f"scout subscription {reason}: {scout['model']}"
+    assert ledger.list_scouts() == []
+    assert fake_pi.calls() == []
+
+
+@pytest.mark.parametrize(
     ("message", "quota"),
     [("quota exhausted for this billing period", True), ("upstream disconnected", False)],
 )

@@ -194,16 +194,6 @@ them unpaired, with a test.
 
 ## Scouts
 
-### T-30 Let scouts start under a usage cap (`scout-max-used`)
-- Status: next
-- Updated: 2026-12-19
-- Summary: Scouts wait for the subscription to be ahead of its paced allowance, which steady use never is; let them start while the week is used below a set share.
-
-**Evidence:** no scout, direct or idle, started between 2026-11-30 and 2026-12-19: every
-attempt was refused as "no headroom" while the weekly allowance stood near its pace.
-
-**Acceptance:** `routing.scout.max_used` lets a scout model start while every reported window
-is used below that share, as `routing.plan.max_used` does for planning; unset keeps today's rule.
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

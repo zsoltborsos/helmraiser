@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-18 (main @ e7a1e2a)
+As of: 2026-12-19 (main @ b4b9a54)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -167,6 +167,10 @@ and was busy 17 of 168 hours: one batch at a time for 15.3 h, two for 1.6 h, thr
 never four, with no fallback for want of a slot. The slot count does not limit its use; the
 amount of work sent to it does. Revisit if timing-sensitive tests start failing only on the
 host (KI-11).
+
+Scouts start when their subscription has pacing headroom or, with `routing.scout.max_used`
+set, while every reported window is used below that share. Before this, steady use at pace
+held every scout back from 2026-11-30 to 2026-12-19; the owner's config sets 0.85.
 
 **Remote hosts** (landed 2026-12-13; see `docs/reference.md` "Remote hosts"): a project opted in
 with `helmraiser host enable` sends each verify batch and the evidence batch of a

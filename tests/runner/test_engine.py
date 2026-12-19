@@ -388,15 +388,17 @@ class TestRunPtyExec:
 
 
 class TestProcessLeases:
-    @pytest.mark.parametrize("interruption", [asyncio.CancelledError, KeyboardInterrupt])
+    @pytest.mark.parametrize(
+        "interruption", [asyncio.CancelledError, KeyboardInterrupt, SystemExit]
+    )
     def test_stdin_interrupt_reaps_leased_child(self, tmp_path, monkeypatch, interruption):
         spawn = asyncio.create_subprocess_exec
         proc: asyncio.subprocess.Process | None = None
 
         async def interrupt_drain():
             # run_stdin reaches drain only after publishing the child's lease.
-            if interruption is KeyboardInterrupt:
-                raise KeyboardInterrupt
+            if interruption is not asyncio.CancelledError:
+                raise interruption
             task = asyncio.current_task()
             assert task is not None
             task.cancel()

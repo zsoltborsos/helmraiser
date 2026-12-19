@@ -755,18 +755,6 @@ def execute_scout(
     scout_id = scout_id or resolve_run_id(None)
     rundir = RunDir(scout_id, data_dir).create()
     report_path = rundir.path / "scout.md"
-    ledger.create_scout(
-        {
-            "id": scout_id,
-            "project": str(repo),
-            "model": model.render(),
-            "lens": lens,
-            "head_commit": commit,
-            "request_id": request_id,
-            "report_path": str(report_path),
-        },
-        force=force,
-    )
     candidates: list[ScoutCandidate] = []
     written_ids: list[str] = []
     written_paths: list[str] = []
@@ -777,7 +765,23 @@ def execute_scout(
     usage = _usage_dict(0, 0, 0.0)
     raw_tail: str | None = None
     worktree: Path | None = None
+    started_at = time.time()
+    admitted = False
     try:
+        ledger.create_scout(
+            {
+                "id": scout_id,
+                "project": str(repo),
+                "model": model.render(),
+                "lens": lens,
+                "head_commit": commit,
+                "request_id": request_id,
+                "report_path": str(report_path),
+                "started_at": started_at,
+            },
+            force=force,
+        )
+        admitted = True
         defaults = load_project_defaults(repo)
         notes = read_project_notes(repo)
         project_notes = notes.text if notes is not None else None
@@ -984,9 +988,18 @@ def execute_scout(
         )
     except (Exception, KeyboardInterrupt) as exc:
         if isinstance(exc, KeyboardInterrupt):
-            error = "interrupted"
             # Roll back any write interrupted before commit; the next call reopens the ledger.
             ledger.close()
+            if not admitted:
+                # The insert can commit before create_scout returns. Don't settle a prior scout.
+                scout_row = ledger.get_scout(scout_id)
+                if (
+                    scout_row is None
+                    or scout_row["started_at"] != started_at
+                    or scout_row["outcome"] != "running"
+                ):
+                    raise
+            error = "interrupted"
             if len(written_paths) < len(prepared):
                 # A draft can commit before both pieces of bookkeeping are appended.
                 _, path, _, spec = prepared[len(written_paths)]
@@ -996,6 +1009,8 @@ def execute_scout(
                         written_ids.append(spec.task_id)
                     written_paths.append(str(path))
         else:
+            if not admitted:
+                raise
             error = str(exc)
         report_path.write_text(
             render_scout_report(

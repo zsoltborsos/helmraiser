@@ -1164,6 +1164,64 @@ def test_scout_fallback_session_failure_holds_only_on_quota(
 
 @pytest.mark.usefixtures("interrupted_scout_config")
 class TestScoutInterruption:
+    @pytest.mark.parametrize("point", ["after-commit", "before-admission"])
+    def test_scout_interrupt_at_admission(
+        self, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, point: str
+    ):
+        data_dir = tmp_path / "data"
+        report_path = data_dir / "runs" / INTERRUPTED_SCOUT_ID / "scout.md"
+        db_path = data_dir / "helmraiser.db"
+        if point == "before-admission":
+            # The same ID, lens and report path do not prove this invocation owns the row.
+            with Ledger(db_path) as ledger:
+                ledger.create_scout(
+                    {
+                        "id": INTERRUPTED_SCOUT_ID,
+                        "project": str(tmp_project),
+                        "model": "openai-codex/gpt-6.1-sol:high",
+                        "lens": "docs",
+                        "report_path": str(report_path),
+                        "started_at": 1.0,
+                    }
+                )
+                prior_row = ledger.get_scout(INTERRUPTED_SCOUT_ID)
+
+        create = Ledger.create_scout
+
+        def interrupted_create(ledger, *args, **kwargs):
+            if point == "after-commit":
+                create(ledger, *args, **kwargs)
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+
+        monkeypatch.setattr(Ledger, "create_scout", interrupted_create)
+        adapter = SimpleNamespace(run=Mock(side_effect=AssertionError("unexpected scout session")))
+        monkeypatch.setattr(scout_commands, "get_scout_adapter", lambda *_: adapter)
+        result = run_scout(
+            tmp_project, data_dir, "--force", "--scout-id", INTERRUPTED_SCOUT_ID, "--lens", "docs"
+        )
+
+        adapter.run.assert_not_called()
+        assert not (tmp_path / "worktrees").exists()
+        with Ledger(db_path) as ledger:
+            row = ledger.get_scout(INTERRUPTED_SCOUT_ID)
+        if point == "before-admission":
+            assert result.exit_code == 130, result.output
+            assert row == prior_row
+            assert not report_path.exists()
+        else:
+            assert result.exit_code == 1, result.output
+            payload = json.loads(result.output)
+            assert (payload["outcome"], payload["error"]) == ("failed", "interrupted")
+            assert (payload["scout_id"], payload["lens"]) == (INTERRUPTED_SCOUT_ID, "docs")
+            assert payload["written_task_ids"] == payload["written_paths"] == []
+            assert row is not None and row["ended_at"] is not None
+            assert (row["outcome"], row["error"], row["lens"]) == ("failed", "interrupted", "docs")
+            assert row["drafts_written"] == []
+            assert row["report_path"] == payload["report_path"] == str(report_path)
+            assert "## Failure\n\ninterrupted" in report_path.read_text()
+
     @pytest.mark.parametrize("point", ["draft-committed", "intake-uncommitted"])
     def test_scout_interrupt_preserves_recorded_draft(
         self, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, point: str

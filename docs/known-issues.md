@@ -288,3 +288,25 @@ prints nothing when a proposed name matches a project step; the run then records
 `source: task`, so `show` cannot tell it replaced one. A deliberate override by the owner is
 fine. Proposed: note (or refuse) a proposed step whose name matches a project step. Raised by
 a security review on 2026-12-19.
+
+## KI-23 — Scout drafts overbuild: design-level acceptance, wording-driven risk, routine visual evidence
+- **Status:** open
+- **Severity:** medium
+- **Discovered:** 2026-12-19
+- **Updated:** 2026-12-19
+- **Summary:** Drafts often size, rate and test a fix by how its problem sounds rather than by the fix, so most need owner edits or are not worth a run.
+
+Of 15 drafts from one project's state scouts reviewed on 2026-12-19, 3 were worth running,
+1 described a defect that does not exist, and 8 fixed real but theoretical or cosmetic
+cases. Another project's coordinator saw the same patterns the same day:
+- size and `risk` follow the description's wording ("concurrency", "permissions") rather
+  than the size of the fix, giving `risk: high` to a change whose failure is a safe refusal;
+- acceptance spells out the design (which callers use which mode) instead of the observable
+  behaviour, which ties the implementer to one design;
+- evidence adds browser screenshots or the full suite to changes they cannot inform, partly
+  from project notes that ask for visual review of UI work.
+Scout candidates come from the lens directives (`loop/scout_lenses.py`, `pi/directives.py`);
+intake writes `risk`, verify and evidence (`loop/intake.py`). Proposed: tell scouts to weigh
+how often a defect hits in normal use and to drop theoretical cases, and tell intake to rate
+size and risk by the fix, state acceptance as observable behaviour, and add evidence only
+when it can show something the verify steps cannot.

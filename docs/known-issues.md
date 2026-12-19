@@ -316,3 +316,17 @@ reaches, confirmed in the code, sized by the fix, with behaviour-level changes a
 list when nothing qualifies; the intake prompt asks for behaviour-level criteria, evidence
 only where verify cannot show it, and risk by what the change edits. Whether drafts improve
 is measured on the next drafts' drop classes in `helmraiser stats`.
+
+## KI-24 — The acceptance check ignores a task's own `env`
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-19
+- **Updated:** 2026-12-19
+- **Summary:** `intake --check` runs verify and evidence with the project's default environment only, so a task that sets `env:` is checked in a different environment than its run uses.
+
+Runs merge the task's `env` over the project defaults (`_command_env` in `loop/runner.py`);
+`run_acceptance_check` (`loop/intake.py`) passes only the project defaults to preflight,
+and the acceptance cache key leaves task `env` out. A step that depends on a task override
+can pass the check and fail in the run, or the reverse. Task-level `env` is rare (one task in
+the ledger has used it), so this is recorded rather than queued; a fix also has to cover the
+cache key and setup write roots. Found by a scout on 2026-12-19.

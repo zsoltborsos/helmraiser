@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-38
+Next free ID: T-39
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -137,6 +137,16 @@ Omarchy panel on real runs.
 
 **Acceptance:** each action has been used once on a real run and worked, or its failure is a
 known issue.
+
+### T-38 A repeated worker stop must not stop the next worker (`worker-start-discard-stale-stop-request`)
+- Status: doing
+- Updated: 2026-12-19
+
+**Evidence:** a draining worker removes the stop file only when it starts draining, so a
+second `worker stop` leaves a file behind that stops the next worker before it dispatches.
+
+**Acceptance:** `worker start` discards a stale stop request once no recorded worker is
+alive, under the start lock, and a stop sent to a live worker still reaches it.
 
 ## Runtime review follow-ups
 

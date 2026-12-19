@@ -882,6 +882,7 @@ unknown names exit 2 and list the known lenses. Each session follows one method:
 - `guardrails`: find project-stated rules without enforcing checks and guards that cannot catch the violations they name.
 - `cleanup`: find behaviour-preserving removals backed by repository searches showing the code has no callers.
 - `housekeeping`: check state files against code and recent commits, and name the edited state files in draft `paths`.
+- `findings`: check last-review findings against current code and propose drafts only for findings still open and not already recorded.
 
 Automatic worker scouting uses per-lens settings. Start gates and the pending-draft
 cap remain per project; successful history and cooldown are per project and lens.
@@ -955,8 +956,12 @@ being silently retried.
 
 Helmraiser gathers existing root and `projects/*/` state/task/status documents, 40 recent
 git subjects, every ledger task title, dropped-draft reasons, `[scout] exclude` prefixes,
-owner-maintained `.helmraiser/notes.md`, and optional [Leeboard context](#leeboard-optional). It
-then runs exactly one scout-model pi session under srt in a detached throwaway worktree
+owner-maintained `.helmraiser/notes.md`, and optional [Leeboard context](#leeboard-optional).
+The `findings` lens also gets `review_findings`: up to 40 findings from the last reviews of
+landed runs with an `ended_at` in the last 14 days and code in the base branch (for PRs,
+the last `land` result must be `merged`), plus each run's latest nonblank approved merge
+note, with finding and approval notes truncated to 600 characters each.
+Helmraiser then runs exactly one scout-model pi session under srt in a detached throwaway worktree
 of HEAD, with only `read`, `grep`, `find` and `ls`; the worktree is removed afterwards.
 The report is `<data-dir>/runs/<scout-id>/scout.md`.
 Verify hints accept strings or structured command objects carrying purpose, timeout and
@@ -1769,8 +1774,11 @@ whole nested dictionaries.
     all projects in the preceding 24 hours. A marked start uses the project's window
     for that HEAD even if the scout fails.
   - `lenses`: non-empty list of distinct known lenses, default `["docs", "tests", "cleanup", "housekeeping"]`.
-    Among due lenses, one with no successful scout goes first, then the least recently
-    successful; ties follow list order. Per-lens cooldown still applies.
+    `findings` is known but not in the default list; add it here to use it when idle scouting
+    is enabled. Among due lenses, one with no successful scout goes first, then the least
+    recently successful; ties follow list order. Per-lens cooldown still applies.
+    Ordinary `auto` is off by default for `findings`; `helmraiser drafts settings set findings --auto on`
+    enables it, but a changed HEAD makes the lens due without waiting for the unchanged-HEAD cooldown.
   - `projects`: a map of non-empty project paths to `{}` or an `idle_hours` override
     (the only allowed key, with the same validation as the default). Paths expand `~`
     and are resolved. The default `{}` allows all focus projects; a non-empty map

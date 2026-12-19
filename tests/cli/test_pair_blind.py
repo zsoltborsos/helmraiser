@@ -135,6 +135,32 @@ def test_show_log_and_wait_hide_a_runs_setup_until_the_pick(
     assert other["arm"]["name"] == "A" and other["models"]["implement"] != "hidden"
 
 
+def test_log_filter_keeps_unpicked_pair_blind(tmp_project, data_dir, pi, reading):  # noqa: F811
+    queue_task(tmp_project, data_dir)
+    start_experiment(data_dir)
+    x, _, _ = work(data_dir=data_dir)
+    run_id = x["run_id"]
+    events = events_of(run_id, data_dir)
+    assert any(e["source"] == "pi" and e["type"] == "message_end" for e in events)
+    assert any(e["source"] != "pi" and e["type"] == "experiment_arm" for e in events)
+
+    without_session = events_of(run_id, data_dir, "--no-session")
+    assert without_session == [e for e in events if e["source"] != "pi"]
+    assert all(e["source"] != "pi" for e in without_session)
+    assert (
+        next(e["payload"] for e in without_session if e["type"] == "experiment_arm") == HIDDEN_ARM
+    )
+
+    messages = events_of(run_id, data_dir, "--type", "message_end")
+    assert messages == [e for e in events if e["type"] == "message_end"]
+    assert any(e["source"] == "pi" and e["payload"]["message"] == "hidden" for e in messages)
+
+    names = model_names(data_dir)
+    for filtered in (without_session, messages):
+        text = json.dumps(filtered)
+        assert not [name for name in names if name in text]
+
+
 def test_status_hides_a_runs_setup_until_the_pick(tmp_project, data_dir, pi, reading):  # noqa: F811
     task_id = queue_task(tmp_project, data_dir)
     start_experiment(data_dir)

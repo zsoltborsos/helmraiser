@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-40
+Next free ID: T-41
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -147,6 +147,17 @@ second `worker stop` leaves a file behind that stops the next worker before it d
 
 **Acceptance:** `worker start` discards a stale stop request once no recorded worker is
 alive, under the start lock, and a stop sent to a live worker still reaches it.
+
+### T-40 Report the restored verify results after a rollback (`pair-verify-results-after-review-rollback`)
+- Status: doing
+- Updated: 2026-12-19
+
+**Evidence:** when a failed review fix is rolled back, the ledger's newest verify record is
+still the failed attempt, so PR bodies, `show` and the pick packet report a failure for code
+that passed.
+
+**Acceptance:** after a rollback, those reports show the restored commit's results; failed
+attempts stay in the run history.
 
 ## Runtime review follow-ups
 

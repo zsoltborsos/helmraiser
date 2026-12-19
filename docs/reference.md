@@ -666,6 +666,8 @@ helmraiser worker start
 # 5. Next morning
 helmraiser report            # Landed / Awaiting your approval / Failed / Cost
 helmraiser log <run>         # timeline of one run (id or unique prefix)
+helmraiser log <run> --json --no-session --type verify_result \
+  --type evidence_result --type review_verdict
 helmraiser show <ref>        # run id, task id or unique run prefix; state and limits
 helmraiser wait <ref> --json # block until owner attention or completion
 
@@ -2871,7 +2873,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser drafts [--project P]` / `drafts drop <task> --reason TEXT [--class CLASS]` | Lists pending scout drafts, or retains one as dropped with its reason and optional class |
 | `helmraiser drafts request <repo>…` / `drafts request --cancel <repo>…` | Requests safe worker-driven scouts for chosen focus projects, or cancels pending requests |
 | `helmraiser wait <ref>` | Blocks silently until owner attention or completion; one result object with `--json` (see [Waiting for a run](#waiting-for-a-run)) |
-| `helmraiser log <run> [-f] [--since-id N] [--reveal]` | A run's ledger events as a timeline, or JSONL with `--json`; `-f` follows until the run is terminal or awaiting approval (plan, scope or merge); invoke it again after resumption to continue following. A run of an unpicked pair hides its setup (see [Blind until the pick](#blind-until-the-pick)) |
+| `helmraiser log <run> [-f] [--since-id N] [--json] [--type T]… [--no-session] [--reveal]` | A run's ledger events as a timeline, or JSONL with `--json`. Repeat `--type` to match any of the exact types listed. `--no-session` drops events with source `pi`, not a list of event types. Both filters combine with `--since-id` in either format, including when following. No matches produce no output. `-f` follows until the run is terminal or awaiting approval (plan, scope or merge); invoke it again after resumption to continue following. A run of an unpicked pair hides its setup (see [Blind until the pick](#blind-until-the-pick)) |
 | `helmraiser show <ref> [--json] [--reveal]` | State, models and limits by run ID, short/full task ID, or unique run prefix (see [Showing one run](#showing-one-run)); a pair's two runs side by side for a task with a pair |
 | `helmraiser diff <ref> [X\|Y] [--json]` | A run's diff against its base commit, by run or by task and pair label (see [`wait`, `show` and `diff` by task](#wait-show-and-diff-by-task)) |
 | `helmraiser pick-packet <task> [--out PATH] [--json]` | Writes the file a judge reads to pick between a pair's runs (see [The pick packet](#the-pick-packet)) |

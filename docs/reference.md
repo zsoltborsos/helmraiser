@@ -1073,12 +1073,30 @@ are excluded from pending listings, both pending-draft caps, and the draft count
 `helmraiser drafts list --reported [--project P] [--json]` lists reported scout and
 manual tasks, with `reason` and `reported_at` in JSON.
 
+Pending and reported listings include `stale_files` in JSON: sorted paths that changed,
+`[]` if none changed, or `null` if the comparison is unavailable (including manual drafts).
+Helmraiser compares the original scout candidate's evidence paths and declared files at
+its recorded scout commit with the project's current committed `HEAD`. Deletions count;
+uncommitted edits and paths added by intake do not. Human listings show an indented
+`Changed since scout: a.py, b.py` line under drafts with changed files.
+
 Use `helmraiser drafts promote <task> [--json]` to return a reported task to `draft`.
 It records `promoted_at` (UTC), keeps the last report reason and time, and does not
-run intake or queue anything. Like drop, report and promote accept a full ledger
-`task_id` or a bare ID unique across projects, for either scout or manual tasks.
+run intake or queue anything. Promotion includes the same `stale_files` field in JSON or
+prints the indented `Changed since scout: …` line when files changed. Like drop, report
+and promote accept a full ledger `task_id` or a bare ID unique across projects, for either
+scout or manual tasks.
+
 Intake refuses reported tasks until you promote them. To accept a pending draft,
-review it and run `helmraiser intake --yes <file>` as usual.
+review it and run `helmraiser intake --yes <file>` as usual. If files changed, intake
+shows this advisory in human output and in JSON `notes`, using the first eight characters
+of the scout commit:
+
+```text
+scout draft is older than its files: <files> changed since scout commit <first 8 characters>; check its premise against the current code
+```
+
+Staleness does not prevent promotion or queueing.
 
 ### Idle-time maintenance
 

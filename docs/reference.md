@@ -897,10 +897,10 @@ unknown names exit 2 and list the known lenses. Each session follows one method:
 - `housekeeping`: check state files against code and recent commits, and name the edited state files in draft `paths`.
 - `findings`: check last-review findings against current code and propose drafts only for findings still open and not already recorded.
 
-Automatic worker scouting uses per-lens settings. Start gates and the pending-draft
-cap remain per project; timing is measured separately for each project and lens.
-Requests run first, then automatic pairs oldest due first (no successful scout first;
-ties use resolved project path then lens name). Different lenses never overlap on one project.
+Automatic worker scouting uses per-lens settings. Requests run first, then automatic
+project/lens pairs oldest due first. Ties use resolved project path; within a project,
+the lens with the oldest successful finish goes first (never successful first), then
+lens name. Different lenses never overlap on one project.
 
 `helmraiser drafts settings [--json]` shows all lenses.
 `helmraiser drafts settings set <lens> [--auto on|off] [--cooldown-hours N] [--json]`
@@ -914,12 +914,21 @@ The default inherits global `routing.scout.enabled` for state (false for other l
 and global `cooldown_hours` for every lens. Missing globals default to true and 24.
 Sources are `ledger`, `config`, or `default`; inherited globals count as `default`.
 A global zero cooldown is valid; per-lens cooldowns must be positive.
+
 `routing.scout.min_gap_hours` defaults to `1` and must be finite and positive. It is
-set only in global config, with no per-lens override. Due times are measured from
-completion of the latest successful scout for that project and lens: if HEAD moved,
-wait `min_gap_hours`; if HEAD is unchanged, wait the longer of `min_gap_hours` and
-`cooldown_hours`. With no successful scout, the lens is due immediately. Failed
-scouts do not reset the timer.
+set only in global config, with no per-lens override. The gap starts at the latest
+successful scout finish in the project, regardless of lens. If HEAD is unchanged
+since the selected lens's own latest successful scout, its `cooldown_hours` can
+extend the wait. A changed HEAD removes that cooldown, not the project gap. With no
+successful scout in the project, all lenses are due immediately. Failed scouts do
+not reset the timer.
+
+`routing.scout.max_pending_per_lens` defaults to `2` and must be a positive integer.
+It blocks a lens at its pending limit in a project; other lenses can still start while
+the project is below `max_pending_drafts`. A draft counts for the lens of the scout
+linked to it in the ledger. Manual drafts count only toward the project cap; reported
+and dropped drafts count toward neither cap. Both caps gate starts, not the number of
+drafts a scout may write after it starts.
 
 **`routing.scout.enabled` is not a global automatic veto:** an explicit per-lens
 `auto` (config or ledger) can enable automation even with `routing.scout.enabled=false`.
@@ -937,9 +946,10 @@ Non-state drafts have both `scout` and `scout-<lens>` tags; state drafts are unc
 session. Without `--force`, scouting must be enabled; the repository must be a focus
 project and not paused; the global queue must not be paused; the project must have no
 queued task or non-terminal run (including one running, resuming, or awaiting approval);
-pending drafts must be below `max_pending_drafts`; and the selected lens must be due
-under the minimum-gap and unchanged-HEAD cooldown rule above.
-`--force` bypasses those gates, including the timing gate and the global queue pause,
+pending drafts must be below both `max_pending_drafts` for the project and
+`max_pending_per_lens` for the selected lens; and the lens must be due under the timing
+rule above. `--force` bypasses those gates, including both draft caps, the timing gate,
+and the global queue pause,
 but not model eligibility, output validation, or the per-run cap. `--max` must be
 positive, defaults to `max_drafts_per_run`, and is capped by it.
 
@@ -964,8 +974,8 @@ if routing configuration changed after they were made.
 
 A requested scout bypasses only `routing.scout.enabled` and the timing gate (both the
 minimum gap and unchanged-HEAD cooldown). It still needs an unpaused queue, a project
-with no queued or unfinished work, room under the pending-draft cap, an eligible scout
-model, and a shared `max_parallel_runs` worker slot.
+with no queued or unfinished work, room under both pending-draft caps, an eligible
+scout model, and a shared `max_parallel_runs` worker slot.
 Requests run oldest first. The scout child consumes its request atomically with creating
 its ledger record; a worker crash before spawning leaves the request pending. A request
 remains consumed if its scout fails; the failed attempt appears in status rather than
@@ -1058,7 +1068,7 @@ only when supplied. JSON output includes `"class"` or null; human output shows
 Use `helmraiser drafts report <task> --reason TEXT [--json]` to keep a draft that
 isn't worth running now. It requires a nonblank reason and records `status: reported`,
 `report_reason` and `reported_at` (UTC) in the file and ledger snapshot. Reported tasks
-are excluded from pending listings, `max_pending_drafts`, and the draft counts in
+are excluded from pending listings, both pending-draft caps, and the draft counts in
 `status --json` and the widget. They still block scout candidates with the same ID or title.
 `helmraiser drafts list --reported [--project P] [--json]` lists reported scout and
 manual tasks, with `reason` and `reported_at` in JSON.
@@ -1090,9 +1100,9 @@ The worker marks a start before spawning the scout. A marked start spends the pr
 window for that HEAD, even if the recorded scout fails. A spawn failure or a child
 that exits without recording a scout releases the mark so the window can be retried.
 `max_per_day` limits marked starts across all projects in a rolling 24 hours. Among the
-configured idle lenses that are due, the worker chooses the least recently successful
-lens (never successful first, config order on ties). The minimum gap and unchanged-HEAD
-cooldown still apply. An idle scout writes at most three drafts and never queues them.
+configured idle lenses that are due and below `max_pending_per_lens`, the worker
+chooses the least recently successful lens (never successful first, config order on
+ties). The project gap and unchanged-HEAD cooldown still apply. An idle scout writes at most three drafts and never queues them.
 
 A successful scout among a project's first three retained idle starts sends one
 notification, even with zero drafts. Failed recorded scouts count toward those three
@@ -1795,6 +1805,7 @@ whole nested dictionaries.
       "focus_projects": [],
       "paused_projects": [],
       "max_pending_drafts": 3,
+      "max_pending_per_lens": 2,
       "max_drafts_per_run": 3,
       "cooldown_hours": 24,
       "min_gap_hours": 1,
@@ -1844,17 +1855,17 @@ whole nested dictionaries.
     for that HEAD even if the scout fails.
   - `lenses`: non-empty list of distinct known lenses, default `["docs", "tests", "cleanup", "housekeeping"]`.
     `findings` is known but not in the default list; add it here to use it when idle scouting
-    is enabled. Among due lenses, one with no successful scout goes first, then the least
-    recently successful; ties follow list order. The minimum gap and unchanged-HEAD cooldown still apply.
-    Ordinary `auto` is off by default for `findings`; `helmraiser drafts settings set findings --auto on`
-    enables it. A changed HEAD still requires the minimum gap, but not the unchanged-HEAD cooldown.
+    is enabled. Among due lenses below `max_pending_per_lens`, one with no successful scout
+    goes first, then the least recently successful; ties follow list order. The project gap
+    and unchanged-HEAD cooldown still apply. Ordinary `auto` is off by default for `findings`;
+    `helmraiser drafts settings set findings --auto on` enables it.
   - `projects`: a map of non-empty project paths to `{}` or an `idle_hours` override
     (the only allowed key, with the same validation as the default). Paths expand `~`
     and are resolved. The default `{}` allows all focus projects; a non-empty map
     restricts scouting to the listed focus projects.
 
   The queue must be unpaused and the project must be unpaused for scouting, with no
-  queued task or non-terminal run. The pending-draft cap and scout model eligibility still apply.
+  queued task or non-terminal run. Both pending-draft caps and scout model eligibility still apply.
 
 - **Implement transport.** `pi_rpc_implement` (default `false`) runs implement-stage
   pi sessions over RPC when enabled; steering is not yet available.
@@ -1957,7 +1968,8 @@ whole nested dictionaries.
   first eligible model, primary then fallback.
   `work --watch` uses spare child slots to scout due, auto-enabled lenses in
   `focus_projects` in worker scope, excluding `paused_projects`. It respects
-  `max_pending_drafts`, the minimum gap, and the cooldown when HEAD is unchanged.
+  `max_pending_drafts`, `max_pending_per_lens`, the project gap, and the lens's cooldown
+  when HEAD is unchanged.
 - **Dispatch routing (opt-in).** `routing.plan.enabled` and
   `routing.implement.enabled` both default to `false`. When planning routing is enabled,
   a task that omits `plan` gets an unapproved plan stage if its effective plan model's
@@ -3525,8 +3537,9 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
   - `last_scout_ended_at`, `last_scout_ok` (succeeded), `last_scout_error` (or
     null), `last_scout_drafts` count describe the latest scout regardless of the
     window. All four are null with no scout.
-  - `next_eligible_at` comes from the minimum-gap and unchanged-HEAD cooldown
-    calculation; null with no successful scout means there is no timing wait.
+  - `next_eligible_at` comes from the project gap and the lens's unchanged-HEAD
+    cooldown. A never-run lens can have a finite due time from another lens's success.
+    Null with no successful scout in the project means there is no timing wait.
     Finite elapsed times remain timestamps. This does not check other start gates.
     An unavailable repository has null next eligibility and a short `scheduling_error`;
     healthy rows have null `scheduling_error`. Other projects' rows still return.

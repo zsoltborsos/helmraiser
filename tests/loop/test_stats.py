@@ -1050,13 +1050,13 @@ def test_scout_cohorts_hashes_and_weekly(ledger, make_task, tmp_project, monkeyp
     proj = str(tmp_project)
     config = {"routing": {"scout": {"focus_projects": [proj], "cooldown_hours": 12}}}
 
-    def scout(sid, ts, outcome="succeeded", error=None, written=None):
+    def scout(sid, ts, outcome="succeeded", error=None, written=None, *, lens="state"):
         ledger.create_scout(
             {
                 "id": sid,
                 "project": proj,
                 "model": "fake",
-                "lens": "state",
+                "lens": lens,
                 "head_commit": "head",
                 "started_at": ts,
                 "ended_at": ts + 60,
@@ -1069,6 +1069,7 @@ def test_scout_cohorts_hashes_and_weekly(ledger, make_task, tmp_project, monkeyp
 
     tasks = [make_task(task_id="draft-" + str(i)) for i in range(7)]
     scout("current", NOW - 100, written=[t.task_id for t in tasks])
+    scout("docs", NOW - 90, lens="docs")
     base = "---\npaths: [src/a]\nverify: [{run: test x}]\n---\nBody"
     for i, task in enumerate(tasks):
         snapshot = base
@@ -1108,6 +1109,9 @@ def test_scout_cohorts_hashes_and_weekly(ledger, make_task, tmp_project, monkeyp
         and row["landed"] == 1
     )
     assert row["next_eligible_at"] == stats._iso(NOW - 40 + 12 * 3600)
+    assert next(r for r in data["scouts"] if r["lens"] == "tests")[
+        "next_eligible_at"
+    ] == stats._iso(NOW - 30 + 3600)
     expired = stats.build_stats(ledger, config=config, now=NOW + 86400)
     assert (
         next(r for r in expired["scouts"] if r["lens"] == "state")["next_eligible_at"]
@@ -1117,7 +1121,7 @@ def test_scout_cohorts_hashes_and_weekly(ledger, make_task, tmp_project, monkeyp
     changed = stats.build_stats(ledger, config=config, now=NOW)
     assert next(r for r in changed["scouts"] if r["lens"] == "state")[
         "next_eligible_at"
-    ] == stats._iso(NOW - 40 + 3600)
+    ] == stats._iso(NOW - 30 + 3600)
     assert data["weekly"][-1]["drafts_landed"] == 1
     # Latest fields ignore the window and retain the failed scout error.
     scout("ancient", NOW - 40 * 86400, "failed", "broken")

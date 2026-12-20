@@ -15,8 +15,8 @@ delivery with `land` (series and moved-base integration), scouts that draft task
 experiments with blind picks, batch jobs of one-shot prompts, remote hosts for verify and
 evidence, the review replay, an opt-in OpenCode Go implementer pool, manual subscription
 holds, and the Omarchy bar widget.
-Next: switching on the implementer pool (owner's decision), a routine check for leftover
-review findings, steering live runs, and the evaluation pack.
+Next: the improvement cycle (`docs/design/improvement-cycle.md`), switching on the
+implementer pool (owner's decision), steering live runs, and the evaluation pack.
 Main gaps: no live steering, experiment-pair edge cases (below), and the open bugs in the
 known-issues file. The repository is public since 2026-11-24.
 
@@ -190,7 +190,8 @@ set, while every reported window is used below that share. Before this, steady u
 held every scout back from 2026-11-30 to 2026-12-19; the owner's config sets 0.85.
 
 A `findings` scout lens follows up review findings on landed work: it is given up to 40
-findings from runs landed in the last 14 days (severe first, with any approval note) and
+findings from runs landed in the last 14 days (newest run first, severe first within each
+run, with any approval note; a PR run counts only once its last land merged) and
 drafts only those still open in the code and not recorded elsewhere. It is off by default;
 the owner's config runs it as an idle-maintenance lens. Running it on OpenCode Go with a
 Codex fallback is configuration (`routing.scout.model` and `fallback`), not code.

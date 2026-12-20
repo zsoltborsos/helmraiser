@@ -608,7 +608,7 @@ def status(
     queue: dict[str, int] = {}
     for task in ledger.list_tasks():
         task_status = str(task["status"])
-        if task_status in ("draft", "dropped"):
+        if task_status in ("draft", "reported", "dropped"):
             continue
         queue[task_status] = queue.get(task_status, 0) + 1
     ended: dict[str, list[dict[str, Any]]] = {"failed": [], "landed": []}

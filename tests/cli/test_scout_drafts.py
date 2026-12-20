@@ -3167,6 +3167,61 @@ class TestDraftCommands:
             == "duplicate"
         )
 
+    def test_report_and_promote_update_pending_status(self, tmp_path: Path):
+        data_dir = tmp_path / "data"
+        ledger = Ledger(data_dir / "helmraiser.db")
+        task_id = seed_draft(ledger, tmp_path, id="keep")
+        status_path = data_dir / "status.json"
+
+        def run(*args: str):
+            result = runner.invoke(app, [*args, "--data-dir", str(data_dir)])
+            assert result.exit_code == 0, result.output
+            return result.output
+
+        assert json.loads(run("status", "--json"))["drafts"] == {str(tmp_path): 1}
+        run("drafts", "report", task_id, "--reason", "Not now")
+        assert json.loads(status_path.read_text())["drafts"] == {}
+        status = json.loads(run("status", "--json"))
+        assert status["drafts"] == {}
+        assert "reported" not in status["queue"]
+        assert f"promoted {task_id}" in run("drafts", "promote", task_id)
+        assert json.loads(status_path.read_text())["drafts"] == {str(tmp_path): 1}
+
+    def test_reported_draft_still_blocks_duplicate_scout_candidates(
+        self,
+        tmp_project: Path,
+        tmp_path: Path,
+        fake_pi: FakePi,
+        scout_srt_log: Path,
+        cli_config: dict,
+    ):
+        data_dir = tmp_path / "data"
+        ledger = Ledger(data_dir / "helmraiser.db")
+        task_id = seed_draft(ledger, tmp_project, id="remember", title="Remember this")
+        report = runner.invoke(
+            app, ["drafts", "report", task_id, "--reason", "Later", "--data-dir", str(data_dir)]
+        )
+        assert report.exit_code == 0, report.output
+        before = ledger.get_task(task_id)
+        items = [
+            candidate(id="remember", title="Reworded issue"),
+            candidate(id="renamed", title="  REMEMBER   THIS "),
+            candidate(id="fresh", title="Fresh task"),
+        ]
+        fake_pi.write_script({"sessions": {"*-scout": {"text": json.dumps(items)}}})
+        scout = run_scout(tmp_project, data_dir, "--force")
+        assert scout.exit_code == 0, scout.output
+        payload = json.loads(scout.output)
+        assert payload["skipped_duplicates"] == [
+            "remember: duplicate id or title",
+            "renamed: duplicate id or title",
+        ]
+        assert payload["written_task_ids"] == [f"{project_slug(tmp_project)}:fresh"]
+        assert (tmp_project / ".helmraiser/tasks/fresh.md").is_file()
+        assert ledger.get_task(task_id) == before
+        assert before["status"] == "reported"
+        assert Path(before["source_path"]).read_text() == before["snapshot"]
+
 
 class _FakeLedger:
     def scout_lens_override(self, lens):
@@ -3327,6 +3382,24 @@ class TestScoutSupervisorGateHeadroomAndDrafts:
         self._headroom(monkeypatch, True)
         with pytest.raises(ScoutError, match="3 pending drafts"):
             scout_gate(tmp_project, _FakeLedger(3), _gate_config(tmp_project), 0.0)
+
+    def test_reporting_frees_a_scout_slot_until_promotion(
+        self, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from helmraiser.loop.scout import promote_draft, report_draft, scout_gate
+
+        self._headroom(monkeypatch, True)
+        config = _gate_config(tmp_project)
+        config["routing"]["scout"]["max_pending_drafts"] = 1
+        ledger = Ledger(tmp_path / "data" / "helmraiser.db")
+        task_id = seed_draft(ledger, tmp_project, id="keep")
+        with pytest.raises(ScoutError, match="1 pending drafts"):
+            scout_gate(tmp_project, ledger, config, 0.0)
+        report_draft(ledger, task_id, "Not now")
+        scout_gate(tmp_project, ledger, config, 0.0)
+        promote_draft(ledger, task_id)
+        with pytest.raises(ScoutError, match="1 pending drafts"):
+            scout_gate(tmp_project, ledger, config, 0.0)
 
     def test_headroom_and_room_for_drafts_pass(
         self, tmp_project: Path, monkeypatch: pytest.MonkeyPatch

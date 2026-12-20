@@ -3,7 +3,8 @@
 Scouts propose tasks after every landing (at most once an hour per project and lens). This
 design decides what happens to those drafts: which ones may run without a person, how the
 owner follows what the cycle did, and how the cycle stops itself once a project has run out
-of worthwhile work. It was agreed with the owner on 2026-12-20. Tasks in
+of worthwhile work. It was agreed with the owner on 2026-12-20 and extended the same day with per-lens
+scheduling, daily back-off, staleness checks and an architecture lens. Tasks in
 [TASKS.md](../../TASKS.md) cite it.
 
 ## Why
@@ -65,10 +66,39 @@ of worthwhile work. It was agreed with the owner on 2026-12-20. Tasks in
   in a rolling 7 days. Run cost includes reworks and retries of those runs; triage and scout
   costs are reported but not counted; tasks a person queues never count. When the budget is
   spent the project is report-only until the window moves on. Both numbers are configuration.
-- **Back-off:** each project keeps its last 10 triaged drafts. If fewer than 3 were worth
-  queueing, its automatic scouting drops to weekly and the report says the project is running
-  out of easy improvements. A person queueing a draft, or a manual reset, restores the normal
-  pace. The pending cap and the minimum gap between scouts stay as they are.
+- **Back-off, per lens and checked daily:** each project and lens keeps its last 10 triaged
+  drafts. If fewer than 3 were worth queueing, that lens scouts that project at most once a
+  day instead of every gap, and the report says so. The check runs daily: the owner reviews
+  status every day, so a lens that finds something worthwhile again returns to the normal
+  pace the next day. A person queueing one of its drafts, or a manual reset, restores it at
+  once. A lens is never switched off by back-off.
+
+### Lenses and scheduling
+
+- **Every front gets a turn.** The point of several lenses is that no area falls behind:
+  docs drift, untested behaviour and unhandled review findings build up if one lens takes
+  all the slots. All lenses are on; the scheduler gives each due lens of a project a turn
+  at least once a day, then prefers lenses with the fewest pending drafts and the best
+  recent yield.
+- **Per-lens slots:** the project's pending-draft cap (six) is shared; each lens may hold at
+  most two pending drafts. A backed-off lens therefore leaves its slots to the others.
+- **One scout per project per gap:** the minimum gap between scouts (two hours) counts per
+  project across lenses, not per lens, so turning on more lenses does not multiply scouting.
+- **A daily architecture lens:** once a day per project, a lens following the
+  improve-codebase-architecture method (recent hot spots, shallow modules, the deletion test)
+  proposes deepening refactors with a strength rating, and drafts the strong ones (at least
+  the top one). Refactors stay report-only for automatic queueing: the coordinator decides,
+  and the report tracks how many of these drafts land and stay landed, to judge whether the
+  lens earns its daily run.
+
+### Staleness
+
+A draft describes the code at the commit it was scouted on. Before triage judges a draft,
+and again before a draft is queued or a reported item is promoted, Helmraiser compares the
+files the draft cites and declares with that commit. If they changed, the draft is checked
+again against the current code (or marked stale and dropped) rather than queued as written.
+`intake --check` already refuses a draft whose must-fail-first check now passes; this covers
+premises that moved without such a check.
 
 ### Reports
 
@@ -94,8 +124,13 @@ of worthwhile work. It was agreed with the owner on 2026-12-20. Tasks in
 Each step lands before the next starts.
 
 1. The `reported` status with report and promote commands, so the cap only limits drafts
-   awaiting a decision.
-2. Triage in shadow mode, with recorded decisions and agreement in `helmraiser stats`.
-3. `helmraiser report --json` and the HTML report; closing reported items after 30 days.
-4. Automatic queueing behind the gates above, with the per-project opt-in, budget and back-off.
-5. A request to the owner dashboard's maintainers to render the report.
+   awaiting a decision. (Landed 2026-12-20.)
+2. Scheduling: the minimum gap per project across lenses, two pending drafts per lens, and a
+   daily turn for every due lens.
+3. Triage in shadow mode, with the staleness check, recorded decisions and agreement in
+   `helmraiser stats`.
+4. `helmraiser report --json` and the HTML report; closing reported items after 30 days.
+5. Automatic queueing behind the gates above, with the per-project opt-in, budget and
+   per-lens back-off.
+6. The architecture lens.
+7. A request to the owner dashboard's maintainers to render the report.

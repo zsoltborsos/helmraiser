@@ -3034,6 +3034,44 @@ class TestDraftCommands:
         assert (path.read_text() if path.exists() else None) == text
 
     @pytest.mark.parametrize("edited", [False, True])
+    def test_report_after_queue_remove_requires_unchanged_snapshot(
+        self, tmp_project: Path, tmp_path: Path, edited: bool
+    ):
+        data_dir = tmp_path / "data"
+        ledger = Ledger(data_dir / "helmraiser.db")
+        task_id = seed_draft(ledger, tmp_project, id="keep")
+        row = ledger.get_task(task_id)
+        path = Path(row["source_path"])
+        parsed = parse_frontmatter(row["snapshot"])
+        parsed["frontmatter"].update(status="queued", policy="review", verify=["pytest"])
+        snapshot = serialize_frontmatter(parsed["frontmatter"], parsed["body"]) + "\n"
+        path.write_text(snapshot)
+        ledger.upsert_task(parse_task(snapshot, path, {}), snapshot)
+
+        removed = runner.invoke(app, ["queue", "remove", task_id, "--data-dir", str(data_dir)])
+        assert removed.exit_code == 0, removed.output
+        row = ledger.get_task(task_id)
+        assert row["status"] == "draft" and row["snapshot"] == path.read_text() == snapshot
+        if edited:
+            path.write_text(snapshot + "Edited after queue remove.\n")
+        before = path.read_text()
+        result = runner.invoke(
+            app, ["drafts", "report", task_id, "--reason", "Later", "--data-dir", str(data_dir)]
+        )
+        if edited:
+            assert result.exit_code == 2 and "status does not match" in result.output
+            assert ledger.get_task(task_id) == row and path.read_text() == before
+        else:
+            assert result.exit_code == 0, result.output
+            updated = ledger.get_task(task_id)
+            assert updated["status"] == "reported" and updated["snapshot"] == path.read_text()
+            report = parse_frontmatter(updated["snapshot"])
+            assert report["frontmatter"]["status"] == "reported"
+            assert (
+                report["frontmatter"]["verify"] == ["pytest"] and report["body"] == parsed["body"]
+            )
+
+    @pytest.mark.parametrize("edited", [False, True])
     def test_report_restores_only_its_own_write_on_ledger_refusal(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: bool
     ):

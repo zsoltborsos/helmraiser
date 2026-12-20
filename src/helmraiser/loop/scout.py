@@ -661,7 +661,9 @@ def _write_draft_transition(
         spec = parse_task(text, source.resolve(), {})
         if spec.task_id != row["task_id"] or str(spec.project) != row["project"]:
             raise ScoutError(f"draft file identity does not match ledger task {row['task_id']}")
-        if spec.status != row["status"]:
+        # queue remove returns the ledger row to draft without rewriting the file.
+        dequeued = spec.status == "queued" and row["status"] == "draft" and text == row["snapshot"]
+        if spec.status != row["status"] and not dequeued:
             raise ScoutError(f"draft file status does not match ledger task {row['task_id']}")
 
         frontmatter = parse_frontmatter(text)["frontmatter"]

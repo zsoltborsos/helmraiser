@@ -21,6 +21,7 @@ from helmraiser.loop.scout_state import (
     configured_focus_projects,
     configured_paused_projects,
     draft_rows,
+    draft_staleness,
     scout_gate,
 )
 from helmraiser.loop.status import write_status
@@ -397,15 +398,18 @@ def drafts_promote(
         except ScoutError as exc:
             _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
         write_status(ledger, base)
+        stale_files = draft_staleness(ledger, promoted["task_id"])
     payload = {
         "task_id": promoted["task_id"],
         "status": "draft",
         "promoted_at": promoted["promoted_at"],
+        "stale_files": stale_files,
     }
     if as_json:
         typer.echo(json.dumps(payload))
     else:
         typer.echo(f"promoted {payload['task_id']}")
+        _show_changed_since_scout(stale_files)
 
 
 def scout(

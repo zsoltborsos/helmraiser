@@ -3411,6 +3411,7 @@ class TestDraftCommands:
             "task_id": task_id,
             "status": "draft",
             "promoted_at": promoted["promoted_at"],
+            "stale_files": None,
         }
         assert datetime.fromisoformat(promoted["promoted_at"]).tzinfo == UTC
         row = ledger.get_task(task_id)
@@ -3426,6 +3427,40 @@ class TestDraftCommands:
         }
         assert [row["task_id"] for row in json.loads(drafts("list").output)] == [task_id]
         refuses_promotion()
+
+    @pytest.mark.parametrize("as_json", [False, True])
+    def test_promote_shows_changed_scout_files(
+        self, tmp_project: Path, tmp_path: Path, as_json: bool
+    ):
+        data_dir = tmp_path / "data"
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            task_id = seed_scouted_draft(
+                ledger,
+                tmp_project,
+                head_commit(tmp_project),
+                id="keep",
+                evidence=["README.md:1"],
+                files=["README.md"],
+            )
+            args = ["--data-dir", str(data_dir)]
+            report = runner.invoke(app, ["drafts", "report", task_id, "--reason", "Later", *args])
+            assert report.exit_code == 0, report.output
+
+            (tmp_project / "README.md").write_text("# Changed\n")
+            _commit_paths(tmp_project, "README.md")
+            flags = ["--json"] if as_json else []
+            result = runner.invoke(app, ["drafts", "promote", "keep", *args, *flags])
+            assert result.exit_code == 0, result.output
+            if as_json:
+                payload = json.loads(result.output)
+                assert payload["task_id"] == task_id and payload["stale_files"] == ["README.md"]
+            else:
+                assert result.output.splitlines() == [
+                    f"promoted {task_id}",
+                    "  Changed since scout: README.md",
+                ]
+            row = ledger.get_task(task_id)
+            assert row["status"] == "draft" and row["queued_at"] is None
 
     def test_drop_reason_is_in_next_prompt_and_duplicate_cannot_return(
         self,

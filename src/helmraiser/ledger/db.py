@@ -28,9 +28,9 @@ from helmraiser.task.model import PRIORITY_RANK, TaskSpec
 # Bump on schema changes: a new ledger is created at this ``user_version``, a ledger at
 # one of ``UPGRADABLE_SCHEMA_VERSIONS`` is upgraded on an upgrade-enabled writable open
 # if no run is live (``Ledger._open_previous``), and a ledger at any other version is refused.
-SCHEMA_VERSION = 13
-PREVIOUS_SCHEMA_VERSION = 12
-UPGRADABLE_SCHEMA_VERSIONS = (11, 12)
+SCHEMA_VERSION = 14
+PREVIOUS_SCHEMA_VERSION = 13
+UPGRADABLE_SCHEMA_VERSIONS = (11, 12, 13)
 
 # The tables of version 11.
 _SCHEMA = """
@@ -186,6 +186,31 @@ CREATE TABLE IF NOT EXISTS batch_calls (
 );
 CREATE INDEX IF NOT EXISTS batch_calls_job ON batch_calls(job_id);
 CREATE INDEX IF NOT EXISTS batch_calls_ts ON batch_calls(ts);
+"""
+# Added in version 14: draft triage sessions and decisions. ``stale_files`` is a JSON
+# list or SQL NULL when unknown.
+_TRIAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS triage_sessions (
+  id TEXT PRIMARY KEY,
+  scout_id TEXT NOT NULL REFERENCES scouts(id),
+  project TEXT NOT NULL,
+  model TEXT NOT NULL,
+  started_at REAL NOT NULL,
+  ended_at REAL,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  tokens_in INTEGER NOT NULL DEFAULT 0,
+  tokens_out INTEGER NOT NULL DEFAULT 0,
+  outcome TEXT NOT NULL,
+  error TEXT
+);
+CREATE TABLE IF NOT EXISTS triage_decisions (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id),
+  session_id TEXT NOT NULL REFERENCES triage_sessions(id),
+  decision TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  stale_files TEXT,
+  decided_at REAL NOT NULL
+);
 """
 BATCH_STATUSES = frozenset({"queued", "running", "paused", "done", "failed", "cancelled"})
 BATCH_TERMINAL = frozenset({"done", "failed", "cancelled"})
@@ -478,7 +503,9 @@ class Ledger:
             with self._write() as conn:
                 version = self._schema_version(conn)
                 if version is None:
-                    self._execute_schema(conn, _SCHEMA + _EXPERIMENT_SCHEMA + _BATCH_SCHEMA)
+                    self._execute_schema(
+                        conn, _SCHEMA + _EXPERIMENT_SCHEMA + _BATCH_SCHEMA + _TRIAGE_SCHEMA
+                    )
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                     return SCHEMA_VERSION
         if version in UPGRADABLE_SCHEMA_VERSIONS:
@@ -486,7 +513,7 @@ class Ledger:
         return version
 
     def _open_previous(self) -> int:
-        """Upgrade a version 11 or 12 ledger to 13, or report why it was deferred.
+        """Upgrade a version 11–13 ledger to 14, or report why it was deferred.
 
         The background worker restarts onto new code when main moves, but its running
         ``work --once`` children stay on their old code snapshot, which cannot open a
@@ -591,14 +618,16 @@ class Ledger:
 
             with self._write() as conn:
                 if self._schema_version(conn) != version:
-                    # An older Helmraiser may have upgraded 11 to 12. Back up
-                    # that version before migrating it, not our earlier snapshot.
+                    # A legacy upgrader changed the version. Back up that version
+                    # before migrating it, not our earlier snapshot.
                     return None
                 if self._defer_upgrade(conn):
                     return version
                 if version == 11:
                     self._execute_schema(conn, _EXPERIMENT_SCHEMA)
-                self._execute_schema(conn, _BATCH_SCHEMA)
+                if version in (11, 12):
+                    self._execute_schema(conn, _BATCH_SCHEMA)
+                self._execute_schema(conn, _TRIAGE_SCHEMA)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             upgraded = True
             return SCHEMA_VERSION
@@ -663,6 +692,11 @@ class Ledger:
     def _require_batches(self) -> None:
         if not self.batches_available:
             raise ValueError(self.upgrade_pending)
+
+    @property
+    def triage_available(self) -> bool:
+        """Whether the opened schema includes the triage tables."""
+        return self.schema_version >= 14
 
     @contextmanager
     def read_snapshot(self) -> Iterator[None]:

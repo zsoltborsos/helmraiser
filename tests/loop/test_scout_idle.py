@@ -485,22 +485,26 @@ def test_scout_idle_gate_lens_rotation(
     record_scout(ledger, tmp_project, "tests-1", "tests", observed_head, 90000.0, 109000.0)
     assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "cleanup"
     record_scout(ledger, tmp_project, "cleanup-1", "cleanup", observed_head, 198000.0, 198100.0)
-    assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "housekeeping"
+    with pytest.raises(ScoutError, match="no idle scout lens is due"):
+        pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings)
+    assert pick_idle_lens(tmp_project, ledger, idle_config, 201700.0, settings) == "housekeeping"
     record_scout(
         ledger, tmp_project, "housekeeping-1", "housekeeping", observed_head, 198200.0, 198300.0
     )
-    assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "docs"
+    due_at = 201900.0
+    assert pick_idle_lens(tmp_project, ledger, idle_config, due_at, settings) == "docs"
     record_scout(ledger, tmp_project, "docs-2", "docs", observed_head, 103000.0, 109000.0)
     scout["idle"]["lenses"] = ["tests", "docs"]
     assert (
-        pick_idle_lens(tmp_project, ledger, idle_config, NOW, idle_settings(idle_config)) == "tests"
+        pick_idle_lens(tmp_project, ledger, idle_config, due_at, idle_settings(idle_config))
+        == "tests"
     )
 
     scout["lenses"] = {"docs": {"cooldown_hours": 48}}
-    assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "tests"
-    record_scout(ledger, tmp_project, "tests-2", "tests", observed_head, 199000.0, 199100.0)
+    assert pick_idle_lens(tmp_project, ledger, idle_config, due_at, settings) == "tests"
+    record_scout(ledger, tmp_project, "tests-2", "tests", observed_head, 198200.0, 198300.0)
     with pytest.raises(ScoutError) as caught:
-        pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings)
+        pick_idle_lens(tmp_project, ledger, idle_config, due_at, settings)
     assert caught.value.wait_reason == "cooldown"
 
 
@@ -511,7 +515,7 @@ def test_scout_idle_gate_lens_supplied_head(
     observed_head: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    record_scout(ledger, tmp_project, "recent", "docs", observed_head, 199000.0, 199100.0)
+    record_scout(ledger, tmp_project, "recent", "docs", observed_head, 196300.0, NOW - 3600)
     settings = idle_settings(idle_config)
     assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "tests"
     monkeypatch.setattr(scout_state, "head_commit", forbid_git)

@@ -3606,17 +3606,19 @@ def test_scout_due_at_applies_configured_gap(current_head):
         "started_at": 900.0,
         "ended_at": 1000.0,
     }
-    failed = {**success, "outcome": "failed", "started_at": 1400.0, "ended_at": 1500.0}
+    docs = {**success, "lens": "docs", "started_at": 1400.0, "ended_at": 1500.0}
+    failed = {**success, "outcome": "failed", "started_at": 1900.0, "ended_at": 2000.0}
+    other = {**success, "project": "/other", "started_at": 2400.0, "ended_at": 2500.0}
     assert (
         scout_due_at(
             Path("/r"),
             None,
             {"routing": {"scout": {"min_gap_hours": 1.5}}},
-            scouts=[success, failed],
+            scouts=[success, docs, failed, other],
             settings={"state": {"cooldown_hours": 0.5}},
             current_head=current_head,
         )
-        == 6400.0
+        == 6900.0
     )
 
 
@@ -3647,9 +3649,14 @@ def test_per_lens_due_and_automatic_gates(tmp_project, monkeypatch):
     monkeypatch.setattr(
         module, "calculate_headroom", lambda *a: {"openai-codex": {"has_headroom": True}}
     )
-    assert module.scout_due_at(tmp_project, ledger, config, lens="tests") == float("-inf")
+    assert module.scout_due_at(tmp_project, ledger, config, lens="tests") == 3700
     assert module.scout_due_at(tmp_project, ledger, config, lens="docs") == 86500
-    module.scout_gate(tmp_project, ledger, config, 101, lens="tests", automatic=True)
+    with pytest.raises(module.ScoutError, match="scout minimum gap has not elapsed"):
+        module.scout_gate(tmp_project, ledger, config, 3699, lens="tests", automatic=True)
+    module.scout_gate(
+        tmp_project, ledger, config, 3699, lens="tests", ignore_enabled_and_cooldown=True
+    )
+    module.scout_gate(tmp_project, ledger, config, 3700, lens="tests", automatic=True)
     with pytest.raises(module.ScoutError, match=r"^routing\.scout\.enabled is false$"):
         module.scout_gate(tmp_project, ledger, config, 86500, lens="docs", automatic=True)
     config["routing"]["scout"]["enabled"] = True

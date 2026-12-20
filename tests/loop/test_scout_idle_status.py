@@ -136,6 +136,7 @@ def test_scout_idle_worker_status_enabled_order_filter_and_stability(tmp_path):
         ("daily", "daily cap", "docs", True),
         ("draft", "draft cap", "docs", True),
         ("cooldown", "cooldown", None, True),
+        ("project-gap", "cooldown", None, True),
         ("headroom", "no headroom", "docs", True),
         ("pause", "queue paused", "docs", False),
         ("unobserved-pause", "queue paused", None, False),
@@ -158,7 +159,15 @@ def test_scout_idle_worker_status_wait_reasons(tmp_path, monkeypatch, case, reas
         ledger.observe_head(project, "head-1", 199000.0 if case == "young" else 172800.0)
     # Eligible docs, but recent success on unchanged HEAD for tests. The picker
     # must pass recorded HEAD even if it could choose docs without this history.
-    create_scout(ledger, repo, "history", lens="tests", outcome="succeeded")
+    gap_start = NOW - 3600 - 1
+    create_scout(
+        ledger,
+        repo,
+        "history",
+        lens="tests",
+        outcome="succeeded",
+        started_at=199900.0 if case == "project-gap" else gap_start,
+    )
     if case == "window":
         ledger.mark_idle_scout("used", project, "head-1", 199950.0)
     elif case == "daily":
@@ -168,7 +177,7 @@ def test_scout_idle_worker_status_wait_reasons(tmp_path, monkeypatch, case, reas
         scout["max_pending_drafts"] = 1
         ledger.upsert_task(make_spec(repo, status="draft"), "")
     elif case == "cooldown":
-        create_scout(ledger, repo, "docs-history", outcome="succeeded")
+        create_scout(ledger, repo, "docs-history", outcome="succeeded", started_at=gap_start)
     elif case == "headroom":
         monkeypatch.setattr(scout_state, "calculate_headroom", lambda *args: {})
     elif case in ("pause", "unobserved-pause"):

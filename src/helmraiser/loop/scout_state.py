@@ -157,21 +157,22 @@ def _scout_schedule(
     successful = [
         row
         for row in (scouts if scouts is not None else ledger.list_scouts(str(repo)))
-        if (scouts is None or row["project"] == str(repo))
-        and row["outcome"] == "succeeded"
-        and row["lens"] == lens
+        if (scouts is None or row["project"] == str(repo)) and row["outcome"] == "succeeded"
     ]
     if not successful:
         return float("-inf"), None
-    latest = max(successful, key=lambda row: float(row["ended_at"] or row["started_at"]))
-    last_at = float(latest["ended_at"] or latest["started_at"])
-    head = current_head if current_head is not None else head_commit(repo)
-    if latest.get("head_commit") == head and cooldown >= gap:
-        return (
-            last_at + cooldown * 3600,
-            "repository HEAD is unchanged and scout cooldown has not elapsed",
-        )
-    return last_at + gap * 3600, "scout minimum gap has not elapsed"
+
+    def completion(row: dict[str, Any]) -> float:
+        return float(row["ended_at"] if row["ended_at"] is not None else row["started_at"])
+
+    gap_due = max(map(completion, successful)) + gap * 3600
+    latest = max((row for row in successful if row["lens"] == lens), key=completion, default=None)
+    if latest is not None:
+        head = current_head if current_head is not None else head_commit(repo)
+        cooldown_due = completion(latest) + cooldown * 3600
+        if latest.get("head_commit") == head and cooldown_due >= gap_due:
+            return cooldown_due, "repository HEAD is unchanged and scout cooldown has not elapsed"
+    return gap_due, "scout minimum gap has not elapsed"
 
 
 def select_scout_model(

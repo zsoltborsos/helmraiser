@@ -104,6 +104,7 @@ DEFAULT_ROUTING: dict[str, Any] = {
         "focus_projects": [],
         "paused_projects": [],
         "max_pending_drafts": 3,
+        "max_pending_per_lens": 2,
         "max_drafts_per_run": 3,
         "cooldown_hours": 24,
         "min_gap_hours": 1,

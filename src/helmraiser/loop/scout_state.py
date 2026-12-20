@@ -242,6 +242,33 @@ def check_project_free(ledger: Ledger, resolved: Path) -> None:
         )
 
 
+def scout_lens_draft_blocks(
+    ledger: Ledger, config: dict[str, Any], drafts: list[dict[str, Any]]
+) -> dict[str, str]:
+    """Return refusal messages for capped lenses among a project's pending drafts."""
+    from helmraiser.config import DEFAULT_ROUTING, validate_run_limit
+
+    key = "max_pending_per_lens"
+    value = _routing_scout(config).get(key, DEFAULT_ROUTING["scout"][key])
+    try:
+        maximum = validate_run_limit(value, key=f"routing.scout.{key}")
+    except ValueError as exc:
+        raise ScoutError(str(exc)) from exc
+
+    counts: dict[str, int] = {}
+    for draft in drafts:
+        preparation = ledger.get_scout_draft(draft["task_id"])
+        scout = ledger.get_scout(preparation["scout_id"]) if preparation else None
+        if scout is not None:
+            lens = scout["lens"]
+            counts[lens] = counts.get(lens, 0) + 1
+    return {
+        lens: f"lens {lens!r} already has {count} pending scout drafts (maximum {maximum})"
+        for lens, count in counts.items()
+        if count >= maximum
+    }
+
+
 def scout_gate(
     repo: Path,
     ledger: Ledger,
@@ -293,12 +320,15 @@ def scout_gate(
         raise ScoutError(f"project is not in routing.scout.idle.projects: {resolved}")
     check_project_free(ledger, resolved)
     maximum = _nonnegative_number(scout.get("max_pending_drafts", 3), "max_pending_drafts")
-    pending = len(ledger.list_tasks(status="draft", project=str(resolved)))
-    if pending >= maximum:
+    drafts = ledger.list_tasks(status="draft", project=str(resolved))
+    if len(drafts) >= maximum:
         raise ScoutError(
-            f"project already has {pending} pending drafts (maximum {maximum:g})",
+            f"project already has {len(drafts)} pending drafts (maximum {maximum:g})",
             wait_reason="draft cap",
         )
+    draft_block = scout_lens_draft_blocks(ledger, config, drafts).get(lens)
+    if draft_block is not None:
+        raise ScoutError(draft_block, wait_reason="draft cap")
     if settings is not None:
         observation = ledger.head_observation(str(resolved))
         hours = idle_hours_for(settings, resolved)

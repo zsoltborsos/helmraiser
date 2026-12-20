@@ -952,6 +952,19 @@ def seed_draft(ledger: Ledger, repo: Path, **overrides: object) -> str:
     return ledger.upsert_task(spec, text)
 
 
+def seed_draft_owner(ledger: Ledger, repo: Path, scout_id: str, lens: str) -> None:
+    ledger.create_scout(
+        {
+            "id": scout_id,
+            "project": str(repo),
+            "lens": lens,
+            "model": "p/m",
+            "report_path": str(repo / "report.md"),
+            "outcome": "failed",
+        }
+    )
+
+
 @pytest.mark.parametrize("args", [[], ["--force"], ["--force", "--scout-id", "test"]])
 def test_missing_scout_model(cli_config, tmp_project, tmp_path, fake_pi, args):
     cli_config["routing"]["scout"]["model"] = None
@@ -2687,6 +2700,43 @@ class TestScoutCommand:
         assert Ledger(data_dir / "helmraiser.db").list_scouts() == []
         assert fake_pi.calls() == []
 
+    def test_request_respects_lens_draft_cap_but_force_bypasses_it(
+        self,
+        tmp_project: Path,
+        tmp_path: Path,
+        fake_pi: FakePi,
+        scout_srt_log: Path,
+        cli_config: dict,
+    ):
+        cli_config["routing"]["scout"].update(
+            focus_projects=[str(tmp_project)], max_pending_per_lens=1
+        )
+        data_dir = tmp_path / "data"
+        ledger = Ledger(data_dir / "helmraiser.db")
+        seed_draft_owner(ledger, tmp_project, "docs-scout", "docs")
+        task_id = seed_draft(ledger, tmp_project)
+        ledger.create_scout_draft(task_id, "docs-scout", {})
+        ledger.request_scouts([tmp_project], lens="docs")
+        [request] = ledger.list_scout_requests()
+        fake_pi.write_script({"sessions": {"*-scout": {"text": "[]"}}})
+
+        result = run_scout(tmp_project, data_dir, "--request-id", str(request["id"]))
+        assert result.exit_code == 1, result.output
+        assert json.loads(result.output) == {
+            "error": "lens 'docs' already has 1 pending scout drafts (maximum 1)",
+            "scout_waiting": True,
+            "lens": "docs",
+        }
+        assert fake_pi.calls() == []
+        assert ledger.list_scout_requests() == [request]
+
+        forced = run_scout(tmp_project, data_dir, "--force", "--lens", "docs")
+        assert forced.exit_code == 0, forced.output
+        assert json.loads(forced.output)["lens"] == "docs"
+        [call] = fake_pi.calls()
+        assert call["session_id"].endswith("-scout")
+        assert ledger.list_scout_requests() == [request]
+
     def test_max_must_be_positive_and_is_capped(
         self,
         tmp_project: Path,
@@ -3371,9 +3421,14 @@ class _FakeLedger:
     def is_paused(self) -> dict[str, object] | None:
         return {"reason": "maintenance"} if self.paused else None
 
-    def list_tasks(self, status: str | None = None, project: str | None = None) -> list[object]:
+    def list_tasks(
+        self, status: str | None = None, project: str | None = None
+    ) -> list[dict[str, str]]:
         count = self.drafts if status == "draft" else self.queued if status == "queued" else 0
-        return [object()] * count
+        return [{"task_id": str(index)} for index in range(count)]
+
+    def get_scout_draft(self, task_id: str) -> None:
+        return None
 
     def list_runs(self, project: str | None = None) -> list[dict[str, object]]:
         return self.runs
@@ -3508,6 +3563,61 @@ class TestScoutSupervisorGateHeadroomAndDrafts:
         self._headroom(monkeypatch, True)
         with pytest.raises(ScoutError, match="3 pending drafts"):
             scout_gate(tmp_project, _FakeLedger(3), _gate_config(tmp_project), 0.0)
+
+    def test_pending_scout_drafts_count_by_project_and_lens(
+        self, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from helmraiser.loop.scout import promote_draft, report_draft, scout_gate
+        from tests.ledger.test_db import make_spec
+
+        self._headroom(monkeypatch, True)
+        config = _gate_config(tmp_project)
+        scout = config["routing"]["scout"]
+        scout["max_pending_drafts"] = 4
+        ledger = Ledger(tmp_path / "data" / "helmraiser.db")
+        other = tmp_path / "other"
+        seed_draft_owner(ledger, tmp_project, "docs-here", "docs")
+        seed_draft_owner(ledger, other, "docs-elsewhere", "docs")
+        first = seed_draft(ledger, tmp_project, id="first")
+        second = seed_draft(ledger, tmp_project, id="second")
+        elsewhere = seed_draft(ledger, other, id="elsewhere")
+        ledger.create_scout_draft(first, "docs-here", {})
+        ledger.create_scout_draft(second, "docs-here", {})
+        ledger.create_scout_draft(elsewhere, "docs-elsewhere", {})
+        ledger.upsert_task(make_spec(tmp_project, "manual", status="draft"), "")
+
+        message = r"^lens 'docs' already has 2 pending scout drafts \(maximum 2\)$"
+        with pytest.raises(ScoutError, match=message) as error:
+            scout_gate(tmp_project, ledger, config, 0.0, lens="docs")
+        assert error.value.wait_reason == "draft cap"
+        scout_gate(tmp_project, ledger, config, 0.0, lens="tests")
+        report_draft(ledger, first, "Not now")
+        scout_gate(tmp_project, ledger, config, 0.0, lens="docs")
+        promote_draft(ledger, first)
+        with pytest.raises(ScoutError, match=message):
+            scout_gate(tmp_project, ledger, config, 0.0, lens="docs")
+        drop_draft(ledger, ledger.get_task(second), "No longer needed")
+        scout_gate(tmp_project, ledger, config, 0.0, lens="docs")
+
+        scout["max_pending_per_lens"] = 1
+        scout_gate(tmp_project, ledger, config, 0.0, lens="state")
+        scout["max_pending_drafts"] = 2
+        with pytest.raises(
+            ScoutError, match=r"^project already has 2 pending drafts \(maximum 2\)$"
+        ):
+            scout_gate(tmp_project, ledger, config, 0.0, lens="docs")
+
+    @pytest.mark.parametrize("limit", [0, -1, True, 2.0, "2", None])
+    def test_invalid_pending_per_lens_limit(self, tmp_project, monkeypatch, limit):
+        from helmraiser.loop.scout import scout_gate
+
+        self._headroom(monkeypatch, True)
+        config = _gate_config(tmp_project)
+        config["routing"]["scout"]["max_pending_per_lens"] = limit
+        with pytest.raises(
+            ScoutError, match=r"^routing\.scout\.max_pending_per_lens must be a positive integer$"
+        ):
+            scout_gate(tmp_project, _FakeLedger(0), config, 0.0)
 
     def test_reporting_frees_a_scout_slot_until_promotion(
         self, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

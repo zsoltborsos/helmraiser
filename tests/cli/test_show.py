@@ -20,6 +20,7 @@ from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.blinding import Blind, hidden_setup
 from helmraiser.loop.prompts import REBASE_NOTE
 from helmraiser.loop.stats import build_stats
+from helmraiser.loop.verify import VerifyResult
 from helmraiser.task.loader import parse_task
 
 runner = CliRunner()
@@ -301,6 +302,63 @@ def test_project_verify_show(ledger: Ledger, data_dir: Path, tmp_path: Path):
 
     event(ledger, RUN_ID, NOW - 4000, "run_start", {})
     assert displayed() == (None, [])
+
+
+def test_pair_show_reports_restored_verify_and_keeps_ordinary_failures(
+    ledger: Ledger, data_dir: Path, tmp_path: Path
+):
+    project = tmp_path / "project"
+    x, y = RUN_ID, "0123abcd-0000-4000-8000-000000000002"
+    task_id = seed(ledger, data_dir, project, run_id=x, status="awaiting_approval")
+    seed(ledger, data_dir, project, run_id=y, failure_reason="verify_failed: marker")
+    experiment = ledger.start_experiment(
+        "e", {"A": {}, "B": {"models": {"implement": {"model": "prov/other"}}}}, quota_brake=0.85
+    )
+    pair_id = ledger.create_pair(experiment, task_id, "B", "A")
+    with ledger._write() as conn:
+        conn.execute("UPDATE pairs SET run_x = ?, run_y = ? WHERE id = ?", (x, y, pair_id))
+    ledger.record_approval(x, "merge", "pending")
+
+    def record_verify(run_id: str, n: int, ts: float, passed: bool) -> None:
+        results = [VerifyResult("marker", passed, 0 if passed else 1, 0.1, "").as_dict()]
+        ledger.start_iteration(run_id, n, "s", "prov/impl")
+        ledger.finish_iteration(
+            run_id,
+            n,
+            agent_ok=True,
+            commit_sha=f"commit-{n}",
+            verify_passed=passed,
+            verify_results=results,
+        )
+        event(ledger, run_id, ts, "verify_result", {"n": n, "passed": passed, "results": results})
+
+    record_verify(x, 1, NOW - 7000, passed=True)
+    event(ledger, x, NOW - 6900, "review_feedback", {"round": 1})
+    record_verify(x, 2, NOW - 6800, passed=False)
+    event(
+        ledger, x, NOW - 6700, "review_round_abandoned", {"round": 1, "reason": "verify_exhausted"}
+    )
+    record_verify(y, 1, NOW - 4000, passed=False)
+
+    result = show(task_id, "--json", data_dir=data_dir)
+
+    assert result.exit_code == 0, result.output
+    pair = json.loads(result.output)["pair"]
+    assert (pair["x"]["verify"], pair["y"]["verify"]) == ("pass", "fail")
+    assert pair["x"]["iterations"] == 2
+    assert pair["pick"] is None and not pair["unblinded"]
+    assert pair["reveal"] == {label: {"arm": "hidden", "overrides": "hidden"} for label in "XY"}
+
+    packet = runner.invoke(app, ["pick-packet", task_id, "--data-dir", str(data_dir)])
+
+    assert packet.exit_code == 0, packet.output
+    assert "### Verify (Y)\n\n- marker: fail" in Path(packet.stdout.strip()).read_text()
+
+    record_verify(x, 3, NOW - 6600, passed=False)
+    result = show(task_id, "--json", data_dir=data_dir)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["pair"]["x"]["verify"] == "fail"
 
 
 def test_show_reports_host_events_in_order(ledger: Ledger, data_dir: Path, tmp_path: Path):

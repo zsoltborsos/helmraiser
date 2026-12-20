@@ -74,7 +74,7 @@ from helmraiser.loop.status import (
     status_path,
     write_status_atomic,
 )
-from helmraiser.loop.verify import last_verify_results
+from helmraiser.loop.verify import last_verify_results, reported_verify_results
 from helmraiser.pi.adapter import PiVersionError, check_auth, pi_version, session_id_for
 from helmraiser.project_notes import read_project_notes
 from helmraiser.task.loader import parse_task
@@ -1669,7 +1669,7 @@ def build_pair_show(
             "findings": len(review["findings"]) if review else None,
             "review": review,
             "verify": _passed(
-                [result.passed for result in last_verify_results(ledger.iterations(arm.run_id))]
+                [result["passed"] for result in reported_verify_results(ledger, arm.run_id)]
             ),
             "evidence": _passed([bool(row["ok"]) for row in ledger.evidence(arm.run_id)]),
             "cost_usd": limits["cost_usd"]["used"],

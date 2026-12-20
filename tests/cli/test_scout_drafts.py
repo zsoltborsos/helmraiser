@@ -3021,6 +3021,58 @@ class TestDraftCommands:
         assert path.read_text() == ("Edited while reporting" if edited else row["snapshot"])
         assert ledger.get_task(task_id) == row
 
+    def test_report_then_promote_preserves_acceptance_and_report_metadata(self, tmp_path: Path):
+        data_dir = tmp_path / "data"
+        ledger = Ledger(data_dir / "helmraiser.db")
+        task_id = seed_draft(ledger, tmp_path, id="keep")
+        row = ledger.get_task(task_id)
+        path = Path(row["source_path"])
+        parsed = parse_frontmatter(row["snapshot"])
+        frontmatter = parsed["frontmatter"]
+        frontmatter["verify"] = [{"name": "tests", "run": "pytest", "timeout": 30}]
+        frontmatter["evidence"] = [{"name": "notes", "run": "echo ok", "criteria": "says ok"}]
+        text = serialize_frontmatter(frontmatter, parsed["body"]) + "\n"
+        path.write_text(text)
+        ledger.upsert_task(parse_task(text, path, {}), text)
+
+        def drafts(*args: str):
+            return runner.invoke(app, ["drafts", *args, "--data-dir", str(data_dir), "--json"])
+
+        def refuses_promotion():
+            before = ledger.get_task(task_id)
+            result = drafts("promote", task_id)
+            assert result.exit_code == 2 and "task is not reported" in result.output
+            assert ledger.get_task(task_id) == before
+            assert path.read_text() == before["snapshot"]
+
+        refuses_promotion()
+        report = drafts("report", task_id, "--reason", "Already tracked")
+        assert report.exit_code == 0, report.output
+        reported = json.loads(report.output)
+        assert json.loads(drafts("list").output) == []
+        promote = drafts("promote", "keep")
+        assert promote.exit_code == 0, promote.output
+        promoted = json.loads(promote.output)
+        assert promoted == {
+            "task_id": task_id,
+            "status": "draft",
+            "promoted_at": promoted["promoted_at"],
+        }
+        assert datetime.fromisoformat(promoted["promoted_at"]).tzinfo == UTC
+        row = ledger.get_task(task_id)
+        assert row["status"] == "draft" and row["queued_at"] is None
+        assert row["snapshot"] == path.read_text()
+        after = parse_frontmatter(row["snapshot"])
+        assert after["body"] == parsed["body"]
+        assert after["frontmatter"] == {
+            **frontmatter,
+            "report_reason": "Already tracked",
+            "reported_at": reported["reported_at"],
+            "promoted_at": promoted["promoted_at"],
+        }
+        assert [row["task_id"] for row in json.loads(drafts("list").output)] == [task_id]
+        refuses_promotion()
+
     def test_drop_reason_is_in_next_prompt_and_duplicate_cannot_return(
         self,
         tmp_project: Path,

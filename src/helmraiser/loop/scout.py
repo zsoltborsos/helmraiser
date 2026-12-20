@@ -643,6 +643,14 @@ def report_draft(
     )
 
 
+def promote_draft(ledger: Ledger, task: str, now: float | None = None) -> dict[str, Any]:
+    row = resolve_draft(ledger, task, expected_status="reported")
+    timestamp = time.time() if now is None else now
+    return _write_draft_transition(
+        ledger, row, "draft", promoted_at=datetime.fromtimestamp(timestamp, tz=UTC).isoformat()
+    )
+
+
 def _write_draft_transition(
     ledger: Ledger, row: dict[str, Any], status: str, **fields: str
 ) -> dict[str, Any]:

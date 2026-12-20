@@ -1,6 +1,7 @@
 """Dashboard contract over temporary ledgers; no agents or run files."""
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -12,6 +13,7 @@ from helmraiser.loop.reworks import coordinator_reworks, is_rebase_only
 from helmraiser.loop.scout import draft_acceptance_scope_hash
 from helmraiser.loop.scout_lenses import LENSES
 from helmraiser.loop.severe import approvals_over_severe
+from helmraiser.task.loader import render_task
 from tests.cli.test_status_report_log import seed_run
 from tests.ledger.test_db import make_v11_ledger
 
@@ -1190,6 +1192,93 @@ def test_dropped_by_class(ledger, make_task, tmp_project, monkeypatch):
     assert len(unrelated) == len(LENSES)
     assert all(r["project"] == "/unrelated" and r["dropped"] == 0 for r in unrelated)
     assert all(set(r["dropped_by_class"].values()) == {0} for r in unrelated)
+
+
+def test_reported_scout_draft_outcomes(ledger, make_task, tmp_project, monkeypatch):
+    monkeypatch.setattr(stats, "head_commit", lambda p: "head")
+    project = str(tmp_project)
+    for lens in ("state", "docs", "tests"):
+        ledger.create_scout(
+            {
+                "id": lens,
+                "project": project,
+                "lens": lens,
+                "model": "fake",
+                "started_at": NOW - 100,
+                "outcome": "succeeded",
+                "report_path": "unused",
+            }
+        )
+    for lens in ("state", "docs"):
+        ledger.mark_idle_scout(lens, project, "head", NOW - 100)
+
+    for lens, status in [
+        ("state", "draft"),
+        ("state", "reported"),
+        ("state", "dropped"),
+        ("docs", "draft"),
+        ("tests", "reported"),
+    ]:
+        task = make_task(task_id=f"{lens}-{status}")
+        task = replace(task, status=status, extra={**task.extra, "drop_class": "wrong"})
+        ledger.upsert_task(task, render_task(task))
+        ledger.create_scout_draft(task.task_id, lens, {})
+        if lens == "state" and status == "reported":
+            reported_task = task.task_id
+
+    def by_lens(rows):
+        return {row["lens"]: row for row in rows}
+
+    data = build(ledger)
+    scouts = by_lens(data["scouts"])
+    maintenance = by_lens(data["maintenance"]["lenses"])
+    for cohort in (scouts, maintenance):
+        row = cohort["state"]
+        assert row["drafts_written"] == 3
+        assert row["pending"] == row["reported"] == row["dropped"] == 1
+        assert row["dropped_by_class"]["wrong"] == sum(row["dropped_by_class"].values()) == 1
+        assert "reported" not in cohort["docs"]
+    assert scouts["tests"]["reported"] == 1 and "tests" not in maintenance
+    text = stats.render_stats(data)
+    assert f"{project} state: reported=1" in text
+    assert f"{project} tests: reported=1" in text
+    assert any(
+        line.startswith("  state: scouts=") and "reported=1" in line for line in text.splitlines()
+    )
+    assert "reported=0" not in text
+
+    ledger.set_task_status(reported_task, "draft")
+    promoted = build(ledger)
+    for rows in (promoted["scouts"], promoted["maintenance"]["lenses"]):
+        row = by_lens(rows)["state"]
+        assert row["pending"] == 2 and "reported" not in row
+
+
+def test_reported_scout_draft_does_not_erase_weekly_landing(
+    ledger, make_task, tmp_project, monkeypatch
+):
+    monkeypatch.setattr(stats, "head_commit", lambda p: "head")
+    task = make_task(task_id="landed-then-reported")
+    ledger.create_scout(
+        {
+            "id": "scout",
+            "project": str(tmp_project),
+            "model": "fake",
+            "started_at": NOW - 100,
+            "outcome": "succeeded",
+            "report_path": "unused",
+            "drafts_written": [task.task_id],
+        }
+    )
+    ledger.create_scout_draft(task.task_id, "scout", {})
+    seed_run(ledger, task.task_id, "landed", "landed", started_at=NOW - 50)
+    ledger.set_task_status(task.task_id, "reported")
+
+    data = build(ledger)
+    row = next(r for r in data["scouts"] if r["lens"] == "state")
+    assert row["reported"] == row["queued_unknown"] == 1
+    assert row["landed"] == row["pending"] == row["dropped"] == 0
+    assert data["weekly"][-1]["drafts_landed"] == 1
 
 
 def test_old_latest_scout(ledger, tmp_project, monkeypatch):

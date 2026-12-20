@@ -443,6 +443,8 @@ def build_stats(
         return d["status"] == "queued" or d["task_id"] in latest
 
     def outcome(d: dict[str, Any]) -> str:
+        if d["status"] == "reported":
+            return "reported"
         task = d["task_id"]
         if task in landed_tasks:
             return "landed"
@@ -470,6 +472,7 @@ def build_stats(
         return (
             {
                 **{k: outcomes[k] for k in ("pending", "queued", "landed", "dropped")},
+                **({"reported": outcomes["reported"]} if outcomes["reported"] else {}),
                 "failed_drafts": outcomes["failed"],
                 "dropped_by_class": dropped_by_class,
             },
@@ -647,7 +650,7 @@ def build_stats(
                     else None
                 ),
                 "drafts_written": sum(len(s["drafts_written"]) for s in ws),
-                "drafts_landed": sum(outcome(d) == "landed" for d in wd),
+                "drafts_landed": sum(d["task_id"] in landed_tasks for d in wd),
             }
         )
         week += timedelta(weeks=1)
@@ -878,9 +881,10 @@ def _render_maintenance(maintenance: dict[str, Any]) -> list[str]:
         classes = ", ".join(f"{name}={n}" for name, n in row["dropped_by_class"].items())
         review = row["first_review"]
         cost = row["cost_per_landed_usd"]
+        reported = f"reported={row['reported']} " if row.get("reported", 0) > 0 else ""
         by_project[row["project"]].append(
             f"  {row['lens']}: scouts={row['idle_scouts']} drafts={row['drafts_written']} "
-            f"queued_ever={row['queued_ever']} landed={row['landed']} "
+            f"queued_ever={row['queued_ever']} landed={row['landed']} {reported}"
             f"dropped={row['dropped']} ({classes}) first-review pass={review['passed']}/{review['reviewed']} "
             f"cost per landed={_money(cost) if cost is not None else 'n/a'}"
         )
@@ -913,6 +917,11 @@ def render_stats(data: dict[str, Any]) -> str:
             *_render_latency(data["latency"]),
             *_render_weekly(data["weekly"]),
             f"Scout cohorts: {len(data['scouts'])}; weekly buckets: {len(data['weekly'])}",
+            *(
+                f"  {row['project']} {row['lens']}: reported={row['reported']}"
+                for row in data["scouts"]
+                if row.get("reported", 0) > 0
+            ),
             *_render_maintenance(data["maintenance"]),
         ]
     )

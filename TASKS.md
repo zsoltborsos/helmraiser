@@ -166,18 +166,6 @@ them unpaired, with a test.
 
 ## Scouts
 
-### T-47 Show triage agreement with the owner in helmraiser stats
-- Status: doing
-- Updated: 2026-12-20
-
-**Evidence:** triage records decisions in shadow mode, but nothing compares them with the
-owner's; the [improvement cycle](docs/design/improvement-cycle.md) bar (80% agreement, no
-`queue` on a draft dropped as `wrong`) cannot be checked.
-
-**Acceptance:** `helmraiser stats` reports per project the agreement rate, a confusion table,
-queue-on-wrong and each disagreement with both reasons (queued as `triage-agreement-stats`).
-Completes step 3.
-
 ### T-16 More scout lenses and a package-health check
 - Status: next
 - Updated: 2026-12-16

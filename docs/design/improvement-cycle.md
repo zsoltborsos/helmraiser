@@ -132,7 +132,7 @@ Each step lands before the next starts.
 2. Scheduling: the minimum gap per project across lenses, two pending drafts per lens, and a
    daily turn for every due lens. (Landed 2026-12-20.)
 3. Triage in shadow mode, with the staleness check, recorded decisions and agreement in
-   `helmraiser stats`.
+   `helmraiser stats`. (Landed 2026-12-20.)
 4. `helmraiser report --json` and the HTML report; closing reported items after 30 days.
 5. Automatic queueing behind the gates above, with the per-project opt-in, budget and
    per-lens back-off.

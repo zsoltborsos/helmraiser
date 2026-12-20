@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-20 (main @ 5db6384)
+As of: 2026-12-20 (main @ e6ba2ab)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -113,6 +113,7 @@ After a review fix fails verify and its round is rolled back, the PR body, `show
 `helmraiser drafts report <task> --reason` moves a draft to the `reported` status, which leaves pending-draft lists, counts and the pending cap but still blocks duplicate scout candidates; `drafts promote` returns it to `draft`, `drafts list --reported` lists them, and intake refuses a reported task (step 1 of docs/design/improvement-cycle.md).
 `drafts list`, `drafts promote` and `intake` show which files a scout draft cites or declares have changed since its scout's commit (`stale_files` in JSON; intake adds a note and still proceeds).
 The ledger is at schema version 14 (`triage_sessions`, `triage_decisions`). With `routing.scout.triage` on, a read-only review-model session after each successful scout judges its drafts `queue`, `report` or `drop` with a reason, in shadow mode: nothing acts on the decisions, and they are not shown in draft listings or scout reports so owner decisions stay independent. It is skipped while the review provider is held or at its `stop_at`. `helmraiser drafts triage <scout>` re-runs it and prints only counts.
+`helmraiser stats` reports, per project, how often triage agreed with the owner's later decision (rate, confusion table, `queue` on drafts dropped as `wrong`, and each disagreement with both reasons); this completes step 3 of docs/design/improvement-cycle.md.
 A scout candidate that fails task validation (for example a protected path) is listed under rejected candidates with its reason; the scout still saves its valid candidates.
 A scout stopped by SIGTERM or Ctrl-C (`helmraiser scout`, also when the worker started it) ends `failed` with an `interrupted` diagnostic, keeps the drafts it recorded, removes its throwaway worktree and restores the caller's signal handler. A pi session unwound by cancellation or an interrupt stops its child process group (`runner/engine.py`).
 

@@ -1402,6 +1402,58 @@ class Ledger:
         )
         return dict(row) if row is not None else None
 
+    def record_triage_decisions(self, session_id: str, decisions: list[dict[str, Any]]) -> None:
+        """Atomically record the latest decision for each draft without changing the draft."""
+        self._require_triage()
+        rows = []
+        for row in decisions:
+            decision = row["decision"]
+            if decision not in ("queue", "report", "drop"):
+                raise ValueError(f"invalid triage decision: {decision}")
+            stale_files = row["stale_files"]
+            if stale_files is not None and not isinstance(stale_files, list):
+                raise ValueError("stale_files must be a list or None")
+            rows.append(
+                (
+                    row["task_id"],
+                    session_id,
+                    decision,
+                    row["reason"],
+                    json.dumps(stale_files) if stale_files is not None else None,
+                    row["decided_at"],
+                )
+            )
+        if not rows:
+            return
+        with self._write() as conn:
+            conn.executemany(
+                "INSERT INTO triage_decisions "
+                "(task_id, session_id, decision, reason, stale_files, decided_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET "
+                "session_id = excluded.session_id, decision = excluded.decision, "
+                "reason = excluded.reason, stale_files = excluded.stale_files, "
+                "decided_at = excluded.decided_at",
+                rows,
+            )
+
+    def triage_decisions(self, *, project: str | None = None) -> list[dict[str, Any]]:
+        """Read decisions and their session metadata, newest first."""
+        if not self.triage_available:
+            return []
+        sql = (
+            "SELECT d.*, s.scout_id, s.project, s.model FROM triage_decisions d "
+            "JOIN triage_sessions s ON d.session_id = s.id"
+        )
+        params = () if project is None else (project,)
+        if project is not None:
+            sql += " WHERE s.project = ?"
+        sql += " ORDER BY d.decided_at DESC, d.task_id"
+        rows = [dict(row) for row in self._get_conn().execute(sql, params)]
+        for row in rows:
+            if row["stale_files"] is not None:
+                row["stale_files"] = json.loads(row["stale_files"])
+        return rows
+
     # ── Runs ──────────────────────────────────────────────────────────
 
     def create_run(self, run: dict[str, Any]) -> str:

@@ -1565,6 +1565,7 @@ class TestTriage:
             assert ledger.schema_version == 13
             assert not ledger.triage_available
             assert ledger.get_triage_session("triage") is None
+            assert ledger.triage_decisions() == []
             match = f"^{ledger.upgrade_pending}$"
             with pytest.raises(ValueError, match=match):
                 ledger.create_triage_session({})
@@ -1572,6 +1573,107 @@ class TestTriage:
                 ledger.finish_triage_session(
                     "triage", outcome="failed", cost_usd=0, tokens_in=0, tokens_out=0, error=None
                 )
+            with pytest.raises(ValueError, match=match):
+                ledger.record_triage_decisions("triage", [])
+
+    def test_decisions_round_trip_and_replace(self, ledger: Ledger, tmp_path: Path):
+        other = tmp_path / "other"
+        session = self.session_row(ledger, "first", str(tmp_path))
+        other_session = self.session_row(ledger, "other", str(other))
+        for row in (session, other_session):
+            ledger.create_triage_session(row)
+        a = ledger.upsert_task(make_spec(tmp_path, "a", status="draft"), "a draft")
+        b = ledger.upsert_task(make_spec(tmp_path, "b", status="draft"), "b draft")
+        c = ledger.upsert_task(make_spec(other, "c", status="draft"), "c draft")
+        ledger.create_scout_draft(a, session["scout_id"], {"title": "A"})
+        original_draft = ledger.get_scout_draft(a)
+
+        def joined(decision, row):
+            return {
+                **decision,
+                "session_id": row["id"],
+                "scout_id": row["scout_id"],
+                "project": row["project"],
+                "model": row["model"],
+            }
+
+        queue = {
+            "task_id": a,
+            "decision": "queue",
+            "reason": "ready",
+            "stale_files": [],
+            "decided_at": 2.0,
+        }
+        report = {
+            "task_id": b,
+            "decision": "report",
+            "reason": "out of scope",
+            "stale_files": None,
+            "decided_at": 2.0,
+        }
+        drop = {
+            "task_id": c,
+            "decision": "drop",
+            "reason": "evidence changed",
+            "stale_files": ["tests/old.py"],
+            "decided_at": 3.0,
+        }
+        ledger.record_triage_decisions(session["id"], [report, queue])
+        ledger.record_triage_decisions(other_session["id"], [drop])
+        proj_rows = [joined(queue, session), joined(report, session)]
+        assert ledger.triage_decisions() == [joined(drop, other_session), *proj_rows]
+        assert ledger.triage_decisions(project=str(tmp_path)) == proj_rows
+        assert ledger.triage_decisions(project=str(other)) == [joined(drop, other_session)]
+
+        next_session = {**session, "id": "second", "model": "p/another-judge"}
+        ledger.create_triage_session(next_session)
+        replacement = {
+            **queue,
+            "decision": "report",
+            "reason": "needs another look",
+            "stale_files": ["src/changed.py"],
+            "decided_at": 4.0,
+        }
+        ledger.record_triage_decisions(next_session["id"], [replacement])
+        assert ledger.triage_decisions() == [
+            joined(replacement, next_session),
+            joined(drop, other_session),
+            joined(report, session),
+        ]
+        assert ledger.get_task(a)["status"] == "draft"
+        assert ledger.get_scout_draft(a) == original_draft
+
+    def test_decisions_batch_rolls_back(self, ledger: Ledger, tmp_path: Path):
+        session = self.session_row(ledger, project=str(tmp_path))
+        session_id = session["id"]
+        ledger.create_triage_session(session)
+        task = ledger.upsert_task(make_spec(tmp_path, status="draft"), "draft")
+        original = {
+            "task_id": task,
+            "decision": "queue",
+            "reason": "ready",
+            "stale_files": [],
+            "decided_at": 1.0,
+        }
+        ledger.record_triage_decisions(session_id, [original])
+        before = ledger.triage_decisions()
+        replacement = {**original, "decision": "report", "reason": "unclear", "decided_at": 2.0}
+
+        with pytest.raises(ValueError, match="invalid triage decision: skip"):
+            ledger.record_triage_decisions(
+                session_id, [replacement, {**original, "decision": "skip"}]
+            )
+        assert ledger.triage_decisions() == before
+        with pytest.raises(ValueError, match="stale_files must be a list or None"):
+            ledger.record_triage_decisions(
+                session_id, [replacement, {**original, "stale_files": "x"}]
+            )
+        assert ledger.triage_decisions() == before
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            ledger.record_triage_decisions(
+                session_id, [replacement, {**original, "task_id": "missing"}]
+            )
+        assert ledger.triage_decisions() == before
 
 
 class TestBatchJobs:

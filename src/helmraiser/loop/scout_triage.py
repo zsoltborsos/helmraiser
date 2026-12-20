@@ -99,8 +99,7 @@ def _build_prompt(
 ) -> tuple[str, dict[str, list[str] | None]]:
     repo = Path(project)
     repo_real = repo.resolve(strict=True)
-    staleness: dict[str, list[str] | None] = {}
-    inputs = []
+    candidates: dict[str, tuple[str, list[str] | None]] = {}
     for task in drafts:
         task_id = task["task_id"]
         path = Path(task["source_path"])
@@ -113,14 +112,26 @@ def _build_prompt(
         ):
             raise ScoutError("draft source must be a regular, non-symlinked file in its project")
         text = path.read_text(encoding="utf-8")
-        staleness[task_id] = draft_staleness(ledger, task_id)
-        inputs.append({"id": task_id, "text": text, "stale_files": staleness[task_id]})
+        candidates[task_id] = (text, draft_staleness(ledger, task_id))
     notes = read_project_notes(checkout)
+    history = _owner_history(ledger, project, exclude=candidates.keys())
+
+    # The owner can rewrite a draft with a decision while we check another draft.
+    # Recheck each candidate after all file reads and staleness checks.
+    staleness: dict[str, list[str] | None] = {}
+    inputs = []
+    for task_id, (text, stale_files) in candidates.items():
+        current = ledger.get_task(task_id)
+        if current is None or current["status"] != "draft":
+            continue
+        staleness[task_id] = stale_files
+        inputs.append({"id": task_id, "text": text, "stale_files": stale_files})
+    if not inputs:
+        raise ScoutError("scout has no pending drafts")
     payload = {
         "drafts": inputs,
         "project_notes": notes.text if notes else None,
-        # A draft selected for judgment may have been decided while gathering inputs.
-        "recent_owner_decisions": _owner_history(ledger, project, exclude=staleness.keys()),
+        "recent_owner_decisions": history,
     }
     return (
         "Judge the pending scout drafts in this JSON input:\n" + json.dumps(payload, indent=2),
@@ -223,8 +234,9 @@ def triage_scout(
 
     provider = spend.provider(model.render())
     now = time.time()
+    held = TriageResult(None, "skipped", skip_reason=f"review provider {provider} is held")
     if provider in ledger.provider_holds(now, prune_expired=False):
-        return TriageResult(None, "skipped", skip_reason=f"review provider {provider} is held")
+        return held
     usage_payload = spend.usage(ledger, config, now, live=spend.live_for(ledger, config, now))
     if block := spend.batch_stop_block(usage_payload, config, provider):
         window = block["reason"].rsplit(":", 1)[1]
@@ -234,11 +246,12 @@ def triage_scout(
             skip_reason=f"review provider {provider} is at or above stop_at ({window})",
         )
 
-    # The usage lookup can block while the owner acts on drafts. Select the prompt's
-    # inputs again now, and don't allocate a session if none are still pending.
+    # Drafts and provider holds can change during the blocking usage lookup.
     drafts = _pending_drafts(ledger, project, scout_id)
     if not drafts:
         raise ScoutError("scout has no pending drafts")
+    if provider in ledger.provider_holds(time.time(), prune_expired=False):
+        return held
 
     session_id = str(uuid.uuid4())
     usage = Usage()

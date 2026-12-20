@@ -14,7 +14,7 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import scout_triage
 from helmraiser.loop.budget import PAUSE_SECONDS
-from helmraiser.loop.scout import report_draft
+from helmraiser.loop.scout import drop_draft, report_draft
 from helmraiser.loop.scout_state import ScoutError
 from helmraiser.pi.directives import TRIAGE_DIRECTIVE
 from helmraiser.pi.protocol import OnEvent, PiEvent, PiRequest, PiSessionResult, Usage
@@ -214,17 +214,20 @@ def test_prompt_refuses_unreadable_or_unsafe_draft_source(ledger, tmp_path, sour
 def test_prompt_history_excludes_ids_already_selected_for_judging(ledger, tmp_path, monkeypatch):
     scout = seed_scout(ledger, tmp_path)
     task_id = seed_draft(ledger, tmp_path, scout)
+    remaining = seed_draft(ledger, tmp_path, scout, "remaining")
     pending = scout_triage._pending_drafts(ledger, str(tmp_path), scout)
 
     def decide_after_reading_input(db, draft_id):
-        report_draft(db, draft_id, "Owner report during prompt assembly")
+        if draft_id == task_id:
+            report_draft(db, draft_id, "Owner report during prompt assembly")
         return None
 
     monkeypatch.setattr(scout_triage, "draft_staleness", decide_after_reading_input)
-    prompt, _ = scout_triage._build_prompt(ledger, str(tmp_path), tmp_path, pending)
+    prompt, captured = scout_triage._build_prompt(ledger, str(tmp_path), tmp_path, pending)
     parsed = payload(prompt)
     assert ledger.get_task(task_id)["status"] == "reported"
-    assert {draft["id"] for draft in parsed["drafts"]} == {task_id}
+    assert [draft["id"] for draft in parsed["drafts"]] == [remaining]
+    assert captured == {remaining: None}
     assert parsed["recent_owner_decisions"] == []
     assert "Owner report during prompt assembly" not in prompt
 
@@ -526,6 +529,62 @@ def test_rechecks_pending_drafts_after_provider_lookup(
     assert decisions[pending]["session_id"] == result.session_id
 
 
+@pytest.mark.parametrize("action", ["report", "drop"])
+def test_owner_decides_later_draft_during_first_staleness_check(
+    ledger, tmp_project, pending_scout, review_config, monkeypatch, action
+):
+    scout, first = pending_scout
+    second = seed_draft(ledger, tmp_project, scout, "second")
+    seed_session(ledger, tmp_project, scout, "prior")
+    ledger.record_triage_decisions("prior", [verdict(second)])
+    (previous,) = ledger.triage_decisions()
+    reason = "Owner decision while checking the first draft."
+
+    def check_staleness(db, task_id):
+        if task_id == first:
+            with Ledger(db.db_path) as owner:
+                if action == "report":
+                    report_draft(owner, second, reason)
+                else:
+                    drop_draft(owner, owner.get_task(second), reason)
+        return ["changed.py"]
+
+    monkeypatch.setattr(scout_triage, "draft_staleness", check_staleness)
+    adapter = ScriptedPiAdapter({"triage": PiScript(final_text=judge_reply(first))})
+    result = scout_triage.triage_scout(
+        ledger, review_config, ledger.db_path.parent, scout, adapter=adapter
+    )
+    (request,) = adapter.calls
+    assert [row["id"] for row in payload(request.prompt)["drafts"]] == [first]
+    assert reason in Path(ledger.get_task(second)["source_path"]).read_text()
+    assert reason not in request.prompt
+    assert result.outcome == "succeeded"
+    decisions = {row["task_id"]: row for row in ledger.triage_decisions()}
+    assert decisions[second] == previous
+    assert decisions[first]["stale_files"] == ["changed.py"]
+    assert decisions[first]["session_id"] == result.session_id
+
+
+def test_last_draft_decided_during_prompt_assembly_does_not_call_pi(
+    ledger, pending_scout, review_config, monkeypatch
+):
+    scout, _ = pending_scout
+
+    def check_staleness(db, task_id):
+        report_draft(db, task_id, "No drafts left.")
+        return []
+
+    monkeypatch.setattr(scout_triage, "draft_staleness", check_staleness)
+    adapter = ScriptedPiAdapter()
+    result = scout_triage.triage_scout(
+        ledger, review_config, ledger.db_path.parent, scout, adapter=adapter
+    )
+    assert adapter.calls == []
+    assert result.outcome == "failed"
+    assert ledger.get_triage_session(result.session_id)["error"] == "scout has no pending drafts"
+    assert ledger.triage_decisions() == []
+
+
 def test_interrupt_after_assistant_turns_records_reported_usage(
     ledger, pending_scout, review_config
 ):
@@ -611,6 +670,37 @@ def test_held_review_provider_skips_without_using_quota(
     )
     assert adapter.calls == []
     assert session_count(ledger) == 0
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_rechecks_review_provider_hold_after_usage_lookup(
+    ledger, pending_scout, review_config, monkeypatch, expired
+):
+    scout, task_id = pending_scout
+    adapter = ScriptedPiAdapter({"triage": PiScript(final_text=judge_reply(task_id))})
+    clock = time.time()
+    monkeypatch.setattr(scout_triage, "time", SimpleNamespace(time=lambda: clock))
+
+    def usage_lookup(db, config, now):
+        nonlocal clock
+        with Ledger(db.db_path) as worker:
+            worker.hold_provider("review-provider", now + 10, "quota error")
+        clock = now + (11 if expired else 1)
+        return {}
+
+    monkeypatch.setattr(scout_triage.spend, "live_for", usage_lookup)
+    result = scout_triage.triage_scout(
+        ledger, review_config, ledger.db_path.parent, scout, adapter=adapter
+    )
+    if expired:
+        assert result.outcome == "succeeded"
+        assert len(adapter.calls) == session_count(ledger) == 1
+    else:
+        assert result == scout_triage.TriageResult(
+            None, "skipped", skip_reason="review provider review-provider is held"
+        )
+        assert adapter.calls == []
+        assert session_count(ledger) == 0
 
 
 @pytest.mark.parametrize(

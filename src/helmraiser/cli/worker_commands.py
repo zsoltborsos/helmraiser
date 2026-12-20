@@ -345,6 +345,8 @@ def start(
 ) -> None:
     """Run the work queue in the background, detached from this terminal. The worker
     stays up, waiting when nothing is eligible, until ``helmraiser worker stop``."""
+    from helmraiser.loop.preflight import interrupt_on_sigterm
+
     config = load_config()
     base = data_base(data_dir)
     require_work_models(
@@ -355,14 +357,17 @@ def start(
     argv = worker_argv(projects, max_runs, max_parallel_runs, no_caps, no_notify, data_dir)
     scope = work_scope(projects, config)
     log = log_path(data_dir)
-    # The record file doubles as the start lock: flock serializes the
-    # check-and-spawn, so concurrent starts cannot both launch a worker (the
-    # later record would otherwise orphan the first, leaving it unstoppable).
-    with record_path(data_dir).open("a+", encoding="utf-8") as lock_handle:
+    # The record lock prevents concurrent starts from spawning two workers,
+    # and orders stale request cleanup and record publication against stop.
+    with (
+        interrupt_on_sigterm(),
+        record_path(data_dir).open("a+", encoding="utf-8") as lock_handle,
+    ):
         fcntl.flock(lock_handle, fcntl.LOCK_EX)
         record = read_record(data_dir)
         if record is not None and pid_alive(int(record["pid"])):
             _fail(f"a worker is already running (pid {record['pid']})", as_json=as_json)
+        stop_path(data_dir).unlink(missing_ok=True)
         with log.open("ab") as log_handle:
             process = subprocess.Popen(
                 argv,

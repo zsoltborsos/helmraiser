@@ -13,6 +13,7 @@ import os
 import signal
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -294,6 +295,44 @@ class TestStart:
         again = worker("start", data_dir=data_dir)
         assert again.exit_code == 1, again.output
         assert f"a worker is already running (pid {record['pid']})" in again.output
+
+    @pytest.mark.parametrize("old_pid", [41, None], ids=["dead-worker", "no-record"])
+    def test_start_discards_stale_stop_before_spawn(self, data_dir, monkeypatch, old_pid):
+        data_dir.mkdir()
+        if old_pid is not None:
+            worker_commands.write_record({"pid": old_pid}, data_dir)
+        stop_file = worker_commands.stop_path(data_dir)
+        stop_file.write_text("stop\n", encoding="utf-8")
+        monkeypatch.setattr(worker_commands, "pid_alive", lambda pid: False)
+        at_spawn = []
+
+        def spawn(*args, **kwargs):
+            at_spawn.append(stop_file.exists())
+            return SimpleNamespace(pid=42)
+
+        monkeypatch.setattr(worker_commands.subprocess, "Popen", spawn)
+        result = worker("start", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 0, result.exception
+        assert worker_commands.read_record(data_dir)["pid"] == 42
+        assert at_spawn == [False]
+
+    def test_refused_start_preserves_live_workers_stop_request(self, data_dir, monkeypatch):
+        record = {"pid": 41}
+        worker_commands.write_record(record, data_dir)
+        stop_file = worker_commands.stop_path(data_dir)
+        stop_file.write_bytes(b"stop\n")
+        monkeypatch.setattr(worker_commands, "pid_alive", lambda pid: True)
+        monkeypatch.setattr(
+            worker_commands.subprocess, "Popen", lambda *a, **kw: pytest.fail("spawned")
+        )
+
+        result = worker("start", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 1, result.output
+        assert json.loads(result.output) == {"error": "a worker is already running (pid 41)"}
+        assert stop_file.read_bytes() == b"stop\n"
+        assert worker_commands.read_record(data_dir) == record
 
     def test_start_allowed_again_after_the_worker_died(
         self, data_dir: Path, stub_argv: Any, reaper: list[int]
@@ -585,6 +624,53 @@ class TestStop:
             "stopped": True,
             "message": "stop requested; the worker finishes its current runs first",
         }
+        assert stop_file.read_text(encoding="utf-8") == "stop\n"
+
+    def test_stop_overlapping_start_waits_for_replacement(self, data_dir, monkeypatch):
+        worker_commands.write_record({"pid": 41}, data_dir)
+        stop_file = worker_commands.stop_path(data_dir)
+        stop_file.write_text("stop\n", encoding="utf-8")
+        monkeypatch.setattr(worker_commands, "pid_alive", lambda pid: pid == 42)
+        spawning = threading.Event()
+        finish_spawn = threading.Event()
+        flock = fcntl.flock
+
+        def spawn(*args, **kwargs):
+            spawning.set()
+            assert finish_spawn.wait(timeout=5), "stop did not reach the record lock"
+            return SimpleNamespace(pid=42)
+
+        def contend(handle, operation):
+            if threading.current_thread() is threading.main_thread():
+                # Stop can't take the lock until start finishes publishing the replacement.
+                with pytest.raises(BlockingIOError):
+                    flock(handle, operation | fcntl.LOCK_NB)
+                assert not stop_file.exists()
+                finish_spawn.set()
+            flock(handle, operation)
+
+        monkeypatch.setattr(worker_commands.subprocess, "Popen", spawn)
+        monkeypatch.setattr(fcntl, "flock", contend)
+        # Don't use CliRunner concurrently: it redirects process-wide streams.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            starting = pool.submit(
+                worker_commands.start,
+                project=None,
+                max_runs=None,
+                max_parallel_runs=None,
+                no_caps=False,
+                no_notify=False,
+                as_json=True,
+                data_dir=data_dir,
+            )
+            try:
+                assert spawning.wait(timeout=5), "start did not reach spawn"
+                worker_commands.stop(as_json=True, data_dir=data_dir)
+            finally:
+                finish_spawn.set()
+            starting.result(timeout=5)
+
+        assert worker_commands.read_record(data_dir)["pid"] == 42
         assert stop_file.read_text(encoding="utf-8") == "stop\n"
 
     def test_stop_preserves_restart_handoff_and_never_signals(self, data_dir, monkeypatch):

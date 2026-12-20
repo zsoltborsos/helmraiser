@@ -412,6 +412,10 @@ def drafts_promote(
         _show_changed_since_scout(stale_files)
 
 
+def _triage_skip_note(reason: str) -> None:
+    typer.echo(f"triage skipped: {' '.join(reason.split())}", err=True)
+
+
 def scout(
     repo: Path = typer.Argument(..., help="Repository to inspect for useful tasks"),
     lens: str | None = typer.Option(None, "--lens", help="Scout method (default: state)"),
@@ -521,10 +525,32 @@ def scout(
         raise typer.Exit(code=EXIT_ERROR) from None
     except (ScoutError, ValueError) as exc:
         _fail(str(exc), as_json=as_json, lens=lens or "state")
+    triage = None
     if outcome.outcome == "succeeded":
         write_status(ledger, base)
+        if (
+            outcome.written_task_ids
+            and config.get("routing", {}).get("scout", {}).get("triage") is True
+        ):
+            try:
+                with interrupt_on_sigterm():
+                    from helmraiser.loop.scout_triage import triage_scout
+
+                    triage = triage_scout(ledger, config, base, outcome.scout_id)
+            except ScoutError as exc:
+                _triage_skip_note(str(exc))
+            except KeyboardInterrupt:
+                _triage_skip_note("interrupted")
+            except Exception:
+                _triage_skip_note("could not start or settle the session")
+            else:
+                if triage.skip_reason is not None:
+                    _triage_skip_note(triage.skip_reason)
     if as_json:
-        typer.echo(json.dumps(outcome.as_dict()))
+        payload = outcome.as_dict()
+        if triage is not None and triage.session_id is not None:
+            payload["triage"] = {"session_id": triage.session_id, "outcome": triage.outcome}
+        typer.echo(json.dumps(payload))
     elif outcome.outcome == "succeeded":
         typer.echo(
             f"scout {outcome.scout_id} lens={outcome.lens}: {len(outcome.written_task_ids)} draft(s)"

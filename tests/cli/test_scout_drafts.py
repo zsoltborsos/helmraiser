@@ -919,7 +919,7 @@ def cli_config(monkeypatch: pytest.MonkeyPatch, configured_config: dict) -> dict
     monkeypatch.setattr(
         spend,
         "live_for",
-        lambda ledger, config, now, *, refresh: {
+        lambda ledger, config, now, *, refresh=False: {
             "openai-codex": {"week": {"fraction": 0.10, "resets_at": now + spend.WEEK_SECONDS / 2}}
         },
     )
@@ -1524,7 +1524,231 @@ class TestScoutInterruption:
         assert (payload["outcome"], payload["error"]) == ("failed", "interrupted")
 
 
+TRIAGE_REASON = "Private triage reason that must not reach scout or owner output."
+
+
+def triage_reply(*task_ids: str, decision: str = "report") -> str:
+    return json.dumps(
+        [{"id": task_id, "decision": decision, "reason": TRIAGE_REASON} for task_id in task_ids]
+    )
+
+
+def triage_prompt_drafts(call: dict) -> list[dict]:
+    return json.loads(call["prompt"].split("\n", 1)[1])["drafts"]
+
+
+def triage_session_count(ledger: Ledger) -> int:
+    return ledger._get_conn().execute("SELECT COUNT(*) FROM triage_sessions").fetchone()[0]
+
+
 class TestScoutCommand:
+    @pytest.mark.parametrize("triage_outcome", ["succeeded", "malformed", "interrupted"])
+    def test_automatic_triage_keeps_scout_result_and_report(
+        self,
+        tmp_project,
+        tmp_path,
+        fake_pi,
+        scout_srt_log,
+        cli_config,
+        monkeypatch,
+        triage_outcome,
+    ):
+        cli_config["routing"]["scout"]["triage"] = True
+        ids = [f"{project_slug(tmp_project)}:{slug}" for slug in ("one", "two")]
+        fake_pi.write_script(
+            {
+                "sessions": {
+                    "*-scout": {
+                        "text": json.dumps(
+                            [
+                                candidate(id="one", title="One"),
+                                candidate(
+                                    id="two",
+                                    title="Two",
+                                    files=["other.py"],
+                                    evidence=["other.py:1"],
+                                ),
+                            ]
+                        ),
+                        "cost": 0.12,
+                        "tokens_in": 11,
+                        "tokens_out": 22,
+                    },
+                    "*-intake": {"text": intake_proposal()},
+                    "*-triage": {
+                        "text": (
+                            triage_reply(*ids) if triage_outcome == "succeeded" else TRIAGE_REASON
+                        ),
+                        "cost": 0.27,
+                        "tokens_in": 70,
+                        "tokens_out": 33,
+                    },
+                }
+            }
+        )
+        monkeypatch.setattr(
+            "helmraiser.loop.intake.run_preflight_steps",
+            lambda *a, **k: {"commands": [], "error": None},
+        )
+        from helmraiser.pi.adapter import PiJsonAdapter
+
+        adapter_run = PiJsonAdapter.run
+        previous = signal.getsignal(signal.SIGTERM)
+        triage_entered = []
+
+        async def observe_entry(adapter, request, on_event, run_id):
+            if request.stage == "triage":
+                assert (data_dir / "status.json").is_file()
+                with Ledger(data_dir / "helmraiser.db") as reader:
+                    (row,) = reader.list_scouts()
+                    assert row["outcome"] == "succeeded" and row["ended_at"] is not None
+                    assert all(
+                        reader.get_scout_draft(task_id)["intake_status"] == "proposed"
+                        for task_id in ids
+                    )
+                triage_entered.append(request)
+                if triage_outcome == "interrupted":
+                    handler = signal.getsignal(signal.SIGTERM)
+                    assert callable(handler) and handler is not previous
+                    handler(signal.SIGTERM, None)
+            return await adapter_run(adapter, request, on_event, run_id)
+
+        monkeypatch.setattr(PiJsonAdapter, "run", observe_entry)
+        data_dir = tmp_path / "data"
+        result = run_scout(tmp_project, data_dir, "--force")
+        assert result.exit_code == 0, result.output
+        assert result.stderr == ""
+        assert signal.getsignal(signal.SIGTERM) == previous
+        assert len(triage_entered) == 1
+        output = json.loads(result.stdout)
+        assert output["outcome"] == "succeeded"
+        assert output["written_task_ids"] == ids
+        assert output["usage"]["cost_usd"] == 0.12
+        session_id = output["triage"]["session_id"]
+        expected_outcome = "succeeded" if triage_outcome == "succeeded" else "failed"
+        assert output["triage"] == {"session_id": session_id, "outcome": expected_outcome}
+        report = Path(output["report_path"]).read_text()
+        assert TRIAGE_REASON not in result.output and TRIAGE_REASON not in report
+        assert session_id not in report
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            row = ledger.get_scout(output["scout_id"])
+            assert row["outcome"] == "succeeded" and row["cost_usd"] == 0.12
+            assert row["drafts_written"] == ids
+            assert [row["task_id"] for row in ledger.list_tasks(status="draft")] == ids
+            assert all(
+                Path(r["source_path"]).read_text() == r["snapshot"]
+                for r in ledger.list_tasks(status="draft")
+            )
+            assert triage_session_count(ledger) == 1
+            session = ledger.get_triage_session(session_id)
+            assert (
+                session["outcome"] == expected_outcome
+                and session["model"] == "openai-codex/gpt-6-astra:high"
+            )
+            assert session["cost_usd"] == (0 if triage_outcome == "interrupted" else 0.27)
+            assert row["ended_at"] <= session["started_at"]
+            decisions = ledger.triage_decisions()
+            if triage_outcome == "succeeded":
+                assert sorted(d["task_id"] for d in decisions) == ids
+                assert all(
+                    d["reason"] == TRIAGE_REASON and d["session_id"] == session_id
+                    for d in decisions
+                )
+            else:
+                assert decisions == []
+                assert session["error"] == (
+                    "interrupted"
+                    if triage_outcome == "interrupted"
+                    else "triage verdict is not valid JSON"
+                )
+        if triage_outcome != "interrupted":
+            *earlier, triage_call = fake_pi.calls()
+            assert [call["session_id"].rsplit("-", 1)[1] for call in earlier] == [
+                "scout",
+                "intake",
+                "intake",
+            ]
+            assert triage_call["session_id"] == f"{session_id}-triage"
+            assert triage_call["cwd"] == str(tmp_project)
+            assert [d["id"] for d in triage_prompt_drafts(triage_call)] == ids
+            allow_write = srt_calls(scout_srt_log)[-1]["settings"]["filesystem"]["allowWrite"]
+            assert str(tmp_project) not in allow_write
+            assert str(triage_entered[0].session_dir) in allow_write
+            assert str(triage_entered[0].run_dir) not in allow_write
+        assert not triage_entered[0].run_dir.exists()
+
+    @pytest.mark.parametrize(
+        "mode", ["disabled", "failed", "empty", "upgrade", "skip", "start-error"]
+    )
+    def test_automatic_triage_no_session_leaves_scout_json_unchanged(
+        self,
+        tmp_project,
+        tmp_path,
+        fake_pi,
+        scout_srt_log,
+        cli_config,
+        monkeypatch,
+        mode,
+    ):
+        from helmraiser.loop import scout_triage
+
+        data_dir = tmp_path / "data"
+        cli_config["routing"]["scout"]["triage"] = mode != "disabled"
+        fake_pi.write_script(
+            {
+                "sessions": {
+                    "*-scout": {
+                        "text": {"failed": "bad scout output", "empty": "[]"}.get(
+                            mode, json.dumps([candidate()])
+                        )
+                    },
+                    "*-intake": {"text": intake_proposal()},
+                }
+            }
+        )
+        monkeypatch.setattr(
+            "helmraiser.loop.intake.run_preflight_steps",
+            lambda *a, **k: {"commands": [], "error": None},
+        )
+        called = []
+        original = scout_triage.triage_scout
+
+        def triage(*args):
+            called.append(True)
+            if mode == "skip":
+                return scout_triage.TriageResult(
+                    None, "skipped", skip_reason="provider held\n  until later"
+                )
+            if mode == "start-error":
+                raise RuntimeError(TRIAGE_REASON)
+            return original(*args)
+
+        monkeypatch.setattr(scout_triage, "triage_scout", triage)
+        if mode == "upgrade":
+            from tests.ledger.test_db import make_v13_ledger
+
+            data_dir.mkdir()
+            make_v13_ledger(data_dir / "helmraiser.db", run_status="running")
+        result = run_scout(tmp_project, data_dir, "--force")
+        assert result.exit_code == int(mode == "failed"), result.output
+        output = json.loads(result.stdout)
+        assert "triage" not in output
+        assert output["outcome"] == ("failed" if mode == "failed" else "succeeded")
+        expected_stderr = {
+            "upgrade": "triage skipped: ledger upgrade to version 14 pending: 1 run still running\n",
+            "skip": "triage skipped: provider held until later\n",
+            "start-error": "triage skipped: could not start or settle the session\n",
+        }.get(mode, "")
+        assert result.stderr == expected_stderr
+        assert bool(called) == bool(expected_stderr)
+        assert all(not call["session_id"].endswith("-triage") for call in fake_pi.calls())
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            assert ledger.get_scout(output["scout_id"])["outcome"] == output["outcome"]
+            if ledger.triage_available:
+                assert triage_session_count(ledger) == 0
+            else:
+                assert mode == "upgrade"
+
     @pytest.mark.parametrize("declared", [True, False])
     def test_body_path_notes_are_saved_in_scout_drafts(
         self,

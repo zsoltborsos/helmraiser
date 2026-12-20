@@ -302,6 +302,81 @@ def _remote_hosts_summary(
     }
 
 
+def _triage_summary(
+    ledger: Ledger, project: str | None, cutoff: float, now: float
+) -> list[dict[str, Any]]:
+    if not ledger.triage_available:
+        return []
+    where = "WHERE s.started_at BETWEEN ? AND ?"
+    params: tuple[float | str, ...] = (cutoff, now)
+    if project is not None:
+        where += " AND s.project = ?"
+        params += (project,)
+    conn = ledger._get_conn()
+    sessions = conn.execute(
+        "SELECT s.project, COUNT(*) AS sessions, "
+        "SUM(s.outcome = 'failed') AS failed_sessions, SUM(s.cost_usd) AS cost_usd "
+        f"FROM triage_sessions s {where} GROUP BY s.project",
+        params,
+    ).fetchall()
+    if not sessions:
+        return []
+
+    from helmraiser.loop.scout_triage import owner_decision
+
+    decisions = ("queue", "report", "drop")
+    by_project: dict[str, dict[str, Any]] = {
+        row["project"]: {
+            **dict(row),
+            "triaged": 0,
+            "undecided": 0,
+            "decided": 0,
+            "agreed": 0,
+            "confusion": {f"{triage}->{owner}": 0 for triage in decisions for owner in decisions},
+            "queue_on_wrong": 0,
+            "disagreements": [],
+        }
+        for row in sessions
+    }
+    # Each draft keeps only its latest verdict; its session determines cohort membership.
+    for row in conn.execute(
+        "SELECT s.project, t.task_id, t.title, t.status, t.snapshot, t.queued_at, t.updated_at, "
+        "d.decision AS triage_decision, d.reason AS triage_reason "
+        "FROM triage_sessions s JOIN triage_decisions d ON d.session_id = s.id "
+        f"JOIN tasks t ON t.task_id = d.task_id {where} ORDER BY t.task_id",
+        params,
+    ):
+        summary = by_project[row["project"]]
+        summary["triaged"] += 1
+        owner = owner_decision(dict(row))
+        if owner is None:
+            summary["undecided"] += 1
+            continue
+        triage, decision = row["triage_decision"], owner["decision"]
+        summary["decided"] += 1
+        summary["confusion"][f"{triage}->{decision}"] += 1
+        if triage == decision:
+            summary["agreed"] += 1
+        else:
+            summary["disagreements"].append(
+                {
+                    "task_id": row["task_id"],
+                    "title": row["title"],
+                    "triage_decision": triage,
+                    "triage_reason": row["triage_reason"],
+                    "owner_decision": decision,
+                    "owner_drop_class": owner["drop_class"],
+                    "owner_reason": owner["reason"],
+                }
+            )
+            if triage == "queue" and decision == "drop" and owner["drop_class"] == "wrong":
+                summary["queue_on_wrong"] += 1
+
+    for summary in by_project.values():
+        summary["agreement_rate"] = _rate(summary["agreed"], summary["decided"])
+    return [by_project[proj] for proj in sorted(by_project)]
+
+
 def build_stats(
     ledger: Ledger,
     since: str = "7d",
@@ -332,6 +407,7 @@ def build_stats(
         )
         first_reviews = {r["run_id"]: r["verdict"] for r in ledger.stats_first_reviews(project)}
         settings = scout_lens_settings(config, ledger)
+        triage = _triage_summary(ledger, project, cutoff, now)
     by_id = {r["run_id"]: r for r in all_runs}
     pair_rejected: set[str] = set()
     for pair in detail["pairs"]:
@@ -712,6 +788,7 @@ def build_stats(
             "approval_wait_minutes": {k: _distribution(v) for k, v in waits.items()},
         },
         "scouts": grid,
+        "triage": triage,
         "maintenance": {"projects": maintenance_projects, "lenses": maintenance_lenses},
         "weekly": weekly,
     }

@@ -10,12 +10,14 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.loop import stats
 from helmraiser.loop.prompts import REBASE_NOTE
 from helmraiser.loop.reworks import coordinator_reworks, is_rebase_only
-from helmraiser.loop.scout import draft_acceptance_scope_hash
+from helmraiser.loop.scout import draft_acceptance_scope_hash, drop_draft, report_draft
 from helmraiser.loop.scout_lenses import LENSES
 from helmraiser.loop.severe import approvals_over_severe
 from helmraiser.task.loader import render_task
 from tests.cli.test_status_report_log import seed_run
 from tests.ledger.test_db import make_v11_ledger
+from tests.loop.test_scout_triage import seed_draft, seed_scout
+from tests.loop.test_scout_triage import verdict as triage_verdict
 
 NOW = datetime(2026, 1, 5, 12, tzinfo=UTC).timestamp()
 
@@ -119,6 +121,7 @@ def test_empty(ledger):
         "cost",
         "latency",
         "scouts",
+        "triage",
         "maintenance",
         "weekly",
     }
@@ -127,6 +130,7 @@ def test_empty(ledger):
     assert data["quality"]["scope_request_rate"] is None
     assert data["cost"]["per_landed_usd"] is None
     assert data["latency"]["active_minutes"] == {"median": None, "p90": None}
+    assert data["triage"] == []
     assert len(data["weekly"]) == 2
 
 
@@ -590,6 +594,7 @@ def test_stats_breakdown_without_experiment_tables(tmp_path):
         assert ledger.schema_version == 11
     assert data["runs"]["overall"]["awaiting_approval"] == 1
     assert data["runs"]["overall"]["pair_rejected"] == 0
+    assert data["triage"] == []
 
 
 @pytest.mark.parametrize("exclusion", [None, "iterations", "rework", "scope", "event", "earlier"])
@@ -1009,6 +1014,128 @@ def test_bulk_query_count(ledger, make_task, experiment):
     assert small == large
     assert data["runs"]["overall"]["landed"] == 2000
     assert data["remote_hosts"]["batches"]["remote"] == 2
+
+
+def test_triage_stats_window_and_agreement(ledger, tmp_path, monkeypatch):
+    monkeypatch.setattr(stats, "head_commit", lambda p: "head")
+    cutoff = NOW - stats.WINDOWS["7d"]
+    repo, other = tmp_path / "a-repo", tmp_path / "b-repo"
+    scout = seed_scout(ledger, repo, started_at=cutoff - 200, outcome="succeeded", cost_usd=10.0)
+    other_scout = seed_scout(ledger, other, "other-scout", started_at=NOW - 10)
+    landed, dropped, reported, pending, old, future = (
+        seed_draft(ledger, repo, scout, slug)
+        for slug in ("landed", "dropped", "reported", "pending", "old", "future")
+    )
+
+    def session(sid, started_at, cost, *decisions, outcome="succeeded", project=repo, source=scout):
+        ledger.create_triage_session(
+            {
+                "id": sid,
+                "scout_id": source,
+                "project": str(project),
+                "model": "p/review",
+                "started_at": started_at,
+                "outcome": outcome,
+                "cost_usd": cost,
+            }
+        )
+        if decisions:
+            ledger.record_triage_decisions(sid, list(decisions))
+
+    session("old", cutoff - 100, 2.0, triage_verdict(old, decided_at=NOW))
+    session(
+        "first",
+        cutoff,
+        0.25,
+        triage_verdict(landed),
+        triage_verdict(dropped, decision="queue", reason="Fix it."),
+    )
+    session(
+        "second",
+        NOW - 100,
+        0.5,
+        triage_verdict(landed, decision="queue"),
+        triage_verdict(reported, decision="drop", reason="Not actionable."),
+        triage_verdict(pending),
+    )
+    session("failed", NOW - 50, 0.125, outcome="failed")
+    session("future", NOW + 1, 4.0, triage_verdict(future, decided_at=NOW))
+    session("running", NOW, 0.0, outcome="running", project=other, source=other_scout)
+    ledger.set_task_status(landed, "queued")
+    ledger.set_task_status(landed, "landed")
+    drop_draft(ledger, ledger.get_task(dropped), "Wrong premise.", NOW + 1, drop_class="wrong")
+    report_draft(ledger, reported, "Worth tracking.", NOW + 1)
+
+    confusion = {
+        "queue->queue": 1,
+        "queue->report": 0,
+        "queue->drop": 1,
+        "report->queue": 0,
+        "report->report": 0,
+        "report->drop": 0,
+        "drop->queue": 0,
+        "drop->report": 1,
+        "drop->drop": 0,
+    }
+    disagreements = [
+        {
+            "task_id": dropped,
+            "title": "Task dropped",
+            "triage_decision": "queue",
+            "triage_reason": "Fix it.",
+            "owner_decision": "drop",
+            "owner_drop_class": "wrong",
+            "owner_reason": "Wrong premise.",
+        },
+        {
+            "task_id": reported,
+            "title": "Task reported",
+            "triage_decision": "drop",
+            "triage_reason": "Not actionable.",
+            "owner_decision": "report",
+            "owner_drop_class": None,
+            "owner_reason": "Worth tracking.",
+        },
+    ]
+    expected = {
+        "project": str(repo),
+        "sessions": 3,
+        "failed_sessions": 1,
+        "cost_usd": 0.875,
+        "triaged": 4,
+        "undecided": 1,
+        "decided": 3,
+        "agreed": 1,
+        "agreement_rate": 0.333,
+        "confusion": confusion,
+        "queue_on_wrong": 1,
+        "disagreements": sorted(disagreements, key=lambda item: item["task_id"]),
+    }
+    empty = {
+        "project": str(other),
+        "sessions": 1,
+        "failed_sessions": 0,
+        "cost_usd": 0.0,
+        "triaged": 0,
+        "undecided": 0,
+        "decided": 0,
+        "agreed": 0,
+        "agreement_rate": None,
+        "confusion": dict.fromkeys(confusion, 0),
+        "queue_on_wrong": 0,
+        "disagreements": [],
+    }
+    assert build(ledger)["triage"] == [expected, empty]
+    assert build(ledger, project=str(repo))["triage"] == [expected]
+    assert build(ledger, project=str(other))["triage"] == [empty]
+    assert build(ledger, project=str(tmp_path / "missing"))["triage"] == []
+    all_time = build(ledger, since="all")
+    assert all_time["triage"] == [
+        {**expected, "sessions": 4, "cost_usd": 2.875, "triaged": 5, "undecided": 2},
+        empty,
+    ]
+    assert sum(row["cost_usd"] for row in all_time["scouts"]) == 10.0
+    assert all_time["cost"]["total_usd"] == 0.0
 
 
 @pytest.mark.parametrize("outcome", ["running", "succeeded", "failed"])

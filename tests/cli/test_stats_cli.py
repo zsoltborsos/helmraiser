@@ -41,10 +41,12 @@ def test_json_read_only(tmp_path, monkeypatch):
             "cost",
             "latency",
             "scouts",
+            "triage",
             "maintenance",
             "weekly",
         }
         assert data["runs"]["overall"]["landed"] == 0
+        assert data["triage"] == []
         assert data["window"]["since"] == ("all" if "all" in args else "7d")
         if "--project" in args:
             assert data["window"]["project"] == str((tmp_path / "missing").resolve())

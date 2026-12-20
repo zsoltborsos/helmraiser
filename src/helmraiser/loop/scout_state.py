@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+import os
 import subprocess
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
@@ -15,6 +16,71 @@ from helmraiser.task.loader import TaskLoadError, origin_from_text
 from helmraiser.utils.markdown import parse_frontmatter
 
 DROP_CLASSES = ("wrong", "unwanted", "duplicate", "unusable")
+
+
+def draft_staleness(ledger: Ledger, task_id: str) -> list[str] | None:
+    """Return the changed files in a scout draft's premise, or None if unknown."""
+    preparation = ledger.get_scout_draft(task_id)
+    scout = ledger.get_scout(preparation["scout_id"]) if preparation else None
+    return _draft_staleness(preparation, scout)
+
+
+def _draft_staleness(
+    preparation: dict[str, Any] | None, scout: dict[str, Any] | None
+) -> list[str] | None:
+    if preparation is None or scout is None:
+        return None
+    commit = scout.get("head_commit")
+    candidate = preparation.get("candidate")
+    if not isinstance(commit, str) or not commit or commit.startswith("-"):
+        return None
+    if not isinstance(candidate, dict):
+        return None
+
+    paths: set[str] = set()
+    for field in ("files", "evidence"):
+        entries = candidate.get(field)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, str):
+                continue
+            if field == "evidence":
+                entry, _, line = entry.rpartition(":")
+                if not line.isdecimal():
+                    continue
+            path = PurePosixPath(entry)
+            if path.parts and not path.is_absolute() and ".." not in path.parts:
+                paths.add(path.as_posix())
+    if not paths:
+        return None
+
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "--literal-pathspecs",
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-z",
+                commit,
+                "HEAD",
+                "--",
+                *sorted(paths),
+            ],
+            cwd=scout["project"],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if result.returncode != 0:
+        return None
+    return sorted(paths.intersection(os.fsdecode(name) for name in result.stdout.split(b"\0")))
 
 
 def draft_rows(

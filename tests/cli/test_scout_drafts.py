@@ -37,6 +37,7 @@ from helmraiser.loop.scout import (
     render_scout_report,
 )
 from helmraiser.loop.scout_findings import collect_review_findings
+from helmraiser.loop.scout_state import draft_staleness, head_commit
 from helmraiser.pi.directives import render_scout_directives
 from helmraiser.task.loader import parse_task
 from helmraiser.task.model import VerifyStep, project_slug
@@ -950,6 +951,94 @@ def seed_draft(ledger: Ledger, repo: Path, **overrides: object) -> str:
     path.write_text(text)
     spec = parse_task(text, path.resolve(), {})
     return ledger.upsert_task(spec, text)
+
+
+def seed_scouted_draft(ledger: Ledger, repo: Path, commit: str | None, **overrides: object) -> str:
+    task_id = seed_draft(ledger, repo, **overrides)
+    scout_id = ledger.create_scout(
+        {
+            "id": "00000000-0000-4000-8000-000000000000",
+            "project": str(repo),
+            "model": "p/m",
+            "report_path": str(repo / "report.md"),
+            "head_commit": commit,
+            "outcome": "succeeded",
+        }
+    )
+    ledger.create_scout_draft(task_id, scout_id, candidate(**overrides))
+    return task_id
+
+
+def _commit_paths(repo: Path, *paths: str) -> None:
+    for args in (["add", "--"], ["commit", "--only", "-m", "Update files", "--"]):
+        subprocess.run(
+            ["git", "--literal-pathspecs", *args, *paths],
+            cwd=repo,
+            capture_output=True,
+            check=True,
+        )
+
+
+def test_draft_staleness_compares_committed_premise(tmp_project: Path, tmp_path: Path):
+    evidence_only = "notes/premise:[a].md"
+    overlapping = "obsolete.py"
+    declared_only = "declared.py"
+    uncommitted = "uncommitted.py"
+    intake_only = "intake-only.py"
+    (tmp_project / "notes").mkdir()
+    premise = (evidence_only, overlapping, declared_only, uncommitted)
+    for name in (*premise, intake_only):
+        (tmp_project / name).write_text("before\n")
+    _commit_paths(tmp_project, *premise, intake_only)
+
+    with Ledger(tmp_path / "data" / "helmraiser.db") as ledger:
+        task_id = seed_scouted_draft(
+            ledger,
+            tmp_project,
+            head_commit(tmp_project),
+            evidence=["./notes//premise:[a].md:1", f"{overlapping}:1"],
+            files=[overlapping, declared_only, uncommitted],
+        )
+        row = ledger.get_task(task_id)
+        path = Path(row["source_path"])
+        parsed = parse_frontmatter(row["snapshot"])
+        parsed["frontmatter"]["paths"].append(intake_only)
+        text = serialize_frontmatter(parsed["frontmatter"], parsed["body"])
+        path.write_text(text)
+        ledger.upsert_task(parse_task(text, path, {}), text)
+
+        (tmp_project / uncommitted).write_text("staged\n")
+        subprocess.run(
+            ["git", "add", "--", uncommitted], cwd=tmp_project, capture_output=True, check=True
+        )
+        (tmp_project / uncommitted).write_text("unstaged\n")
+        assert draft_staleness(ledger, task_id) == []
+
+        for name in (evidence_only, declared_only, intake_only):
+            (tmp_project / name).write_text("after\n")
+        (tmp_project / overlapping).unlink()
+        _commit_paths(tmp_project, evidence_only, declared_only, intake_only, overlapping)
+        assert draft_staleness(ledger, task_id) == [declared_only, evidence_only, overlapping]
+
+
+@pytest.mark.parametrize("commit", [None, "1" * 40])
+def test_draft_staleness_unknown(tmp_project: Path, tmp_path: Path, commit: str | None):
+    with Ledger(tmp_path / "data" / "helmraiser.db") as ledger:
+        unlinked = seed_draft(ledger, tmp_project, id="unlinked")
+        task_id = seed_scouted_draft(ledger, tmp_project, commit)
+        assert draft_staleness(ledger, unlinked) is None
+        assert draft_staleness(ledger, task_id) is None
+
+
+def test_draft_staleness_git_launch_failure(
+    tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    with Ledger(tmp_path / "data" / "helmraiser.db") as ledger:
+        task_id = seed_scouted_draft(ledger, tmp_project, head_commit(tmp_project))
+        git = Mock(side_effect=OSError("git unavailable"))
+        monkeypatch.setattr("helmraiser.loop.scout_state.subprocess.run", git)
+        assert draft_staleness(ledger, task_id) is None
+        git.assert_called_once()
 
 
 def seed_draft_owner(ledger: Ledger, repo: Path, scout_id: str, lens: str) -> None:

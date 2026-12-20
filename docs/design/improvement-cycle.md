@@ -100,6 +100,10 @@ again against the current code (or marked stale and dropped) rather than queued 
 `intake --check` already refuses a draft whose must-fail-first check now passes; this covers
 premises that moved without such a check.
 
+So far Helmraiser only shows the changed files (in draft listings, promote and intake) and
+gives them to triage; re-checking or dropping a stale draft before automatic queueing is part
+of step 5.
+
 ### Reports
 
 - **Data from the CLI.** `helmraiser report --json` produces the data; Helmraiser also writes a

@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-20 (main @ 1d171df)
+As of: 2026-12-20 (main @ 7786b2f)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -111,6 +111,8 @@ After a successful scout of any lens, every lens of that project waits `routing.
 `worker start` discards a stop request left by a worker that has already exited, so a repeated `worker stop` no longer stops the next worker; `stop` checks for a live worker and writes its request under the same start lock.
 After a review fix fails verify and its round is rolled back, the PR body, `show` verify hints, the pair view and `pick-packet` report the restored commit's verify results; the failed attempt stays in the run history.
 `helmraiser drafts report <task> --reason` moves a draft to the `reported` status, which leaves pending-draft lists, counts and the pending cap but still blocks duplicate scout candidates; `drafts promote` returns it to `draft`, `drafts list --reported` lists them, and intake refuses a reported task (step 1 of docs/design/improvement-cycle.md).
+`drafts list`, `drafts promote` and `intake` show which files a scout draft cites or declares have changed since its scout's commit (`stale_files` in JSON; intake adds a note and still proceeds).
+The ledger is at schema version 14, adding `triage_sessions` and `triage_decisions` for the shadow-mode draft triage that comes next; nothing writes them yet.
 A scout candidate that fails task validation (for example a protected path) is listed under rejected candidates with its reason; the scout still saves its valid candidates.
 A scout stopped by SIGTERM or Ctrl-C (`helmraiser scout`, also when the worker started it) ends `failed` with an `interrupted` diagnostic, keeps the drafts it recorded, removes its throwaway worktree and restores the caller's signal handler. A pi session unwound by cancellation or an interrupt stops its child process group (`runner/engine.py`).
 

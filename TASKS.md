@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-46
+Next free ID: T-47
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -166,29 +166,17 @@ them unpaired, with a test.
 
 ## Scouts
 
-### T-44 Show which files a scout draft relies on have changed since its scout
+### T-46 Judge each scout's drafts in a shadow-mode triage session
 - Status: doing
 - Updated: 2026-12-20
 
-**Evidence:** a draft describes the code at its scout's commit; when the project moves on its
-premise can go out of date, and nothing shows that today. First part of step 3 of
-[the improvement cycle](docs/design/improvement-cycle.md) (staleness).
+**Evidence:** step 3 of [the improvement cycle](docs/design/improvement-cycle.md): before any
+draft is queued without a person, Helmraiser needs its own queue/report/drop judgement,
+measured against the owner's decisions.
 
-**Acceptance:** `drafts list`, `drafts promote` and `intake` show which cited or declared files
-changed since the scout's commit (queued as `draft-staleness`).
-
-
-### T-45 Ledger storage for draft triage
-- Status: doing
-- Updated: 2026-12-20
-
-**Evidence:** step 3 of [the improvement cycle](docs/design/improvement-cycle.md) adds a triage
-session that judges each scout's drafts in shadow mode; its decisions and costs need tables.
-Split out so the schema change is reviewed alone.
-
-**Acceptance:** ledger schema version 14 with `triage_sessions` and `triage_decisions`, upgrades
-from older versions with a backup (queued as `triage-ledger`). The triage session and its
-agreement statistics follow once this and T-44 land.
+**Acceptance:** with `routing.scout.triage` on, a review-model session after each scout records a
+decision and reason per draft, acting on none; `drafts triage <scout>` re-runs it without
+showing the decisions (queued as `scout-triage-shadow`). Agreement statistics follow.
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

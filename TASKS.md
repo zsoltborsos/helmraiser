@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-42
+Next free ID: T-43
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -166,6 +166,16 @@ them unpaired, with a test.
 
 ## Scouts
 
+
+### T-42 Keep valid scout drafts when one candidate fails validation (`scout-isolate-drafts-that-fail-task-validation`)
+- Status: doing
+- Updated: 2026-12-20
+
+**Evidence:** one candidate that fails task validation (for example a protected path) aborts
+the whole scout before the other candidates are saved.
+
+**Acceptance:** that candidate is listed under rejected candidates with its reason, and the
+valid ones are still saved.
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

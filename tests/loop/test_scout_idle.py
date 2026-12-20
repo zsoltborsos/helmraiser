@@ -508,6 +508,31 @@ def test_scout_idle_gate_lens_rotation(
     assert caught.value.wait_reason == "cooldown"
 
 
+def test_scout_idle_picker_skips_capped_lenses(
+    tmp_project: Path, ledger: Ledger, idle_config: dict[str, Any], observed_head: str
+) -> None:
+    scout = idle_config["routing"]["scout"]
+    scout["max_pending_per_lens"] = 1
+    scout["idle"]["lenses"] = ["docs", "tests"]
+    settings = idle_settings(idle_config)
+    for lens in settings.lenses:
+        record_scout(ledger, tmp_project, lens, lens, observed_head, NOW - 60, NOW - 1, "failed")
+    assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "docs"
+
+    docs = ledger.upsert_task(make_spec(tmp_project, "docs-draft", status="draft"), "")
+    ledger.create_scout_draft(docs, "docs", {})
+    with pytest.raises(ScoutError, match=r"lens 'docs'.*maximum 1") as gate:
+        scout_gate(tmp_project, ledger, idle_config, NOW, lens="docs", idle=True)
+    assert gate.value.wait_reason == "draft cap"
+    assert pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings) == "tests"
+
+    tests = ledger.upsert_task(make_spec(tmp_project, "tests-draft", status="draft"), "")
+    ledger.create_scout_draft(tests, "tests", {})
+    with pytest.raises(ScoutError, match=r"lens 'docs'.*maximum 1") as picker:
+        pick_idle_lens(tmp_project, ledger, idle_config, NOW, settings)
+    assert picker.value.wait_reason == "draft cap"
+
+
 def test_scout_idle_gate_lens_supplied_head(
     tmp_project: Path,
     ledger: Ledger,

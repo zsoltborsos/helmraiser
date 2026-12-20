@@ -10,7 +10,12 @@ from typing import Any
 from helmraiser.config import DEFAULT_ROUTING
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop.scout_lenses import LENSES
-from helmraiser.loop.scout_state import ScoutError, check_project_free, scout_due_at
+from helmraiser.loop.scout_state import (
+    ScoutError,
+    check_project_free,
+    scout_due_at,
+    scout_lens_draft_blocks,
+)
 
 
 @dataclass(frozen=True)
@@ -102,7 +107,7 @@ def pick_idle_lens(
     settings: IdleSettings,
     current_head: str | None = None,
 ) -> str:
-    """Choose the due lens least recently scouted successfully, in settings order on ties."""
+    """Choose an uncapped due lens by oldest success, in settings order on ties."""
     resolved = repo.expanduser().resolve()
     scouts = ledger.list_scouts(str(resolved))
     due = [
@@ -126,7 +131,13 @@ def pick_idle_lens(
             default=float("-inf"),
         )
 
-    return min(due, key=last_success)
+    drafts = ledger.list_tasks(status="draft", project=str(resolved))
+    blocks = scout_lens_draft_blocks(ledger, config, drafts)
+    due.sort(key=last_success)
+    for lens in due:
+        if lens not in blocks:
+            return lens
+    raise ScoutError(blocks[due[0]], wait_reason="draft cap")
 
 
 def project_idle(ledger: Ledger, repo: Path, now: float, settings: IdleSettings) -> bool:

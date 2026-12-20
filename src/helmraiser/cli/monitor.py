@@ -74,7 +74,7 @@ from helmraiser.loop.status import (
     status_path,
     write_status_atomic,
 )
-from helmraiser.loop.verify import last_verify_results, reported_verify_results
+from helmraiser.loop.verify import reported_verify_results
 from helmraiser.pi.adapter import PiVersionError, check_auth, pi_version, session_id_for
 from helmraiser.project_notes import read_project_notes
 from helmraiser.task.loader import parse_task
@@ -585,9 +585,9 @@ def _origin_suffix(origin: Any) -> str:
 
 
 def _verify_hints(ledger: Ledger, run_id: str) -> list[str]:
-    """The environment hints of the run's last failed verify steps, once each."""
-    results = last_verify_results(ledger.iterations(run_id))
-    return list(dict.fromkeys(hint for result in results for hint in result.hints))
+    """The environment hints from the run's reported verify results, once each."""
+    results = reported_verify_results(ledger, run_id)
+    return list(dict.fromkeys(hint for result in results for hint in result.get("hints", [])))
 
 
 def _quota_wait_text(parked: dict[str, Any]) -> str:

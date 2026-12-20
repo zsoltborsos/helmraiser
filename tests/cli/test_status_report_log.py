@@ -22,6 +22,7 @@ from helmraiser.loop import experiments
 from helmraiser.loop.batch import batch_dir
 from helmraiser.loop.report import parse_since
 from helmraiser.loop.status import build_status
+from helmraiser.loop.verify import VerifyResult
 from helmraiser.task.loader import parse_task, render_task
 from helmraiser.task.model import ModelSpec
 from tests.ledger.test_db import make_spec, make_v12_ledger, run_row
@@ -1520,6 +1521,44 @@ class TestStatus:
                 ],
             )
         seed_run(ledger, task_id, "r-old", "failed", started_at=now - 90, ended_at=now - 30)
+        restored = "r-restored"
+        seed_run(
+            ledger,
+            task_id,
+            restored,
+            "failed",
+            started_at=now - 60,
+            ended_at=now,
+            failure_reason="branch delivery failed",
+        )
+        for n, verify in (
+            (1, VerifyResult("marker", True, 0, 0.1, "")),
+            (2, VerifyResult("marker", False, 1, 0.1, "", hints=[hint])),
+        ):
+            if n == 2:
+                ledger.append_event(restored, "helmraiser", "review_feedback", {"round": 1})
+            results = [verify.as_dict()]
+            ledger.start_iteration(restored, n, "s", "prov/impl")
+            ledger.finish_iteration(
+                restored,
+                n,
+                agent_ok=True,
+                commit_sha=f"commit-{n}",
+                verify_passed=verify.passed,
+                verify_results=results,
+            )
+            ledger.append_event(
+                restored,
+                "helmraiser",
+                "verify_result",
+                {"n": n, "passed": verify.passed, "results": results},
+            )
+        ledger.append_event(
+            restored,
+            "helmraiser",
+            "review_round_abandoned",
+            {"round": 1, "reason": "verify_exhausted"},
+        )
 
         result = invoke("status", "--json", data_dir=data_dir)
 
@@ -1527,6 +1566,7 @@ class TestStatus:
         rows = {row["run_id"]: row for row in json.loads(result.output)["failed"]}
         assert rows["r-fail"]["hints"] == [hint]
         assert rows["r-old"]["hints"] == []  # no iterations, or none with hints
+        assert rows[restored]["hints"] == []
 
     def test_human_output(
         self, ledger: Ledger, data_dir: Path, tmp_project: Path, monkeypatch: pytest.MonkeyPatch

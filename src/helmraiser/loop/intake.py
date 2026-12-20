@@ -1036,6 +1036,9 @@ class Queued:
     co_change_added: list[str]
 
 
+REPORTED_INTAKE_MESSAGE = "task is reported; run helmraiser drafts promote before intake"
+
+
 @dataclass(frozen=True)
 class Refused:
     message: str
@@ -1060,6 +1063,8 @@ def prepare(
     on_wait: Callable[[dict[str, Any]], None] | None = None,
 ) -> Prepared | Refused:
     """Prepare without saving; for a fresh no-wait check, notify the caller on admission."""
+    if spec.status == "reported":
+        return Refused(REPORTED_INTAKE_MESSAGE)
     source_text = spec.source_path.read_bytes().decode("utf-8")
     was_queued = spec.status == "queued"
     requires_approval = load_project_defaults(spec.project).require_approval

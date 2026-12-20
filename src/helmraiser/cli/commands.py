@@ -372,6 +372,14 @@ def intake(
     requested_origin = _parse_origin_option(origin, as_json=as_json) if origin is not None else None
     config = load_config()
     spec = _load(file.expanduser(), config, as_json=as_json)
+    if spec.status == "reported":
+        _fail(intake_logic.REPORTED_INTAKE_MESSAGE, as_json=as_json, code=EXIT_VALIDATION)
+    db_path = default_db_path(_data_dir(data_dir))
+    if db_path.exists():
+        with Ledger(db_path, read_only=True) as ledger:
+            row = ledger.get_task(spec.task_id)
+        if row is not None and row["status"] == "reported":
+            _fail(intake_logic.REPORTED_INTAKE_MESSAGE, as_json=as_json, code=EXIT_VALIDATION)
     if requested_origin is not None:
         spec = replace(spec, origin=requested_origin)
     requires_approval = load_project_defaults(spec.project).require_approval

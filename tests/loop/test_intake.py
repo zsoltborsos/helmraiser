@@ -156,6 +156,28 @@ def test_prepare_keeps_valid_acceptance_without_calling_adapter(
     assert adapter.calls == []
 
 
+def test_prepare_refuses_reported_task_before_reading_or_checking(
+    tmp_project, configured_config, tmp_path, monkeypatch
+):
+    spec = _task(tmp_project, configured_config, status="reported")
+    spec.source_path.unlink()
+    adapter = _adapter()
+    monkeypatch.setattr(intake, "check_acceptance", lambda *a, **kw: pytest.fail("ran preflight"))
+    result = intake.prepare(
+        spec,
+        adapter=adapter,
+        model=spec.models["intake"],
+        config=configured_config,
+        data_dir=tmp_path / "data",
+        approve=True,
+        check=True,
+    )
+    assert isinstance(result, intake.Refused)
+    assert "helmraiser drafts promote" in result.message
+    assert adapter.calls == []
+    assert not spec.source_path.exists()
+
+
 def test_risk_flag_merges_proposal(tmp_project, configured_config, tmp_path):
     spec = _task(tmp_project, configured_config)
     adapter = _adapter(ACCEPTANCE + "risk: normal\nrisk_reason: Ordinary widget change.\n")
@@ -585,6 +607,69 @@ def test_cli_renders_shared_task_loader_refusals(
 
     assert result.exit_code == 2, result.output
     assert json.loads(result.output) == {"error": "refused by task loader"}
+
+
+@pytest.mark.parametrize("args", [[], ["--yes"], ["--check"], ["--propose"]])
+@pytest.mark.parametrize("edit_to_draft", [False, True])
+def test_cli_refuses_reported_task_before_model_setup(
+    tmp_project, configured_config, tmp_path, monkeypatch, args, edit_to_draft
+):
+    spec = _task(tmp_project, configured_config, status="reported")
+    path = spec.source_path
+    data_dir = tmp_path / "data"
+    ledger = Ledger(data_dir / "helmraiser.db")
+    ledger.upsert_task(spec, path.read_text())
+    row = ledger.get_task(spec.task_id)
+    if edit_to_draft:
+        path.write_text(path.read_text().replace("status: reported", "status: draft"))
+    before = path.read_bytes()
+    monkeypatch.setattr(commands, "load_config", lambda: configured_config)
+    monkeypatch.setattr(commands, "require_models", lambda *a, **kw: pytest.fail("required models"))
+    monkeypatch.setattr(commands, "get_intake_adapter", lambda *a: pytest.fail("created adapter"))
+    result = CliRunner().invoke(
+        app, ["intake", str(path), *args, "--data-dir", str(data_dir), "--json"]
+    )
+    assert result.exit_code == 2, (result.output, result.exception)
+    assert "helmraiser drafts promote" in json.loads(result.output)["error"]
+    assert path.read_bytes() == before
+    assert ledger.get_task(spec.task_id) == row
+    assert not (data_dir / "status.json").exists()
+
+
+def test_cli_refuses_reported_file_without_creating_a_ledger(
+    tmp_project, configured_config, tmp_path, monkeypatch
+):
+    spec = _task(tmp_project, configured_config, status="reported")
+    data_dir = tmp_path / "no-ledger"
+    monkeypatch.setattr(commands, "load_config", lambda: configured_config)
+    result = CliRunner().invoke(app, ["intake", str(spec.source_path), "--data-dir", str(data_dir)])
+    assert result.exit_code == 2 and "helmraiser drafts promote" in result.output
+    assert not data_dir.exists()
+
+
+def test_cli_queues_promoted_draft_without_a_model_call(
+    tmp_project, configured_config, tmp_path, monkeypatch
+):
+    spec = _task(tmp_project, configured_config, acceptance=ACCEPTANCE)
+    data_dir = tmp_path / "data"
+    ledger = Ledger(data_dir / "helmraiser.db")
+    ledger.upsert_task(spec, spec.source_path.read_text())
+    adapter = _adapter()
+    monkeypatch.setattr(commands, "load_config", lambda: configured_config)
+    monkeypatch.setattr(commands, "get_intake_adapter", lambda _config: adapter)
+
+    for args in (
+        ["drafts", "report", spec.task_id, "--reason", "Wait for a decision"],
+        ["drafts", "promote", spec.task_id],
+        ["intake", str(spec.source_path), "--yes"],
+    ):
+        result = CliRunner().invoke(app, [*args, "--data-dir", str(data_dir), "--json"])
+        assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.output)["status"] == "queued"
+    row = ledger.get_task(spec.task_id)
+    assert row["status"] == "queued" and row["snapshot"] == spec.source_path.read_text()
+    assert load_task(spec.source_path, configured_config).verify == spec.verify
+    assert adapter.calls == []
 
 
 @pytest.mark.parametrize("no_wait", [False, True], ids=["wait", "no-wait"])

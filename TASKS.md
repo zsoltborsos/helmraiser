@@ -138,16 +138,6 @@ Omarchy panel on real runs.
 **Acceptance:** each action has been used once on a real run and worked, or its failure is a
 known issue.
 
-### T-38 A repeated worker stop must not stop the next worker (`worker-start-discard-stale-stop-request`)
-- Status: doing
-- Updated: 2026-12-19
-
-**Evidence:** a draining worker removes the stop file only when it starts draining, so a
-second `worker stop` leaves a file behind that stops the next worker before it dispatches.
-
-**Acceptance:** `worker start` discards a stale stop request once no recorded worker is
-alive, under the start lock, and a stop sent to a live worker still reaches it.
-
 ### T-40 Report the restored verify results after a rollback (`pair-verify-results-after-review-rollback`)
 - Status: doing
 - Updated: 2026-12-19

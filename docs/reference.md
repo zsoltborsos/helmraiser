@@ -1082,6 +1082,16 @@ does not change the scout's outcome, finish time, cost, drafts, or report. When 
 was recorded, `scout --json` adds only `triage: {session_id, outcome}`; human scout output
 is unchanged. No draft is queued, reported, dropped, or reordered by triage in shadow mode.
 
+[`helmraiser stats`](#stats) compares triage with the owner's decision from the current
+ledger task. A `draft` is undecided, including a report promoted back to draft. `reported`
+maps to `report`; `dropped` maps to `drop` with its stored class, if present. Every other
+status maps to `queue`. Report and drop reasons and times come from the ledger snapshot's
+frontmatter. Queue time comes from `queued_at`. Missing or invalid decision times fall back
+to the task's update time.
+
+The shadow-mode bar is at least 80% agreement on **owner-decided drafts** and zero `queue`
+verdicts on drafts the owner dropped as `wrong`. Meeting this bar does not enable any action.
+
 Use `helmraiser drafts [--project P] [--all] [--json]` (or `drafts list`) to list project, ID, title, size, source,
 age, kind, and the human preflight summary. Only scout drafts are listed by default;
 `--all` includes manual drafts. JSON `kind` is `scout` when the snapshot source starts
@@ -1140,8 +1150,9 @@ exits 0. JSON gives `session_id`, `outcome`, `cost_usd`, and `counts` for `queue
 and `drop`; a skip has a null session ID, zero cost and counts, and `outcome: "skipped"`.
 Human output shows the same totals. A failed session exits 1.
 
-Draft commands and the scout report do not show individual triage judgments or reasons.
-This keeps the owner's decisions independent so later comparisons can measure agreement.
+Scout output, draft commands, and the scout report do not show individual triage judgments
+or reasons. This keeps the owner's decisions independent so later comparisons can measure
+agreement.
 
 ### Idle-time maintenance
 
@@ -2974,7 +2985,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser doctor` | Pi version and profile authentication, isolation availability, and data directory and ledger readiness. A missing ledger is informational and is created on first use, not by doctor; an existing ledger must open successfully. The reserved `vm` row is informational (`reserved; not implemented`). It includes informational [Leeboard diagnostics](#leeboard-optional). It also reports informational pnpm store filesystem and setup-write warnings without affecting readiness. It also lists the environment names stripped from runs, orphaned worktree metadata and phantom ledger runs for the current repository; phantom runs are informational until the next `work` reconciles them. When the repository declares `[[services]]`, it checks that `docker info` answers (not ready otherwise) and lists orphaned service containers |
 | `helmraiser doctor --exposure [repo]` | Emits 12 stable component/probe rows (pi session, command, setup and service container × loopback, `~/.ssh` and SSH agent), or one JSON object. Loopback is a listener on a random host `127.0.0.1` (and `::1`) port, tried directly, through every proxy in the component's environment (HTTP `CONNECT`, forwarded `GET`, SOCKS5) and, from the container, through `host.docker.internal` and its gateway. Each row carries a positive control (`control: ok\|failed\|n/a`, `[control …]` in text): an allowed listener, a readable token file, or the same probe run on the host; a failed control makes the row `error`, never `blocked`. Exit 0 means every available target was blocked; 1 means exposed/error; 2 means evidence is incomplete because srt or Docker was skipped. An absent host SSH agent is a neutral skip. |
 | `helmraiser status` | Queue depth, running runs, runs waiting for the worker to resume them, awaiting approvals, held tasks with their holder runs or unmet-dependency reasons, failures and landings in the last 24 h (`--json`: `failed` and `landed` lists, by when the run ended), provider spend and subscription routing headroom. It refreshes `status.json` only when its content changes |
-| `helmraiser stats [--since 24h\|7d\|30d\|90d\|all] [--project PATH] [--json]` | Read-only run outcomes (including rejected pair arms), review breakdowns, cost, quality, latency, scout funnel and weekly trends |
+| `helmraiser stats [--since 24h\|7d\|30d\|90d\|all] [--project PATH] [--json]` | Read-only run outcomes (including rejected pair arms), review breakdowns, cost, quality, latency, scout funnel, draft triage agreement and weekly trends |
 | `helmraiser report [--since 24h\|7d\|30d] [--models [--by model\|setup\|pool]] [--json]` | Morning report: Landed, Awaiting your approval, Failed, Cost; `--models` appends a table grouped by implement model, whole setup, or implement model, task size, risk and pool control |
 | `helmraiser preflight <repo> [--no-wait] [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
@@ -3446,7 +3457,19 @@ by stage, review and quality breakdowns, coordinator reworks, scope requests,
 remote-host usage, failure classes, latency, a weekly table, and a scout-cohort
 summary, with a `reported=N` line for each project/lens cohort with reported drafts.
 Rates print as whole percentages, money to cents, and unavailable values as `-`.
-Maintenance rows follow the scout summary: `Idle maintenance:` gives each project's
+After the scout lines, stats prints one `Triage:` line per project with selected triage
+sessions, followed by its disagreements:
+
+```text
+Triage: <project> agreed=<agreed>/<decided> (<rate>) queue-on-wrong=<n> undecided=<u> sessions=<s> (failed <f>) cost=<money>
+  <task_id>: triage <decision> — <reason> | owner <decision>[/<class>] — <reason or (no reason)>
+```
+
+Text joins reason line breaks with spaces and shows `(no reason)` for a blank or missing
+owner reason. JSON preserves stored reasons. Projects without qualifying triage sessions
+produce no triage lines.
+
+Maintenance rows follow triage: `Idle maintenance:` gives each project's
 available idle hours and scout count. Indented lens lines show scouts, drafts written,
 `queued_ever`, landed, reported (if positive), dropped by class, first-review pass as
 `passed/reviewed`, and cost per landed draft (`n/a` when none landed).
@@ -3606,6 +3629,28 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
     Finite elapsed times remain timestamps. This does not check other start gates.
     An unavailable repository has null next eligibility and a short `scheduling_error`;
     healthy rows have null `scheduling_error`. Other projects' rows still return.
+- `triage`: one row per project with qualifying triage sessions, sorted by `project`
+  and limited to the explicit `--project` when supplied. The window uses the session's
+  `started_at` from the cutoff through the captured computation time, inclusive. `all`
+  removes the lower bound but still excludes future starts. A draft counts only if its
+  latest stored triage verdict belongs to a selected session. The comparison uses the
+  current ledger task status, not the status at the cutoff. Scout start, verdict time,
+  and owner decision time do not constrain the cohort. Returns `[]` if no sessions
+  qualify or the supported ledger predates triage. Each row contains:
+  - `project`, `sessions` (all selected sessions), `failed_sessions` (outcome exactly
+    `failed`), and `cost_usd` (sum of their triage spend, separate from scout, run,
+    maintenance, and weekly costs).
+  - `triaged` counts drafts with selected verdicts; `undecided` counts those still in
+    `draft` status. Of the remaining `decided` drafts, `agreed` counts matching verdicts.
+    `agreement_rate` is `agreed / decided`, or `null` when `decided` is zero.
+  - `confusion`: counts of decided drafts for all nine `triage->owner` pairs, including
+    zeros: `queue->queue`, `queue->report`, `queue->drop`, `report->queue`,
+    `report->report`, `report->drop`, `drop->queue`, `drop->report`, `drop->drop`.
+  - `queue_on_wrong` counts only `queue` verdicts on drafts the owner dropped with
+    a class of exactly `wrong`.
+  - `disagreements`: one record per differing decision, in `task_id` order, with
+    `task_id`, `title`, `triage_decision`, `triage_reason`, `owner_decision`,
+    `owner_drop_class`, and `owner_reason`. Missing owner classes and reasons are `null`.
 - `maintenance`: idle-only scout cohorts, using the same window and project
   filter. An idle scout has both a scout row and an idle marker in the ledger.
   The window selects scouts by start time; drafts come from their linked

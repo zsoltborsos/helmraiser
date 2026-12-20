@@ -952,6 +952,33 @@ def _render_weekly(weekly: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _render_triage(rows: list[dict[str, Any]]) -> list[str]:
+    lines = []
+    for row in rows:
+        lines.append(
+            f"Triage: {row['project']} agreed={row['agreed']}/{row['decided']} "
+            f"({_percent(row['agreement_rate'])}) queue-on-wrong={row['queue_on_wrong']} "
+            f"undecided={row['undecided']} sessions={row['sessions']} "
+            f"(failed {row['failed_sessions']}) cost={_money(row['cost_usd'])}"
+        )
+        for item in row["disagreements"]:
+            triage_reason = " ".join(item["triage_reason"].splitlines())
+            owner = item["owner_decision"]
+            if item["owner_drop_class"] is not None:
+                owner += f"/{item['owner_drop_class']}"
+            owner_reason = item["owner_reason"]
+            owner_reason = (
+                " ".join(owner_reason.splitlines())
+                if owner_reason and owner_reason.strip()
+                else "(no reason)"
+            )
+            lines.append(
+                f"  {item['task_id']}: triage {item['triage_decision']} — {triage_reason} "
+                f"| owner {owner} — {owner_reason}"
+            )
+    return lines
+
+
 def _render_maintenance(maintenance: dict[str, Any]) -> list[str]:
     by_project: dict[str, list[str]] = defaultdict(list)
     for row in maintenance["lenses"]:
@@ -999,6 +1026,7 @@ def render_stats(data: dict[str, Any]) -> str:
                 for row in data["scouts"]
                 if row.get("reported", 0) > 0
             ),
+            *_render_triage(data["triage"]),
             *_render_maintenance(data["maintenance"]),
         ]
     )

@@ -416,6 +416,54 @@ def _triage_skip_note(reason: str) -> None:
     typer.echo(f"triage skipped: {' '.join(reason.split())}", err=True)
 
 
+@drafts_app.command("triage")
+def drafts_triage(
+    scout_id: str = typer.Argument(..., help="Exact scout id"),
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+    data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
+) -> None:
+    """Judge a scout's pending drafts without acting on them."""
+    from helmraiser.loop.preflight import interrupt_on_sigterm
+
+    base = data_dir.expanduser() if data_dir is not None else default_data_dir()
+    try:
+        config = load_config()
+    except ValueError as exc:
+        _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+    try:
+        with Ledger(base / "helmraiser.db") as ledger, interrupt_on_sigterm():
+            from helmraiser.loop.scout_triage import triage_scout
+
+            result = triage_scout(ledger, config, base, scout_id)
+    except ScoutError as exc:
+        _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+    except KeyboardInterrupt:
+        _fail("triage interrupted", as_json=as_json)
+    except Exception:
+        _fail("could not start or settle triage", as_json=as_json)
+
+    if result.skip_reason is not None:
+        _triage_skip_note(result.skip_reason)
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "session_id": result.session_id,
+                    "outcome": result.outcome,
+                    "cost_usd": result.cost_usd,
+                    "counts": result.counts,
+                }
+            )
+        )
+    else:
+        counts = " ".join(f"{decision}={count}" for decision, count in result.counts.items())
+        typer.echo(
+            f"triage {result.session_id or '(no session)'}: {result.outcome}; cost=${result.cost_usd}; {counts}"
+        )
+    if result.outcome == "failed":
+        raise typer.Exit(code=EXIT_ERROR)
+
+
 def scout(
     repo: Path = typer.Argument(..., help="Repository to inspect for useful tasks"),
     lens: str | None = typer.Option(None, "--lens", help="Scout method (default: state)"),

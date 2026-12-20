@@ -3079,7 +3079,220 @@ class TestScoutCommand:
         assert len(json.loads(capped.output)["written_task_ids"]) == 3
 
 
+def run_draft_triage(scout: str, data_dir: Path, *args: str):
+    return runner.invoke(app, ["drafts", "triage", scout, "--data-dir", str(data_dir), *args])
+
+
 class TestDraftCommands:
+    def test_manual_triage_replaces_pending_decisions_and_only_shows_totals(
+        self,
+        tmp_project,
+        tmp_path,
+        fake_pi,
+        scout_srt_log,
+        cli_config,
+    ):
+        data_dir = tmp_path / "data"
+        assert cli_config["routing"]["scout"]["triage"] is False
+        cli_config["routing"]["scout"]["enabled"] = False
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            one = seed_scouted_draft(ledger, tmp_project, head_commit(tmp_project), id="one")
+            scout = ledger.get_scout_draft(one)["scout_id"]
+            two = seed_draft(ledger, tmp_project, id="two")
+            reported = seed_draft(ledger, tmp_project, id="reported")
+            for task_id in (two, reported):
+                ledger.create_scout_draft(task_id, scout, candidate())
+            ledger.set_task_status(reported, "reported")
+            manual = seed_draft(ledger, tmp_project, id="manual")
+            other = seed_draft(ledger, tmp_project, id="other")
+            other_scout = ledger.create_scout(
+                {
+                    "id": "other-scout",
+                    "project": str(tmp_project),
+                    "model": "p/m",
+                    "report_path": "/report",
+                    "outcome": "succeeded",
+                }
+            )
+            ledger.create_scout_draft(other, other_scout, candidate())
+            ledger.create_triage_session(
+                {"id": "prior", "scout_id": scout, "project": str(tmp_project), "model": "p/prior"}
+            )
+            ledger.record_triage_decisions(
+                "prior",
+                [
+                    {
+                        "task_id": task_id,
+                        "decision": "drop",
+                        "reason": "Earlier verdict",
+                        "stale_files": None,
+                        "decided_at": 1,
+                    }
+                    for task_id in (one, reported)
+                ],
+            )
+            tasks_before = ledger.list_tasks()
+            scout_before = ledger.get_scout(scout)
+
+        fake_pi.write_script(
+            {
+                "sessions": {
+                    "*-triage": [
+                        {"text": triage_reply(two, one), "cost": 0.42},
+                        {"text": triage_reply(one, two, decision="queue"), "cost": 0.19},
+                    ]
+                }
+            }
+        )
+        result = run_draft_triage(scout, data_dir, "--json")
+        assert result.exit_code == 0 and result.stderr == "", result.output
+        summary = json.loads(result.stdout)
+        assert summary == {
+            "session_id": summary["session_id"],
+            "outcome": "succeeded",
+            "cost_usd": 0.42,
+            "counts": {"queue": 0, "report": 2, "drop": 0},
+        }
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            decisions = {row["task_id"]: row for row in ledger.triage_decisions()}
+            for task_id in (one, two):
+                assert decisions[task_id]["session_id"] == summary["session_id"]
+                assert decisions[task_id]["reason"] == TRIAGE_REASON
+                assert decisions[task_id]["decision"] == "report"
+            assert decisions[reported]["session_id"] == "prior"
+
+        human = run_draft_triage(scout, data_dir)
+        assert human.exit_code == 0 and human.stderr == "", human.output
+        calls = fake_pi.calls()
+        assert len(calls) == 2
+        for call in calls:
+            assert {row["id"] for row in triage_prompt_drafts(call)} == {one, two}
+        second_session = calls[1]["session_id"].removesuffix("-triage")
+        assert (
+            human.stdout
+            == f"triage {second_session}: succeeded; cost=$0.19; queue=2 report=0 drop=0\n"
+        )
+        for hidden in (one, two, reported, other, manual, TRIAGE_REASON, "Earlier verdict"):
+            assert hidden not in result.output and hidden not in human.output
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            assert ledger.list_tasks() == tasks_before
+            assert ledger.get_scout(scout) == scout_before
+            decisions = {row["task_id"]: row for row in ledger.triage_decisions()}
+            assert decisions.keys() == {one, two, reported}
+            for task_id in (one, two):
+                assert decisions[task_id]["session_id"] == second_session
+                assert decisions[task_id]["decision"] == "queue"
+            assert decisions[reported]["session_id"] == "prior"
+        assert not (data_dir / "status.json").exists()
+        listing = runner.invoke(app, ["drafts", "list", "--data-dir", str(data_dir), "--json"])
+        assert listing.exit_code == 0, listing.output
+        rows = json.loads(listing.stdout)
+        assert {row["task_id"] for row in rows} == {one, two, other, manual}
+        assert all(not ({"decision", "reason", "triage"} & row.keys()) for row in rows)
+        assert TRIAGE_REASON not in listing.output
+
+    @pytest.mark.parametrize(
+        "mode, message",
+        [
+            ("unknown", "unknown scout ID"),
+            ("empty", "scout has no pending drafts"),
+            ("upgrade", "ledger upgrade to version 14 pending: 1 run still running"),
+            ("missing-review", "models not configured: review"),
+            ("held", "review provider openai-codex is held"),
+        ],
+    )
+    def test_manual_triage_refusal_or_skip_does_not_call_pi(
+        self,
+        tmp_project,
+        tmp_path,
+        fake_pi,
+        cli_config,
+        mode,
+        message,
+    ):
+        data_dir = tmp_path / "data"
+        if mode == "upgrade":
+            from tests.ledger.test_db import make_v13_ledger
+
+            data_dir.mkdir()
+            make_v13_ledger(data_dir / "helmraiser.db", run_status="running")
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            task_id = seed_scouted_draft(ledger, tmp_project, head_commit(tmp_project))
+            scout = ledger.get_scout_draft(task_id)["scout_id"]
+            if mode == "unknown":
+                scout = scout[:8]
+            elif mode == "empty":
+                ledger.set_task_status(task_id, "dropped")
+            elif mode == "missing-review":
+                del cli_config["profiles"]["review"]
+            elif mode == "held":
+                ledger.hold_provider("openai-codex", time.time() + 3600, TRIAGE_REASON)
+            elif mode == "upgrade":
+                assert not ledger.triage_available
+        result = run_draft_triage(scout, data_dir, "--json")
+        output = json.loads(result.stdout)
+        if mode == "held":
+            assert result.exit_code == 0, result.output
+            assert result.stderr == f"triage skipped: {message}\n"
+            assert output == {
+                "session_id": None,
+                "outcome": "skipped",
+                "cost_usd": 0,
+                "counts": {"queue": 0, "report": 0, "drop": 0},
+            }
+        else:
+            assert result.exit_code == 2, result.output
+            assert result.stderr == ""
+            assert output["error"].startswith(message)
+        assert fake_pi.calls() == []
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            if ledger.triage_available:
+                assert triage_session_count(ledger) == 0
+            assert ledger.triage_decisions() == []
+        assert not (data_dir / "status.json").exists()
+
+    def test_manual_triage_failure_shows_no_model_error(
+        self,
+        tmp_project,
+        tmp_path,
+        fake_pi,
+        scout_srt_log,
+        cli_config,
+    ):
+        data_dir = tmp_path / "data"
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            task_id = seed_scouted_draft(ledger, tmp_project, head_commit(tmp_project))
+            scout = ledger.get_scout_draft(task_id)["scout_id"]
+        fake_pi.write_script(
+            {
+                "sessions": {
+                    "*-triage": {
+                        "text": "Private model reply",
+                        "stop_reason": "error",
+                        "error_message": TRIAGE_REASON,
+                        "cost": 0.42,
+                    }
+                }
+            }
+        )
+        result = run_draft_triage(scout, data_dir, "--json")
+        assert result.exit_code == 1, result.output
+        summary = json.loads(result.stdout)
+        assert summary == {
+            "session_id": summary["session_id"],
+            "outcome": "failed",
+            "cost_usd": 0.42,
+            "counts": {"queue": 0, "report": 0, "drop": 0},
+        }
+        assert all(
+            hidden not in result.output
+            for hidden in (task_id, TRIAGE_REASON, "Private model reply")
+        )
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            assert ledger.get_triage_session(summary["session_id"])["error"] == TRIAGE_REASON
+            assert ledger.get_task(task_id)["status"] == "draft"
+            assert ledger.triage_decisions() == []
+
     def test_lists_human_and_json_with_project_filter(self, tmp_path: Path):
         data_dir = tmp_path / "data"
         ledger = Ledger(data_dir / "helmraiser.db")

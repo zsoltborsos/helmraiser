@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-41
+Next free ID: T-42
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -166,6 +166,17 @@ them unpaired, with a test.
 
 ## Scouts
 
+
+### T-41 Improvement cycle, step 1: a `reported` draft status (`drafts-reported-status`)
+- Status: doing
+- Updated: 2026-12-20
+
+**Evidence:** drafts worth knowing about but not worth running stay pending, fill the
+pending-draft cap and stop scouting; dropping them loses them.
+
+**Acceptance:** `drafts report` and `drafts promote` move a draft out of and back into the
+pending queue; reported drafts do not count against the cap and intake refuses them. Steps 2–5
+of [the improvement-cycle design](docs/design/improvement-cycle.md) follow after it lands.
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

@@ -197,7 +197,7 @@ def test_the_pick_packet_holds_the_work_and_nothing_of_the_setup(
 
 
 def test_pick_packet_reports_the_restored_verify(
-    tmp_project, tmp_path, data_dir, fake_pi: FakePi, reading  # noqa: F811
+    tmp_project, tmp_path, data_dir, fake_pi: FakePi, reading, monkeypatch  # noqa: F811
 ):
     remote = tmp_path / "remote.git"
     subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
@@ -257,6 +257,36 @@ def test_pick_packet_reports_the_restored_verify(
     assert "### Verify (X)\n\n- marker: pass" in section
     assert "- marker: fail" not in section
     assert "iterations: 2" in section
+
+    body_path = tmp_path / "pr-body.md"
+    bin_dir = tmp_path / "gh-bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(
+        '#!/bin/sh\nset -eu\nwhile [ "$#" -gt 0 ]; do\n'
+        '    if [ "$1" = --body-file ]; then\n'
+        '        cp "$2" "$PR_BODY_PATH"\n'
+        "        echo https://example.test/pr/1\n"
+        "        exit 0\n"
+        "    fi\n"
+        "    shift\n"
+        "done\nexit 1\n",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("PR_BODY_PATH", str(body_path))
+
+    picked = invoke("pick", task_id, "X", *PICK, "--json", data_dir=data_dir)
+
+    assert picked.exit_code == 0, picked.output
+    delivery = json.loads(picked.stdout)
+    assert delivery["delivered"] == "X"
+    assert delivery["winner"]["pr_url"] == "https://example.test/pr/1"
+    body = body_path.read_text()
+    verify_section = body[body.index("\n## Verify\n") : body.index("\n## Evidence\n")]
+    assert "- marker: pass" in verify_section
+    assert "- marker: FAIL" not in verify_section
 
 
 def test_pick_packet_is_refused_until_the_pair_can_be_picked_and_after_its_pick(

@@ -92,7 +92,7 @@ from helmraiser.loop.severe import last_review_severe
 from helmraiser.loop.spend import live_for, subscription_warnings, usage
 from helmraiser.loop.status import held_task_text, write_status
 from helmraiser.loop.transitions import settle_run
-from helmraiser.loop.verify import last_verify_results
+from helmraiser.loop.verify import last_verify_results, reported_verify_results
 from helmraiser.pi.adapter import PiJsonAdapter, PiVersionError, pi_version
 from helmraiser.pi.directives import render_implement_directives
 from helmraiser.pi.protocol import PiAdapter, PiRequest
@@ -2052,15 +2052,6 @@ def _approve_merge(
                         f"helmraiser land {run_id} merges it when the files do not overlap, "
                         f"or helmraiser rework {run_id} --rebase"
                     )
-            iterations = ledger.iterations(run_id)
-            verify_results: list[Any] = next(
-                (
-                    iteration["verify_results"]
-                    for iteration in reversed(iterations)
-                    if iteration.get("verify_results")
-                ),
-                [],
-            )
             review_path = RunDir(run_id, base).review_md
             verdict = parse_verdict(
                 review_path.read_text(encoding="utf-8") if review_path.is_file() else ""
@@ -2071,7 +2062,7 @@ def _approve_merge(
                 task,
                 run_id,
                 verdict,
-                verify_results,
+                reported_verify_results(ledger, run_id),
                 ledger.evidence(run_id),
                 float(row["cost_usd"] or 0.0),
             )

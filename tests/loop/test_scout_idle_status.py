@@ -135,6 +135,7 @@ def test_scout_idle_worker_status_enabled_order_filter_and_stability(tmp_path):
         ("window", "window used", "docs", True),
         ("daily", "daily cap", "docs", True),
         ("draft", "draft cap", "docs", True),
+        ("lens-cap", "draft cap", None, True),
         ("cooldown", "cooldown", None, True),
         ("project-gap", "cooldown", None, True),
         ("headroom", "no headroom", "docs", True),
@@ -176,6 +177,11 @@ def test_scout_idle_worker_status_wait_reasons(tmp_path, monkeypatch, case, reas
     elif case == "draft":
         scout["max_pending_drafts"] = 1
         ledger.upsert_task(make_spec(repo, status="draft"), "")
+    elif case == "lens-cap":
+        scout["max_pending_per_lens"] = 1
+        create_scout(ledger, repo, "docs-failed", outcome="failed")
+        task_id = ledger.upsert_task(make_spec(repo, status="draft"), "")
+        ledger.create_scout_draft(task_id, "docs-failed", {})
     elif case == "cooldown":
         create_scout(ledger, repo, "docs-history", outcome="succeeded", started_at=gap_start)
     elif case == "headroom":

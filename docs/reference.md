@@ -1031,7 +1031,7 @@ remain available with `intake_failed` and the retry note. Standalone `helmraiser
 does not retry.
 Intake and preflight take minutes, so before it rewrites a draft (and before the retry
 intake) scout checks that the ledger task is still `draft` and the file is exactly what it
-last wrote. If you dropped, queued or edited the draft meanwhile, preparation stops
+last wrote. If you reported, dropped, queued or edited the draft meanwhile, preparation stops
 without touching it and adds `preparation stopped: the draft changed after Helmraiser
 last wrote it` to the draft's intake notes, also shown in the scout report.
 An intake failure is retained on the reviewable draft and does not stop later drafts.
@@ -1051,9 +1051,22 @@ or the same as another draft), and `unusable` (real and wanted, but the draft ne
 too much rework to queue). The class is stored as `drop_class` next to `drop_reason`
 only when supplied. JSON output includes `"class"` or null; human output shows
 `class=CLASS` or `class=unclassified`. Later scouts receive the reason and class
-(null for missing or unrecognized stored values). To accept a draft,
-review it and run `helmraiser intake --yes <file>` as usual; nothing is automatically
-queued.
+(null for missing or unrecognized stored values).
+
+Use `helmraiser drafts report <task> --reason TEXT [--json]` to keep a draft that
+isn't worth running now. It requires a nonblank reason and records `status: reported`,
+`report_reason` and `reported_at` (UTC) in the file and ledger snapshot. Reported tasks
+are excluded from pending listings, `max_pending_drafts`, and the draft counts in
+`status --json` and the widget. They still block scout candidates with the same ID or title.
+`helmraiser drafts list --reported [--project P] [--json]` lists reported scout and
+manual tasks, with `reason` and `reported_at` in JSON.
+
+Use `helmraiser drafts promote <task> [--json]` to return a reported task to `draft`.
+It records `promoted_at` (UTC), keeps the last report reason and time, and does not
+run intake or queue anything. Like drop, report and promote accept a full ledger
+`task_id` or a bare ID unique across projects, for either scout or manual tasks.
+Intake refuses reported tasks until you promote them. To accept a pending draft,
+review it and run `helmraiser intake --yes <file>` as usual.
 
 ### Idle-time maintenance
 
@@ -1379,7 +1392,7 @@ punctuation-only input prints an empty line. Leave `test_slug.py` unchanged.
 | `priority` | no | `critical`, `high`, `normal` (default) or `low` |
 | `depends_on` | no | List of bare task IDs in the same project; held until their delivered heads are in this task's local base (see [Dependency holds](#dependency-holds)) |
 | `paths` | no | Allowed repository-relative POSIX globs, e.g. `["src/**/*.py", "tests/"]`; checked before verify |
-| `status` | no | `draft` (default), `dropped`, `intake`, `queued`, `running`, `awaiting_approval`, `landed`, `failed` or `aborted`; Helmraiser writes `draft` or `queued` at intake and `dropped` when a draft is dropped. Run progress after that lives in the ledger (`status`, `report`), not in the file |
+| `status` | no | `draft` (default), `reported`, `dropped`, `intake`, `queued`, `running`, `awaiting_approval`, `landed`, `failed` or `aborted`; Helmraiser writes `draft` or `queued` at intake, and the [draft commands](#scout-drafts) can record `reported`, restore `draft`, or record `dropped`. Run progress after queueing lives in the ledger (`status`, `report`), not in the file |
 | `policy` | to queue | `auto`, `review` or `approve-plan-first` |
 | `risk` | no | Exactly `high` or `normal`; omitted means not assessed. Invalid values are refused |
 | `risk_reason` | no | Non-empty text explaining the assessment; requires `risk`. Invalid values are refused |
@@ -2894,6 +2907,9 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser eval review <cases.json> --variant V… [--case ID]… [--out DIR] [--max-cost USD] [--repeat N] [--review-model M] [--skill DIR]… [--dry-run] [--json]` / `helmraiser eval report <out> [--json]` | Replays past review stages under reviewer variants and scores them against labelled defects (see [Review replay](#review-replay)) |
 | `helmraiser scout <repo> [--lens NAME] [--max N] [--force]` | Runs one read-only scout session and writes validated, non-ruling candidates as draft task files (see [Scout drafts](#scout-drafts)) |
 | `helmraiser drafts [--project P]` / `drafts drop <task> --reason TEXT [--class CLASS]` | Lists pending scout drafts, or retains one as dropped with its reason and optional class |
+| `helmraiser drafts report <task> --reason TEXT [--json]` | Keeps a draft with its reason and removes it from pending drafts |
+| `helmraiser drafts promote <task> [--json]` | Returns a reported task to pending drafts without queueing |
+| `helmraiser drafts list --reported [--project P] [--json]` | Lists reported scout and manual tasks with their reasons and report times |
 | `helmraiser drafts request <repo>…` / `drafts request --cancel <repo>…` | Requests safe worker-driven scouts for chosen focus projects, or cancels pending requests |
 | `helmraiser wait <ref>` | Blocks silently until owner attention or completion; one result object with `--json` (see [Waiting for a run](#waiting-for-a-run)) |
 | `helmraiser log <run> [-f] [--since-id N] [--json] [--type T]… [--no-session] [--reveal]` | A run's ledger events as a timeline, or JSONL with `--json`. Repeat `--type` to match any of the exact types listed. `--no-session` drops events with source `pi`, not a list of event types. Both filters combine with `--since-id` in either format, including when following. No matches produce no output. `-f` follows until the run is terminal or awaiting approval (plan, scope or merge); invoke it again after resumption to continue following. A run of an unpicked pair hides its setup (see [Blind until the pick](#blind-until-the-pick)) |
@@ -3351,10 +3367,11 @@ ledger rows are changed.
 Plain-text output covers every section: overall and per-project run counts, cost
 by stage, review and quality breakdowns, coordinator reworks, scope requests,
 remote-host usage, failure classes, latency, a weekly table, and a scout-cohort
-summary. Rates print as whole percentages, money to cents, and unavailable values
-as `-`. Maintenance rows follow the scout summary: `Idle maintenance:` gives each
-project's available idle hours and scout count. Indented lens lines show scouts,
-drafts written, `queued_ever`, landed, dropped by class, first-review pass as
+summary, with a `reported=N` line for each project/lens cohort with reported drafts.
+Rates print as whole percentages, money to cents, and unavailable values as `-`.
+Maintenance rows follow the scout summary: `Idle maintenance:` gives each project's
+available idle hours and scout count. Indented lens lines show scouts, drafts written,
+`queued_ever`, landed, reported (if positive), dropped by class, first-review pass as
 `passed/reviewed`, and cost per landed draft (`n/a` when none landed).
 
 All sections are always present. Rates are fractions rounded to three decimal
@@ -3478,10 +3495,11 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
     `scout_drafts` rows, including drafts written by scouts still running (before
     their final written-ID list is saved). `cost_usd` sums scout costs.
   - Current draft outcomes for that scout cohort: `pending` (not ever-queued under
-    the definition below),
-    `queued` (queued, running or awaiting approval), `landed` (any landed run),
-    `dropped`, and `failed_drafts` (latest run failed or aborted, no landed run).
-    `failed` counts scouts, so the draft failure outcome uses `failed_drafts`.
+    the definition below), `queued` (queued, running or awaiting approval),
+    `landed` (any landed run), `dropped`, and `failed_drafts` (latest run failed
+    or aborted, no landed run). `reported` counts drafts currently in that status
+    instead of any other outcome and is present only when positive. `failed`
+    counts scouts, so the draft failure outcome uses `failed_drafts`.
   - `dropped_by_class`: counts for `wrong`, `unwanted`, `duplicate`, `unusable`,
     and `unclassified`, using the same cohort and dropped outcome (landed takes
     precedence). Missing or unrecognized stored classes count as `unclassified`.
@@ -3500,7 +3518,7 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
     immutable queue history and later re-intake edits cannot be reconstructed.
     For these counters and draft outcomes, **ever-queued** means the task is
     currently `queued` or has at least one run. A draft queued and then dequeued
-    before any run starts counts as `pending`, not in any queued hash counter.
+    before any run starts counts as `pending` if still a draft, not in any queued hash counter.
     No queue-history storage is maintained.
   - `last_scout_ended_at`, `last_scout_ok` (succeeded), `last_scout_error` (or
     null), `last_scout_drafts` count describe the latest scout regardless of the
@@ -3536,8 +3554,9 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
     `failed`, `running`, `drafts_written`, `scout_cost_usd`), but no idle-hours
     field. `queued_ever` counts the grid's ever-queued drafts: the task is
     currently queued or has had a run. `pending`, `queued`, `landed`, `dropped`,
-    and `failed_drafts` use the grid's current outcomes, so a drop after landing
-    still counts as landed. `dropped_by_class` always has `wrong`, `unwanted`,
+    `failed_drafts`, and `reported` use the grid's current outcomes, so a drop after
+    landing still counts as landed and `reported` appears only when positive.
+    `dropped_by_class` always has `wrong`, `unwanted`,
     `duplicate`, `unusable`, and `unclassified`. The drop class for “not worth
     it” is `drafts drop --class unwanted`; `--reason` remains free text.
   - Each lens row's `first_review` takes the earliest run of each ever-queued
@@ -3558,9 +3577,9 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
   and mean review spend for that week's reviewed runs, excluding rejected arms.
   Spend includes unmatched review costs on those reviewed runs. All three
   fields are `null` when no eligible run was reviewed. `drafts_written` and
-  `drafts_landed` use originating scout-start cohorts; landed is the current
-  outcome, not the date of landing. `all` starts at the earliest selected
-  run/scout (current week on an empty ledger).
+  `drafts_landed` use originating scout-start cohorts; the latter includes any
+  draft with a landed run, even if currently reported. `all` starts at the
+  earliest selected run/scout (current week on an empty ledger).
 
 ## Status contract
 
@@ -3583,7 +3602,7 @@ The `status.json` object has these fields:
 | `queued_count` | integer | Tasks with status `queued` |
 | `drafts_counted_kinds` | array | `["scout", "manual"]`: both kinds count toward `drafts` and safety caps |
 | `scouts.lenses` | object | Per-lens `auto`, `cooldown_hours`, and `source.auto` / `source.cooldown_hours` (`ledger`, `config`, `default`), as in drafts settings |
-| `drafts` | object | Sorted mapping of project paths to counts of tasks with status `draft`; dropped tasks are excluded |
+| `drafts` | object | Sorted mapping of project paths to counts of tasks with status `draft`; reported and dropped tasks are excluded |
 | `queue_next` | list | The first five queued tasks in dispatch order, not just startable tasks: `task_id`, `id`, `title`, `priority`, `project`, `origin`, and `held_by`. `held_by` is `null` or a project/dependency hold payload. Project-run holds contain `{run_id, status, pending}` (`pending` is `plan`, `merge` or `scope` for a run awaiting approval, else `null`). Dependency holds contain `{reason: "depends_on", unmet: [{id, reason, text}]}`; combined holds retain both sets of fields. Other admission skips do not affect this list or its `held_by` values |
 | `held` | list | Ledger-based admission skips in queue order, reported even while paused, followed by the running worker's last surveyed Leeboard holds for tasks that are still queued and have no other `held` row. Every row has `task_id`, `id`, `title`, `project`, and `origin`. Project and dependency holds have the unchanged `queue_next[].held_by` payload and no `kind` or top-level `text`. Other reported skips carry their skip payload plus `kind` (`invalid`, `provider`, `caps`, `never_startable`, or `leeboard`) and `text`. Leeboard rows also carry `checked_at` |
 | `never_startable` | list | With caps enforced, every queued task whose pre-routing projection alone reaches `stop_at`: `task_id`, `id`, `title`, `project`, `reason` (`never_startable:<provider>:<window>`), `model` (whose monthly limit is used), `projected` (fraction of the window), `projection_usd`, `stop_at`, and `text` (what to change). Empty with caps off |

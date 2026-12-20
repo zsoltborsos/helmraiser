@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-43
+Next free ID: T-44
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -176,6 +176,17 @@ the whole scout before the other candidates are saved.
 
 **Acceptance:** that candidate is listed under rejected candidates with its reason, and the
 valid ones are still saved.
+
+### T-43 Improvement cycle, step 2: scout gap per project, pending drafts per lens (`scout-gap-per-project`)
+- Status: next
+- Updated: 2026-12-20
+
+**Evidence:** the minimum gap counts per lens, so each automatic lens adds scouts for the same
+project, and one lens can fill every pending slot.
+
+**Acceptance:** one scout per project per gap whatever the lens, and at most
+`max_pending_per_lens` (default 2) pending drafts per lens. Queued after T-42, which changes
+the same tests.
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

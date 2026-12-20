@@ -293,7 +293,7 @@ a security review on 2026-12-19.
 - **Status:** open (prompt fix on main 2026-12-19; effect not yet measured)
 - **Severity:** medium
 - **Discovered:** 2026-12-19
-- **Updated:** 2026-12-19
+- **Updated:** 2026-12-20
 - **Summary:** Drafts often size, rate and test a fix by how its problem sounds rather than by the fix, so most need owner edits or are not worth a run.
 
 Of 15 drafts from one project's state scouts reviewed on 2026-12-19, 3 were worth running,
@@ -316,6 +316,12 @@ reaches, confirmed in the code, sized by the fix, with behaviour-level changes a
 list when nothing qualifies; the intake prompt asks for behaviour-level criteria, evidence
 only where verify cannot show it, and risk by what the change edits. Whether drafts improve
 is measured on the next drafts' drop classes in `helmraiser stats`.
+
+Still seen after the prompt change (2026-12-20): an intake-written evidence criterion asked for
+a specific test style (fake-pi tests for every report), and review marked a correct change
+`concerns` only because some reports were covered by seeded-ledger tests instead. The first
+scout draft written with the new prompts was sound and behaviour-level.
+
 
 ## KI-24 — The acceptance check ignores a task's own `env`
 - **Status:** open

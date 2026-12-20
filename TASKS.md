@@ -138,17 +138,6 @@ Omarchy panel on real runs.
 **Acceptance:** each action has been used once on a real run and worked, or its failure is a
 known issue.
 
-### T-40 Report the restored verify results after a rollback (`pair-verify-results-after-review-rollback`)
-- Status: doing
-- Updated: 2026-12-19
-
-**Evidence:** when a failed review fix is rolled back, the ledger's newest verify record is
-still the failed attempt, so PR bodies, `show` and the pick packet report a failure for code
-that passed.
-
-**Acceptance:** after a rollback, those reports show the restored commit's results; failed
-attempts stay in the run history.
-
 ## Runtime review follow-ups
 
 

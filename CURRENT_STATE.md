@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-20 (main @ 4a3c7df)
+As of: 2026-12-20 (main @ c6d8620)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -109,6 +109,7 @@ The guardrails scout lens finds unenforced project-stated rules and ineffective 
 Since 2026-12-19 every scout is told to propose only defects normal use reaches, confirmed against the code and sized by the fix, and may return no candidates; intake asks for behaviour-level verify and criteria, evidence only where verify cannot show it, and `risk` by what the change edits (KI-23).
 After a successful scout, the same project and lens wait `routing.scout.min_gap_hours` (default 1) before scouting again even when HEAD moves; with HEAD unchanged the longer of that and `cooldown_hours` applies; requested and forced scouts are exempt.
 `worker start` discards a stop request left by a worker that has already exited, so a repeated `worker stop` no longer stops the next worker; `stop` checks for a live worker and writes its request under the same start lock.
+After a review fix fails verify and its round is rolled back, the PR body, `show` verify hints, the pair view and `pick-packet` report the restored commit's verify results; the failed attempt stays in the run history.
 A scout stopped by SIGTERM or Ctrl-C (`helmraiser scout`, also when the worker started it) ends `failed` with an `interrupted` diagnostic, keeps the drafts it recorded, removes its throwaway worktree and restores the caller's signal handler. A pi session unwound by cancellation or an interrupt stops its child process group (`runner/engine.py`).
 
 - Scout drafts omit delivery and inherit the project default (fallback: merge); intake prompts show effective setup, environment variable names only, explicit-tool-path guidance, and a documentation-only stale-text check exception.

@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-19 (main @ 5e3464e)
+As of: 2026-12-20 (main @ ce38ae0)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -107,6 +107,7 @@ Verify/evidence steps preserve `red_on_base` and optional nonempty `red_output`;
 The tests scout lens looks for twelve kinds of weak test (cannot fail, tautological expected values, same- and cross-level duplicates, fan-out, false concurrency, change detectors, spy lists, implementation pinning, harness tests, incidental snapshots, false names), titles each candidate by kind (`Gap:`, `False picture:`, `Duplicate:`, `Cosmetic:`), requires a named keeper for every deletion and a boundary mutation before folding a table, and requests per-test mutation checks marked `red_on_base`, without worktree edits, each in its own copy of the git-tracked files (symlinks kept, dependency directories linked in) after a passing unmutated baseline (load errors, empty runs and unrelated throws are errors, not kills), with an evidence-only whole-suite run of the same mutation for gaps and false pictures that reruns any other failing test once, alone, on the mutant and unmutated copies and counts it only when it fails on the mutant alone, plus changed-test verification and full-suite/coverage evidence.
 The guardrails scout lens finds unenforced project-stated rules and ineffective guards, requesting outside-worktree violation probes marked `red_on_base`.
 Since 2026-12-19 every scout is told to propose only defects normal use reaches, confirmed against the code and sized by the fix, and may return no candidates; intake asks for behaviour-level verify and criteria, evidence only where verify cannot show it, and `risk` by what the change edits (KI-23).
+After a successful scout, the same project and lens wait `routing.scout.min_gap_hours` (default 1) before scouting again even when HEAD moves; with HEAD unchanged the longer of that and `cooldown_hours` applies; requested and forced scouts are exempt.
 A scout stopped by SIGTERM or Ctrl-C (`helmraiser scout`, also when the worker started it) ends `failed` with an `interrupted` diagnostic, keeps the drafts it recorded, removes its throwaway worktree and restores the caller's signal handler. A pi session unwound by cancellation or an interrupt stops its child process group (`runner/engine.py`).
 
 - Scout drafts omit delivery and inherit the project default (fallback: merge); intake prompts show effective setup, environment variable names only, explicit-tool-path guidance, and a documentation-only stale-text check exception.

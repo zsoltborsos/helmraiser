@@ -188,16 +188,6 @@ them unpaired, with a test.
 ## Scouts
 
 
-### T-39 Scout a project at most once an hour after its HEAD moves (`scout-min-gap`)
-- Status: doing
-- Updated: 2026-12-19
-
-**Evidence:** a moved HEAD makes a project due for another scout at once, so a busy day of
-landings starts a scout after every merge.
-
-**Acceptance:** `routing.scout.min_gap_hours` (default 1) keeps a lens from scouting the same
-project again within that gap, even after HEAD moves; requested and forced scouts are exempt.
-
 ### T-16 More scout lenses and a package-health check
 - Status: next
 - Updated: 2026-12-16

@@ -45,6 +45,7 @@ def test_light_commands_do_not_load_heavy_modules(tmp_path, tmp_project):
                 "helmraiser.loop.runner",
                 "helmraiser.cli.supervisor",
                 "helmraiser.loop.scout",
+                "helmraiser.loop.scout_triage",
                 "helmraiser.loop.eval_review",
                 "helmraiser.loop.experiments",
             )
@@ -106,6 +107,10 @@ def test_light_commands_do_not_load_heavy_modules(tmp_path, tmp_project):
             (draft, "scout")
         ], drafts.output
         assert_light("drafts list --json")
+
+        help_result = runner.invoke(app, ["drafts", "triage", "--help"], catch_exceptions=False)
+        assert help_result.exit_code == 0, help_result.output
+        assert_light("drafts triage --help")
         """)
     result = subprocess.run(
         [sys.executable, "-c", script, str(tmp_project.resolve())],

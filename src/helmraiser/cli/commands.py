@@ -374,12 +374,26 @@ def intake(
     spec = _load(file.expanduser(), config, as_json=as_json)
     if spec.status == "reported":
         _fail(intake_logic.REPORTED_INTAKE_MESSAGE, as_json=as_json, code=EXIT_VALIDATION)
+    scout_notes: list[str] = []
     db_path = default_db_path(_data_dir(data_dir))
     if db_path.exists():
         with Ledger(db_path, read_only=True) as ledger:
             row = ledger.get_task(spec.task_id)
-        if row is not None and row["status"] == "reported":
-            _fail(intake_logic.REPORTED_INTAKE_MESSAGE, as_json=as_json, code=EXIT_VALIDATION)
+            if row is not None and row["status"] == "reported":
+                _fail(intake_logic.REPORTED_INTAKE_MESSAGE, as_json=as_json, code=EXIT_VALIDATION)
+            if row is not None and row["status"] == "draft":
+                from helmraiser.loop.scout_state import draft_staleness
+
+                if stale_files := draft_staleness(ledger, spec.task_id):
+                    preparation = ledger.get_scout_draft(spec.task_id)
+                    scout = ledger.get_scout(preparation["scout_id"]) if preparation else None
+                    commit = scout.get("head_commit") if scout else None
+                    if isinstance(commit, str) and commit:
+                        scout_notes.append(
+                            f"scout draft is older than its files: {', '.join(stale_files)} "
+                            f"changed since scout commit {commit[:8]}; "
+                            "check its premise against the current code"
+                        )
     if requested_origin is not None:
         spec = replace(spec, origin=requested_origin)
     requires_approval = load_project_defaults(spec.project).require_approval
@@ -425,9 +439,10 @@ def intake(
             code=EXIT_VALIDATION,
             errors=prepared.errors,
             check=prepared.check,
+            notes=scout_notes,
         )
 
-    notes = list(prepared.notes)
+    notes = [*prepared.notes, *scout_notes]
     preview = prepared.preview if check_only else None
     if preview is not None:
         notes += preview.notes
@@ -540,7 +555,7 @@ def intake(
             errors=queued.errors,
             check=queued.check,
             # Only the editor path has already printed the pre-queue notes.
-            notes=queue_notes if shown else queued.notes,
+            notes=queue_notes if shown else [*scout_notes, *queued.notes],
         )
     write_status(ledger, _data_dir(data_dir))
     notes += queue_notes

@@ -25,6 +25,7 @@ from helmraiser.loop import preflight as preflight_logic
 from helmraiser.loop import preflight_slot
 from helmraiser.loop.intake import _intake_model_overrides, build_intake_prompt
 from helmraiser.loop.preflight import PreflightError
+from helmraiser.loop.scout_state import head_commit
 from helmraiser.pi import skills
 from helmraiser.task.loader import parse_task, render_task, resolve_models
 from helmraiser.task.model import Budget, ModelSpec, TaskSpec
@@ -198,6 +199,67 @@ def test_complete_intake_needs_no_models(tmp_project, data_dir, isolated_config,
     assert result.exit_code == 0, result.output
     stamp = parse_frontmatter(path.read_text())["frontmatter"]["intake"]
     assert "approved_at" in stamp and "model" not in stamp
+    assert not any("scout draft is older" in note for note in json.loads(result.output)["notes"])
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_intake_notes_changed_scout_files(tmp_project, data_dir, ledger, monkeypatch, as_json):
+    monkeypatch.setenv("COLUMNS", "200")
+    adapter = ScriptedPiAdapter({})
+    use_adapter(monkeypatch, adapter)
+    paths = ["README.md", "widget.py", "intake-only.py"]
+
+    def commit_files(text: str) -> None:
+        for name in paths:
+            (tmp_project / name).write_text(f"{text}\n")
+        for args in (["add", "--", *paths], ["commit", "-m", text]):
+            subprocess.run(["git", *args], cwd=tmp_project, capture_output=True, check=True)
+
+    commit_files("Before scouting")
+    commit = head_commit(tmp_project)
+    scout_id = "00000000-0000-4000-8000-000000000000"
+    path = write_task(
+        tmp_project,
+        COMPLETE.replace(
+            "status: draft\n",
+            f"status: draft\nsource: scout {scout_id}\npaths: [widget.py, intake-only.py]\n",
+        ),
+    )
+    text = path.read_text()
+    task_id = ledger.upsert_task(parse_task(text, path, {}), text)
+    ledger.create_scout(
+        {
+            "id": scout_id,
+            "project": str(tmp_project),
+            "model": "p/m",
+            "report_path": str(tmp_project / "report.md"),
+            "head_commit": commit,
+            "outcome": "succeeded",
+        }
+    )
+    ledger.create_scout_draft(
+        task_id, scout_id, {"evidence": ["README.md:1"], "files": ["widget.py"]}
+    )
+    commit_files("After scouting")
+
+    result = invoke(
+        "intake", str(path), "--yes", *(["--json"] if as_json else []), data_dir=data_dir
+    )
+
+    assert result.exit_code == 0, result.output
+    assert not adapter.calls
+    assert ledger.get_task(task_id)["status"] == "queued"
+    frontmatter = parse_frontmatter(path.read_text())["frontmatter"]
+    assert frontmatter["status"] == "queued" and frontmatter["paths"] == paths[1:]
+    note = (
+        "scout draft is older than its files: README.md, widget.py "
+        f"changed since scout commit {commit[:8]}; check its premise against the current code"
+    )
+    if as_json:
+        notes = json.loads(result.output)["notes"]
+    else:
+        notes = re.sub(r"\x1b\[[0-9;]*m", "", result.output).splitlines()
+    assert [line for line in notes if "scout draft is older" in line] == [note]
 
 
 @pytest.mark.parametrize("as_json", [False, True])

@@ -2763,7 +2763,9 @@ class TestDraftCommands:
         )
         assert "preflight: not run" in human.output
 
-    def test_lists_reported_scout_and_manual_tasks_separately(self, tmp_path: Path):
+    def test_lists_reported_scout_and_manual_tasks_separately(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         data_dir = tmp_path / "data"
         ledger = Ledger(data_dir / "helmraiser.db")
         first, second = tmp_path / "p1", tmp_path / "p2"
@@ -2785,6 +2787,9 @@ class TestDraftCommands:
         manual_report = json.loads(drafts("report", manual, "--reason", "Deferred", "--json"))
         for args in ((), ("list",), ("list", "--all")):
             assert [r["task_id"] for r in json.loads(drafts(*args, "--json"))] == [pending]
+        # Compare filtered and unfiltered rows at the same draft age.
+        now = time.time()
+        monkeypatch.setattr("helmraiser.loop.scout_state.time", SimpleNamespace(time=lambda: now))
         reports = json.loads(drafts("list", "--reported", "--json"))
         assert [(r["task_id"], r["kind"], r["reason"], r["reported_at"]) for r in reports] == [
             (scout, "scout", "Low priority", scout_report["reported_at"]),

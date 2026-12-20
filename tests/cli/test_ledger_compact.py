@@ -50,6 +50,39 @@ def seed_tool_result(data_dir: Path) -> Path:
 def test_ledger_compact_json(data_dir: Path):
     mirror = seed_tool_result(data_dir)
     db_path = default_db_path(data_dir)
+    project = data_dir.parent
+    with Ledger(db_path) as ledger:
+        draft = ledger.upsert_task(make_spec(project, "draft", status="draft"), "draft snapshot")
+        ledger.create_scout(
+            {"id": "scout", "project": str(project), "model": "m/scout", "report_path": "/r"}
+        )
+        ledger.create_scout_draft(draft, "scout", {"title": "Draft"})
+        ledger.create_triage_session(
+            {
+                "id": "triage",
+                "scout_id": "scout",
+                "project": str(project),
+                "model": "m/triage",
+                "started_at": 1.0,
+            }
+        )
+        ledger.record_triage_decisions(
+            "triage",
+            [
+                {
+                    "task_id": draft,
+                    "decision": "report",
+                    "reason": "evidence changed",
+                    "stale_files": ["tests/changed.py"],
+                    "decided_at": 2.0,
+                }
+            ],
+        )
+        ledger.finish_triage_session(
+            "triage", outcome="succeeded", cost_usd=0.125, tokens_in=10, tokens_out=5, error=None
+        )
+        session = ledger.get_triage_session("triage")
+        decisions = ledger.triage_decisions()
     before = db_path.stat().st_size
     result = invoke(data_dir)
     assert result.exit_code == 0, result.output
@@ -64,7 +97,10 @@ def test_ledger_compact_json(data_dir: Path):
         "vacuum": "done",
     }
     with Ledger(db_path, read_only=True) as ledger:
+        assert ledger.schema_version == 14
         assert ledger.events(_RUN_ID)[0]["payload"] == _SUMMARY
+        assert ledger.get_triage_session("triage") == session
+        assert ledger.triage_decisions() == decisions
     assert json.loads(mirror.read_bytes())["payload"] == _SUMMARY
 
 

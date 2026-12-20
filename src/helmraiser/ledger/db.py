@@ -316,6 +316,22 @@ _SCOUT_COLUMNS = frozenset(
 )
 _SCOUT_OUTCOMES = frozenset({"running", "succeeded", "failed"})
 _SCOUT_DRAFT_INTAKE_STATUSES = frozenset({"pending", "proposed", "intake_failed"})
+_TRIAGE_SESSION_COLUMNS = frozenset(
+    {
+        "id",
+        "scout_id",
+        "project",
+        "model",
+        "started_at",
+        "ended_at",
+        "cost_usd",
+        "tokens_in",
+        "tokens_out",
+        "outcome",
+        "error",
+    }
+)
+_TRIAGE_TERMINAL_OUTCOMES = ("succeeded", "failed")
 _RUN_COLUMNS = frozenset(
     {
         "run_id",
@@ -697,6 +713,10 @@ class Ledger:
     def triage_available(self) -> bool:
         """Whether the opened schema includes the triage tables."""
         return self.schema_version >= 14
+
+    def _require_triage(self) -> None:
+        if not self.triage_available:
+            raise ValueError(self.upgrade_pending)
 
     @contextmanager
     def read_snapshot(self) -> Iterator[None]:
@@ -1332,6 +1352,55 @@ class Ledger:
             if decoded[field] is not None:
                 decoded[field] = json.loads(decoded[field])
         return decoded
+
+    # ── Triage ────────────────────────────────────────────────────────
+
+    def create_triage_session(self, row: dict[str, Any]) -> None:
+        """Insert a triage session, running unless an outcome is supplied."""
+        self._require_triage()
+        record = {"started_at": time.time(), "outcome": "running", **row}
+        unknown = set(record) - _TRIAGE_SESSION_COLUMNS
+        if unknown:
+            raise ValueError(f"unknown triage session columns: {', '.join(sorted(unknown))}")
+        if record["outcome"] not in ("running", *_TRIAGE_TERMINAL_OUTCOMES):
+            raise ValueError(f"invalid triage outcome: {record['outcome']}")
+        columns = list(record)
+        with self._write() as conn:
+            conn.execute(
+                f"INSERT INTO triage_sessions ({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})",
+                [record[column] for column in columns],
+            )
+
+    def finish_triage_session(
+        self,
+        session_id: str,
+        *,
+        outcome: str,
+        cost_usd: float,
+        tokens_in: int,
+        tokens_out: int,
+        error: str | None,
+    ) -> None:
+        self._require_triage()
+        if outcome not in _TRIAGE_TERMINAL_OUTCOMES:
+            raise ValueError(f"invalid triage outcome: {outcome}")
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE triage_sessions SET outcome = ?, cost_usd = ?, tokens_in = ?, "
+                "tokens_out = ?, error = ?, ended_at = ? WHERE id = ?",
+                (outcome, cost_usd, tokens_in, tokens_out, error, time.time(), session_id),
+            )
+
+    def get_triage_session(self, session_id: str) -> dict[str, Any] | None:
+        if not self.triage_available:
+            return None
+        row = (
+            self._get_conn()
+            .execute("SELECT * FROM triage_sessions WHERE id = ?", (session_id,))
+            .fetchone()
+        )
+        return dict(row) if row is not None else None
 
     # ── Runs ──────────────────────────────────────────────────────────
 

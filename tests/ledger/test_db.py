@@ -1491,6 +1491,89 @@ class TestScouts:
             ledger.set_scout_draft_intake(task_id, status="unknown", proposal=None, error=None)
 
 
+class TestTriage:
+    @staticmethod
+    def session_row(ledger: Ledger, session_id: str = "triage", project: str = "/p") -> dict:
+        scout_id = f"scout-{session_id}"
+        ledger.create_scout(
+            {"id": scout_id, "project": project, "model": "p/scout", "report_path": "/r"}
+        )
+        return {"id": session_id, "scout_id": scout_id, "project": project, "model": "p/triage"}
+
+    @pytest.mark.parametrize(("outcome", "error"), [("succeeded", None), ("failed", "no result")])
+    def test_session_round_trip(self, ledger: Ledger, monkeypatch, outcome, error):
+        row = self.session_row(ledger)
+        clock = SimpleNamespace(now=1.0)
+        monkeypatch.setattr(ledger_db, "time", SimpleNamespace(time=lambda: clock.now))
+        session_id = row["id"]
+        assert ledger.get_triage_session(session_id) is None
+        ledger.create_triage_session(row)
+        running = {
+            **row,
+            "started_at": 1.0,
+            "ended_at": None,
+            "cost_usd": 0.0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "outcome": "running",
+            "error": None,
+        }
+        assert "started_at" not in row and "outcome" not in row
+        assert ledger.get_triage_session(session_id) == running
+
+        clock.now = 2.0
+        ledger.finish_triage_session(
+            session_id, outcome=outcome, cost_usd=0.25, tokens_in=10, tokens_out=20, error=error
+        )
+        with Ledger(ledger.db_path, read_only=True) as reader:
+            assert reader.get_triage_session(session_id) == {
+                **running,
+                "ended_at": 2.0,
+                "cost_usd": 0.25,
+                "tokens_in": 10,
+                "tokens_out": 20,
+                "outcome": outcome,
+                "error": error,
+            }
+
+    def test_session_rejects_invalid_outcome(self, ledger: Ledger):
+        row = self.session_row(ledger)
+        session_id = row["id"]
+        with pytest.raises(ValueError, match="invalid triage outcome: done"):
+            ledger.create_triage_session({**row, "outcome": "done"})
+        with pytest.raises(ValueError, match="unknown triage session columns: typo"):
+            ledger.create_triage_session({**row, "typo": True})
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            ledger.create_triage_session({**row, "scout_id": "missing"})
+        assert ledger.get_triage_session(session_id) is None
+
+        ledger.create_triage_session({**row, "started_at": 1.0, "outcome": "failed"})
+        before = ledger.get_triage_session(session_id)
+        assert before is not None and before["started_at"] == 1.0 and before["outcome"] == "failed"
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            ledger.create_triage_session(row)
+        with pytest.raises(ValueError, match="invalid triage outcome: running"):
+            ledger.finish_triage_session(
+                session_id, outcome="running", cost_usd=0, tokens_in=0, tokens_out=0, error=None
+            )
+        assert ledger.get_triage_session(session_id) == before
+
+    def test_pending_v13_triage_methods(self, tmp_path: Path):
+        path = tmp_path / "helmraiser.db"
+        make_v13_ledger(path, run_status="running")
+        with Ledger(path) as ledger:
+            assert ledger.schema_version == 13
+            assert not ledger.triage_available
+            assert ledger.get_triage_session("triage") is None
+            match = f"^{ledger.upgrade_pending}$"
+            with pytest.raises(ValueError, match=match):
+                ledger.create_triage_session({})
+            with pytest.raises(ValueError, match=match):
+                ledger.finish_triage_session(
+                    "triage", outcome="failed", cost_usd=0, tokens_in=0, tokens_out=0, error=None
+                )
+
+
 class TestBatchJobs:
     TRANSITIONS = {
         "queued": {"running", "paused", "cancelled"},

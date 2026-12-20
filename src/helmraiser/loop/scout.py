@@ -947,7 +947,8 @@ def execute_scout(
             spec = parse_task(text, path.resolve(), config)
             errors = validate_task(spec)
             if errors:
-                raise ScoutError(f"rendered draft {candidate.id} is invalid: {'; '.join(errors)}")
+                rejected.append(f"{candidate.id}: {'; '.join(errors)}")
+                continue
             prepared.append((candidate, path, text, spec))
             accepted.append((candidate.id, files))
             seen_ids.add(candidate.id)

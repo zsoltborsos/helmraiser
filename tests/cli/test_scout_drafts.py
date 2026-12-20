@@ -2424,6 +2424,89 @@ class TestScoutCommand:
             in Path(payload["report_path"]).read_text()
         )
 
+    def test_task_validation_rejection_does_not_consume_draft_slot(
+        self,
+        tmp_project: Path,
+        tmp_path: Path,
+        fake_pi: FakePi,
+        scout_srt_log: Path,
+        cli_config: dict,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        settings = tmp_project / ".vscode/settings.json"
+        settings.parent.mkdir()
+        settings.write_text("{}", encoding="utf-8")
+        subprocess.run(["git", "add", ".vscode/settings.json"], cwd=tmp_project, check=True)
+        subprocess.run(
+            ["git", "commit", "-m", "Track editor settings"], cwd=tmp_project, check=True
+        )
+        fake_pi.write_script(
+            {
+                "sessions": {
+                    "*-scout": {
+                        "text": json.dumps(
+                            [
+                                candidate(id="z-first", title="First", files=["tests/new_test.py"]),
+                                candidate(
+                                    id="protected",
+                                    title="Update editor settings",
+                                    files=[".vscode/settings.json"],
+                                    evidence=[".vscode/settings.json:1"],
+                                ),
+                                candidate(
+                                    id="a-last", title="Last", files=["tests/second_test.py"]
+                                ),
+                            ]
+                        )
+                    },
+                    "*-intake": [
+                        {"text": intake_proposal()},
+                        {"text": intake_proposal().replace("new_test.py", "second_test.py")},
+                    ],
+                }
+            }
+        )
+        preflight_ids: list[str] = []
+
+        def preflight(repo, steps, **kwargs):
+            preflight_ids.append(kwargs["task"])
+            return {"commands": [], "error": None}
+
+        monkeypatch.setattr("helmraiser.loop.intake.run_preflight_steps", preflight)
+        data_dir = tmp_path / "data"
+
+        result = run_scout(tmp_project, data_dir, "--force", "--max", "2")
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output)
+        assert payload["outcome"] == "succeeded"
+        draft_ids = ["z-first", "a-last"]
+        task_ids = [f"{project_slug(tmp_project.resolve())}:{draft_id}" for draft_id in draft_ids]
+        task_dir = tmp_project.resolve() / ".helmraiser" / "tasks"
+        paths = [task_dir / f"{draft_id}.md" for draft_id in draft_ids]
+        assert payload["written_paths"] == [str(path) for path in paths]
+        assert payload["written_task_ids"] == task_ids
+        assert preflight_ids == draft_ids
+        assert set(task_dir.iterdir()) == set(paths)
+
+        ledger = Ledger(data_dir / "helmraiser.db")
+        assert {row["task_id"]: row["status"] for row in ledger.list_tasks()} == dict.fromkeys(
+            task_ids, "draft"
+        )
+        for path, task_id in zip(paths, task_ids, strict=True):
+            assert parse_task(path.read_text(), path, {}).isolation == "process"
+            draft = ledger.get_scout_draft(task_id)
+            assert draft is not None and draft["intake_status"] == "proposed"
+            assert draft["preflight"]["summary"] == "green"
+
+        report = Path(payload["report_path"]).read_text()
+        rejection = report.split("## Rejected candidates\n\n", 1)[1].splitlines()[0]
+        assert rejection.startswith(
+            "- protected: paths entry '.vscode/settings.json' names .vscode,"
+        )
+        assert "which the sandbox never lets a run write" in rejection
+        assert "## Failure" not in report
+
     @pytest.mark.parametrize("symlink_kind", ["task-file", "tasks-directory"])
     def test_symlinked_draft_destinations_cannot_escape_repository(
         self,

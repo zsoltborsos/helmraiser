@@ -106,6 +106,7 @@ DEFAULT_ROUTING: dict[str, Any] = {
         "max_pending_drafts": 3,
         "max_drafts_per_run": 3,
         "cooldown_hours": 24,
+        "min_gap_hours": 1,
         "model": None,
         "idle": {
             "enabled": False,

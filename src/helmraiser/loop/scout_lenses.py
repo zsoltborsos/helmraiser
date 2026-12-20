@@ -249,6 +249,20 @@ fails on unchanged code with a literal red_output marker and passes after the fi
 }
 
 
+def scout_min_gap_hours(scout: dict[str, Any]) -> float:
+    value = scout.get("min_gap_hours", DEFAULT_ROUTING["scout"]["min_gap_hours"])
+    message = "routing.scout.min_gap_hours must be finite and positive"
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(message)
+    try:
+        hours = float(value)
+    except OverflowError as exc:
+        raise ValueError(message) from exc
+    if not math.isfinite(hours) or hours <= 0:
+        raise ValueError(message)
+    return hours
+
+
 def scout_lens_settings(
     config: dict[str, Any],
     ledger: Ledger,
@@ -257,6 +271,7 @@ def scout_lens_settings(
 ) -> dict[str, Any]:
     """Resolve settings, optionally previewing replacement overrides without writing."""
     scout = config.get("routing", {}).get("scout", {})
+    scout_min_gap_hours(scout)
     configured = scout.get("lenses", {})
     if not isinstance(configured, dict):
         raise ValueError("routing.scout.lenses must be an object")

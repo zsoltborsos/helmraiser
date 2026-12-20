@@ -544,3 +544,16 @@ def test_settings_precedence_and_validation(tmp_path):
             config["routing"]["scout"]["lenses"]["docs"]["cooldown_hours"] = value
             with pytest.raises(ValueError, match="cooldown_hours"):
                 scout_lens_settings(config, ledger)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "1", None, float("inf"), float("nan"), 10**400])
+def test_invalid_scout_min_gap_hours(tmp_path, value):
+    from helmraiser.ledger.db import Ledger
+    from helmraiser.loop.scout_lenses import scout_lens_settings
+
+    config = {"routing": {"scout": {"min_gap_hours": value}}}
+    with Ledger(tmp_path / "ledger.db") as ledger:
+        with pytest.raises(
+            ValueError, match=r"^routing\.scout\.min_gap_hours must be finite and positive$"
+        ):
+            scout_lens_settings(config, ledger)

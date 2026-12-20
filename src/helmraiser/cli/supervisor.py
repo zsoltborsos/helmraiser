@@ -891,7 +891,7 @@ class Supervisor:
             if self._start_scout(project, int(request["id"])):
                 spawned += 1
         from helmraiser.loop.scout_lenses import scout_lens_settings
-        from helmraiser.loop.scout_state import scout_due_at
+        from helmraiser.loop.scout_state import scout_order_key
 
         settings = scout_lens_settings(config, self.ledger)
         candidates = []
@@ -900,11 +900,11 @@ class Supervisor:
                 if not values["auto"]:
                     continue
                 try:
-                    due = scout_due_at(repo, self.ledger, config, lens=lens)
-                    candidates.append((due, str(repo), lens))
+                    due, last_lens_success = scout_order_key(repo, self.ledger, config, lens=lens)
+                    candidates.append((due, str(repo), last_lens_success, lens))
                 except Exception as exc:
                     self._project_error(str(repo), "scout", exc)
-        for _, project, lens in sorted(candidates):
+        for _, project, _, lens in sorted(candidates):
             repo = Path(project)
             if not self._may_start():
                 break

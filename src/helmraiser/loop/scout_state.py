@@ -132,10 +132,18 @@ def scout_due_at(
     settings: dict[str, Any] | None = None,
     current_head: str | None = None,
 ) -> float:
-    due_at, _ = _scout_schedule(
+    due_at, _, _ = _scout_schedule(
         repo, ledger, config, lens=lens, scouts=scouts, settings=settings, current_head=current_head
     )
     return due_at
+
+
+def scout_order_key(
+    repo: Path, ledger: Ledger, config: dict[str, Any], *, lens: str
+) -> tuple[float, float]:
+    """Return the due time and the lens's latest successful finish (or negative infinity)."""
+    due_at, last_lens_success_at, _ = _scout_schedule(repo, ledger, config, lens=lens)
+    return due_at, last_lens_success_at
 
 
 def _scout_schedule(
@@ -147,7 +155,7 @@ def _scout_schedule(
     scouts: list[dict[str, Any]] | None = None,
     settings: dict[str, Any] | None = None,
     current_head: str | None = None,
-) -> tuple[float, str | None]:
+) -> tuple[float, float, str | None]:
     from helmraiser.loop.scout_lenses import scout_lens_settings, scout_min_gap_hours
 
     gap = scout_min_gap_hours(_routing_scout(config))
@@ -160,19 +168,25 @@ def _scout_schedule(
         if (scouts is None or row["project"] == str(repo)) and row["outcome"] == "succeeded"
     ]
     if not successful:
-        return float("-inf"), None
+        return float("-inf"), float("-inf"), None
 
     def completion(row: dict[str, Any]) -> float:
         return float(row["ended_at"] if row["ended_at"] is not None else row["started_at"])
 
     gap_due = max(map(completion, successful)) + gap * 3600
     latest = max((row for row in successful if row["lens"] == lens), key=completion, default=None)
+    last_lens_success_at = float("-inf")
     if latest is not None:
+        last_lens_success_at = completion(latest)
         head = current_head if current_head is not None else head_commit(repo)
-        cooldown_due = completion(latest) + cooldown * 3600
+        cooldown_due = last_lens_success_at + cooldown * 3600
         if latest.get("head_commit") == head and cooldown_due >= gap_due:
-            return cooldown_due, "repository HEAD is unchanged and scout cooldown has not elapsed"
-    return gap_due, "scout minimum gap has not elapsed"
+            return (
+                cooldown_due,
+                last_lens_success_at,
+                "repository HEAD is unchanged and scout cooldown has not elapsed",
+            )
+    return gap_due, last_lens_success_at, "scout minimum gap has not elapsed"
 
 
 def select_scout_model(
@@ -312,7 +326,7 @@ def scout_gate(
                 wait_reason="daily cap",
             )
     if idle or not ignore_enabled_and_cooldown:
-        due_at, blocked_message = _scout_schedule(
+        due_at, _, blocked_message = _scout_schedule(
             resolved, ledger, config, lens=lens, current_head=current_head
         )
         if blocked_message is not None and due_at > now:

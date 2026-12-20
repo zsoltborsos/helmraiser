@@ -3750,7 +3750,9 @@ def test_automatic_lens_order_and_disabled_lenses(ledger, data_dir, harness, tmp
         (str(second), "tests"): 30,
     }
     monkeypatch.setattr(
-        scout_state, "scout_due_at", lambda repo, ledger, config, *, lens: due[str(repo), lens]
+        scout_state,
+        "scout_order_key",
+        lambda repo, ledger, config, *, lens: (due[str(repo), lens], float("-inf")),
     )
     monkeypatch.setattr(supervisor, "scout_gate", lambda *a, **k: None)
     harness.hooks[1] = lambda: (data_dir / "worker.stop").write_text("stop\n")
@@ -3767,6 +3769,51 @@ def test_automatic_lens_order_and_disabled_lenses(ledger, data_dir, harness, tmp
         (str(second), "docs"),
         (str(first), "tests"),
     ]
+
+
+def test_automatic_lenses_rotate_at_project_gap(ledger, data_dir, harness, tmp_path, monkeypatch):
+    from helmraiser.loop import scout_state
+
+    repo = tmp_path / "repo"
+    config = TestScoutSupervisor().config(repo)
+    config["routing"]["scout"]["enabled"] = False
+    config["subscriptions"] = {"openai-codex": {"live": False}}
+    for lens, finish in [("docs", 9000.0), ("tests", 8000.0)]:
+        ledger.set_scout_lens_override(lens, auto=True)
+        ledger.create_scout(
+            {
+                "id": f"old-{lens}",
+                "project": str(repo),
+                "lens": lens,
+                "model": "p/m",
+                "head_commit": "old",
+                "report_path": str(repo / f"{lens}.md"),
+                "started_at": finish - 60,
+                "ended_at": finish,
+                "outcome": "succeeded",
+            }
+        )
+    monkeypatch.setattr(scout_state, "head_commit", lambda repo: "new")
+    monkeypatch.setattr(scout_state.spend, "live_for", lambda *a, **k: {})
+    monkeypatch.setattr(scout_state.spend, "usage", lambda *a, **k: {})
+    monkeypatch.setattr(
+        scout_state, "calculate_headroom", lambda *a: {"openai-codex": {"has_headroom": True}}
+    )
+    worker, _ = make_supervisor(
+        ledger,
+        data_dir,
+        harness,
+        watch=True,
+        scout_config=config,
+        spawn_scout=harness.spawn_scout,
+        wall_clock=harness.clock,
+    )
+    harness.now = 12599.0
+    assert worker._fill_scouts() == 0
+    assert harness.scout_spawned == []
+    harness.now = 12600.0
+    assert worker._fill_scouts() == 1
+    assert [(r["at"], r["lens"]) for r in harness.scout_spawned] == [(12600.0, "tests")]
 
 
 def test_automatic_child_argv_carries_lens(tmp_path):

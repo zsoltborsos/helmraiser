@@ -13,7 +13,7 @@ import pytest
 from typer.testing import CliRunner
 
 from helmraiser.cli import app, monitor
-from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.db import SCHEMA_VERSION, Ledger
 from tests.cli.test_wait import seed_run, seed_task
 from tests.ledger.test_db import make_v12_ledger
 
@@ -250,7 +250,10 @@ def test_batch_wait_version_pending(data_dir):
 
     assert result.exit_code == 2
     assert json.loads(result.stdout) == {
-        "error": f"{JOB_ID}: upgrade_pending: ledger upgrade to version 13 pending: opened read-only"
+        "error": (
+            f"{JOB_ID}: upgrade_pending: ledger upgrade to version {SCHEMA_VERSION} "
+            "pending: opened read-only"
+        )
     }
     with Ledger(path, read_only=True) as ledger:
         assert ledger.schema_version == 12

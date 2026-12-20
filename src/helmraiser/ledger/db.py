@@ -1381,16 +1381,23 @@ class Ledger:
         tokens_in: int,
         tokens_out: int,
         error: str | None,
+        decisions: list[dict[str, Any]] | None = None,
     ) -> None:
+        """Finish the session, optionally committing its successful verdict in the same write."""
         self._require_triage()
         if outcome not in _TRIAGE_TERMINAL_OUTCOMES:
             raise ValueError(f"invalid triage outcome: {outcome}")
+        if decisions is not None and outcome != "succeeded":
+            raise ValueError("triage decisions require a succeeded session")
+        rows = self._triage_decision_rows(session_id, decisions or [])
         with self._write() as conn:
             conn.execute(
                 "UPDATE triage_sessions SET outcome = ?, cost_usd = ?, tokens_in = ?, "
                 "tokens_out = ?, error = ?, ended_at = ? WHERE id = ?",
                 (outcome, cost_usd, tokens_in, tokens_out, error, time.time(), session_id),
             )
+            if rows:
+                self._upsert_triage_decisions(conn, rows)
 
     def get_triage_session(self, session_id: str) -> dict[str, Any] | None:
         if not self.triage_available:
@@ -1405,6 +1412,15 @@ class Ledger:
     def record_triage_decisions(self, session_id: str, decisions: list[dict[str, Any]]) -> None:
         """Atomically record the latest decision for each draft without changing the draft."""
         self._require_triage()
+        rows = self._triage_decision_rows(session_id, decisions)
+        if rows:
+            with self._write() as conn:
+                self._upsert_triage_decisions(conn, rows)
+
+    @staticmethod
+    def _triage_decision_rows(
+        session_id: str, decisions: list[dict[str, Any]]
+    ) -> list[tuple[Any, ...]]:
         rows = []
         for row in decisions:
             decision = row["decision"]
@@ -1423,18 +1439,19 @@ class Ledger:
                     row["decided_at"],
                 )
             )
-        if not rows:
-            return
-        with self._write() as conn:
-            conn.executemany(
-                "INSERT INTO triage_decisions "
-                "(task_id, session_id, decision, reason, stale_files, decided_at) "
-                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET "
-                "session_id = excluded.session_id, decision = excluded.decision, "
-                "reason = excluded.reason, stale_files = excluded.stale_files, "
-                "decided_at = excluded.decided_at",
-                rows,
-            )
+        return rows
+
+    @staticmethod
+    def _upsert_triage_decisions(conn: sqlite3.Connection, rows: list[tuple[Any, ...]]) -> None:
+        conn.executemany(
+            "INSERT INTO triage_decisions "
+            "(task_id, session_id, decision, reason, stale_files, decided_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET "
+            "session_id = excluded.session_id, decision = excluded.decision, "
+            "reason = excluded.reason, stale_files = excluded.stale_files, "
+            "decided_at = excluded.decided_at",
+            rows,
+        )
 
     def triage_decisions(self, *, project: str | None = None) -> list[dict[str, Any]]:
         """Read decisions and their session metadata, newest first."""

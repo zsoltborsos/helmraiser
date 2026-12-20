@@ -1,6 +1,6 @@
 # Improvement cycle: triage, reports and limits
 
-Scouts propose tasks after every landing (at most once an hour per project and lens). This
+Scouts propose tasks after every landing (at most one scout per project every two hours). This
 design decides what happens to those drafts: which ones may run without a person, how the
 owner follows what the cycle did, and how the cycle stops itself once a project has run out
 of worthwhile work. It was agreed with the owner on 2026-12-20 and extended the same day with per-lens
@@ -126,7 +126,7 @@ Each step lands before the next starts.
 1. The `reported` status with report and promote commands, so the cap only limits drafts
    awaiting a decision. (Landed 2026-12-20.)
 2. Scheduling: the minimum gap per project across lenses, two pending drafts per lens, and a
-   daily turn for every due lens.
+   daily turn for every due lens. (Landed 2026-12-20.)
 3. Triage in shadow mode, with the staleness check, recorded decisions and agreement in
    `helmraiser stats`.
 4. `helmraiser report --json` and the HTML report; closing reported items after 30 days.

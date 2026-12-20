@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-44
+Next free ID: T-45
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -165,6 +165,17 @@ nothing (seen 2026-12-01).
 them unpaired, with a test.
 
 ## Scouts
+
+### T-44 Show which files a scout draft relies on have changed since its scout
+- Status: doing
+- Updated: 2026-12-20
+
+**Evidence:** a draft describes the code at its scout's commit; when the project moves on its
+premise can go out of date, and nothing shows that today. First part of step 3 of
+[the improvement cycle](docs/design/improvement-cycle.md) (staleness).
+
+**Acceptance:** `drafts list`, `drafts promote` and `intake` show which cited or declared files
+changed since the scout's commit (queued as `draft-staleness`).
 
 
 ### T-16 More scout lenses and a package-health check

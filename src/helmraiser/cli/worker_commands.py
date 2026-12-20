@@ -430,15 +430,27 @@ def stop(
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
     """Ask the background worker to finish its current runs and stop."""
-    record = read_record(data_dir)
-    if record is None or not pid_alive(int(record["pid"])):
+    from helmraiser.loop.preflight import interrupt_on_sigterm
+
+    stopped = False
+    with interrupt_on_sigterm():
+        try:
+            lock_handle = record_path(data_dir).open("r", encoding="utf-8")
+        except OSError:
+            pass  # No readable worker record; don't create one just to take the lock.
+        else:
+            with lock_handle:
+                fcntl.flock(lock_handle, fcntl.LOCK_EX)
+                record = read_record(data_dir)
+                if record is not None and pid_alive(int(record["pid"])):
+                    stop_path(data_dir).write_text("stop\n", encoding="utf-8")
+                    stopped = True
+    if not stopped:
         if as_json:
             typer.echo(json.dumps({"stopped": False, "message": "no worker is running"}))
         else:
             typer.echo("no worker is running")
         return
-    data_base(data_dir).mkdir(parents=True, exist_ok=True)
-    stop_path(data_dir).write_text("stop\n", encoding="utf-8")
     message = "stop requested; the worker finishes its current runs first"
     if as_json:
         typer.echo(json.dumps({"stopped": True, "message": message}))

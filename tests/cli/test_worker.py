@@ -547,6 +547,46 @@ class TestStatus:
 
 
 class TestStop:
+    def test_fresh_stop_reaches_replacement_under_start_lock(self, data_dir, monkeypatch):
+        worker_commands.write_record({"pid": 41}, data_dir)
+        monkeypatch.setattr(worker_commands, "pid_alive", lambda pid: pid == 42)
+        monkeypatch.setattr(
+            worker_commands.subprocess, "Popen", lambda *a, **kw: SimpleNamespace(pid=42)
+        )
+        start = worker("start", "--json", data_dir=data_dir)
+        assert start.exit_code == 0, start.exception
+        assert worker_commands.read_record(data_dir)["pid"] == 42
+
+        record_file = worker_commands.record_path(data_dir)
+        stop_file = worker_commands.stop_path(data_dir)
+        read_record = worker_commands.read_record
+        write_text = Path.write_text
+
+        def assert_start_lock_held():
+            with record_file.open("r", encoding="utf-8") as probe:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def locked_read(base):
+            assert_start_lock_held()
+            return read_record(base)
+
+        def locked_write(path, *args, **kwargs):
+            if path == stop_file:
+                assert_start_lock_held()
+            return write_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(worker_commands, "read_record", locked_read)
+        monkeypatch.setattr(Path, "write_text", locked_write)
+        result = worker("stop", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 0, result.exception
+        assert json.loads(result.output) == {
+            "stopped": True,
+            "message": "stop requested; the worker finishes its current runs first",
+        }
+        assert stop_file.read_text(encoding="utf-8") == "stop\n"
+
     def test_stop_preserves_restart_handoff_and_never_signals(self, data_dir, monkeypatch):
         monkeypatch.setattr(worker_commands, "pid_alive", lambda pid: True)
         monkeypatch.setattr(os, "kill", lambda *args: pytest.fail("stop must not signal"))

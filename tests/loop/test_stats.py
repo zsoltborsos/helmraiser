@@ -1115,7 +1115,7 @@ def test_scout_cohorts_hashes_and_weekly(ledger, make_task, tmp_project, monkeyp
     changed = stats.build_stats(ledger, config=config, now=NOW)
     assert next(r for r in changed["scouts"] if r["lens"] == "state")[
         "next_eligible_at"
-    ] == stats._iso(NOW - 40)
+    ] == stats._iso(NOW - 40 + 3600)
     assert data["weekly"][-1]["drafts_landed"] == 1
     # Latest fields ignore the window and retain the failed scout error.
     scout("ancient", NOW - 40 * 86400, "failed", "broken")

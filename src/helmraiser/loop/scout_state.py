@@ -128,8 +128,25 @@ def scout_due_at(
     settings: dict[str, Any] | None = None,
     current_head: str | None = None,
 ) -> float:
-    from helmraiser.loop.scout_lenses import scout_lens_settings
+    due_at, _ = _scout_schedule(
+        repo, ledger, config, lens=lens, scouts=scouts, settings=settings, current_head=current_head
+    )
+    return due_at
 
+
+def _scout_schedule(
+    repo: Path,
+    ledger: Ledger,
+    config: dict[str, Any],
+    *,
+    lens: str,
+    scouts: list[dict[str, Any]] | None = None,
+    settings: dict[str, Any] | None = None,
+    current_head: str | None = None,
+) -> tuple[float, str | None]:
+    from helmraiser.loop.scout_lenses import scout_lens_settings, scout_min_gap_hours
+
+    gap = scout_min_gap_hours(_routing_scout(config))
     cooldown = (settings if settings is not None else scout_lens_settings(config, ledger))[lens][
         "cooldown_hours"
     ]
@@ -141,15 +158,16 @@ def scout_due_at(
         and row["lens"] == lens
     ]
     if not successful:
-        return float("-inf")
+        return float("-inf"), None
     latest = max(successful, key=lambda row: float(row["ended_at"] or row["started_at"]))
     last_at = float(latest["ended_at"] or latest["started_at"])
-    return last_at + (
-        cooldown * 3600
-        if latest.get("head_commit")
-        == (current_head if current_head is not None else head_commit(repo))
-        else 0
-    )
+    head = current_head if current_head is not None else head_commit(repo)
+    if latest.get("head_commit") == head and cooldown >= gap:
+        return (
+            last_at + cooldown * 3600,
+            "repository HEAD is unchanged and scout cooldown has not elapsed",
+        )
+    return last_at + gap * 3600, "scout minimum gap has not elapsed"
 
 
 def select_scout_model(
@@ -223,9 +241,9 @@ def scout_gate(
 
     ``refresh=False`` reads live usage from its cache (the worker checks every tick
     and must not call the usage APIs that often); a scout itself checks again with a
-    fresh reading. Requested scouts may skip only the enabled and
-    unchanged-HEAD/cooldown checks. Idle scouts use their own switch and always
-    respect the cooldown. Supply ``current_head`` to avoid reading Git.
+    fresh reading. Requested scouts may skip only the enabled, minimum-gap, and
+    unchanged-HEAD cooldown checks. Idle scouts use their own switch and always
+    respect both timing checks. Supply ``current_head`` to avoid reading Git.
     """
     from helmraiser.loop.scout_idle import idle_hours_for, idle_settings
     from helmraiser.loop.scout_lenses import lens_text, scout_lens_settings
@@ -289,8 +307,11 @@ def scout_gate(
                 wait_reason="daily cap",
             )
     if idle or not ignore_enabled_and_cooldown:
-        if scout_due_at(resolved, ledger, config, lens=lens, current_head=current_head) > now:
-            raise ScoutError("repository HEAD is unchanged and scout cooldown has not elapsed")
+        due_at, blocked_message = _scout_schedule(
+            resolved, ledger, config, lens=lens, current_head=current_head
+        )
+        if blocked_message is not None and due_at > now:
+            raise ScoutError(blocked_message)
     live = spend.live_for(ledger, config, now, refresh=refresh)
     usage = spend.usage(ledger, config, now, live=live)
     return select_scout_model(ledger, config, now, usage)

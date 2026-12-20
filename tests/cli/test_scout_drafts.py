@@ -3145,12 +3145,11 @@ class TestScoutSupervisorGateHeadroomAndDrafts:
         }
         with pytest.raises(ScoutError, match="HEAD is unchanged"):
             scout_gate(tmp_project, _FakeLedger(0, scouts=[recent]), config, now)
-        scout_gate(
-            tmp_project,
-            _FakeLedger(0, scouts=[{**recent, "head_commit": "different"}]),
-            config,
-            now,
-        )
+        moved = _FakeLedger(0, scouts=[{**recent, "head_commit": "different"}])
+        with pytest.raises(ScoutError, match="scout minimum gap has not elapsed"):
+            scout_gate(tmp_project, moved, config, now)
+        scout_gate(tmp_project, moved, config, now, ignore_enabled_and_cooldown=True)
+        scout_gate(tmp_project, moved, config, recent["ended_at"] + 3600)
         scout_gate(
             tmp_project,
             _FakeLedger(0, scouts=[{**recent, "ended_at": now - 3600}]),
@@ -3178,6 +3177,32 @@ class TestScoutSupervisorGateHeadroomAndDrafts:
                 config,
                 now,
             )
+
+
+@pytest.mark.parametrize("current_head", ["new", "old"])
+def test_scout_due_at_applies_configured_gap(current_head):
+    from helmraiser.loop.scout_state import scout_due_at
+
+    success = {
+        "project": "/r",
+        "lens": "state",
+        "outcome": "succeeded",
+        "head_commit": "old",
+        "started_at": 900.0,
+        "ended_at": 1000.0,
+    }
+    failed = {**success, "outcome": "failed", "started_at": 1400.0, "ended_at": 1500.0}
+    assert (
+        scout_due_at(
+            Path("/r"),
+            None,
+            {"routing": {"scout": {"min_gap_hours": 1.5}}},
+            scouts=[success, failed],
+            settings={"state": {"cooldown_hours": 0.5}},
+            current_head=current_head,
+        )
+        == 6400.0
+    )
 
 
 def test_per_lens_due_and_automatic_gates(tmp_project, monkeypatch):

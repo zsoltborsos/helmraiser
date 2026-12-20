@@ -23,6 +23,7 @@ from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.blinding import Blind
 from helmraiser.loop.budget import completed_active_minutes
 from helmraiser.loop.pairs import LABELS, Arm
+from helmraiser.loop.verify import reported_verify_results
 from helmraiser.utils.markdown import parse_frontmatter
 
 _JSON_BLOCK = re.compile(r"^```json[ \t]*\r?\n.*?^```[ \t]*$", re.M | re.S)
@@ -161,9 +162,7 @@ def _arm_section(
         f"### Verify ({arm.label})",
         "",
     ]
-    verify: list[dict[str, Any]] = next(
-        (i["verify_results"] for i in reversed(iterations) if i.get("verify_results")), []
-    )
+    verify = reported_verify_results(ledger, run_id, iterations=iterations)
     lines += [
         f"- {clean(result.get('name'))}: {'pass' if result.get('passed') else 'fail'}"
         for result in verify

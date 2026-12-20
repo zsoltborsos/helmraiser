@@ -14,6 +14,7 @@ from helmraiser.loop.blinding import RUN_MODEL_COLUMNS
 from helmraiser.pi import skills
 from helmraiser.task.model import ModelSpec
 from tests.cli.test_experiment_forking import (  # noqa: F401 -- shared fixtures
+    TASK,
     cli_env,
     data_dir,
     queue_task,
@@ -193,6 +194,69 @@ def test_the_pick_packet_holds_the_work_and_nothing_of_the_setup(
     with open_ledger(data_dir) as ledger:
         pair = ledger.pair_for_task(task_id)
         assert (pair["pick"], pair["unblinded"]) == (None, False)
+
+
+def test_pick_packet_reports_the_restored_verify(
+    tmp_project, tmp_path, data_dir, fake_pi: FakePi, reading  # noqa: F811
+):
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    git(tmp_project, "remote", "add", "origin", str(remote))
+    task_path = tmp_path / "fix-widget.md"
+    task_path.write_text(
+        TASK.format(project=tmp_project, policy="review", extra="delivery: pr\n")
+        .replace("max_iterations: 3", "max_iterations: 2")
+        .replace("test -f done.txt", "test -f done.txt && test ! -e broken.txt"),
+        encoding="utf-8",
+    )
+    queued = invoke("intake", str(task_path), "--yes", "--json", data_dir=data_dir)
+    assert queued.exit_code == 0, queued.output
+    task_id = json.loads(queued.stdout)["task_id"]
+    start_experiment(data_dir)
+    review = {
+        "verdict": "uncertain",
+        "findings": [
+            {"severity": "minor", "file": "done.txt", "line": 1, "note": "Clarify the output."}
+        ],
+        "evidence_checks": [],
+    }
+    fake_pi.write_script(
+        {
+            "sessions": {
+                "*-implement": [
+                    {"files": [["done.txt", "ok\n"]]},
+                    {"files": [["broken.txt", "bad\n"]]},
+                ],
+                "*-review": {"text": f"```json\n{json.dumps(review)}\n```"},
+            }
+        }
+    )
+    x = work_once(data_dir)
+    script(fake_pi)
+    y = work_once(data_dir)
+    assert x["status"] == y["status"] == "awaiting_approval", (x, y)
+    with open_ledger(data_dir) as ledger:
+        assert ledger.pair_for_task(task_id)["run_x"] == x["run_id"]
+        initial, fix = ledger.iterations(x["run_id"])
+        assert (initial["verify_passed"], fix["verify_passed"]) == (1, 0)
+        assert ledger.get_run(x["run_id"])["head_commit"] == initial["commit_sha"]
+        _, failed, abandoned = ledger.events(
+            x["run_id"], types=("verify_result", "review_round_abandoned")
+        )
+        assert failed["type"] == "verify_result" and failed["payload"]["passed"] is False
+        assert abandoned["type"] == "review_round_abandoned"
+        assert abandoned["payload"]["reason"] == "verify_exhausted"
+        assert failed["id"] < abandoned["id"]
+    assert not (Path(x["worktree_path"]) / "broken.txt").exists()
+
+    result = invoke("pick-packet", task_id, data_dir=data_dir)
+
+    assert result.exit_code == 0, result.output
+    packet = Path(result.stdout.strip()).read_text()
+    section = packet[packet.index("\n## X\n") : packet.index("\n## Y\n")]
+    assert "### Verify (X)\n\n- marker: pass" in section
+    assert "- marker: fail" not in section
+    assert "iterations: 2" in section
 
 
 def test_pick_packet_is_refused_until_the_pair_can_be_picked_and_after_its_pick(

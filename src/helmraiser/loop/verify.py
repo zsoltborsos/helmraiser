@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from helmraiser.isolation.environment import command_environment
 from helmraiser.loop.excerpt import FailureReport, failure_excerpt
@@ -26,10 +26,14 @@ from helmraiser.loop.shell import (
 )
 from helmraiser.task.model import VerifyStep
 
+if TYPE_CHECKING:
+    from helmraiser.ledger.db import Ledger
+
 __all__ = [
     "VerifyResult",
     "all_passed",
     "last_verify_results",
+    "reported_verify_results",
     "run_step",
     "run_verify",
     "tail_lines",
@@ -123,9 +127,41 @@ def all_passed(results: list[VerifyResult]) -> bool:
     return all(r.passed for r in results)
 
 
+def _last_iteration_results(iterations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return next(
+        (row["verify_results"] for row in reversed(iterations) if row.get("verify_results")), []
+    )
+
+
 def last_verify_results(iterations: list[dict[str, Any]]) -> list[VerifyResult]:
     """The verify results of the last ledger iteration that has any (``Ledger.iterations``)."""
-    for iteration in reversed(iterations):
-        if iteration.get("verify_results"):
-            return [VerifyResult.from_dict(r) for r in iteration["verify_results"]]
-    return []
+    return [VerifyResult.from_dict(result) for result in _last_iteration_results(iterations)]
+
+
+def reported_verify_results(
+    ledger: Ledger, run_id: str, *, iterations: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    """Latest verify results for display, excluding fixes in rolled-back review rounds."""
+    events = ledger.events(
+        run_id, types=("verify_result", "review_feedback", "review_round_abandoned")
+    )
+    abandoned_round: int | None = None
+    restored = False
+    for event in reversed(events):
+        kind, payload = event["type"], event["payload"]
+        if abandoned_round is not None:
+            if kind == "review_feedback" and payload.get("round") == abandoned_round:
+                abandoned_round = None
+                restored = True
+        elif kind == "review_round_abandoned":
+            abandoned_round = payload.get("round")
+            if abandoned_round is None:
+                break
+        elif kind == "verify_result":
+            # The runner restores the results it held just before review feedback.
+            # A verify after the rollback takes precedence over that restored state.
+            results: list[dict[str, Any]] | None = payload.get("results")
+            if restored and results is not None:
+                return results
+            break
+    return _last_iteration_results(ledger.iterations(run_id) if iterations is None else iterations)

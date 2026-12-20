@@ -775,10 +775,12 @@ throwaway worktree at the commit of the task's local `base:` branch (`refs/heads
 branch a run starts from), or committed HEAD when the task has no `base:`. It uses the
 project's [verify host](#preflight-and-acceptance-checks) when opted in, with local fallback.
 Check-only never opens an editor or writes to the ledger, and leaves an already-valid file
-byte-for-byte unchanged. If intake needs a model proposal, it saves the validated proposal
-as a draft without an approval stamp, even if the check fails. `--check --propose` is also
-check-only. `--check --yes` queues and approves only after a successful check; on check
-failure it leaves the file and ledger unchanged.
+byte-for-byte unchanged. Like other intake modes, it checks for reported status in the task
+file and any existing ledger before proceeding. If intake needs a model proposal, it saves
+the validated proposal as a draft without an approval stamp, even if the check fails, but
+only if the source file has not changed. `--check --propose` is also check-only.
+`--check --yes` queues and approves only after a successful check; on check failure it
+leaves the file and ledger unchanged.
 
 Intake prints one plain-text wait notice on stderr, even with `--json`. A fresh result
 includes `check.wait`, which is `null` without a wait or records the elapsed wait in
@@ -816,7 +818,7 @@ within each group more distinct matched source files rank first. Path breaks tie
 The cut note says how many tests were left out and lists up to ten of them.
 Check-only previews the same selection with `Would add related tests to paths:`
 without changing scope or addition metadata. The preview is conditional: check-only
-skips ledger checks, and additions require a task that is neither queued nor active
+skips queue-eligibility checks, and additions require a task that is neither queued nor active
 in the ledger.
 Already-queued tasks (in either the file or ledger), active runs,
 `--propose`, editor-based intake, and tasks without `paths:` are not auto-expanded.
@@ -838,7 +840,7 @@ additions appear as `Added co-change paths to paths:` and are recorded in
 lists. Even when `--propose` or `--check` saves a draft and clears the old approval,
 previously added paths do not become owner declarations that can trigger more rules.
 Check-only reports `Would add co-change paths to paths:` without writing the added
-scope or inspecting the ledger. It can still save a newly generated acceptance proposal
+scope or checking queue eligibility. It can still save a newly generated acceptance proposal
 as described above. JSON includes `co_change_added` (paths actually added this invocation)
 and `co_change_would_add` (check-only preview paths, conditional on ledger eligibility).
 Each list is empty when its addition or preview did not occur.

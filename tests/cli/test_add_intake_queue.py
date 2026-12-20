@@ -2769,7 +2769,7 @@ class TestRelatedTestsOutsidePaths:
             notes = " ".join(result.output.split())
         assert "Would add related tests to paths:" in notes
         assert "additions require a task that is neither queued nor active in the ledger" in notes
-        assert "check-only does not inspect ledger state" in notes
+        assert "check-only does not check queue eligibility" in notes
         actual = invoke("intake", str(task), "--yes", "--json", data_dir=data_dir)
         assert actual.exit_code == (0 if ledger_status == "queued" else 2), actual.output
         assert json.loads(actual.output).get("related_tests_added", []) == []

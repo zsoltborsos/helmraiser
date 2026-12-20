@@ -1021,7 +1021,7 @@ class Prepared:
         if would_add or co_change:
             notes.append(
                 "Preview only: additions require a task that is neither queued nor active "
-                "in the ledger; check-only does not inspect ledger state."
+                "in the ledger; check-only does not check queue eligibility."
             )
         return RelatedTestsPreview(len(candidates), would_add, co_change, notes + advisories)
 

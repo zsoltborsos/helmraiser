@@ -440,7 +440,7 @@ def test_prepare_preview(widget_project, configured_config, tmp_path, status):
             VERIFY_NOTE,
             f"Would add related tests to paths: {TEST_PATH}",
             "Preview only: additions require a task that is neither queued nor active "
-            "in the ledger; check-only does not inspect ledger state.",
+            "in the ledger; check-only does not check queue eligibility.",
         ]
     assert spec.source_path.read_bytes() == source
     assert not data_dir.exists()
@@ -491,7 +491,7 @@ def test_prepare_co_change_preview(co_change_project, configured_config, tmp_pat
             *related_add,
             f"Would add co-change paths to paths: {PIN_PATH}",
             "Preview only: additions require a task that is neither queued nor active "
-            "in the ledger; check-only does not inspect ledger state.",
+            "in the ledger; check-only does not check queue eligibility.",
             warn_note,
         ]
     assert prepared.spec.paths == spec.paths

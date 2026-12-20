@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-47
+Next free ID: T-48
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -166,17 +166,17 @@ them unpaired, with a test.
 
 ## Scouts
 
-### T-46 Judge each scout's drafts in a shadow-mode triage session
+### T-47 Show triage agreement with the owner in helmraiser stats
 - Status: doing
 - Updated: 2026-12-20
 
-**Evidence:** step 3 of [the improvement cycle](docs/design/improvement-cycle.md): before any
-draft is queued without a person, Helmraiser needs its own queue/report/drop judgement,
-measured against the owner's decisions.
+**Evidence:** triage records decisions in shadow mode, but nothing compares them with the
+owner's; the [improvement cycle](docs/design/improvement-cycle.md) bar (80% agreement, no
+`queue` on a draft dropped as `wrong`) cannot be checked.
 
-**Acceptance:** with `routing.scout.triage` on, a review-model session after each scout records a
-decision and reason per draft, acting on none; `drafts triage <scout>` re-runs it without
-showing the decisions (queued as `scout-triage-shadow`). Agreement statistics follow.
+**Acceptance:** `helmraiser stats` reports per project the agreement rate, a confusion table,
+queue-on-wrong and each disagreement with both reasons (queued as `triage-agreement-stats`).
+Completes step 3.
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

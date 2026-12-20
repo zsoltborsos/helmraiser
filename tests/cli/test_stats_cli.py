@@ -11,7 +11,6 @@ from typer.testing import CliRunner
 from helmraiser.cli import app
 from helmraiser.ledger.db import Ledger
 from tests.cli.test_status_report_log import seed_run, seed_task
-from tests.loop.test_scout_triage import seed_draft, seed_scout, verdict
 
 runner = CliRunner()
 
@@ -47,7 +46,6 @@ def test_json_read_only(tmp_path, monkeypatch):
             "weekly",
         }
         assert data["runs"]["overall"]["landed"] == 0
-        assert data["triage"] == []
         assert data["window"]["since"] == ("all" if "all" in args else "7d")
         if "--project" in args:
             assert data["window"]["project"] == str((tmp_path / "missing").resolve())
@@ -78,7 +76,6 @@ def test_stats_breakdown_cli_human_empty(tmp_path, monkeypatch):
     assert "Review:" in result.output
     assert "Failures: none" in result.output
     assert "Scout cohorts:" in result.output
-    assert "Triage:" not in result.output
 
 
 def test_stats_sections_cli_empty(tmp_path, monkeypatch):
@@ -142,88 +139,6 @@ def test_stats_cli_severe_note_json_and_text(tmp_path, monkeypatch, populated):
         f"Severe approvals: total={2 * count}, with note={count}, without note={count}"
         in human.output.splitlines()
     )
-
-
-def test_triage_stats_cli_json_and_text(tmp_path, monkeypatch):
-    now = 1767614400.0
-    repo, other = tmp_path / "a-repo", tmp_path / "b-repo"
-    monkeypatch.setattr("helmraiser.loop.stats.load_config", lambda: {})
-    monkeypatch.setattr("helmraiser.loop.stats.time", SimpleNamespace(time=lambda: now))
-    triage_reason = "Should queue.\nWorth fixing."
-    owner_reason = "Wrong premise.\nAlready fixed."
-    with Ledger(tmp_path / "helmraiser.db") as ledger:
-        scout = seed_scout(
-            ledger, repo, lens="docs", started_at=now - 100, outcome="succeeded", cost_usd=0.5
-        )
-        ledger.mark_idle_scout(scout, str(repo), "head", now - 100)
-        dropped = seed_draft(
-            ledger,
-            repo,
-            scout,
-            "wrong",
-            status="dropped",
-            metadata="drop_class: wrong\ndrop_reason: |-\n  Wrong premise.\n  Already fixed.\n",
-        )
-        queued = seed_draft(ledger, repo, scout, "queued", status="queued")
-        reported = seed_draft(ledger, repo, scout, "reported", status="reported")
-        pending = seed_draft(ledger, repo, scout, "pending")
-        other_scout = seed_scout(ledger, other, "other-scout", started_at=now - 100)
-        for sid, project, source, cost in (
-            ("judged", repo, scout, 1.25),
-            ("empty", other, other_scout, 0.0),
-        ):
-            ledger.create_triage_session(
-                {
-                    "id": sid,
-                    "project": str(project),
-                    "scout_id": source,
-                    "model": "p/review",
-                    "started_at": now - 10,
-                    "outcome": "succeeded",
-                    "cost_usd": cost,
-                }
-            )
-        ledger.record_triage_decisions(
-            "judged",
-            [
-                verdict(dropped, decision="queue", reason=triage_reason),
-                verdict(queued, decision="drop", reason="No gain."),
-                verdict(reported),
-                verdict(pending),
-            ],
-        )
-
-    args = ["stats", "--data-dir", str(tmp_path)]
-    result = runner.invoke(app, [*args, "--json"])
-    assert result.exit_code == 0, result.output
-    populated, empty = json.loads(result.stdout)["triage"]
-    assert populated["queue_on_wrong"] == populated["undecided"] == populated["agreed"] == 1
-    assert populated["agreement_rate"] == 0.333
-    assert empty["agreement_rate"] is None
-    disagreements = {item["task_id"]: item for item in populated["disagreements"]}
-    assert disagreements[dropped]["triage_reason"] == triage_reason
-    assert disagreements[dropped]["owner_reason"] == owner_reason
-    assert disagreements[queued]["owner_drop_class"] is None
-    assert disagreements[queued]["owner_reason"] is None
-
-    human = runner.invoke(app, args)
-    assert human.exit_code == 0, human.output
-    lines = human.output.splitlines()
-    start = lines.index(f"  {repo} docs: reported=1") + 1
-    assert lines[start : start + 4] == [
-        f"Triage: {repo} agreed=1/3 (33%) queue-on-wrong=1 undecided=1 sessions=1 "
-        "(failed 0) cost=$1.25",
-        *sorted(
-            [
-                f"  {dropped}: triage queue — Should queue. Worth fixing. "
-                "| owner drop/wrong — Wrong premise. Already fixed.",
-                f"  {queued}: triage drop — No gain. | owner queue — (no reason)",
-            ]
-        ),
-        f"Triage: {other} agreed=0/0 (-) queue-on-wrong=0 undecided=0 sessions=1 "
-        "(failed 0) cost=$0.00",
-    ]
-    assert lines[start + 4] == f"Idle maintenance: {repo} idle_hours=0.00 scouts=1"
 
 
 def test_maintenance_stats_cli_output(tmp_path, monkeypatch):

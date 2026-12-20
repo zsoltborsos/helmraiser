@@ -232,6 +232,52 @@ def test_prompt_history_excludes_ids_already_selected_for_judging(ledger, tmp_pa
     assert "Owner report during prompt assembly" not in prompt
 
 
+@pytest.mark.parametrize(
+    ("status", "metadata", "expected"),
+    [
+        ("draft", "reported_at: 70\nreport_reason: Prior report\n", None),
+        (
+            "reported",
+            'reported_at: "1970-01-01T00:01:10Z"\nreport_reason: Worth tracking\n',
+            {
+                "decision": "report",
+                "drop_class": None,
+                "reason": "Worth tracking",
+                "decided_at": 70.0,
+            },
+        ),
+        (
+            "dropped",
+            "dropped_at: invalid\ndrop_reason: Premise fixed\ndrop_class: wrong\n",
+            {
+                "decision": "drop",
+                "drop_class": "wrong",
+                "reason": "Premise fixed",
+                "decided_at": 100.0,
+            },
+        ),
+        (
+            "dropped",
+            "dropped_at: 60\ndrop_reason: 123\n",
+            {"decision": "drop", "drop_class": None, "reason": None, "decided_at": 60.0},
+        ),
+        (
+            "landed",
+            "",
+            {"decision": "queue", "drop_class": None, "reason": None, "decided_at": 50.0},
+        ),
+    ],
+)
+def test_owner_decision(status, metadata, expected):
+    task = {
+        "status": status,
+        "snapshot": f"---\nid: draft-id\n{metadata}---\nSnapshot body\n",
+        "updated_at": 100.0,
+        "queued_at": 50.0,
+    }
+    assert scout_triage.owner_decision(task) == expected
+
+
 def test_owner_history_orders_and_limits_decided_scout_drafts(ledger, tmp_path, monkeypatch):
     from helmraiser.ledger import db
 

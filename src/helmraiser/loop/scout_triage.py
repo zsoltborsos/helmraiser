@@ -56,6 +56,32 @@ def _decision_timestamp(value: object, fallback: float) -> float:
     return fallback
 
 
+def owner_decision(task: dict[str, Any]) -> dict[str, Any] | None:
+    """Read the owner's current decision from a ledger task row."""
+    status = task["status"]
+    if status == "draft":
+        return None
+    drop_class = reason = None
+    if status in ("reported", "dropped"):
+        meta = parse_frontmatter(task["snapshot"])["frontmatter"]
+        if status == "reported":
+            decision = "report"
+            reason, at = meta.get("report_reason"), meta.get("reported_at")
+        else:
+            decision = "drop"
+            reason, at = meta.get("drop_reason"), meta.get("dropped_at")
+            drop_class = meta.get("drop_class")
+    else:
+        decision = "queue"
+        at = task["queued_at"]
+    return {
+        "decision": decision,
+        "drop_class": drop_class if isinstance(drop_class, str) else None,
+        "reason": reason if isinstance(reason, str) else None,
+        "decided_at": _decision_timestamp(at, task["updated_at"]),
+    }
+
+
 def _owner_history(
     ledger: Ledger, project: str, *, exclude: Collection[str] = ()
 ) -> list[dict[str, Any]]:
@@ -64,26 +90,14 @@ def _owner_history(
         if draft["task_id"] in exclude:
             continue
         task = ledger.get_task(draft["task_id"])
-        if task is None or task["status"] == "draft":
+        if task is None or (owner := owner_decision(task)) is None:
             continue
         task_id = task["task_id"]
-        item: dict[str, Any] = {"id": task_id, "title": task["title"]}
-        if task["status"] in ("reported", "dropped"):
-            meta = parse_frontmatter(task["snapshot"])["frontmatter"]
-            if task["status"] == "reported":
-                item["decision"] = "report"
-                reason, at = meta.get("report_reason"), meta.get("reported_at")
-            else:
-                item["decision"] = "drop"
-                reason, at = meta.get("drop_reason"), meta.get("dropped_at")
-                if isinstance(drop_class := meta.get("drop_class"), str):
-                    item["drop_class"] = drop_class
-            if isinstance(reason, str):
-                item["reason"] = reason
-        else:
-            item["decision"] = "queue"
-            at = task["queued_at"]
-        history.append((_decision_timestamp(at, task["updated_at"]), task_id, item))
+        item = {"id": task_id, "title": task["title"], "decision": owner["decision"]}
+        for key in ("drop_class", "reason"):
+            if owner[key] is not None:
+                item[key] = owner[key]
+        history.append((owner["decided_at"], task_id, item))
 
     prior = {row["task_id"]: row for row in ledger.triage_decisions(project=project)}
     newest = []

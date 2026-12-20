@@ -14,9 +14,10 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import scout_triage
 from helmraiser.loop.budget import PAUSE_SECONDS
+from helmraiser.loop.scout import report_draft
 from helmraiser.loop.scout_state import ScoutError
 from helmraiser.pi.directives import TRIAGE_DIRECTIVE
-from helmraiser.pi.protocol import OnEvent, PiRequest, PiSessionResult, Usage
+from helmraiser.pi.protocol import OnEvent, PiEvent, PiRequest, PiSessionResult, Usage
 from helmraiser.task.loader import parse_task
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
@@ -210,6 +211,24 @@ def test_prompt_refuses_unreadable_or_unsafe_draft_source(ledger, tmp_path, sour
         scout_triage._build_prompt(ledger, str(repo), repo, [draft])
 
 
+def test_prompt_history_excludes_ids_already_selected_for_judging(ledger, tmp_path, monkeypatch):
+    scout = seed_scout(ledger, tmp_path)
+    task_id = seed_draft(ledger, tmp_path, scout)
+    pending = scout_triage._pending_drafts(ledger, str(tmp_path), scout)
+
+    def decide_after_reading_input(db, draft_id):
+        report_draft(db, draft_id, "Owner report during prompt assembly")
+        return None
+
+    monkeypatch.setattr(scout_triage, "draft_staleness", decide_after_reading_input)
+    prompt, _ = scout_triage._build_prompt(ledger, str(tmp_path), tmp_path, pending)
+    parsed = payload(prompt)
+    assert ledger.get_task(task_id)["status"] == "reported"
+    assert {draft["id"] for draft in parsed["drafts"]} == {task_id}
+    assert parsed["recent_owner_decisions"] == []
+    assert "Owner report during prompt assembly" not in prompt
+
+
 def test_owner_history_orders_and_limits_decided_scout_drafts(ledger, tmp_path, monkeypatch):
     from helmraiser.ledger import db
 
@@ -379,6 +398,24 @@ def judge_reply(task_id: str, *, decision: str = "queue") -> str:
     return json.dumps([{"id": task_id, "decision": decision, "reason": "Private verdict."}])
 
 
+def turn_usage(tokens_in: int, tokens_out: int, cost: float) -> PiEvent:
+    return PiEvent(
+        "message_end",
+        {
+            "message": {
+                "role": "assistant",
+                "usage": {
+                    "input": tokens_in,
+                    "output": tokens_out,
+                    "cacheRead": 3,
+                    "cacheWrite": 1,
+                    "cost": {"total": cost},
+                },
+            }
+        },
+    )
+
+
 def assert_archived(ledger: Ledger, scout: str, session_id: str) -> None:
     archive = RunDir(scout, ledger.db_path.parent).path / "triage" / session_id
     assert stat.S_IMODE(archive.stat().st_mode) == 0o700
@@ -398,7 +435,10 @@ def test_runs_one_review_and_records_usage_separately(
     task_before = ledger.get_task(task_id)
     linkage_before = ledger.get_scout_draft(task_id)
     adapter = SessionWritingAdapter(
-        ledger, PiScript(final_text=judge_reply(task_id), usage=Usage(**USAGE))
+        ledger,
+        PiScript(
+            final_text=judge_reply(task_id), usage=Usage(**USAGE), events=[turn_usage(2, 3, 0.125)]
+        ),
     )
     data_dir = ledger.db_path.parent
     report = RunDir(scout, data_dir).path / "scout.md"
@@ -435,6 +475,87 @@ def test_runs_one_review_and_records_usage_separately(
     assert ledger.get_task(task_id) == task_before
     assert ledger.get_scout_draft(task_id) == linkage_before
     assert report.read_text() == "Original scout report"
+
+
+@pytest.mark.parametrize("keep_pending", [True, False])
+def test_rechecks_pending_drafts_after_provider_lookup(
+    ledger,
+    tmp_project,
+    pending_scout,
+    review_config,
+    monkeypatch,
+    keep_pending,
+):
+    scout, decided = pending_scout
+    pending = seed_draft(ledger, tmp_project, scout, "another") if keep_pending else decided
+    seed_session(ledger, tmp_project, scout, "prior")
+    ledger.record_triage_decisions("prior", [verdict(decided, decision="drop")])
+    (previous,) = ledger.triage_decisions()
+    adapter = ScriptedPiAdapter({"triage": PiScript(final_text=judge_reply(pending))})
+    reason = "Owner reported the draft during the usage lookup."
+
+    def usage_lookup(*args):
+        with Ledger(ledger.db_path) as owner:
+            report_draft(owner, decided, reason)
+        return {}
+
+    monkeypatch.setattr(scout_triage.spend, "live_for", usage_lookup)
+    if not keep_pending:
+        with pytest.raises(ScoutError, match="no pending drafts"):
+            scout_triage.triage_scout(
+                ledger, review_config, ledger.db_path.parent, scout, adapter=adapter
+            )
+        assert adapter.calls == []
+        assert session_count(ledger) == 1  # Only the prior session.
+        assert ledger.triage_decisions() == [previous]
+        return
+
+    result = scout_triage.triage_scout(
+        ledger, review_config, ledger.db_path.parent, scout, adapter=adapter
+    )
+    assert result.outcome == "succeeded"
+    (request,) = adapter.calls
+    parsed = payload(request.prompt)
+    assert [row["id"] for row in parsed["drafts"]] == [pending]
+    assert reason not in parsed["drafts"][0]["text"]
+    assert [(row["id"], row["reason"]) for row in parsed["recent_owner_decisions"]] == [
+        (decided, reason)
+    ]
+    decisions = {row["task_id"]: row for row in ledger.triage_decisions()}
+    assert decisions[decided] == previous
+    assert decisions[pending]["session_id"] == result.session_id
+
+
+def test_interrupt_after_assistant_turns_records_reported_usage(
+    ledger, pending_scout, review_config
+):
+    scout, task_id = pending_scout
+
+    def interrupt(_cwd):
+        raise KeyboardInterrupt
+
+    first = turn_usage(7, 3, 0.125)
+    second = turn_usage(8, 5, 0.25)
+    tool = PiEvent("message_end", {"message": {**first.raw["message"], "role": "toolResult"}})
+    adapter = SessionWritingAdapter(
+        ledger,
+        PiScript(
+            final_text=judge_reply(task_id),
+            action=interrupt,
+            events=[first, PiEvent("turn_end", first.raw), tool, second],
+        ),
+    )
+    result = scout_triage.triage_scout(
+        ledger, review_config, ledger.db_path.parent, scout, adapter=adapter
+    )
+    assert result.outcome == "failed"
+    assert result.cost_usd == 0.375
+    assert result.session_id is not None
+    row = ledger.get_triage_session(result.session_id)
+    assert (row["outcome"], row["error"]) == ("failed", "interrupted")
+    assert (row["cost_usd"], row["tokens_in"], row["tokens_out"]) == (0.375, 23, 8)
+    assert ledger.triage_decisions() == []
+    assert_archived(ledger, scout, result.session_id)
 
 
 def test_linked_checkout_uses_primary_review_profile_but_recorded_project(

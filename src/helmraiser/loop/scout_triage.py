@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +26,7 @@ from helmraiser.loop.intake import INTAKE_TOOLS, intake_wrapper
 from helmraiser.loop.scout_state import ScoutError, draft_staleness
 from helmraiser.pi.adapter import PiJsonAdapter, session_id_for
 from helmraiser.pi.directives import TRIAGE_DIRECTIVE
+from helmraiser.pi.events import is_assistant_message_end, usage_of
 from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest, Usage
 from helmraiser.project_notes import inside_without_symlinks, read_project_notes
 from helmraiser.task.loader import profile_models
@@ -54,9 +56,13 @@ def _decision_timestamp(value: object, fallback: float) -> float:
     return fallback
 
 
-def _owner_history(ledger: Ledger, project: str) -> list[dict[str, Any]]:
+def _owner_history(
+    ledger: Ledger, project: str, *, exclude: Collection[str] = ()
+) -> list[dict[str, Any]]:
     history: list[tuple[float, str, dict[str, Any]]] = []
     for draft in ledger.stats_drafts(project):
+        if draft["task_id"] in exclude:
+            continue
         task = ledger.get_task(draft["task_id"])
         if task is None or task["status"] == "draft":
             continue
@@ -113,7 +119,8 @@ def _build_prompt(
     payload = {
         "drafts": inputs,
         "project_notes": notes.text if notes else None,
-        "recent_owner_decisions": _owner_history(ledger, project),
+        # A draft selected for judgment may have been decided while gathering inputs.
+        "recent_owner_decisions": _owner_history(ledger, project, exclude=staleness.keys()),
     }
     return (
         "Judge the pending scout drafts in this JSON input:\n" + json.dumps(payload, indent=2),
@@ -183,10 +190,6 @@ def _primary_checkout(project: Path) -> Path:
     raise ScoutError("cannot use the project's primary checkout for triage")
 
 
-async def _ignore_event(_event: PiEvent) -> None:
-    pass
-
-
 @dataclass(frozen=True)
 class TriageResult:
     session_id: str | None
@@ -211,8 +214,7 @@ def triage_scout(
     if scout is None:
         raise ScoutError("unknown scout ID")
     project = str(scout["project"])
-    drafts = _pending_drafts(ledger, project, scout_id)
-    if not drafts:
+    if not _pending_drafts(ledger, project, scout_id):
         raise ScoutError("scout has no pending drafts")
     checkout = _primary_checkout(Path(project))
     model = profile_models(checkout, config).get("review")
@@ -232,9 +234,26 @@ def triage_scout(
             skip_reason=f"review provider {provider} is at or above stop_at ({window})",
         )
 
+    # The usage lookup can block while the owner acts on drafts. Select the prompt's
+    # inputs again now, and don't allocate a session if none are still pending.
+    drafts = _pending_drafts(ledger, project, scout_id)
+    if not drafts:
+        raise ScoutError("scout has no pending drafts")
+
     session_id = str(uuid.uuid4())
     usage = Usage()
     counts = dict.fromkeys(_DECISIONS, 0)
+
+    async def on_event(event: PiEvent) -> None:
+        nonlocal usage
+        if is_assistant_message_end(event):
+            part = usage_of(event.raw["message"].get("usage"))
+            usage = Usage(
+                tokens_in=usage.tokens_in + part.tokens_in,
+                tokens_out=usage.tokens_out + part.tokens_out,
+                cost_usd=usage.cost_usd + part.cost_usd,
+            )
+
     try:
         ledger.create_triage_session(
             {"id": session_id, "scout_id": scout_id, "project": project, "model": model.render()}
@@ -267,8 +286,8 @@ def triage_scout(
                     adapter = PiJsonAdapter(
                         pi_bin=str(config.get("pi_bin", "pi")), argv_wrapper=intake_wrapper(config)
                     )
-                result = asyncio.run(adapter.run(request, _ignore_event, session_id))
-                usage = result.usage
+                result = asyncio.run(adapter.run(request, on_event, session_id))
+                usage = result.usage  # Authoritative total; streamed usage is only a fallback.
                 if not result.ok and result.error_kind == "quota":
                     ledger.hold_provider(
                         provider, time.time() + PAUSE_SECONDS, result.error_message

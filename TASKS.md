@@ -167,16 +167,6 @@ them unpaired, with a test.
 ## Scouts
 
 
-### T-43 Improvement cycle, step 2: scout gap per project, pending drafts per lens (`scout-gap-per-project`)
-- Status: doing
-- Updated: 2026-12-20
-
-**Evidence:** the minimum gap counts per lens, so each automatic lens adds scouts for the same
-project, and one lens can fill every pending slot.
-
-**Acceptance:** one scout per project per gap whatever the lens, and at most
-`max_pending_per_lens` (default 2) pending drafts per lens.
-
 ### T-16 More scout lenses and a package-health check
 - Status: next
 - Updated: 2026-12-16

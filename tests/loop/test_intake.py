@@ -15,6 +15,7 @@ from helmraiser.cli import app, commands
 from helmraiser.ledger.db import Ledger, TaskActive, default_data_dir
 from helmraiser.loop import intake, preflight
 from helmraiser.loop.preflight import PreflightError
+from helmraiser.loop.scout import report_draft
 from helmraiser.task.loader import TaskLoadError, load_task, render_task
 from helmraiser.task.model import TaskSpec
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
@@ -710,6 +711,56 @@ def test_queue_cannot_be_overwritten_by_a_checked_proposal(
     row = ledger.get_task(spec.task_id)
     assert row["status"] == "queued"
     assert path.read_bytes() == row["snapshot"].encode("utf-8")
+
+
+@pytest.mark.parametrize("no_wait", [False, True], ids=["wait", "no-wait"])
+def test_report_cannot_be_overwritten_by_a_check_only_proposal(
+    tmp_project, configured_config, tmp_path, monkeypatch, no_wait
+):
+    spec = _task(tmp_project, configured_config)
+    path = spec.source_path
+    data_dir = tmp_path / "data"
+    ledger = Ledger(data_dir / "helmraiser.db")
+    ledger.upsert_task(spec, path.read_text())
+
+    def report(_cwd):
+        report_draft(ledger, spec.task_id, "Keep for later")
+
+    adapter = ScriptedPiAdapter(
+        {"intake": PiScript(final_text=f"```yaml\n{ACCEPTANCE}```", action=report)}
+    )
+    monkeypatch.setattr(commands, "load_config", lambda: configured_config)
+    monkeypatch.setattr(commands, "get_intake_adapter", lambda _config: adapter)
+    monkeypatch.setattr(preflight.ProcessIsolation, "check_available", lambda _isolation: None)
+    monkeypatch.setattr(
+        preflight,
+        "_run_preflight_in_slot",
+        lambda repo, steps, **kwargs: {
+            "commands": [{"name": step.name, "exit_code": 0} for step in steps]
+        },
+    )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "intake",
+            str(path),
+            "--check",
+            *(["--no-wait"] if no_wait else []),
+            "--data-dir",
+            str(data_dir),
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.output)["check"]["summary"] == "green"
+    assert len(adapter.calls_for("intake")) == 1
+    row = ledger.get_task(spec.task_id)
+    assert row["status"] == "reported"
+    assert path.read_text() == row["snapshot"]
+    saved = load_task(path, configured_config)
+    assert saved.status == "reported" and saved.extra["report_reason"] == "Keep for later"
+    assert not saved.verify
 
 
 def test_queue_writes_matching_file_and_row_and_adds_related_tests_once(

@@ -1092,23 +1092,17 @@ def prepare(
         scope_additions=_scope_additions(spec),
     )
     notify = on_proposal if outcome.proposal is not None else None
-    if notify is not None and (not check or wait):
-        notify(prepared.spec_for_save)
-        notify = None
 
-    def save_deferred_proposal() -> None:
+    def save_proposal_if_current() -> None:
         nonlocal notify
         save = notify
         notify = None
-        if save is not None:
-            # Another intake or an edit may have changed the file before admission.
-            try:
-                current = spec.source_path.read_bytes()
-            except FileNotFoundError:
-                return
-            if current == source_text.encode("utf-8"):
-                save(prepared.spec_for_save)
+        # The draft may have been reported or otherwise changed since intake started.
+        if save is not None and _task_file_matches(spec.source_path, source_text.encode("utf-8")):
+            save(prepared.spec_for_save)
 
+    if not check or wait:
+        save_proposal_if_current()
     if check:
         checked = check_acceptance(
             outcome.spec,
@@ -1117,10 +1111,10 @@ def prepare(
             recheck=recheck,
             wait=wait,
             on_wait=on_wait,
-            on_admitted=save_deferred_proposal if notify is not None else None,
+            on_admitted=save_proposal_if_current if notify is not None else None,
         )
         # Cache hits and start errors do not reach admission. Busy checks raise instead.
-        save_deferred_proposal()
+        save_proposal_if_current()
         return replace(prepared, check=checked)
     return prepared
 

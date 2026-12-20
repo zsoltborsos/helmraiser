@@ -109,6 +109,7 @@ DEFAULT_ROUTING: dict[str, Any] = {
         "cooldown_hours": 24,
         "min_gap_hours": 1,
         "model": None,
+        "triage": False,
         "idle": {
             "enabled": False,
             "idle_hours": 6,
@@ -254,6 +255,11 @@ def load_config() -> dict[str, Any]:
         days is not None and (isinstance(days, bool) or not isinstance(days, int) or days <= 0)
     ):
         raise ValueError("cleanup.failed_after_days must be a positive integer or null")
+
+    routing = data["routing"]
+    scout = routing.get("scout") if isinstance(routing, dict) else None
+    if isinstance(scout, dict) and not isinstance(scout["triage"], bool):
+        raise ValueError("routing.scout.triage must be a boolean")
 
     validate_run_limit(data["max_runs_per_project"])
     validate_run_limit(data["max_preflight_checks"], key="max_preflight_checks")

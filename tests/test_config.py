@@ -75,6 +75,7 @@ class TestLoadConfig:
         for value in (config, written):
             assert not any(p.get("model") for p in value["profiles"].values())
             assert value["routing"]["scout"]["model"] is None
+            assert value["routing"]["scout"]["triage"] is False
             assert value["routing"]["scout"]["idle"] == {
                 "enabled": False,
                 "idle_hours": 6,
@@ -105,6 +106,23 @@ class TestLoadConfig:
         assert isolated_config.CONFIG_FILE.exists()
         assert config["subscriptions"] == {}
         assert json.loads(isolated_config.CONFIG_FILE.read_text())["subscriptions"] == {}
+
+    @pytest.mark.parametrize(
+        "scout, expected", [({}, False), ({"triage": True}, True), ({"triage": False}, False)]
+    )
+    def test_loads_scout_triage_without_rewriting_config(self, isolated_config, scout, expected):
+        original = json.dumps({"routing": {"scout": scout}})
+        isolated_config.CONFIG_FILE.write_text(original)
+        assert isolated_config.load_config()["routing"]["scout"]["triage"] is expected
+        assert isolated_config.CONFIG_FILE.read_text() == original
+
+    @pytest.mark.parametrize("invalid", [None, 0, 1, "false", [], {}])
+    def test_refuses_non_boolean_scout_triage(self, isolated_config, invalid):
+        original = json.dumps({"routing": {"scout": {"triage": invalid}}})
+        isolated_config.CONFIG_FILE.write_text(original)
+        with pytest.raises(ValueError, match=r"^routing\.scout\.triage must be a boolean$"):
+            isolated_config.load_config()
+        assert isolated_config.CONFIG_FILE.read_text() == original
 
     def test_atomic_config_initialization_keeps_concurrent_save(self, isolated_config, monkeypatch):
         path = isolated_config.CONFIG_FILE

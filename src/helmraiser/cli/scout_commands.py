@@ -195,6 +195,11 @@ def _format_age(seconds: int) -> str:
     return f"{seconds // 86400}d"
 
 
+def _show_changed_since_scout(stale_files: list[str] | None) -> None:
+    if stale_files:
+        typer.echo(f"  Changed since scout: {', '.join(stale_files)}")
+
+
 def _list_drafts(
     project: str | None,
     as_json: bool,
@@ -219,6 +224,7 @@ def _list_drafts(
                 f"{row['task_id']} {row['title']} "
                 f"reported at {row['reported_at'] or 'unknown'}: {row['reason'] or '(no reason)'}"
             )
+            _show_changed_since_scout(row["stale_files"])
             continue
         preflight = row["preflight"]
         preflight_text = preflight["summary"] if preflight else "not run"
@@ -232,6 +238,7 @@ def _list_drafts(
         )
         for note in row["intake_notes"]:
             typer.echo(f"  Intake note: {note}")
+        _show_changed_since_scout(row["stale_files"])
 
 
 @drafts_app.callback(invoke_without_command=True)

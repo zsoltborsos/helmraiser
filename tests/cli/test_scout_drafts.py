@@ -2886,8 +2886,10 @@ class TestDraftCommands:
             "intake_notes",
             "proposal",
             "preflight",
+            "stale_files",
         }
         assert rows[0]["intake_status"] == "not_run" and rows[0]["preflight"] is None
+        assert all(row["stale_files"] is None for row in rows)
         assert Path(rows[0]["path"]).is_absolute()
         assert rows[0]["origin"] is None
         assert rows[0]["task_id"] == f"{project_slug(first)}:one"
@@ -2901,6 +2903,7 @@ class TestDraftCommands:
             "size=L" in human.output and "source=scout" in human.output and "age=" in human.output
         )
         assert "preflight: not run" in human.output
+        assert "Changed since scout:" not in human.output
 
     def test_lists_reported_scout_and_manual_tasks_separately(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2942,6 +2945,56 @@ class TestDraftCommands:
         assert scout in human and "Scouted issue" in human and "Low priority" in human
         assert scout_report["reported_at"] in human
         assert "Manual issue" not in human
+        assert all(row["stale_files"] is None for row in reports)
+        assert "Changed since scout:" not in human
+
+    def test_lists_changed_scout_files_before_and_after_report(
+        self, tmp_project: Path, tmp_path: Path
+    ):
+        data_dir = tmp_path / "data"
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            task_id = seed_scouted_draft(
+                ledger,
+                tmp_project,
+                head_commit(tmp_project),
+                evidence=["README.md:1"],
+                files=["README.md"],
+            )
+
+        def drafts(*args: str) -> str:
+            result = runner.invoke(app, ["drafts", *args, "--data-dir", str(data_dir)])
+            assert result.exit_code == 0, result.output
+            return result.output
+
+        (row,) = json.loads(drafts("list", "--json"))
+        assert row["task_id"] == task_id and row["stale_files"] == []
+        assert "Changed since scout:" not in drafts("list")
+
+        (tmp_project / "README.md").write_text("# Changed\n")
+        _commit_paths(tmp_project, "README.md")
+        for args in (("list",), ("list", "--reported")):
+            if "--reported" in args:
+                drafts("report", task_id, "--reason", "Later")
+            (row,) = json.loads(drafts(*args, "--json"))
+            assert row["task_id"] == task_id and row["stale_files"] == ["README.md"]
+            heading, changed = drafts(*args).splitlines()
+            assert "Tighten parser validation" in heading
+            assert changed == "  Changed since scout: README.md"
+
+    def test_lists_draft_with_unavailable_scout_commit(self, tmp_project: Path, tmp_path: Path):
+        data_dir = tmp_path / "data"
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            task_id = seed_scouted_draft(ledger, tmp_project, "1" * 40)
+
+        args = ["drafts", "list", "--data-dir", str(data_dir)]
+        result = runner.invoke(app, [*args, "--json"])
+        assert result.exit_code == 0, result.output
+        (row,) = json.loads(result.output)
+        assert row["task_id"] == task_id and row["stale_files"] is None
+        human = runner.invoke(app, args)
+        assert human.exit_code == 0, human.output
+        assert "Tighten parser validation" in human.output
+        assert "Changed since scout:" not in human.output
 
     def test_lists_proposals_preflight_summaries_and_intake_failures(self, tmp_path: Path):
         data_dir = tmp_path / "data"

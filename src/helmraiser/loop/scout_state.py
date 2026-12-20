@@ -117,6 +117,7 @@ def draft_rows(
                 "intake_notes": preparation["intake_notes"] if preparation else [],
                 "proposal": preparation["proposal"] if preparation else None,
                 "preflight": preparation["preflight"] if preparation else None,
+                "stale_files": _draft_staleness(preparation, scout),
             }
         )
         if reported:

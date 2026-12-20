@@ -16,6 +16,7 @@ PRIORITIES: tuple[str, ...] = ("critical", "high", "normal", "low")
 PRIORITY_RANK: dict[str, int] = {name: rank for rank, name in enumerate(PRIORITIES)}
 STATUSES: tuple[str, ...] = (
     "draft",
+    "reported",
     "dropped",
     "intake",
     "queued",

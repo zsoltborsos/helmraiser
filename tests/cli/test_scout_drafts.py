@@ -9,6 +9,7 @@ import signal
 import subprocess
 import time
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -17,7 +18,7 @@ import pytest
 from typer.testing import CliRunner
 
 from helmraiser.cli import app, scout_commands
-from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.db import Ledger, TaskActive
 from helmraiser.loop import spend
 from helmraiser.loop.scout import (
     ScoutError,
@@ -2892,6 +2893,133 @@ class TestDraftCommands:
         assert "unknown" in drop("missing").output
         assert "not a draft" in drop("landed").output
         assert "must not be blank" in drop(full, "   ").output
+
+    @pytest.mark.parametrize("full_id", [True, False])
+    def test_report_preserves_draft(self, tmp_path: Path, full_id: bool):
+        data_dir = tmp_path / "data"
+        ledger = Ledger(data_dir / "helmraiser.db")
+        task_id = seed_draft(ledger, tmp_path, id="keep", size="M")
+        path = tmp_path / ".helmraiser/tasks/keep.md"
+        before = parse_frontmatter(path.read_text())
+        body = "\n\n" + before["body"] + "\n\r\n"
+        path.write_bytes((serialize_frontmatter(before["frontmatter"], "") + body).encode())
+        _, _, original_body = path.read_bytes().split(b"---\n", 2)
+        result = runner.invoke(
+            app,
+            [
+                "drafts",
+                "report",
+                task_id if full_id else "keep",
+                "--reason",
+                "  Not now  ",
+                "--data-dir",
+                str(data_dir),
+                *(["--json"] if full_id else []),
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        row = ledger.get_task(task_id)
+        assert row["status"] == "reported"
+        assert row["snapshot"].encode() == path.read_bytes()
+        assert path.read_bytes().split(b"---\n", 2)[2] == original_body
+        after = parse_frontmatter(row["snapshot"])["frontmatter"]
+        assert datetime.fromisoformat(after["reported_at"]).tzinfo == UTC
+        assert after == {
+            **before["frontmatter"],
+            "status": "reported",
+            "report_reason": "Not now",
+            "reported_at": after["reported_at"],
+        }
+        if full_id:
+            assert json.loads(result.output) == {
+                "task_id": task_id,
+                "status": "reported",
+                "reason": "Not now",
+                "reported_at": after["reported_at"],
+            }
+        else:
+            assert f"reported {task_id}: Not now" in result.output
+
+    def test_report_rejects_wrong_task_and_blank_reason(self, tmp_path: Path):
+        data_dir = tmp_path / "data"
+        ledger = Ledger(data_dir / "helmraiser.db")
+        full = seed_draft(ledger, tmp_path / "p1", id="same")
+        other = seed_draft(ledger, tmp_path / "p2", id="same")
+        ledger.set_task_status(other, "dropped")
+        rows = ledger.list_tasks()
+        files = {Path(row["source_path"]): Path(row["source_path"]).read_bytes() for row in rows}
+
+        for task, reason, error in (
+            ("same", "because", "ambiguous task id"),
+            ("missing", "because", "unknown task"),
+            (other, "because", "not a draft"),
+            (full, "   ", "report reason must not be blank"),
+        ):
+            result = runner.invoke(
+                app, ["drafts", "report", task, "--reason", reason, "--data-dir", str(data_dir)]
+            )
+            assert result.exit_code == 2 and error in result.output
+        assert ledger.list_tasks() == rows
+        assert all(path.read_bytes() == text for path, text in files.items())
+        assert not (data_dir / "status.json").exists()
+
+    @pytest.mark.parametrize(
+        ("change", "error"),
+        [
+            (None, "draft file not found"),
+            ("---\n[invalid: yaml\n---\n", "invalid YAML"),
+            ("status: dropped", "status does not match"),
+            ("id: another", "identity does not match"),
+            ("title: ''", "title is required"),
+        ],
+    )
+    def test_report_refuses_missing_invalid_or_stale_file(self, tmp_path: Path, change, error):
+        data_dir = tmp_path / "data"
+        ledger = Ledger(data_dir / "helmraiser.db")
+        task_id = seed_draft(ledger, tmp_path, id="keep")
+        row = ledger.get_task(task_id)
+        path = Path(row["source_path"])
+        if change is None:
+            path.unlink()
+            text = None
+        else:
+            key = change.split(":")[0]
+            text = (
+                re.sub(rf"^{key}:.*$", change, row["snapshot"], flags=re.M)
+                if not change.startswith("---")
+                else change
+            )
+            path.write_text(text)
+        result = runner.invoke(
+            app, ["drafts", "report", task_id, "--reason", "Later", "--data-dir", str(data_dir)]
+        )
+        assert result.exit_code == 2 and error in result.output
+        assert ledger.get_task(task_id) == row
+        assert (path.read_text() if path.exists() else None) == text
+
+    @pytest.mark.parametrize("edited", [False, True])
+    def test_report_restores_only_its_own_write_on_ledger_refusal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: bool
+    ):
+        data_dir = tmp_path / "data"
+        ledger = Ledger(data_dir / "helmraiser.db")
+        task_id = seed_draft(ledger, tmp_path, id="keep")
+        row = ledger.get_task(task_id)
+        path = Path(row["source_path"])
+
+        def refuse(_ledger, _spec, snapshot):
+            assert path.read_text() == snapshot
+            if edited:
+                path.write_text("Edited while reporting")
+            raise TaskActive("Task has an active run")
+
+        monkeypatch.setattr(Ledger, "upsert_task", refuse)
+        result = runner.invoke(
+            app, ["drafts", "report", task_id, "--reason", "Later", "--data-dir", str(data_dir)]
+        )
+        assert result.exit_code == 2 and "Task has an active run" in result.output
+        assert path.read_text() == ("Edited while reporting" if edited else row["snapshot"])
+        assert ledger.get_task(task_id) == row
 
     def test_drop_reason_is_in_next_prompt_and_duplicate_cannot_return(
         self,

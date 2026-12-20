@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -561,7 +562,7 @@ class ScoutOutcome:
         return asdict(self)
 
 
-def resolve_draft(ledger: Ledger, task: str) -> dict[str, Any]:
+def resolve_draft(ledger: Ledger, task: str, *, expected_status: str = "draft") -> dict[str, Any]:
     tasks = ledger.list_tasks()
     exact = [row for row in tasks if row["task_id"] == task]
     if exact:
@@ -574,8 +575,9 @@ def resolve_draft(ledger: Ledger, task: str) -> dict[str, Any]:
     if not matches:
         raise ScoutError(f"unknown task: {task}")
     row = matches[0]
-    if row["status"] != "draft":
-        raise ScoutError(f"task is not a draft: {row['task_id']} (status {row['status']})")
+    if row["status"] != expected_status:
+        expected = "a draft" if expected_status == "draft" else expected_status
+        raise ScoutError(f"task is not {expected}: {row['task_id']} (status {row['status']})")
     return row
 
 
@@ -622,6 +624,68 @@ def drop_draft(
         dropped_at=frontmatter["dropped_at"],
     )
     return result
+
+
+def report_draft(
+    ledger: Ledger, task: str, reason: str, now: float | None = None
+) -> dict[str, Any]:
+    row = resolve_draft(ledger, task)
+    reason = reason.strip()
+    if not reason:
+        raise ScoutError("report reason must not be blank")
+    timestamp = time.time() if now is None else now
+    return _write_draft_transition(
+        ledger,
+        row,
+        "reported",
+        report_reason=reason,
+        reported_at=datetime.fromtimestamp(timestamp, tz=UTC).isoformat(),
+    )
+
+
+def _write_draft_transition(
+    ledger: Ledger, row: dict[str, Any], status: str, **fields: str
+) -> dict[str, Any]:
+    source = Path(row["source_path"])
+    try:
+        original = source.read_bytes()
+        text = original.decode("utf-8")
+        spec = parse_task(text, source.resolve(), {})
+        if spec.task_id != row["task_id"] or str(spec.project) != row["project"]:
+            raise ScoutError(f"draft file identity does not match ledger task {row['task_id']}")
+        if spec.status != row["status"]:
+            raise ScoutError(f"draft file status does not match ledger task {row['task_id']}")
+
+        frontmatter = parse_frontmatter(text)["frontmatter"]
+        frontmatter.update(status=status, **fields)
+        # Keep the original Markdown, including whitespace stripped by parse_frontmatter.
+        lines = text.splitlines(keepends=True)
+        closing = next(i for i, line in enumerate(lines[1:], 1) if line.rstrip("\r\n") == "---")
+        updated = serialize_frontmatter(frontmatter, "").removesuffix("\n")
+        updated += "".join(lines[closing + 1 :])
+        updated_spec = parse_task(updated, spec.source_path, {})
+        errors = validate_task(updated_spec)
+        if errors:
+            raise ScoutError(f"updated draft is invalid: {'; '.join(errors)}")
+        encoded = updated.encode("utf-8")
+        source.write_bytes(encoded)
+    except FileNotFoundError as exc:
+        raise ScoutError(f"draft file not found: {source}") from exc
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        raise ScoutError(str(exc)) from exc
+
+    try:
+        ledger.upsert_task(updated_spec, updated)
+    except (sqlite3.Error, ValueError) as exc:  # Includes TaskActive.
+        try:
+            if source.read_bytes() == encoded:
+                source.write_bytes(original)
+        except FileNotFoundError:
+            pass  # The file no longer contains this command's write.
+        except OSError as restore_error:
+            raise ScoutError(f"{exc}; could not restore draft file: {restore_error}") from exc
+        raise ScoutError(str(exc)) from exc
+    return {**row, "status": status, **fields}
 
 
 def draft_acceptance_scope_hash(snapshot: str) -> str:

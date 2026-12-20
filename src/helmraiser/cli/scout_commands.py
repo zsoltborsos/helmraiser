@@ -331,6 +331,35 @@ def drafts_drop(
         )
 
 
+@drafts_app.command("report", context_settings={"ignore_unknown_options": True})
+def drafts_report(
+    task: str = typer.Argument(..., help="Full ledger task id or a unique bare id"),
+    reason: str = typer.Option(..., "--reason", help="Why the draft is being reported"),
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+    data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
+) -> None:
+    """Keep a draft without counting it as pending."""
+    from helmraiser.loop.scout import report_draft
+
+    base = data_dir.expanduser() if data_dir is not None else default_data_dir()
+    with Ledger(base / "helmraiser.db") as ledger:
+        try:
+            reported = report_draft(ledger, task, reason)
+        except ScoutError as exc:
+            _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+        write_status(ledger, base)
+    payload = {
+        "task_id": reported["task_id"],
+        "status": "reported",
+        "reason": reported["report_reason"],
+        "reported_at": reported["reported_at"],
+    }
+    if as_json:
+        typer.echo(json.dumps(payload))
+    else:
+        typer.echo(f"reported {payload['task_id']}: {payload['reason']}")
+
+
 def scout(
     repo: Path = typer.Argument(..., help="Repository to inspect for useful tasks"),
     lens: str | None = typer.Option(None, "--lens", help="Scout method (default: state)"),

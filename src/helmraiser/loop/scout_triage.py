@@ -2,16 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
+import os
+import shutil
+import subprocess
+import tempfile
 import time
+import uuid
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+from helmraiser.config import DEFAULT_BUDGET, models_not_configured_message
 from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop import spend
+from helmraiser.loop.budget import PAUSE_SECONDS
+from helmraiser.loop.intake import INTAKE_TOOLS, intake_wrapper
 from helmraiser.loop.scout_state import ScoutError, draft_staleness
+from helmraiser.pi.adapter import PiJsonAdapter, session_id_for
+from helmraiser.pi.directives import TRIAGE_DIRECTIVE
+from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest, Usage
 from helmraiser.project_notes import inside_without_symlinks, read_project_notes
+from helmraiser.task.loader import profile_models
 from helmraiser.utils.markdown import parse_frontmatter
 
 _DECISIONS = ("queue", "report", "drop")
@@ -145,3 +161,153 @@ def _parse_decisions(text: str, staleness: dict[str, list[str] | None]) -> list[
     if seen != staleness.keys():
         raise ScoutError("triage verdict is missing one or more draft IDs")
     return rows
+
+
+def _primary_checkout(project: Path) -> Path:
+    def git(cwd: Path, *args: str) -> bytes:
+        result = subprocess.run(
+            ["git", *args], cwd=cwd, capture_output=True, check=True, timeout=30
+        )
+        return result.stdout
+
+    try:
+        first = git(project, "worktree", "list", "--porcelain", "-z").split(b"\0", 1)[0]
+        if first.startswith(b"worktree "):
+            primary = Path(os.fsdecode(first.removeprefix(b"worktree ")))
+            if primary.is_absolute():
+                primary = primary.resolve(strict=True)
+                if git(primary, "rev-parse", "--show-toplevel") == os.fsencode(primary) + b"\n":
+                    return primary
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        raise ScoutError("cannot use the project's primary checkout for triage") from exc
+    raise ScoutError("cannot use the project's primary checkout for triage")
+
+
+async def _ignore_event(_event: PiEvent) -> None:
+    pass
+
+
+@dataclass(frozen=True)
+class TriageResult:
+    session_id: str | None
+    outcome: Literal["succeeded", "failed", "skipped"]
+    cost_usd: float = 0.0
+    counts: dict[str, int] = field(default_factory=lambda: dict.fromkeys(_DECISIONS, 0))
+    skip_reason: str | None = None
+
+
+def triage_scout(
+    ledger: Ledger,
+    config: dict[str, Any],
+    data_dir: Path,
+    scout_id: str,
+    *,
+    adapter: PiAdapter | None = None,
+) -> TriageResult:
+    """Run and record one read-only review session for the scout's pending drafts."""
+    if not ledger.triage_available:
+        raise ScoutError(ledger.upgrade_pending or "ledger upgrade pending: triage unavailable")
+    scout = ledger.get_scout(scout_id)
+    if scout is None:
+        raise ScoutError("unknown scout ID")
+    project = str(scout["project"])
+    drafts = _pending_drafts(ledger, project, scout_id)
+    if not drafts:
+        raise ScoutError("scout has no pending drafts")
+    checkout = _primary_checkout(Path(project))
+    model = profile_models(checkout, config).get("review")
+    if model is None:
+        raise ScoutError(models_not_configured_message(("review",)))
+
+    provider = spend.provider(model.render())
+    now = time.time()
+    if provider in ledger.provider_holds(now, prune_expired=False):
+        return TriageResult(None, "skipped", skip_reason=f"review provider {provider} is held")
+    usage_payload = spend.usage(ledger, config, now, live=spend.live_for(ledger, config, now))
+    if block := spend.batch_stop_block(usage_payload, config, provider):
+        window = block["reason"].rsplit(":", 1)[1]
+        return TriageResult(
+            None,
+            "skipped",
+            skip_reason=f"review provider {provider} is at or above stop_at ({window})",
+        )
+
+    session_id = str(uuid.uuid4())
+    usage = Usage()
+    counts = dict.fromkeys(_DECISIONS, 0)
+    try:
+        ledger.create_triage_session(
+            {"id": session_id, "scout_id": scout_id, "project": project, "model": model.render()}
+        )
+        with tempfile.TemporaryDirectory(prefix="helmraiser-triage-") as tmp:
+            session_dir = Path(tmp) / "sessions"
+            try:
+                prompt, staleness = _build_prompt(ledger, project, checkout, drafts)
+                directive = Path(tmp) / "directives.md"
+                directive.write_text(TRIAGE_DIRECTIVE, encoding="utf-8")
+                request = PiRequest(
+                    prompt=prompt,
+                    session_id=session_id_for(session_id, "triage"),
+                    model=model,
+                    cwd=checkout,
+                    session_dir=session_dir,
+                    system_prompt_path=directive,
+                    tools=INTAKE_TOOLS,
+                    context_files=False,
+                    timeout_s=int(
+                        (config.get("budget") or {}).get(
+                            "max_minutes", DEFAULT_BUDGET["max_minutes"]
+                        )
+                    )
+                    * 60,
+                    stage="triage",
+                    extra_args=("--no-skills",),
+                )
+                if adapter is None:
+                    adapter = PiJsonAdapter(
+                        pi_bin=str(config.get("pi_bin", "pi")), argv_wrapper=intake_wrapper(config)
+                    )
+                result = asyncio.run(adapter.run(request, _ignore_event, session_id))
+                usage = result.usage
+                if not result.ok and result.error_kind == "quota":
+                    ledger.hold_provider(
+                        provider, time.time() + PAUSE_SECONDS, result.error_message
+                    )
+            finally:
+                if session_dir.is_dir():
+                    archive = RunDir(scout_id, data_dir).path / "triage" / session_id
+                    archive.mkdir(mode=0o700, parents=True)
+                    shutil.copytree(session_dir, archive / "sessions")
+        if not result.ok:
+            raise ScoutError(result.error_message or result.error_kind or "pi triage failed")
+        rows = _parse_decisions(result.final_text, staleness)
+        for row in rows:
+            counts[row["decision"]] += 1
+        ledger.finish_triage_session(
+            session_id,
+            outcome="succeeded",
+            cost_usd=usage.cost_usd,
+            tokens_in=usage.tokens_in,
+            tokens_out=usage.tokens_out,
+            error=None,
+            decisions=rows,
+        )
+    except (Exception, KeyboardInterrupt, asyncio.CancelledError) as exc:
+        # Discard any interrupted or failed transaction before checking what committed.
+        ledger.close()
+        session = ledger.get_triage_session(session_id)
+        if session is None:
+            raise
+        if session["outcome"] != "succeeded":
+            if session["outcome"] == "running":
+                interrupted = isinstance(exc, (KeyboardInterrupt, asyncio.CancelledError))
+                ledger.finish_triage_session(
+                    session_id,
+                    outcome="failed",
+                    cost_usd=usage.cost_usd,
+                    tokens_in=usage.tokens_in,
+                    tokens_out=usage.tokens_out,
+                    error="interrupted" if interrupted else str(exc),
+                )
+            return TriageResult(session_id, "failed", usage.cost_usd)
+    return TriageResult(session_id, "succeeded", usage.cost_usd, counts)

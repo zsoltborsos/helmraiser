@@ -1049,6 +1049,39 @@ last wrote it` to the draft's intake notes, also shown in the scout report.
 An intake failure is retained on the reviewable draft and does not stop later drafts.
 The scout report records each proposal, intake result, and preflight result.
 
+Set `routing.scout.triage` to `true` to judge drafts in shadow mode. This setting is a
+boolean and defaults to `false`. When enabled, a successful `scout` that wrote at least
+one draft tries triage after preparation, report writing, and recording the scout's
+finish. Triage judges only that scout's drafts that are still pending. It uses one
+separate read-only pi session on the project's `review` profile, in the primary
+checkout, with the same isolation as intake. The prompt supplies each draft's current
+text and changed files (`[]` if none, `null` if unknown), the project notes, and up to
+20 recent owner decisions on the project's scout drafts with earlier triage verdicts
+where available.
+
+- `queue`: the premise still holds after checking changed files and cited lines. It is a
+  size `S` fix for a normal-use defect, a missing test for existing behaviour, or docs
+  or state drift. It is worth running now and does not touch sandboxing, security,
+  locking, data, or migrations.
+- `report`: real work worth knowing about but not running now, such as a feature,
+  refactor, larger or high-risk change, or hardening against cases normal use does not
+  produce.
+- `drop`: the premise is false or obsolete, the work duplicates something tracked or
+  finished, or it isn't worth doing.
+
+Triage records one decision and reason per draft only if the complete verdict is valid.
+It does not start if the ledger has an upgrade pending, the review provider is held,
+or any of that provider's subscription windows is at or above `stop_at`. It also
+cannot start without a usable primary checkout, a review model, and pending drafts for
+that scout. A skipped attempt prints one line on stderr and creates no triage session.
+A quota error during triage holds the review provider for 30 minutes.
+
+Triage has separate usage and session files under
+`<data-dir>/runs/<scout-id>/triage/<session-id>/sessions`. A triage failure or interruption
+does not change the scout's outcome, finish time, cost, drafts, or report. When a session
+was recorded, `scout --json` adds only `triage: {session_id, outcome}`; human scout output
+is unchanged. No draft is queued, reported, dropped, or reordered by triage in shadow mode.
+
 Use `helmraiser drafts [--project P] [--all] [--json]` (or `drafts list`) to list project, ID, title, size, source,
 age, kind, and the human preflight summary. Only scout drafts are listed by default;
 `--all` includes manual drafts. JSON `kind` is `scout` when the snapshot source starts
@@ -1097,6 +1130,18 @@ scout draft is older than its files: <files> changed since scout commit <first 8
 ```
 
 Staleness does not prevent promotion or queueing.
+
+Use `helmraiser drafts triage <scout-id> [--json] [--data-dir …]` to re-judge a scout's
+still-pending drafts, independent of the triage setting, scout eligibility, and cooldown.
+It replaces their previous verdicts only on success. An unknown scout ID, no pending
+drafts, an unavailable ledger, or a missing review model is a refusal (exit 2).
+A provider hold or `stop_at` skip prints one line on stderr, starts no session, and
+exits 0. JSON gives `session_id`, `outcome`, `cost_usd`, and `counts` for `queue`, `report`,
+and `drop`; a skip has a null session ID, zero cost and counts, and `outcome: "skipped"`.
+Human output shows the same totals. A failed session exits 1.
+
+Draft commands and the scout report do not show individual triage judgments or reasons.
+This keeps the owner's decisions independent so later comparisons can measure agreement.
 
 ### Idle-time maintenance
 

@@ -18,11 +18,11 @@ DROP_CLASSES = ("wrong", "unwanted", "duplicate", "unusable")
 
 
 def draft_rows(
-    ledger: Ledger, *, project: str | None = None, now: float | None = None
+    ledger: Ledger, *, project: str | None = None, now: float | None = None, reported: bool = False
 ) -> list[dict[str, Any]]:
     current = time.time() if now is None else now
     rows = []
-    for row in ledger.list_tasks(status="draft", project=project):
+    for row in ledger.list_tasks(status="reported" if reported else "draft", project=project):
         parsed = parse_frontmatter(str(row["snapshot"]))
         frontmatter = parsed.get("frontmatter") or {}
         source = str(frontmatter.get("source") or "")
@@ -53,6 +53,10 @@ def draft_rows(
                 "preflight": preparation["preflight"] if preparation else None,
             }
         )
+        if reported:
+            for key, field in (("reason", "report_reason"), ("reported_at", "reported_at")):
+                value = frontmatter.get(field)
+                rows[-1][key] = str(value) if value is not None else None
     return sorted(rows, key=lambda item: (item["project"], item["id"]))
 
 

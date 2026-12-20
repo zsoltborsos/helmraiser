@@ -2680,6 +2680,42 @@ class TestDraftCommands:
         )
         assert "preflight: not run" in human.output
 
+    def test_lists_reported_scout_and_manual_tasks_separately(self, tmp_path: Path):
+        data_dir = tmp_path / "data"
+        ledger = Ledger(data_dir / "helmraiser.db")
+        first, second = tmp_path / "p1", tmp_path / "p2"
+        pending = seed_draft(ledger, first, id="pending")
+        scout = seed_draft(ledger, first, id="scouted", title="Scouted issue")
+        manual = seed_draft(ledger, second, id="manual", title="Manual issue")
+        row = ledger.get_task(manual)
+        path = Path(row["source_path"])
+        text = row["snapshot"].replace("source: scout ", "source: owner ")
+        path.write_text(text)
+        ledger.upsert_task(parse_task(text, path, {}), text)
+
+        def drafts(*args: str):
+            result = runner.invoke(app, ["drafts", *args, "--data-dir", str(data_dir)])
+            assert result.exit_code == 0, result.output
+            return result.output
+
+        scout_report = json.loads(drafts("report", scout, "--reason", "Low priority", "--json"))
+        manual_report = json.loads(drafts("report", manual, "--reason", "Deferred", "--json"))
+        for args in ((), ("list",), ("list", "--all")):
+            assert [r["task_id"] for r in json.loads(drafts(*args, "--json"))] == [pending]
+        reports = json.loads(drafts("list", "--reported", "--json"))
+        assert [(r["task_id"], r["kind"], r["reason"], r["reported_at"]) for r in reports] == [
+            (scout, "scout", "Low priority", scout_report["reported_at"]),
+            (manual, "manual", "Deferred", manual_report["reported_at"]),
+        ]
+        assert (
+            json.loads(drafts("list", "--reported", "--project", str(second), "--json"))
+            == reports[1:]
+        )
+        human = drafts("list", "--reported", "--project", str(first))
+        assert scout in human and "Scouted issue" in human and "Low priority" in human
+        assert scout_report["reported_at"] in human
+        assert "Manual issue" not in human
+
     def test_lists_proposals_preflight_summaries_and_intake_failures(self, tmp_path: Path):
         data_dir = tmp_path / "data"
         repo = tmp_path / "repo"

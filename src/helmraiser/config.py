@@ -95,6 +95,8 @@ SUBSCRIPTION_TEMPLATES: dict[str, dict[str, Any]] = {
     },
 }
 
+DEFAULT_REPORTED_CLOSE_DAYS = 30
+
 DEFAULT_ROUTING: dict[str, Any] = {
     "target": 0.95,
     "margin": 0.02,
@@ -110,6 +112,7 @@ DEFAULT_ROUTING: dict[str, Any] = {
         "min_gap_hours": 1,
         "model": None,
         "triage": False,
+        "reported_close_days": DEFAULT_REPORTED_CLOSE_DAYS,
         "idle": {
             "enabled": False,
             "idle_hours": 6,
@@ -258,8 +261,10 @@ def load_config() -> dict[str, Any]:
 
     routing = data["routing"]
     scout = routing.get("scout") if isinstance(routing, dict) else None
-    if isinstance(scout, dict) and not isinstance(scout["triage"], bool):
-        raise ValueError("routing.scout.triage must be a boolean")
+    if isinstance(scout, dict):
+        if not isinstance(scout["triage"], bool):
+            raise ValueError("routing.scout.triage must be a boolean")
+        validate_run_limit(scout["reported_close_days"], key="routing.scout.reported_close_days")
 
     validate_run_limit(data["max_runs_per_project"])
     validate_run_limit(data["max_preflight_checks"], key="max_preflight_checks")

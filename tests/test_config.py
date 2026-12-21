@@ -76,6 +76,7 @@ class TestLoadConfig:
             assert not any(p.get("model") for p in value["profiles"].values())
             assert value["routing"]["scout"]["model"] is None
             assert value["routing"]["scout"]["triage"] is False
+            assert value["routing"]["scout"]["reported_close_days"] == 30
             assert value["routing"]["scout"]["idle"] == {
                 "enabled": False,
                 "idle_hours": 6,
@@ -121,6 +122,25 @@ class TestLoadConfig:
         original = json.dumps({"routing": {"scout": {"triage": invalid}}})
         isolated_config.CONFIG_FILE.write_text(original)
         with pytest.raises(ValueError, match=r"^routing\.scout\.triage must be a boolean$"):
+            isolated_config.load_config()
+        assert isolated_config.CONFIG_FILE.read_text() == original
+
+    @pytest.mark.parametrize("scout, expected", [({}, 30), ({"reported_close_days": 7}, 7)])
+    def test_loads_reported_close_days_without_rewriting_config(
+        self, isolated_config, scout, expected
+    ):
+        original = json.dumps({"routing": {"scout": scout}})
+        isolated_config.CONFIG_FILE.write_text(original)
+        assert isolated_config.load_config()["routing"]["scout"]["reported_close_days"] == expected
+        assert isolated_config.CONFIG_FILE.read_text() == original
+
+    @pytest.mark.parametrize("invalid", [None, True, False, 0, -1, 1.0, "30", [], {}])
+    def test_refuses_invalid_reported_close_days(self, isolated_config, invalid):
+        original = json.dumps({"routing": {"scout": {"reported_close_days": invalid}}})
+        isolated_config.CONFIG_FILE.write_text(original)
+        with pytest.raises(
+            ValueError, match=r"^routing\.scout\.reported_close_days must be a positive integer$"
+        ):
             isolated_config.load_config()
         assert isolated_config.CONFIG_FILE.read_text() == original
 

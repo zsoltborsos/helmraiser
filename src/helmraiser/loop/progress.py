@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -89,6 +90,89 @@ def _iso(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, tz=UTC).isoformat()
 
 
+def _draft_timestamp(value: object) -> float | None:
+    # YAML can decode an unquoted timestamp before we see it.
+    try:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if isinstance(value, datetime):
+            return (value if value.tzinfo is not None else value.replace(tzinfo=UTC)).timestamp()
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+def _draft_summary(
+    tasks: Iterable[dict[str, Any]], cutoff: float, now: float
+) -> tuple[dict[str, int], dict[str, list[dict[str, Any]]]]:
+    proposed = queued = 0
+    transitions: dict[str, list[tuple[float, str, dict[str, Any]]]] = {
+        "reported": [],
+        "dropped": [],
+    }
+    for task in tasks:
+        if task["source"] != "scout":
+            continue
+        proposed += cutoff <= task["created_at"] <= now
+        queued += task["queued_at"] is not None and cutoff <= task["queued_at"] <= now
+        frontmatter = task["frontmatter"]
+        reported_at = _draft_timestamp(frontmatter.get("reported_at"))
+        if reported_at is not None and cutoff <= reported_at <= now:
+            transitions["reported"].append(
+                (
+                    reported_at,
+                    task["task_id"],
+                    {
+                        "title": task["title"],
+                        "reason": str(frontmatter.get("report_reason") or ""),
+                        "promote_command": f"helmraiser drafts promote {task['task_id']}",
+                    },
+                )
+            )
+        dropped_at = _draft_timestamp(frontmatter.get("dropped_at"))
+        if dropped_at is not None and cutoff <= dropped_at <= now:
+            drop_class = frontmatter.get("drop_class")
+            transitions["dropped"].append(
+                (
+                    dropped_at,
+                    task["task_id"],
+                    {
+                        "title": task["title"],
+                        "class": str(drop_class) if drop_class is not None else None,
+                        "reason": str(frontmatter.get("drop_reason") or ""),
+                    },
+                )
+            )
+    counts = {
+        "drafts_proposed": proposed,
+        "drafts_queued_by_hand": queued,
+        "drafts_reported": len(transitions["reported"]),
+        "drafts_dropped": len(transitions["dropped"]),
+    }
+    drafts = {
+        kind: [row for _, _, row in sorted(rows, key=lambda item: (-item[0], item[1]))]
+        for kind, rows in transitions.items()
+    }
+    return counts, drafts
+
+
+def _triage_totals(
+    ledger: Ledger, project: str, cutoff: float, now: float
+) -> dict[str, int | float]:
+    if not ledger.triage_available:
+        return {"triage_sessions": 0, "triage_cost_usd": 0.0}
+    count, cost = (
+        ledger._get_conn()
+        .execute(
+            "SELECT COUNT(*), COALESCE(SUM(cost_usd), 0) FROM triage_sessions "
+            "WHERE project = ? AND started_at BETWEEN ? AND ?",
+            (project, cutoff, now),
+        )
+        .fetchone()
+    )
+    return {"triage_sessions": int(count), "triage_cost_usd": round(float(cost), 4)}
+
+
 def build_progress(
     ledger: Ledger, project: Path, *, since: str = "24h", now: float | None = None
 ) -> dict[str, Any]:
@@ -105,7 +189,9 @@ def build_progress(
         for task in ledger.list_tasks(project=project_key):
             parsed = parse_frontmatter(task["snapshot"])
             tasks[task["task_id"]] = {
+                **task,
                 "title": task["title"] or task["task_id"],
+                "frontmatter": parsed["frontmatter"],
                 "source": _source(parsed["frontmatter"]),
                 "why": _goal(parsed["body"]),
             }
@@ -141,15 +227,22 @@ def build_progress(
                             },
                         )
                     )
+        draft_counts, drafts = _draft_summary(tasks.values(), cutoff, now)
+        triage = _triage_totals(ledger, project_key, cutoff, now)
 
     landed.sort(key=lambda item: (-item[0], item[1]["run_id"]))
     return {
         "project": project_key,
         "window": window,
-        "headline": {"runs_landed": len(landed), "runs_in_flight": len(in_flight)},
+        "headline": {
+            **draft_counts,
+            "runs_landed": len(landed),
+            "runs_in_flight": len(in_flight),
+            **triage,
+        },
         "landed": [entry for _, entry in landed],
         "in_flight": in_flight,
-        "drafts": {"reported": [], "dropped": []},
+        "drafts": drafts,
         "other_commits": [],
         "plan": {},
     }

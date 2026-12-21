@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -20,15 +20,30 @@ def _seed_task(
     title: str | None = None,
     source: str = "manual",
     body: str = "## Goal\n\nMake progress.",
+    created_at: float = OLD,
+    queued_at: float | None = None,
+    status: str = "draft",
+    **frontmatter: Any,
 ) -> str:
     task_id = f"-{project.name}/{slug}"
-    snapshot = serialize_frontmatter({"source": source}, body)
+    snapshot = serialize_frontmatter({"source": source, **frontmatter}, body)
     with ledger._write() as conn:
         conn.execute(
             "INSERT INTO tasks (task_id, id, project, title, priority, status, policy, "
-            "isolation, source_path, snapshot, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, 1, 'draft', 'review', 'none', ?, ?, ?, ?)",
-            (task_id, slug, str(project), title or slug, str(project / slug), snapshot, OLD, NOW),
+            "isolation, source_path, snapshot, created_at, updated_at, queued_at) "
+            "VALUES (?, ?, ?, ?, 1, ?, 'review', 'none', ?, ?, ?, ?, ?)",
+            (
+                task_id,
+                slug,
+                str(project),
+                title or slug,
+                status,
+                str(project / slug),
+                snapshot,
+                created_at,
+                NOW,
+                queued_at,
+            ),
         )
     return task_id
 
@@ -126,3 +141,145 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
             "pending": "merge",
         }
     ]
+
+
+def test_progress_draft_transitions_and_triage(
+    ledger: Ledger, tmp_project: Path, tmp_path: Path
+) -> None:
+    at_now = datetime.fromtimestamp(NOW, UTC).isoformat()
+    offset = timezone(timedelta(hours=3))
+    at_cutoff = datetime.fromtimestamp(CUTOFF, offset).isoformat()
+    promoted = _seed_task(
+        ledger,
+        tmp_project,
+        "promoted",
+        source="scout abc",
+        status="landed",
+        queued_at=NOW,
+        reported_at=at_cutoff,
+        report_reason="Worth holding",
+    )
+    reported = _seed_task(
+        ledger,
+        tmp_project,
+        "reported",
+        source="scout abc",
+        status="reported",
+        created_at=CUTOFF,
+        reported_at=at_now,
+        report_reason="Owner decision needed",
+    )
+    _seed_task(
+        ledger,
+        tmp_project,
+        "duplicate",
+        source="scout",
+        status="dropped",
+        created_at=NOW,
+        dropped_at=datetime.fromtimestamp(NOW, UTC),
+        drop_reason="Already moved",
+        drop_class="duplicate",
+    )
+    _seed_task(
+        ledger,
+        tmp_project,
+        "no-class",
+        source="scout",
+        status="dropped",
+        dropped_at=at_cutoff,
+        drop_reason="Not needed",
+    )
+    _seed_task(ledger, tmp_project, "bad-date", source="scout", dropped_at="not a date")
+    _seed_task(ledger, tmp_project, "not-scout", created_at=NOW, queued_at=NOW, reported_at=at_now)
+    _seed_task(
+        ledger,
+        tmp_project,
+        "future",
+        source="scout",
+        created_at=NOW + 1,
+        queued_at=NOW + 1,
+        dropped_at=datetime.fromtimestamp(NOW + 1, UTC).isoformat(),
+    )
+    _seed_task(
+        ledger,
+        tmp_project,
+        "old-report",
+        source="scout",
+        queued_at=OLD,
+        reported_at=datetime.fromtimestamp(OLD, UTC).isoformat(),
+    )
+    other_project = tmp_path / "other"
+    _seed_task(
+        ledger, other_project, "elsewhere", source="scout", created_at=NOW, reported_at=at_now
+    )
+
+    for i, (project, timestamp, cost) in enumerate(
+        [
+            (tmp_project, CUTOFF, 0.1),
+            (tmp_project, NOW, 0.2),
+            (tmp_project, OLD, 5),
+            (tmp_project, NOW + 1, 6),
+            (other_project, NOW, 7),
+        ]
+    ):
+        scout_id = ledger.create_scout(
+            {
+                "id": f"scout-{i}",
+                "project": str(project),
+                "model": "test/scout",
+                "report_path": "unused",
+            }
+        )
+        ledger.create_triage_session(
+            {
+                "id": f"triage-{i}",
+                "scout_id": scout_id,
+                "project": str(project),
+                "model": "test/triage",
+                "started_at": timestamp,
+                "cost_usd": cost,
+            }
+        )
+
+    data = build_progress(ledger, tmp_project, now=NOW)
+
+    assert data["headline"] == {
+        "drafts_proposed": 2,
+        "drafts_queued_by_hand": 1,
+        "drafts_reported": 2,
+        "drafts_dropped": 2,
+        "runs_landed": 0,
+        "runs_in_flight": 0,
+        "triage_sessions": 2,
+        "triage_cost_usd": 0.3,
+    }
+    assert data["drafts"] == {
+        "reported": [
+            {
+                "title": "reported",
+                "reason": "Owner decision needed",
+                "promote_command": f"helmraiser drafts promote {reported}",
+            },
+            {
+                "title": "promoted",
+                "reason": "Worth holding",
+                "promote_command": f"helmraiser drafts promote {promoted}",
+            },
+        ],
+        "dropped": [
+            {"title": "duplicate", "class": "duplicate", "reason": "Already moved"},
+            {"title": "no-class", "class": None, "reason": "Not needed"},
+        ],
+    }
+
+
+def test_progress_without_triage_table(ledger: Ledger, tmp_project: Path) -> None:
+    with ledger._write() as conn:
+        conn.execute("DROP TABLE triage_decisions")
+        conn.execute("DROP TABLE triage_sessions")
+        conn.execute("PRAGMA user_version = 13")
+    with Ledger(ledger.db_path, read_only=True) as older:
+        assert not older.triage_available
+        data = build_progress(older, tmp_project, now=NOW)
+    assert data["headline"]["triage_sessions"] == 0
+    assert data["headline"]["triage_cost_usd"] == 0.0

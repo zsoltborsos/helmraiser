@@ -3073,41 +3073,50 @@ The JSON object has these fields:
 
 - `project`: the primary checkout path. `window`: `{since, from, to}`, with UTC ISO times.
 - `headline`: `drafts_proposed`, `drafts_queued_by_hand`, `drafts_reported`, `drafts_dropped`,
-  `runs_landed`, `runs_in_flight`, `cost_by_source_usd` (`manual` and `scout`),
-  `triage_sessions`, and `triage_cost_usd`. Draft counts use the stored creation, queue,
-  report and drop times. Run spend includes failed and ongoing work and counts plan cost
-  at run start, iteration cost at iteration end (or start), and remaining run cost at run
-  end (or start), or at the start of the latest iteration if it is unfinished. It excludes
-  batch and triage spend. Triage sessions and their recorded cost are counted separately
-  by session start time.
+  `drafts_auto_closed`, `runs_landed`, `runs_in_flight`, `cost_by_source_usd` (`manual` and
+  `scout`), `triage_sessions`, and `triage_cost_usd`. Draft counts use the stored creation,
+  queue, report and drop times. Drops marked `closed_by: helmraiser` count only toward
+  `drafts_auto_closed`, not `drafts_dropped`. Run spend includes failed and ongoing work
+  and counts plan cost at run start, iteration cost at iteration end (or start), and
+  remaining run cost at run end (or start), or at the start of the latest iteration if
+  it is unfinished. It excludes batch and triage spend. Triage sessions and their
+  recorded cost are counted separately by session start time.
 - `landed`: newest landing first, with `{run_id, task_id, title, source, why, cost_usd,
   review_rounds, pr_url, files_changed, insertions, deletions}`. A locally merged run uses
   its end time. A PR landing needs a current `landed` run and a successful latest `land`
   attempt not superseded by rework; it uses the merge event time, not delivery time.
   `record-landed` uses its `landed_outside` event time. `why` is the first paragraph of
   the task snapshot's `## Goal`, capped at 400 characters. Cost is for the whole run.
-  Diff counts compare the recorded base and head; all three are `null` when Git cannot
-  calculate them, and zero for an empty diff.
+  Diff counts use the range from the merge base of `base_commit` and the most recent
+  non-null iteration `commit_sha` (by iteration number) to that iteration commit. If no
+  iteration commit is recorded or Git cannot find the merge base, the report falls back to
+  `base_commit..head_commit`. All three counts are `null` when Git cannot calculate them,
+  and zero for an empty diff.
 - `in_flight`: `{run_id, title, source, status, pending}` for current nonterminal runs,
   regardless of age. `pending` is the pending approval kind or `null`. An open PR whose
   run is already terminal is not in flight or counted as landed just for being open.
 - `drafts`: `reported` rows `{title, reason, promote_command}` and `dropped` rows
-  `{title, class, reason}` (`class` can be `null`). Each list uses the latest recorded
+  `{title, class, reason, auto_closed}` (`class` can be `null`). `auto_closed` is `true`
+  for automatic closures and `false` for other drops. The plain-text report labels
+  automatic closures “closed automatically”. Each list uses the latest recorded
   transition of its kind, even if the draft has since moved on. The promote command
   shell-quotes the full task ID and works only while the draft is still reported.
 - `other_commits`: `{sha, subject, committed_at}` on the primary checkout's current
-  branch, oldest first by committer time. It excludes commits in any confirmed landed
-  run's recorded `base_commit..head_commit` range for this project, even if the run
-  landed outside the window. The list is empty if no branch is checked out.
-- `plan`: changes from the latest reachable commit strictly before the window (by
-  committer time) to the primary checkout's `HEAD`. Working-tree edits are ignored.
+  branch, oldest first by committer time. A commit is excluded if its `git patch-id --stable`
+  matches a commit in a confirmed landed run's effective range (the same range used for
+  diff counts), or if it is a merge commit recorded as a confirmed landing's `head_commit`.
+  This applies even to runs that landed outside the window. The list is empty if no
+  branch is checked out.
+- `plan`: changes from the latest reachable commit strictly before the window to the
+  latest reachable commit at or before the window end, both by committer time. Working-tree
+  edits and later commits are ignored.
   `tasks` has `added` and `removed` lists of `{id, title}`, matched by ID from
   `### T-<n> <title>` headings in `TASKS.md`. `known_issues` has `opened` rows
   `{id, title, status}` and `status_changed` rows `{id, title, old_status, new_status}`, from
   `### KI-<n>` headings with `- Status:` or `- **Status:**` lines in `docs/known-issues.md`.
   With no earlier commit or a file absent from that commit, the baseline is empty.
-  Files absent at `HEAD`, unreadable or unrecognized files, and categories without
-  changes are omitted.
+  Files absent at the window end, unreadable or unrecognized files, and categories
+  without changes are omitted. The plan is empty if no commit is at or before the window end.
 
 ### Compacting the ledger
 

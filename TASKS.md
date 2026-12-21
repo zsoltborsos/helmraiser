@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-49
+Next free ID: T-55
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -165,6 +165,54 @@ nothing (seen 2026-12-01).
 them unpaired, with a test.
 
 ## Scouts
+
+### T-49 Catch assertion drops in renamed test files
+- Status: doing
+- Updated: 2026-12-21
+
+**Evidence:** the assertion-count guard compares a renamed test file against a base path that does not exist, so it counts 0 before and misses drops (scout draft, checked against the code 2026-12-21).
+
+**Acceptance:** as in the queued task `assertion-counts-track-renamed-tests`.
+
+### T-50 Block unscripted pi subprocesses in the default test suite
+- Status: doing
+- Updated: 2026-12-21
+
+**Evidence:** the suite's PATH guard stops gh, docker and srt but not pi, so a test can start a real model session (scout draft, checked against the code 2026-12-21).
+
+**Acceptance:** as in the queued task `pytest-block-unscripted-pi-by-default`.
+
+### T-51 Correct the intake base and replay commands in the docs
+- Status: doing
+- Updated: 2026-12-21
+
+**Evidence:** the docs omit the project default `base` for `intake --check` and the replay recipe omits the required `pick --reason/--judge` (scout draft, checked against the code 2026-12-21).
+
+**Acceptance:** as in the queued task `docs-correct-intake-base-and-replay-commands`.
+
+### T-52 Correct the execution model's run and review flow
+- Status: doing
+- Updated: 2026-12-21
+
+**Evidence:** the execution model says every task gets one run (experiment pairs get two) and that only severe findings send a run back (scout draft, checked against the code 2026-12-21).
+
+**Acceptance:** as in the queued task `docs-execution-model-pairs-and-review-feedback`.
+
+### T-53 Correct the setup skill's warning about malformed config
+- Status: doing
+- Updated: 2026-12-21
+
+**Evidence:** the setup skill says Helmraiser may replace malformed config with defaults; it refuses and leaves the file unchanged (scout draft, checked against the code 2026-12-21).
+
+**Acceptance:** as in the queued task `docs-setup-skill-malformed-config-refusal`.
+
+### T-54 Keep earlier review copies out of the current evidence
+- Status: doing
+- Updated: 2026-12-21
+
+**Evidence:** the evidence directory persists across review rounds, so readable copies from an earlier round are shown to the next review (scout draft, checked against the code 2026-12-21).
+
+**Acceptance:** as in the queued task `review-keep-old-readable-copies-out-of-current-evidence`.
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

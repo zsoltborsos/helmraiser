@@ -10,13 +10,23 @@ from collections import defaultdict
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
 from helmraiser.loop.report import parse_since
 from helmraiser.utils.markdown import parse_frontmatter
 
 _LANDING_EVENTS = ("land", "rework_requested", "landed_outside")
+_OID = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
+_SHORTSTAT = re.compile(
+    rb"(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?"
+)
+
+
+class _Commit(NamedTuple):
+    sha: str
+    timestamp: int
+    subject: str
 
 
 class ProgressProjectError(ValueError):
@@ -211,6 +221,83 @@ def _cost_by_source(
     return {source: round(total, 4) for source, total in totals.items()}
 
 
+def _commit_range(run: dict[str, Any]) -> tuple[str, str] | None:
+    base, head = run["base_commit"], run["head_commit"]
+    if (
+        isinstance(base, str)
+        and isinstance(head, str)
+        and _OID.fullmatch(base)
+        and _OID.fullmatch(head)
+    ):
+        return base.lower(), head.lower()
+    return None
+
+
+def _shortstat(project: Path, commits: tuple[str, str] | None) -> dict[str, int | None]:
+    counts: tuple[int | None, ...] = (None, None, None)
+    if commits is not None:
+        output = _git(
+            project,
+            "diff",
+            "--shortstat",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            *commits,
+            "--",
+        )
+        if output is not None:
+            if not output.strip():
+                counts = (0, 0, 0)
+            elif match := _SHORTSTAT.fullmatch(output.strip()):
+                counts = tuple(int(value or 0) for value in match.groups())
+    return dict(zip(("files_changed", "insertions", "deletions"), counts, strict=True))
+
+
+def _history(project: Path, head: str) -> list[_Commit]:
+    output = _git(
+        project,
+        "log",
+        "--no-show-signature",
+        "--encoding=UTF-8",
+        "-z",
+        "--format=%H%x00%ct%x00%s",
+        head,
+        "--",
+    )
+    if not output:
+        return []
+    fields = output.removesuffix(b"\0").decode("utf-8", errors="replace").split("\0")
+    try:
+        return [
+            _Commit(sha, int(timestamp), subject)
+            for sha, timestamp, subject in zip(fields[::3], fields[1::3], fields[2::3], strict=True)
+        ]
+    except ValueError:
+        return []
+
+
+def _other_commits(
+    project: Path,
+    history: list[_Commit],
+    delivered_ranges: set[tuple[str, str]],
+    cutoff: float,
+    now: float,
+) -> list[dict[str, str]]:
+    candidates = {commit.sha: commit for commit in history if cutoff <= commit.timestamp <= now}
+    for base, head in sorted(delivered_ranges):
+        if not candidates:
+            break
+        output = _git(project, "rev-list", f"{base}..{head}", "--")
+        if output is not None:
+            for sha in output.decode("ascii", errors="replace").splitlines():
+                candidates.pop(sha, None)
+    return [
+        {"sha": commit.sha, "subject": commit.subject, "committed_at": _iso(commit.timestamp)}
+        for commit in sorted(candidates.values(), key=lambda commit: (commit.timestamp, commit.sha))
+    ]
+
+
 def build_progress(
     ledger: Ledger, project: Path, *, since: str = "24h", now: float | None = None
 ) -> dict[str, Any]:
@@ -220,7 +307,8 @@ def build_progress(
     window = {"since": since, "from": _iso(cutoff), "to": _iso(now)}
     primary = _primary_checkout(project)
     project_key = str(primary)
-    landed: list[tuple[float, dict[str, Any]]] = []
+    landed: list[tuple[float, dict[str, Any], tuple[str, str] | None]] = []
+    delivered_ranges: set[tuple[str, str]] = set()
     in_flight: list[dict[str, Any]] = []
     with ledger.read_snapshot():
         tasks = {}
@@ -248,7 +336,12 @@ def build_progress(
             elif status == "landed":
                 events = ledger.events(run_id, types=(*_LANDING_EVENTS, "review_feedback"))
                 timestamp = _landed_at(run, events)
-                if timestamp is not None and cutoff <= timestamp <= now:
+                if timestamp is None:
+                    continue
+                commits = _commit_range(run)
+                if commits is not None:
+                    delivered_ranges.add(commits)
+                if cutoff <= timestamp <= now:
                     landed.append(
                         (
                             timestamp,
@@ -261,30 +354,36 @@ def build_progress(
                                     e["type"] == "review_feedback" for e in events
                                 ),
                                 "pr_url": run["pr_url"],
-                                "files_changed": None,
-                                "insertions": None,
-                                "deletions": None,
                             },
+                            commits,
                         )
                     )
         draft_counts, drafts = _draft_summary(tasks.values(), cutoff, now)
         triage = _triage_totals(ledger, project_key, cutoff, now)
         costs = _cost_by_source(ledger, sources, cutoff, now)
 
+    # All Git reads happen after releasing the ledger snapshot.
     landed.sort(key=lambda item: (-item[0], item[1]["run_id"]))
+    landed_rows = [{**entry, **_shortstat(primary, commits)} for _, entry, commits in landed]
+    head = _git(primary, "rev-parse", "--verify", "HEAD^{commit}")
+    history = _history(primary, head.decode("ascii").strip()) if head else []
+    attached = _git(primary, "symbolic-ref", "--quiet", "HEAD") is not None
+    other_commits = (
+        _other_commits(primary, history, delivered_ranges, cutoff, now) if attached else []
+    )
     return {
         "project": project_key,
         "window": window,
         "headline": {
             **draft_counts,
-            "runs_landed": len(landed),
+            "runs_landed": len(landed_rows),
             "runs_in_flight": len(in_flight),
             "cost_by_source_usd": costs,
             **triage,
         },
-        "landed": [entry for _, entry in landed],
+        "landed": landed_rows,
         "in_flight": in_flight,
         "drafts": drafts,
-        "other_commits": [],
+        "other_commits": other_commits,
         "plan": {},
     }

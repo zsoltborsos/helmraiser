@@ -1,3 +1,5 @@
+import os
+import subprocess
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -355,3 +357,161 @@ def test_progress_cost_is_windowed_and_project_scoped(
 
     assert data["headline"]["cost_by_source_usd"] == {"manual": 0.62, "scout": 1.8}
     assert [(row["run_id"], row["cost_usd"]) for row in data["landed"]] == [("old-scout", 1.6)]
+
+
+def _git(project: Path, *args: str, **env: str) -> str:
+    return subprocess.run(
+        ["git", *args],
+        cwd=project,
+        env={**os.environ, **env},
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _commit_at(
+    project: Path,
+    subject: str,
+    timestamp: float,
+    *,
+    author_time: float | None = None,
+    amend: bool = False,
+) -> str:
+    _git(project, "add", "-A")
+    author = timestamp if author_time is None else author_time
+    _git(
+        project,
+        "commit",
+        *(["--amend", "--reset-author"] if amend else []),
+        "--allow-empty",
+        "-m",
+        subject,
+        GIT_COMMITTER_DATE=f"@{int(timestamp)} +0000",
+        GIT_AUTHOR_DATE=f"@{int(author)} +0000",
+    )
+    return _git(project, "rev-parse", "HEAD")
+
+
+def test_progress_diff_stats(ledger: Ledger, tmp_project: Path) -> None:
+    base = _commit_at(tmp_project, "Base", OLD, amend=True)
+    (tmp_project / "README.md").write_text("Changed\nTwo lines\n")
+    head = _commit_at(tmp_project, "Change README", CUTOFF)
+    (tmp_project / "new.txt").write_text("One line\n")
+    added = _commit_at(tmp_project, "Add a file", NOW - 2)
+    (tmp_project / "new.txt").unlink()
+    removed = _commit_at(tmp_project, "Remove a file", NOW - 1)
+    manual = _seed_task(ledger, tmp_project, "manual")
+    scout = _seed_task(ledger, tmp_project, "scout", source="scout abc")
+    for name, start, tip in (
+        ("insertions-only", head, added),
+        ("deletions-only", added, removed),
+        ("empty-diff", head, head),
+        ("missing-commit", "1" * 40, head),
+        ("not-a-sha", "HEAD", head),
+        ("missing-head", base, None),
+    ):
+        _seed_run(
+            ledger, tmp_project, name, manual, base_commit=start, head_commit=tip, ended_at=NOW
+        )
+    _seed_run(
+        ledger,
+        tmp_project,
+        "scout-pr",
+        scout,
+        base_commit=base,
+        head_commit=head,
+        delivery="pr",
+        pr_url=PR_URL,
+        cost_usd=0.1,
+    )
+    _append_event_at(ledger, "scout-pr", NOW, "land", result="merged")
+    _append_event_at(ledger, "scout-pr", NOW, "review_feedback")
+
+    data = build_progress(ledger, tmp_project, now=NOW)
+    assert [row["run_id"] for row in data["landed"]] == sorted(
+        row["run_id"] for row in data["landed"]
+    )
+    assert {
+        row["run_id"]: (row["files_changed"], row["insertions"], row["deletions"])
+        for row in data["landed"]
+    } == {
+        "scout-pr": (1, 2, 1),
+        "insertions-only": (1, 1, 0),
+        "deletions-only": (1, 0, 1),
+        "empty-diff": (0, 0, 0),
+        "missing-commit": (None, None, None),
+        "not-a-sha": (None, None, None),
+        "missing-head": (None, None, None),
+    }
+    pr = data["landed"][-1]
+    assert (pr["source"], pr["pr_url"], pr["cost_usd"], pr["review_rounds"]) == (
+        "scout",
+        PR_URL,
+        0.1,
+        1,
+    )
+    assert data["landed"][0]["source"] == "manual"
+
+
+def test_progress_other_commits(ledger: Ledger, tmp_project: Path, tmp_path: Path) -> None:
+    _commit_at(tmp_project, "Base", OLD, amend=True)
+    late = _commit_at(tmp_project, "Independent change", CUTOFF + 10)
+    first_delivered = _commit_at(tmp_project, "First delivered change", CUTOFF + 2)
+    last_delivered = _commit_at(tmp_project, "Last delivered change", CUTOFF + 3)
+    unmerged = _commit_at(tmp_project, "No confirmed land", CUTOFF, author_time=OLD)
+    newest = _commit_at(tmp_project, "Most recent", NOW)
+    _commit_at(tmp_project, "Future change", NOW + 1)
+    linked = tmp_path / "linked"
+    _git(tmp_project, "worktree", "add", "-b", "linked", str(linked))
+    _commit_at(linked, "Not on the primary branch", NOW)
+    task = _seed_task(ledger, tmp_project, "work")
+    _seed_run(ledger, tmp_project, "old-land", task, base_commit=late, head_commit=last_delivered)
+    _seed_run(
+        ledger,
+        tmp_project,
+        "new-land",
+        task,
+        base_commit=first_delivered,
+        head_commit=last_delivered,
+        ended_at=NOW,
+    )
+    _seed_run(
+        ledger,
+        tmp_project,
+        "open-pr",
+        task,
+        base_commit=last_delivered,
+        head_commit=unmerged,
+        delivery="pr",
+        pr_url=PR_URL,
+        ended_at=NOW,
+    )
+    _append_event_at(ledger, "open-pr", NOW, "delivered")
+    _seed_run(
+        ledger,
+        tmp_project,
+        "unreadable-range",
+        task,
+        base_commit="0" * 40,
+        head_commit=newest,
+    )
+
+    data = build_progress(ledger, linked, now=NOW)
+
+    assert data["project"] == str(tmp_project)
+    assert [run["run_id"] for run in data["landed"]] == ["new-land"]
+    assert data["other_commits"] == [
+        {
+            "sha": sha,
+            "subject": subject,
+            "committed_at": datetime.fromtimestamp(ts, UTC).isoformat(),
+        }
+        for sha, subject, ts in [
+            (unmerged, "No confirmed land", CUTOFF),
+            (late, "Independent change", CUTOFF + 10),
+            (newest, "Most recent", NOW),
+        ]
+    ]
+    _git(tmp_project, "checkout", "--detach", newest)
+    assert build_progress(ledger, tmp_project, now=NOW)["other_commits"] == []

@@ -41,8 +41,18 @@ helmraiser work
          review      different model, read-only tools, no context files,
                      at least `review_min_minutes` session time
                      → pass | concerns | uncertain (review.md)
-         [feedback]  severe findings → current implementer fixes + verify → evidence + review
-                     → if still severe, one fresh fallback round → evidence + review
+         [feedback]  within the configured round limit, ordinary feedback needs a parsed
+                     review with findings and at least one trigger: a severe finding,
+                     an uncertain or forced verdict, or an explicitly unmet evidence check
+                     first pool round: if a different fallback is available and the
+                     run has not escalated, use it in a fresh session for the ordinary
+                     triggers or for minor-only findings when `fix_minor` is enabled
+                     (still within the round limit and with parsed findings)
+                     send all findings to that fallback or the current implement model
+                     → fix + verify → if verified, evidence + review
+                     remaining severe findings in a parsed review may trigger one fresh
+                     round only with feedback enabled, a different fallback available,
+                     iterations left, and no prior escalation or abandoned round
          merge       auto + pass → configured delivery:
                        merge: finalize_local (ff-only merge, worktree removed)
                        pr: push branch, gh pr create (worktree removed, branch kept)
@@ -108,7 +118,9 @@ branch, and marks the run failed.
 | planner of a `plan: true` task that declares no `paths` starts its answer with `SCOPE: …` | record `scope_line_ignored`, drop the line and keep the plan after it; with no plan after it, `failed`, `plan: the planning session produced no plan` |
 | no changes in an iteration | the agent is told so, and the loop continues |
 | review session failure, malformed verdict, failed evidence, missing/unassessed evidence check | verdict forced to `uncertain`; each review gets at least `review_min_minutes` even if the run has less time left |
-| severe review findings | fix round on the producing model; if still severe, escalate once to a different fallback model |
+| Parsed review with findings and at least one of: a severe finding, an `uncertain` or forced verdict, or an explicitly unmet evidence check | Send all findings to the current implement model unless the first pool fallback rule applies. Fix and verify; if verify passes, collect evidence and review again. `review_feedback_rounds` bounds these rounds (`0` disables feedback). |
+| First feedback round for a pool-selected run that has not escalated and has a different fallback | Use the fallback in a fresh session. The same round limit and parsed-review-with-findings requirement apply. The ordinary triggers still qualify, and `fix_minor` also lets minor-only findings qualify when enabled. Send all findings. |
+| Severe findings remain in a parsed review | With feedback enabled, a different fallback available, iterations left, no prior escalation, and no abandoned round, the run may escalate once to a fresh fallback round. |
 | review fix/fallback round cannot verify or exceeds budget | reset to the reviewed commit and decide policy using that review; run failure reason remains empty |
 | evidence check not met on a `pass` verdict | verdict downgraded to `concerns` |
 | local finalization refused (dirty / moved primary checkout) | `awaiting_approval`, `finalize_refused: …` |

@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-21 (main @ b759f2d)
+As of: 2026-12-21 (main @ 80d70c3)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -115,6 +115,8 @@ After a review fix fails verify and its round is rolled back, the PR body, `show
 The ledger is at schema version 14 (`triage_sessions`, `triage_decisions`). With `routing.scout.triage` on, a read-only review-model session after each successful scout judges its drafts `queue`, `report` or `drop` with a reason, in shadow mode: nothing acts on the decisions, and they are not shown in draft listings or scout reports so owner decisions stay independent. It is skipped while the review provider is held or at its `stop_at`. `helmraiser drafts triage <scout>` re-runs it and prints only counts.
 `helmraiser stats` reports, per project, how often triage agreed with the owner's later decision (rate, confusion table, `queue` on drafts dropped as `wrong`, and each disagreement with both reasons); this completes step 3 of docs/design/improvement-cycle.md.
 The triage rubric requires naming who hits a problem in ordinary use today before `queue`; a draft the owner queued that triage reported because it is larger than `S` or high-risk counts as `gate_held`, outside the agreement rate.
+
+Reported drafts end: the watching worker's hourly sweep and `helmraiser drafts close-reported [--project] [--dry-run] [--json]` drop drafts still reported after `routing.scout.reported_close_days` (default 30) as `unwanted`, marked `closed_by: helmraiser`; triage agreement still counts them as the owner's `report`, and a later owner drop clears the mark.
 
 Review evidence: a readable copy (wrapped long lines, or a JUnit summary too large to inline) is written to a new private directory beside the evidence directory for each review, so a later review round never lists an earlier round's copies as evidence.
 

@@ -166,17 +166,6 @@ them unpaired, with a test.
 
 ## Scouts
 
-### T-55 Close reported drafts nobody promoted within 30 days
-- Status: doing
-- Updated: 2026-12-21
-
-**Evidence:** reported drafts have no end and accumulate; step 4 of
-[the improvement cycle](docs/design/improvement-cycle.md).
-
-**Acceptance:** the watching worker and `drafts close-reported` move reported drafts older than
-`routing.scout.reported_close_days` (30) to dropped with a recorded reason, without changing
-triage agreement (queued as `reported-auto-close`).
-
 ### T-56 Per-project progress report
 - Status: doing
 - Updated: 2026-12-21

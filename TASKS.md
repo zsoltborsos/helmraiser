@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-55
+Next free ID: T-57
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -213,6 +213,28 @@ them unpaired, with a test.
 **Evidence:** the evidence directory persists across review rounds, so readable copies from an earlier round are shown to the next review (scout draft, checked against the code 2026-12-21).
 
 **Acceptance:** as in the queued task `review-keep-old-readable-copies-out-of-current-evidence`.
+
+### T-55 Close reported drafts nobody promoted within 30 days
+- Status: doing
+- Updated: 2026-12-21
+
+**Evidence:** reported drafts have no end and accumulate; step 4 of
+[the improvement cycle](docs/design/improvement-cycle.md).
+
+**Acceptance:** the watching worker and `drafts close-reported` move reported drafts older than
+`routing.scout.reported_close_days` (30) to dropped with a recorded reason, without changing
+triage agreement (queued as `reported-auto-close`).
+
+### T-56 Per-project progress report
+- Status: doing
+- Updated: 2026-12-21
+
+**Evidence:** the owner wants to follow how each project improves without reading every run;
+step 4 of [the improvement cycle](docs/design/improvement-cycle.md).
+
+**Acceptance:** `helmraiser progress <repo> [--since] [--json]` lists landed and in-flight runs
+by source, scout drafts reported and dropped, other commits and plan progress (queued as
+`project-progress-report`). The HTML page, daily write and weekly roll-up follow.
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

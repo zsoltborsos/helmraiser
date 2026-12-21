@@ -106,7 +106,8 @@ of step 5.
 
 ### Reports
 
-- **Data from the CLI.** `helmraiser report --json` produces the data; Helmraiser also writes a
+- **Data from the CLI.** `helmraiser progress <repo> --json` produces the data (the existing
+  `helmraiser report` stays the cross-project morning report of runs); Helmraiser also writes a
   self-contained HTML file per project under its data directory (`reports/`). Reports are never
   committed. An owner dashboard may render the JSON for projects it already shows privately;
   projects whose names or task titles must stay on the machine get only the local file.
@@ -133,7 +134,7 @@ Each step lands before the next starts.
    daily turn for every due lens. (Landed 2026-12-20.)
 3. Triage in shadow mode, with the staleness check, recorded decisions and agreement in
    `helmraiser stats`. (Landed 2026-12-20.)
-4. `helmraiser report --json` and the HTML report; closing reported items after 30 days.
+4. `helmraiser progress --json` and the HTML report; closing reported items after 30 days.
 5. Automatic queueing behind the gates above, with the per-project opt-in, budget and
    per-lens back-off.
 6. The architecture lens.

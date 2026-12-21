@@ -577,29 +577,42 @@ def test_review_prompt_excludes_earlier_readable_copies(make_task, tmp_path: Pat
     assert obsolete.encode("utf-8") in old_bytes
     assert source.read_bytes() == previous.encode("utf-8")
 
-    marker = "CURRENT_SMALL_REPORT_RESULT"
-    content = marker
-    if source.suffix == ".xml":
-        content = f'<testsuite name="{marker}" tests="0" failures="0"/>'
-    source.write_text(content, encoding="utf-8")
-    current = prompt()
+    for marker, needs_copy in (
+        ("CURRENT_SMALL_REPORT_RESULT", False),
+        ("CURRENT_LARGE_REPORT_RESULT", True),
+    ):
+        if needs_copy:
+            content = large_report(marker)
+        elif source.suffix == ".xml":
+            content = f'<testsuite name="{marker}" tests="0" failures="0"/>'
+        else:
+            content = marker
+        source.write_text(content, encoding="utf-8")
+        current = prompt()
 
-    assert str(old_link) not in current, "STALE_REVIEW_COPY_LISTED"
-    assert obsolete not in current
-    if old_link.is_relative_to(evidence_dir):
-        rel = old_link.relative_to(evidence_dir).as_posix()
-        assert f"### {rel}\n" not in current
-        assert f"- {rel}:" not in current
-    assert old_link.read_bytes() == old_bytes
-    assert source.read_bytes() == content.encode("utf-8")
-    assert companion.read_bytes() == companion_text.encode("utf-8")
-    assert f"- {filename}: `{source}`" in current
-    assert companion_text in current
-    assert "Criteria: Current review criterion" in current
-    assert "Current verify tail" in current
-    assert "Current evidence tail" in current
-    assert marker in current
-    assert f"- {label}: `" not in current
+        assert str(old_link) not in current, "STALE_REVIEW_COPY_LISTED"
+        assert obsolete not in current
+        if old_link.is_relative_to(evidence_dir):
+            rel = old_link.relative_to(evidence_dir).as_posix()
+            assert f"### {rel}\n" not in current
+            assert f"- {rel}:" not in current
+        assert old_link.read_bytes() == old_bytes
+        assert source.read_bytes() == content.encode("utf-8")
+        assert companion.read_bytes() == companion_text.encode("utf-8")
+        assert f"- {filename}: `{source}`" in current
+        assert companion_text in current
+        assert "Criteria: Current review criterion" in current
+        assert "Current verify tail" in current
+        assert "Current evidence tail" in current
+        if needs_copy:
+            new_link = _linked_readable_copy(current, label)
+            assert new_link != old_link
+            new_bytes = new_link.read_bytes()
+            assert marker.encode("utf-8") in new_bytes
+            assert obsolete.encode("utf-8") not in new_bytes
+        else:
+            assert marker in current
+            assert f"- {label}: `" not in current
 
 
 class TestParseVerdict:

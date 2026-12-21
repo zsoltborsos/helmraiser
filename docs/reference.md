@@ -3018,7 +3018,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser status` | Queue depth, running runs, runs waiting for the worker to resume them, awaiting approvals, held tasks with their holder runs or unmet-dependency reasons, failures and landings in the last 24 h (`--json`: `failed` and `landed` lists, by when the run ended), provider spend and subscription routing headroom. It refreshes `status.json` only when its content changes |
 | `helmraiser stats [--since 24h\|7d\|30d\|90d\|all] [--project PATH] [--json]` | Read-only run outcomes (including rejected pair arms), review breakdowns, cost, quality, latency, scout funnel, draft triage agreement and weekly trends |
 | `helmraiser report [--since 24h\|7d\|30d] [--models [--by model\|setup\|pool]] [--json]` | Morning report: Landed, Awaiting your approval, Failed, Cost; `--models` appends a table grouped by implement model, whole setup, or implement model, task size, risk and pool control |
-| `helmraiser progress <repo> [--since 24h\|7d\|30d] [--json] [--data-dir PATH]` | What moved one project: runs and spend by source, scout drafts and triage, other commits, and changes to the committed plan |
+| `helmraiser progress <repo> [--since 24h\|7d\|30d] [--json\|--html] [--data-dir PATH]` | What moved one project: runs and spend by source, scout drafts and triage, other commits, and changes to the committed plan |
 | `helmraiser preflight <repo> [--no-wait] [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
 | `helmraiser ledger compact [--no-vacuum] [--no-run-files] [--json] [--data-dir PATH]` | Manually slims stored pi tool results and vacuums the ledger with the worker stopped (see [Compacting the ledger](#compacting-the-ledger)) |
@@ -3059,12 +3059,15 @@ under `runs/<run>/sessions/`. Existing events are not rewritten automatically.
 
 ```bash
 helmraiser progress <repo> --since 7d --json
+helmraiser progress <repo> --since 7d --html > progress.html
 ```
 
 `progress` reads an existing ledger and the repository's Git history. A subdirectory or
 linked worktree resolves to the primary checkout. The default window is `24h`; it accepts
-`<n>h` and `<n>d` like `report`. Bounds are inclusive. Without `--json`, it prints a
-headline and only the sections with entries.
+`<n>h` and `<n>d` like `report`. Bounds are inclusive. Plain text is the default;
+`--json` and `--html` are mutually exclusive. Both human formats show a headline and
+omit empty sections. `--html` prints a self-contained page to stdout, with light, dark,
+and print styles. The shell redirection in the example, not Helmraiser, writes the file.
 
 A run is labelled `scout` if its task snapshot's `source` starts with `scout`; scout tasks
 are all queued by hand today. Other runs are labelled `manual`.
@@ -3086,7 +3089,8 @@ The JSON object has these fields:
   its end time. A PR landing needs a current `landed` run and a successful latest `land`
   attempt not superseded by rework; it uses the merge event time, not delivery time.
   `record-landed` uses its `landed_outside` event time. `why` is the first paragraph of
-  the task snapshot's `## Goal`, capped at 400 characters. Cost is for the whole run.
+  the task snapshot's `## Goal`. Longer paragraphs are cut at a word boundary at or
+  before 400 characters, with `…` appended. Cost is for the whole run.
   Diff counts use the range from the merge base of `base_commit` and the most recent
   non-null iteration `commit_sha` (by iteration number) to that iteration commit. If no
   iteration commit is recorded or Git cannot find the merge base, the report falls back to
@@ -3097,7 +3101,7 @@ The JSON object has these fields:
   run is already terminal is not in flight or counted as landed just for being open.
 - `drafts`: `reported` rows `{title, reason, promote_command}` and `dropped` rows
   `{title, class, reason, auto_closed}` (`class` can be `null`). `auto_closed` is `true`
-  for automatic closures and `false` for other drops. The plain-text report labels
+  for automatic closures and `false` for other drops. The text and HTML reports label
   automatic closures “closed automatically”. Each list uses the latest recorded
   transition of its kind, even if the draft has since moved on. The promote command
   shell-quotes the full task ID and works only while the draft is still reported.
@@ -3117,6 +3121,14 @@ The JSON object has these fields:
   With no earlier commit or a file absent from that commit, the baseline is empty.
   Files absent at the window end, unreadable or unrecognized files, and categories
   without changes are omitted. The plan is empty if no commit is at or before the window end.
+- `triage`: all-time agreement for the project through report time, distinct from the
+  windowed triage session count and cost in `headline`. The fields are `decided`, `agreed`,
+  `agreement_rate`, `gate_held` (the size or risk gate would hold a draft the owner queued),
+  and `queue_on_wrong` (triage would queue a draft the owner dropped as `wrong`). The
+  object is `null` if the ledger has no triage tables or no project session through report
+  time. With a session but no comparable decisions, `agreement_rate` is `null`. Text and
+  HTML show these aggregates as “Triage agreement to date”, without draft-level triage
+  verdicts or reasons.
 
 ### Compacting the ledger
 

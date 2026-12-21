@@ -159,12 +159,19 @@ For each draft, inspect the listed changed files first, then open its cited
 - `queue`: only when the premise holds now, the change is size S, and it fixes a
   defect reached in normal use, adds a missing test for existing behavior, or
   corrects docs or state that drifted from the code. It must not touch sandboxing,
-  security, locking, data, or migrations, and must be worth a run now.
+  security, locking, data, or migrations, and must be worth a run now. Before
+  choosing `queue`, establish who hits the problem in ordinary use of the
+  project as it is configured today and what they would notice.
 - `report`: real work worth knowing about but not running now: features,
   refactors, larger or high-risk work, or hardening against cases normal use
   does not produce.
 - `drop`: the premise is false or obsolete, the work duplicates tracked or
   finished work, or it is not worth doing.
+
+A real defect reachable only in a narrow timing window, through inputs nothing
+produces, in code nothing calls, or behind a feature that is switched off is not
+worth a run now. Choose `report` if it may matter later and `drop` if it is not
+worth doing.
 
 Return only a bare JSON list, without prose or fences. Include exactly one
 object per supplied draft ID, with exactly the keys `id`, `decision`, and

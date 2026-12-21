@@ -84,6 +84,24 @@ def verdict(task_id: str, **fields: Any) -> dict[str, Any]:
 USAGE = {"cost_usd": 0.25, "tokens_in": 150, "tokens_out": 42}
 
 
+def test_triage_directive_requires_current_user_impact():
+    directive = " ".join(TRIAGE_DIRECTIVE.split())
+    assert (
+        "Before choosing `queue`, establish who hits the problem in ordinary use of the "
+        "project as it is configured today and what they would notice." in directive
+    )
+    for example in (
+        "in a narrow timing window",
+        "through inputs nothing produces",
+        "in code nothing calls",
+        "behind a feature that is switched off",
+    ):
+        assert example in directive
+    assert (
+        "Choose `report` if it may matter later and `drop` if it is not worth doing." in directive
+    )
+
+
 def test_finish_triage_commits_usage_and_decisions(ledger, tmp_path):
     scout_id = seed_scout(ledger, tmp_path)
     task_id = seed_draft(ledger, tmp_path, scout_id)

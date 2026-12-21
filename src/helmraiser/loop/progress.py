@@ -33,6 +33,12 @@ class _Commit(NamedTuple):
     subject: str
 
 
+class _RunCommits(NamedTuple):
+    base: str | None
+    head: str | None
+    reviewed: str | None
+
+
 class ProgressProjectError(ValueError):
     """The supplied path has no usable primary checkout."""
 
@@ -225,16 +231,30 @@ def _cost_by_source(
     return {source: round(total, 4) for source, total in totals.items()}
 
 
-def _commit_range(run: dict[str, Any]) -> tuple[str, str] | None:
-    base, head = run["base_commit"], run["head_commit"]
-    if (
-        isinstance(base, str)
-        and isinstance(head, str)
-        and _OID.fullmatch(base)
-        and _OID.fullmatch(head)
-    ):
-        return base.lower(), head.lower()
-    return None
+def _oid(value: object) -> str | None:
+    return value.lower() if isinstance(value, str) and _OID.fullmatch(value) else None
+
+
+def _last_iteration_commit(ledger: Ledger, run_id: str) -> str | None:
+    row = (
+        ledger._get_conn()
+        .execute(
+            "SELECT commit_sha FROM iterations WHERE run_id = ? AND commit_sha IS NOT NULL "
+            "ORDER BY n DESC LIMIT 1",
+            (run_id,),
+        )
+        .fetchone()
+    )
+    return _oid(row[0]) if row is not None else None
+
+
+def _own_commit_range(project: Path, commits: _RunCommits) -> tuple[str, str] | None:
+    base, head, reviewed = commits
+    if base and reviewed:
+        output = _git(project, "merge-base", base, reviewed)
+        if output and (merge_base := _oid(output.decode("ascii", errors="replace").strip())):
+            return merge_base, reviewed
+    return (base, head) if base and head else None
 
 
 def _shortstat(project: Path, commits: tuple[str, str] | None) -> dict[str, int | None]:
@@ -398,7 +418,8 @@ def build_progress(
     window = {"since": since, "from": _iso(cutoff), "to": _iso(now)}
     primary = _primary_checkout(project)
     project_key = str(primary)
-    landed: list[tuple[float, dict[str, Any], tuple[str, str] | None]] = []
+    landed: list[tuple[float, dict[str, Any]]] = []
+    run_commits: dict[str, _RunCommits] = {}
     delivered_ranges: set[tuple[str, str]] = set()
     in_flight: list[dict[str, Any]] = []
     with ledger.read_snapshot():
@@ -429,9 +450,12 @@ def build_progress(
                 timestamp = _landed_at(run, events)
                 if timestamp is None:
                     continue
-                commits = _commit_range(run)
-                if commits is not None:
-                    delivered_ranges.add(commits)
+                base, head = _oid(run["base_commit"]), _oid(run["head_commit"])
+                run_commits[run_id] = _RunCommits(
+                    base, head, _last_iteration_commit(ledger, run_id)
+                )
+                if base and head:
+                    delivered_ranges.add((base, head))
                 if cutoff <= timestamp <= now:
                     landed.append(
                         (
@@ -446,7 +470,6 @@ def build_progress(
                                 ),
                                 "pr_url": run["pr_url"],
                             },
-                            commits,
                         )
                     )
         draft_counts, drafts = _draft_summary(tasks.values(), cutoff, now)
@@ -455,7 +478,10 @@ def build_progress(
 
     # All Git reads happen after releasing the ledger snapshot.
     landed.sort(key=lambda item: (-item[0], item[1]["run_id"]))
-    landed_rows = [{**entry, **_shortstat(primary, commits)} for _, entry, commits in landed]
+    landed_rows = [
+        {**entry, **_shortstat(primary, _own_commit_range(primary, run_commits[entry["run_id"]]))}
+        for _, entry in landed
+    ]
     output = _git(primary, "rev-parse", "--verify", "HEAD^{commit}")
     head = output.decode("ascii").strip() if output else None
     history = _history(primary, head) if head else []

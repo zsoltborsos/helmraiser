@@ -4,6 +4,8 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop.progress import build_progress
 from helmraiser.utils.markdown import serialize_frontmatter
@@ -393,6 +395,15 @@ def _commit_at(
     return _git(project, "rev-parse", "HEAD")
 
 
+def _seed_iteration_commits(ledger: Ledger, run_id: str, *commits: str | None) -> None:
+    with ledger._write() as conn:
+        conn.executemany(
+            "INSERT INTO iterations (run_id, n, session_id, model, started_at, ended_at, commit_sha) "
+            "VALUES (?, ?, 'session', 'test/implement', ?, ?, ?)",
+            [(run_id, n, OLD, OLD, sha) for n, sha in enumerate(commits, start=1)],
+        )
+
+
 def test_progress_diff_stats(ledger: Ledger, tmp_project: Path) -> None:
     base = _commit_at(tmp_project, "Base", OLD, amend=True)
     (tmp_project / "README.md").write_text("Changed\nTwo lines\n")
@@ -427,6 +438,7 @@ def test_progress_diff_stats(ledger: Ledger, tmp_project: Path) -> None:
     )
     _append_event_at(ledger, "scout-pr", NOW, "land", result="merged")
     _append_event_at(ledger, "scout-pr", NOW, "review_feedback")
+    _seed_iteration_commits(ledger, "insertions-only", removed, "2" * 40)
 
     data = build_progress(ledger, tmp_project, now=NOW)
     assert [row["run_id"] for row in data["landed"]] == sorted(
@@ -452,6 +464,74 @@ def test_progress_diff_stats(ledger: Ledger, tmp_project: Path) -> None:
         1,
     )
     assert data["landed"][0]["source"] == "manual"
+
+
+@pytest.mark.parametrize("base_updated", [False, True])
+def test_progress_rebased_onto_moved_base(
+    ledger: Ledger, tmp_project: Path, base_updated: bool
+) -> None:
+    base = _commit_at(tmp_project, "Base", OLD, amend=True)
+    _git(tmp_project, "checkout", "-b", "reviewed")
+    (tmp_project / "first.txt").write_text("One line\n")
+    first = _commit_at(tmp_project, "First iteration", CUTOFF)
+    (tmp_project / "second.txt").write_text("Two\nlines\n")
+    reviewed = _commit_at(tmp_project, "Second iteration", CUTOFF + 1)
+    _git(tmp_project, "checkout", "-b", "other-reviewed", base)
+    (tmp_project / "other.txt").write_text("Other run\n")
+    other_reviewed = _commit_at(tmp_project, "Other run", CUTOFF + 2)
+
+    _git(tmp_project, "checkout", "main")
+    (tmp_project / "coordinator.txt").write_text("Independent change\n")
+    coordinator = _commit_at(tmp_project, "Coordinator change", NOW - 4)
+    _git(tmp_project, "checkout", "-b", "other-replay", other_reviewed)
+    _git(
+        tmp_project,
+        "rebase",
+        "--onto",
+        coordinator,
+        base,
+        GIT_COMMITTER_DATE=f"@{int(NOW - 3)} +0000",
+    )
+    other_head = _git(tmp_project, "rev-parse", "HEAD")
+    assert other_head != other_reviewed
+    _git(tmp_project, "checkout", "main")
+    _git(tmp_project, "merge", "--ff-only", other_head)
+    _git(tmp_project, "checkout", "-b", "replay", reviewed)
+    _git(
+        tmp_project,
+        "rebase",
+        "--onto",
+        other_head,
+        base,
+        GIT_COMMITTER_DATE=f"@{int(NOW - 1)} +0000",
+    )
+    replay = _git(tmp_project, "rev-parse", "HEAD")
+    assert replay != reviewed
+    assert _git(tmp_project, "rev-parse", "HEAD^") != first
+    _git(tmp_project, "checkout", "main")
+    _git(tmp_project, "merge", "--ff-only", replay)
+
+    task = _seed_task(ledger, tmp_project, "work")
+    for run_id, recorded_base, head, landed_at, iterations in (
+        ("rebased", other_head if base_updated else base, replay, NOW, (first, reviewed, None)),
+        ("other-run", coordinator, other_head, NOW - 2, (other_reviewed,)),
+    ):
+        _seed_run(
+            ledger,
+            tmp_project,
+            run_id,
+            task,
+            delivery="pr",
+            base_commit=recorded_base,
+            head_commit=head,
+        )
+        _seed_iteration_commits(ledger, run_id, *iterations)
+        _append_event_at(ledger, run_id, landed_at, "land", result="merged")
+
+    data = build_progress(ledger, tmp_project, now=NOW)
+    assert [row["run_id"] for row in data["landed"]] == ["rebased", "other-run"]
+    row = data["landed"][0]
+    assert (row["files_changed"], row["insertions"], row["deletions"]) == (2, 3, 0)
 
 
 def test_progress_other_commits(ledger: Ledger, tmp_project: Path, tmp_path: Path) -> None:

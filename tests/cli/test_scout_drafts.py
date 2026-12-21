@@ -17,8 +17,10 @@ from unittest.mock import Mock
 import pytest
 from typer.testing import CliRunner
 
+from helmraiser import config as config_module
 from helmraiser.cli import app, scout_commands
 from helmraiser.ledger.db import Ledger, TaskActive
+from helmraiser.loop import scout as scout_loop
 from helmraiser.loop import spend
 from helmraiser.loop.scout import (
     ScoutError,
@@ -3090,7 +3092,136 @@ def run_draft_triage(scout: str, data_dir: Path, *args: str):
     return runner.invoke(app, ["drafts", "triage", scout, "--data-dir", str(data_dir), *args])
 
 
+def run_close_reported(data_dir: Path, *args: str):
+    return runner.invoke(app, ["drafts", "close-reported", "--data-dir", str(data_dir), *args])
+
+
 class TestDraftCommands:
+    def test_close_reported_cli_project_preview_and_close(self, tmp_path, monkeypatch):
+        data_dir = tmp_path / "data"
+        project, other = tmp_path / "project", tmp_path / "other"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(scout_loop, "time", SimpleNamespace(time=lambda: REPORTED_SWEEP_NOW))
+        config_module.save_config({"routing": {"scout": {"reported_close_days": 5}}})
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            task_id = seed_draft(ledger, project, id="target", title="Target report")
+            outside = seed_draft(ledger, other, id="outside", title="Outside report")
+            for reported in (task_id, outside):
+                report_draft(ledger, reported, "Later", now=REPORTED_SWEEP_NOW - 6 * 86_400)
+            before = ledger.list_tasks()
+            files = {
+                Path(row["source_path"]): Path(row["source_path"]).read_bytes() for row in before
+            }
+            other_before = ledger.get_task(outside)
+            before_config = config_module.CONFIG_FILE.read_bytes()
+            status = data_dir / "status.json"
+            writes = []
+            write_status = scout_commands.write_status
+
+            def publish(db, directory):
+                writes.append(db.get_task(task_id)["status"])
+                write_status(db, directory)
+
+            monkeypatch.setattr(scout_commands, "write_status", publish)
+            preview = run_close_reported(data_dir, "--project", "project", "--dry-run", "--json")
+            assert preview.exit_code == 0, preview.output
+            assert json.loads(preview.stdout) == [
+                {
+                    "task_id": task_id,
+                    "title": "Target report",
+                    "reported_at": "2026-01-04T00:00:00+00:00",
+                    "action": "would_close",
+                }
+            ]
+            assert ledger.list_tasks() == before
+            assert all(path.read_bytes() == content for path, content in files.items())
+            assert config_module.CONFIG_FILE.read_bytes() == before_config
+            assert not status.exists() and writes == []
+
+            live = run_close_reported(data_dir, "--project", "project")
+            assert live.exit_code == 0, live.output
+            assert (
+                live.stdout
+                == f"closed {task_id} Target report (reported at 2026-01-04T00:00:00+00:00)\n"
+            )
+            assert ledger.get_task(task_id)["status"] == "dropped"
+            assert ledger.get_task(outside) == other_before
+            other_path = Path(other_before["source_path"])
+            assert other_path.read_bytes() == files[other_path]
+            assert status.is_file() and writes == ["dropped"]
+
+        listed = runner.invoke(
+            app, ["drafts", "list", "--reported", "--data-dir", str(data_dir), "--json"]
+        )
+        assert listed.exit_code == 0, listed.output
+        assert [row["task_id"] for row in json.loads(listed.stdout)] == [outside]
+
+    def test_close_reported_cli_prints_mixed_results_and_exits_one(self, tmp_path, monkeypatch):
+        data_dir = tmp_path / "data"
+        monkeypatch.setattr(scout_loop, "time", SimpleNamespace(time=lambda: REPORTED_SWEEP_NOW))
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            missing = seed_draft(ledger, tmp_path, id="missing", title="Missing report")
+            valid = seed_draft(ledger, tmp_path, id="valid", title="Valid report")
+            for task_id in (missing, valid):
+                report_draft(ledger, task_id, "Later", now=0)
+            before = ledger.get_task(missing)
+            path = Path(before["source_path"])
+            path.unlink()
+            writes = []
+            monkeypatch.setattr(scout_commands, "write_status", lambda *args: writes.append(args))
+
+            mixed = run_close_reported(data_dir, "--json")
+            assert mixed.exit_code == 1, mixed.output
+            assert json.loads(mixed.stdout) == [
+                {
+                    "task_id": missing,
+                    "title": "Missing report",
+                    "reported_at": "1970-01-01T00:00:00+00:00",
+                    "action": "error",
+                    "error": f"draft file not found: {path}",
+                },
+                {
+                    "task_id": valid,
+                    "title": "Valid report",
+                    "reported_at": "1970-01-01T00:00:00+00:00",
+                    "action": "closed",
+                },
+            ]
+            assert ledger.get_task(missing) == before
+            assert not path.exists()
+            assert ledger.get_task(valid)["status"] == "dropped"
+            assert len(writes) == 1
+
+            error_only = run_close_reported(data_dir)
+            assert error_only.exit_code == 1, error_only.output
+            assert error_only.stdout == (
+                f"error {missing} Missing report (reported at 1970-01-01T00:00:00+00:00): "
+                f"draft file not found: {path}\n"
+            )
+            assert len(writes) == 1
+
+    def test_close_reported_cli_fresh_preview_does_not_create_state(self, tmp_path):
+        data_dir = tmp_path / "data"
+
+        result = run_close_reported(data_dir, "--dry-run", "--json")
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == []
+        assert not config_module.CONFIG_DIR.exists()
+        assert not data_dir.exists()
+
+    def test_close_reported_cli_invalid_config_exits_two(self, tmp_path):
+        data_dir = tmp_path / "data"
+        config_module.save_config({"routing": {"scout": {"reported_close_days": False}}})
+
+        result = run_close_reported(data_dir, "--dry-run", "--json")
+
+        assert result.exit_code == 2, result.output
+        assert json.loads(result.stdout) == {
+            "error": "routing.scout.reported_close_days must be a positive integer"
+        }
+        assert not data_dir.exists()
+
     def test_manual_triage_replaces_pending_decisions_and_only_shows_totals(
         self,
         tmp_project,

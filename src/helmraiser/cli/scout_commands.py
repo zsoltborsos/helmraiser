@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 import typer
 
+from helmraiser import config as config_module
 from helmraiser.cli.model_setup import require_models
 from helmraiser.config import load_config, missing_models, models_not_configured_message
 from helmraiser.isolation.process import ProcessIsolation
@@ -410,6 +412,63 @@ def drafts_promote(
     else:
         typer.echo(f"promoted {payload['task_id']}")
         _show_changed_since_scout(stale_files)
+
+
+@drafts_app.command("close-reported")
+def drafts_close_reported(
+    project: str | None = typer.Option(None, "--project", help="Restrict to one repository"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without changing drafts"),
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+    data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
+) -> None:
+    """Close reported drafts that have not been promoted within the configured age."""
+    from helmraiser.loop.scout import close_stale_reported
+
+    try:
+        config = (
+            config_module.DEFAULT_CONFIG
+            if dry_run and not config_module.CONFIG_FILE.exists()
+            else load_config()
+        )
+    except ValueError as exc:
+        _fail(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+    except OSError as exc:
+        _fail(str(exc), as_json=as_json)
+
+    entries = []
+    status_error = None
+    try:
+        base = data_dir.expanduser() if data_dir is not None else default_data_dir()
+        db = base / "helmraiser.db"
+        project_filter = str(Path(project).expanduser().resolve()) if project else None
+        if not dry_run or db.exists():
+            with Ledger(db, read_only=dry_run) as ledger:
+                entries = close_stale_reported(
+                    ledger, config, project=project_filter, dry_run=dry_run
+                )
+                if any(entry["action"] == "closed" for entry in entries):
+                    try:
+                        write_status(ledger, base)
+                    except (OSError, ValueError, sqlite3.Error) as exc:
+                        status_error = str(exc)
+    except (ScoutError, OSError, ValueError, sqlite3.Error) as exc:
+        _fail(str(exc), as_json=as_json)
+
+    if as_json:
+        typer.echo(json.dumps(entries))
+    else:
+        for entry in entries:
+            text = (
+                f"{entry['action']} {entry['task_id']} {entry['title']} "
+                f"(reported at {entry['reported_at']})"
+            )
+            if entry["action"] == "error":
+                text += f": {entry['error']}"
+            typer.echo(" ".join(text.splitlines()))
+    if status_error is not None:
+        typer.echo(f"Error writing status after closing reported drafts: {status_error}", err=True)
+    if status_error is not None or any(entry["action"] == "error" for entry in entries):
+        raise typer.Exit(code=EXIT_ERROR)
 
 
 def _triage_skip_note(reason: str) -> None:

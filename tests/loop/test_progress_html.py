@@ -1,0 +1,285 @@
+from html import escape
+from html.parser import HTMLParser
+from typing import Any
+
+import pytest
+
+from helmraiser.loop.progress_html import render_progress_html
+
+PR_URL = "https://example.test/project/pull/12"
+
+
+class _Page(HTMLParser):
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.headings: list[str] = []
+        self.tags: list[tuple[str, dict[str, str | None]]] = []
+        self.text: list[str] = []
+        self._heading = False
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.tags.append((tag, dict(attrs)))
+        self._heading = tag in {"h1", "h2"}
+        if tag == "p":
+            self.text.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        self._heading = False
+        if tag in {"p", "li", "h1", "h2"}:
+            self.text.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        self.text.append(data)
+        if self._heading:
+            self.headings.append(data)
+
+    @property
+    def links(self) -> list[tuple[str, str | None]]:
+        return [(tag, attrs["href"]) for tag, attrs in self.tags if "href" in attrs]
+
+
+@pytest.fixture
+def report() -> dict[str, Any]:
+    return {
+        "project": "/work/project",
+        "window": {
+            "since": "24h",
+            "from": "2026-12-20T00:00:00+00:00",
+            "to": "2026-12-21T00:00:00+00:00",
+        },
+        "headline": {
+            "drafts_proposed": 5,
+            "drafts_queued_by_hand": 2,
+            "drafts_reported": 1,
+            "drafts_dropped": 1,
+            "drafts_auto_closed": 1,
+            "runs_landed": 2,
+            "runs_in_flight": 1,
+            "cost_by_source_usd": {"manual": 0.1, "scout": 0.2},
+            "triage_sessions": 3,
+            "triage_cost_usd": 0.25,
+        },
+        "landed": [
+            {
+                "run_id": "scout-run",
+                "task_id": "scout-task",
+                "title": "Build progress",
+                "source": "scout",
+                "why": "See what moved.",
+                "cost_usd": 0.2,
+                "review_rounds": 2,
+                "pr_url": PR_URL,
+                "files_changed": 3,
+                "insertions": 8,
+                "deletions": 4,
+            },
+            {
+                "run_id": "manual-run",
+                "task_id": "manual-task",
+                "title": "Document progress",
+                "source": "manual",
+                "why": "",
+                "cost_usd": 0.1,
+                "review_rounds": 1,
+                "pr_url": None,
+                "files_changed": None,
+                "insertions": None,
+                "deletions": None,
+            },
+        ],
+        "in_flight": [
+            {
+                "run_id": "pending-run",
+                "title": "Review the guide",
+                "source": "manual",
+                "status": "awaiting_approval",
+                "pending": "merge",
+            },
+        ],
+        "drafts": {
+            "reported": [
+                {
+                    "title": "Write a follow-up",
+                    "reason": "Wait for owner input",
+                    "promote_command": "helmraiser drafts promote project/follow-up",
+                },
+            ],
+            "dropped": [
+                {
+                    "title": "Duplicate idea",
+                    "class": "duplicate",
+                    "reason": "Already done",
+                    "auto_closed": False,
+                },
+                {
+                    "title": "Unwanted idea",
+                    "class": "unwanted",
+                    "reason": "Past the limit",
+                    "auto_closed": True,
+                },
+            ],
+        },
+        "other_commits": [
+            {
+                "sha": "abcdef0123456789abcd" * 2,
+                "subject": "Update the plan independently",
+                "committed_at": "2026-12-20T18:30:00+00:00",
+            },
+        ],
+        "plan": {
+            "tasks": {
+                "added": [{"id": "T-2", "title": "Schedule the report"}],
+                "removed": [{"id": "T-1", "title": "Ship the report"}],
+            },
+            "known_issues": {
+                "opened": [{"id": "KI-2", "title": "Wrong total", "status": "open"}],
+                "status_changed": [
+                    {
+                        "id": "KI-1",
+                        "title": "Missing total",
+                        "old_status": "open",
+                        "new_status": "fixed",
+                    },
+                ],
+            },
+        },
+        "triage": {
+            "decided": 4,
+            "agreed": 3,
+            "agreement_rate": 0.75,
+            "gate_held": 2,
+            "queue_on_wrong": 1,
+        },
+    }
+
+
+def test_progress_html_sections_and_content(report: dict[str, Any]) -> None:
+    html = render_progress_html(report)
+    page = _Page(html)
+    assert html.startswith('<!doctype html>\n<html lang="en">')
+    assert html.endswith("</body>\n</html>")
+    assert ("meta", {"charset": "utf-8"}) in page.tags
+    assert "<title>Project progress — /work/project</title>" in html
+    assert html.count("<style>") == 1
+    assert "@media (prefers-color-scheme: dark)" in html
+    assert "@media print" in html
+    assert page.headings == [
+        "Project progress",
+        "Landed",
+        "In flight",
+        "Reported",
+        "Dropped",
+        "Other commits",
+        "Plan",
+        "Triage",
+    ]
+    assert page.links == [("a", PR_URL)]
+    assert f"<code>{report['drafts']['reported'][0]['promote_command']}</code>" in html
+    # Check that the content stays in report order, including rows within a section.
+    text = " ".join("".join(page.text).split())
+    fragments = [
+        "/work/project 24h: 2026-12-20T00:00:00+00:00 to 2026-12-21T00:00:00+00:00 (UTC)",
+        "Drafts: 5 proposed, 2 queued by hand, 1 reported, 1 dropped, 1 closed automatically",
+        "Runs: 2 landed, 1 in flight",
+        "Run spend: manual $0.1000, scout $0.2000",
+        "Triage: 3 sessions, $0.2500",
+        "[scout] Build progress (scout-run) $0.2000, review rounds: 2, files changed: 3, +8/-4",
+        "Why: See what moved.",
+        f"PR: {PR_URL}",
+        "[manual] Document progress (manual-run) $0.1000, review rounds: 1, diff unavailable",
+        "[manual] Review the guide (pending-run) — awaiting_approval; pending merge approval",
+        "Write a follow-up — Wait for owner input",
+        "helmraiser drafts promote project/follow-up",
+        "Duplicate idea (duplicate) — Already done",
+        "Unwanted idea (unwanted) (closed automatically) — Past the limit",
+        "abcdef012345 Update the plan independently",
+        "added: T-2 Schedule the report",
+        "removed: T-1 Ship the report",
+        "opened: KI-2 Wrong total (open)",
+        "KI-1 Missing total: open -> fixed",
+        "Triage agreement to date: 3/4 (75.0%); gate held: 2; queue on wrong: 1",
+    ]
+    cursor = 0
+    for fragment in fragments:
+        pos = text.find(fragment, cursor)
+        assert pos >= cursor, fragment
+        cursor = pos + len(fragment)
+    assert text.count("Why:") == 1
+    assert text.count("PR:") == 1
+    assert "Nothing moved" not in text
+
+
+def test_progress_html_escapes_values_and_limits_links(report: dict[str, Any]) -> None:
+    special = "<script> & \"double\" and 'single'"
+    title = f"Task {special}"
+    why = f"Goal {special}"
+    reason = f"Reason {special}"
+    subject = f"Commit {special}"
+    url = PR_URL + "?sort=\"a\"&q='b'"
+    report["project"] = f"/work/{special}"
+    report["landed"][0].update(title=title, why=why, pr_url=url)
+    report["drafts"]["reported"][0]["reason"] = reason
+    report["other_commits"][0]["subject"] = subject
+    report["plan"]["tasks"]["added"][0]["title"] = f"Plan {special}"
+    html = render_progress_html(report)
+    page = _Page(html)
+    for value in (report["project"], title, why, reason, subject, f"Plan {special}", url):
+        assert escape(value, quote=True) in html
+        assert value in "".join(page.text)
+    assert page.links == [("a", url)]
+    assert {tag for tag, _ in page.tags}.isdisjoint({"script", "link", "img", "iframe", "object"})
+    assert all("src" not in attrs for _, attrs in page.tags)
+    assert "url(" not in html
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "javascript:void(0)",
+        "file:///local/pull/12",
+        "/project/pull/12",
+        "//example.test/project/pull/12",
+        "https:///project/pull/12",
+        "http://[invalid",
+        "https://example.test:bad-port/pull/12",
+        "https://example.test/space here",
+        "https://exam\nple.test/pull/12",
+        "https://example.test/pull/\x7f12",
+        "https://example.test\\project/pull/12",
+    ],
+)
+def test_progress_html_invalid_pr_is_not_a_link(report: dict[str, Any], url: str) -> None:
+    report["landed"][0]["pr_url"] = url
+    html = render_progress_html(report)
+    page = _Page(html)
+    assert f"<p>PR: {escape(url, quote=True)}</p>" in html
+    assert not page.links
+    assert all(tag != "a" for tag, _ in page.tags)
+
+
+@pytest.mark.parametrize("with_triage", [False, True])
+def test_progress_html_empty_window(report: dict[str, Any], with_triage: bool) -> None:
+    report.update(landed=[], in_flight=[], drafts={"reported": [], "dropped": []}, other_commits=[])
+    report["plan"] = {"tasks": {"added": [], "removed": []}}
+    headline = report["headline"]
+    headline.update({key: 0 for key in headline if key != "cost_by_source_usd"})
+    headline["cost_by_source_usd"] = {"manual": 0.0, "scout": 0.0}
+    report["triage"] = (
+        {"decided": 0, "agreed": 0, "agreement_rate": None, "gate_held": 0, "queue_on_wrong": 0}
+        if with_triage
+        else None
+    )
+    html = render_progress_html(report)
+    page = _Page(html)
+    assert page.headings == (
+        ["Project progress", "Triage"] if with_triage else ["Project progress"]
+    )
+    assert html.count("<p>Nothing moved in the window.</p>") == 1
+    assert not page.links
+    if with_triage:
+        assert html.index("Nothing moved in the window.") < html.index("<h2>Triage</h2>")
+        assert "Triage agreement to date: 0/0 (n/a); gate held: 0; queue on wrong: 0" in html
+    else:
+        assert "Triage agreement to date" not in html

@@ -69,3 +69,28 @@ def test_detects_assertion_drop_in_renamed_test_file(rename_repo, explicit_head)
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert result.stdout == f"{NEW_TEST} 22 -> 21  DROPPED\n"
+
+
+@pytest.mark.parametrize("explicit_head", [False, True], ids=["worktree", "head"])
+def test_unchanged_renamed_test_file(rename_repo, explicit_head):
+    repo, base = rename_repo
+    _git(repo, "mv", "--", OLD_TEST, NEW_TEST)
+
+    if explicit_head:
+        _git(repo, "commit", "-qm", "Rename test")
+        result = _run_guard(repo, base, _git(repo, "rev-parse", "HEAD"))
+    else:
+        result = _run_guard(repo, base)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == f"{NEW_TEST} 22 -> 22\n"
+
+
+def test_ignores_non_test_file_changes(rename_repo):
+    repo, base = rename_repo
+    (repo / "notes.py").write_text("# Not a test file\n")
+
+    result = _run_guard(repo, base)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == "no test files changed\n"

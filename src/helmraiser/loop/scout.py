@@ -608,10 +608,12 @@ def drop_draft(
         raise ScoutError(f"draft file identity does not match ledger task {row['task_id']}")
     timestamp = time.time() if now is None else now
     frontmatter["status"] = "dropped"
-    frontmatter.pop("closed_by", None)
+    was_auto_closed = frontmatter.pop("closed_by", None) == "helmraiser"
     frontmatter["drop_reason"] = reason
     if drop_class is not None:
         frontmatter["drop_class"] = drop_class
+    elif was_auto_closed:
+        frontmatter.pop("drop_class", None)
     frontmatter["dropped_at"] = datetime.fromtimestamp(timestamp, tz=UTC).isoformat()
     updated = serialize_frontmatter(frontmatter, str(parsed["body"])) + "\n"
     dropped = parse_task(updated, source.resolve(), {})

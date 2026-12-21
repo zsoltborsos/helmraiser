@@ -455,7 +455,10 @@ def drafts_close_reported(
     try:
         base = data_dir.expanduser() if data_dir is not None else default_data_dir()
         db = base / "helmraiser.db"
-        project_filter = str(Path(project).expanduser().resolve()) if project is not None else None
+        project_filter = Path(project).expanduser() if project is not None else None
+        # Absolute project keys in the ledger can include symlinks.
+        if project_filter is not None and not project_filter.is_absolute():
+            project_filter = project_filter.resolve()
         if not dry_run or db.exists():
             with Ledger(db, read_only=dry_run) as ledger, interrupt_on_sigterm():
                 entries = close_stale_reported(

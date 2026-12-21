@@ -3157,6 +3157,34 @@ class TestDraftCommands:
         assert listed.exit_code == 0, listed.output
         assert [row["task_id"] for row in json.loads(listed.stdout)] == [outside]
 
+    def test_close_reported_cli_preserves_absolute_project_key(self, tmp_path, monkeypatch):
+        data_dir = tmp_path / "data"
+        project, alias = tmp_path / "project", tmp_path / "alias"
+        project.mkdir()
+        alias.symlink_to(project, target_is_directory=True)
+        monkeypatch.setattr(scout_loop, "time", SimpleNamespace(time=lambda: REPORTED_SWEEP_NOW))
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            report = {"status": "reported", "metadata": "reported_at: 1970-01-01\n"}
+            selected = seed_task_file(ledger, alias, None, "alias-report", **report)
+            excluded = seed_task_file(ledger, project, None, "canonical-report", **report)
+            assert ledger.get_task(selected)["project"] == str(alias)
+            before = ledger.get_task(excluded)
+
+            result = run_close_reported(data_dir, "--project", str(alias), "--json")
+
+            assert result.exit_code == 0, result.output
+            assert json.loads(result.stdout) == [
+                {
+                    "task_id": selected,
+                    "title": "Task alias-report",
+                    "reported_at": "1970-01-01",
+                    "action": "closed",
+                }
+            ]
+            assert ledger.get_task(selected)["status"] == "dropped"
+            assert ledger.get_task(excluded) == before
+            assert Path(before["source_path"]).read_text() == before["snapshot"]
+
     @pytest.mark.parametrize("flag", ["--project", "--data-dir"])
     def test_close_reported_cli_rejects_scope_before_subcommand(self, tmp_path, monkeypatch, flag):
         alternate = tmp_path / "alternate-data"
@@ -3725,7 +3753,8 @@ class TestDraftCommands:
         assert bare.exit_code == 0 and ledger.get_task(other)["status"] == "dropped"
         assert "[class=unclassified]" in bare.output
 
-    def test_manual_drop_replaces_auto_closure_decision(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("drop_class", ["wrong", None])
+    def test_manual_drop_replaces_auto_closure_decision(self, tmp_path, monkeypatch, drop_class):
         data_dir = tmp_path / "data"
         now = REPORTED_SWEEP_NOW
         monkeypatch.setattr(scout_loop, "time", SimpleNamespace(time=lambda: now + 1))
@@ -3747,27 +3776,29 @@ class TestDraftCommands:
             reopened = closed["snapshot"].replace("\nstatus: dropped\n", "\nstatus: draft\n", 1)
             path.write_text(reopened)
             ledger.upsert_task(parse_task(reopened, path, {}), reopened)
-            assert parse_frontmatter(reopened)["frontmatter"]["closed_by"] == "helmraiser"
+            inherited = parse_frontmatter(reopened)["frontmatter"]
+            assert inherited["closed_by"] == "helmraiser"
+            assert inherited["drop_class"] == "unwanted"
 
-            dropped = runner.invoke(
-                app,
-                [
-                    "drafts",
-                    "drop",
-                    task_id,
-                    "--reason",
-                    "Wrong premise",
-                    "--class",
-                    "wrong",
-                    "--data-dir",
-                    str(data_dir),
-                ],
-            )
+            args = [
+                "drafts",
+                "drop",
+                task_id,
+                "--reason",
+                "Wrong premise",
+                "--data-dir",
+                str(data_dir),
+                "--json",
+            ]
+            if drop_class is not None:
+                args.extend(["--class", drop_class])
+            dropped = runner.invoke(app, args)
             assert dropped.exit_code == 0, dropped.output
+            assert json.loads(dropped.stdout)["class"] == drop_class
             row = ledger.get_task(task_id)
             assert owner_decision(row) == {
                 "decision": "drop",
-                "drop_class": "wrong",
+                "drop_class": drop_class,
                 "reason": "Wrong premise",
                 "decided_at": now + 1,
             }
@@ -3775,6 +3806,10 @@ class TestDraftCommands:
             meta = parse_frontmatter(row["snapshot"])["frontmatter"]
             assert "closed_by" not in meta
             assert meta["report_reason"] == "Later"
+            if drop_class is None:
+                assert "drop_class" not in meta
+            else:
+                assert meta["drop_class"] == drop_class
 
     @pytest.mark.parametrize("classification", ["wrong", "unwanted", "duplicate", "unusable"])
     @pytest.mark.parametrize("as_json", [True, False])

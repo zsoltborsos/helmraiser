@@ -3434,10 +3434,18 @@ a branch that already points elsewhere is refused (exit 1).
 
 Run the replay as a live experiment in that directory: set `experiment` in config,
 `helmraiser experiment start --data-dir <dir>`, `helmraiser worker start --data-dir <dir>`,
-then pick each pair blind (§12 of the helmraiser-tasks skill) with
-`helmraiser pick <task> X|Y|tie --no-deliver --data-dir <dir>` and `helmraiser reject` the
-undelivered winner to free its project's slot. `helmraiser experiment report --data-dir <dir>`
-scores it. Reject removes the worktree; the run branches and replay branches stay in each project until removed.
+then judge each pair blind (§12 of the helmraiser-tasks skill), using
+`helmraiser pick-packet <task> --data-dir <dir>` to get the packet. Use the judge's `X`,
+`Y`, or `tie` as `<choice>`. After a successful pick, use the winner run ID it reports
+(even on a tie) and the same replay `<dir>` for `reject` to free the project's slot:
+
+```sh
+helmraiser pick <task> <choice> --reason "<the judge's reason>" --judge "<judge identity>" --no-deliver --data-dir <dir>
+helmraiser reject <winner-run-id> --data-dir <dir>
+```
+
+`helmraiser experiment report --data-dir <dir>` scores the replay. Reject removes the
+worktree; the run branches and replay branches stay in each project until removed.
 
 ### Omarchy widget
 

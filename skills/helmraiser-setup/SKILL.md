@@ -17,9 +17,11 @@ root is two directories above it. Read `docs/reference.md`'s **Models setup** se
 Resolve these paths against the clone, not the current working directory.
 
 Read `$HELMRAISER_CONFIG_DIR/config.json` when that variable is set, otherwise
-`~/.helmraiser/config.json`, if it exists. Inspect it before invoking Helmraiser commands:
-Helmraiser can replace malformed JSON with defaults. Preserve malformed content and
-agree a repair with the user first.
+`~/.helmraiser/config.json`, if it exists. Inspect it before invoking Helmraiser commands.
+Helmraiser creates defaults only when `config.json` is missing. If the existing file
+cannot be parsed as a JSON object, Helmraiser reports an error naming the file and
+leaves it unchanged. Preserve the original and agree a repair with the user before
+editing.
 
 Run `pi --list-models` and check proposed IDs with
 `pi auth check --model <provider/model>`. If models or authentication are insufficient,

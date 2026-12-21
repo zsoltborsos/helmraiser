@@ -771,9 +771,10 @@ Without a working `srt`, intake refuses to ask the model unless
 `isolation.intake_unsandboxed` is `true` in `~/.helmraiser/config.json`.
 
 Before accepting with `--yes`, use `helmraiser intake <file> --check`. A fresh check uses a
-throwaway worktree at the commit of the task's local `base:` branch (`refs/heads/<base>`, the
-branch a run starts from), or committed HEAD when the task has no `base:`. It uses the
-project's [verify host](#preflight-and-acceptance-checks) when opted in, with local fallback.
+throwaway worktree at the committed tip of the task's local `base:` branch (`refs/heads/<base>`).
+If the task omits `base:`, it uses the project's `[defaults].base`. If no branch is selected,
+it uses the primary checkout's committed HEAD. It uses the project's
+[verify host](#preflight-and-acceptance-checks) when opted in, with local fallback.
 Check-only never opens an editor or writes to the ledger, and leaves an already-valid file
 byte-for-byte unchanged. Like other intake modes, it checks for reported status in the task
 file and any existing ledger before proceeding. If intake needs a model proposal, it saves

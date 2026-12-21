@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import subprocess
 import time
 from datetime import UTC, datetime
@@ -160,7 +161,7 @@ def test_progress_json_and_text(
             "pending": "merge",
         },
     ]
-    promote = f"helmraiser drafts promote {reported}"
+    promote = f"helmraiser drafts promote {shlex.quote(reported)}"
     assert data["drafts"] == {
         "reported": [
             {
@@ -215,6 +216,29 @@ def test_progress_json_and_text(
     )
     assert current.exit_code == 0, current.output
     assert [line for line in current.stdout.splitlines() if line in SECTIONS] == ["In flight"]
+
+
+def test_progress_promote_command_quotes_full_task_id(tmp_path: Path, git_init) -> None:
+    repo = tmp_path / "Owner's project"
+    repo.mkdir()
+    git_init(repo)
+    data_dir = tmp_path / "data"
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        task_id = _task(
+            ledger,
+            repo,
+            "follow-up",
+            "Write a follow-up",
+            source="scout abc",
+            status="reported",
+            reported_at=datetime.now(UTC).isoformat(),
+            report_reason="Wait for owner input",
+        )
+
+    result = runner.invoke(app, ["progress", str(repo), "--data-dir", str(data_dir), "--json"])
+    assert result.exit_code == 0, result.output
+    (draft,) = json.loads(result.stdout)["drafts"]["reported"]
+    assert shlex.split(draft["promote_command"]) == ["helmraiser", "drafts", "promote", task_id]
 
 
 def test_progress_empty_sections(tmp_project: Path, tmp_path: Path) -> None:

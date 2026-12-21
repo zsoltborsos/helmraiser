@@ -576,6 +576,32 @@ def test_progress_ignores_unrecognized_plan_files(ledger: Ledger, tmp_project: P
     }
 
 
+def test_progress_omits_plan_file_deleted_at_head(ledger: Ledger, tmp_project: Path) -> None:
+    tasks = tmp_project / "TASKS.md"
+    issues = tmp_project / "docs/known-issues.md"
+    issues.parent.mkdir()
+    tasks.write_text("### T-1 Keep tracking this task\n")
+    issues.write_text("### KI-1 Missing total\n- Status: open\n")
+    _commit_at(tmp_project, "Start tracking the plan", OLD, amend=True)
+    tasks.unlink()
+    issues.write_text("### KI-1 Missing total\n- Status: fixed\n")
+    _commit_at(tmp_project, "Remove task file and fix issue", NOW)
+
+    assert build_progress(ledger, tmp_project, now=NOW)["plan"] == {
+        "known_issues": {
+            "opened": [],
+            "status_changed": [
+                {
+                    "id": "KI-1",
+                    "title": "Missing total",
+                    "old_status": "open",
+                    "new_status": "fixed",
+                },
+            ],
+        },
+    }
+
+
 def test_progress_plan_without_earlier_commit(ledger: Ledger, tmp_project: Path) -> None:
     (tmp_project / "TASKS.md").write_text("### T-1 First task\n")
     head = _commit_at(tmp_project, "Start the plan", CUTOFF, amend=True)

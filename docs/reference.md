@@ -3093,8 +3093,8 @@ The JSON object has these fields:
   run is already terminal is not in flight or counted as landed just for being open.
 - `drafts`: `reported` rows `{title, reason, promote_command}` and `dropped` rows
   `{title, class, reason}` (`class` can be `null`). Each list uses the latest recorded
-  transition of its kind, even if the draft has since moved on. The copied promote
-  command works only while the draft is still reported.
+  transition of its kind, even if the draft has since moved on. The promote command
+  shell-quotes the full task ID and works only while the draft is still reported.
 - `other_commits`: `{sha, subject, committed_at}` on the primary checkout's current
   branch, oldest first by committer time. It excludes commits in any confirmed landed
   run's recorded `base_commit..head_commit` range for this project, even if the run
@@ -3105,8 +3105,9 @@ The JSON object has these fields:
   `### T-<n> <title>` headings in `TASKS.md`. `known_issues` has `opened` rows
   `{id, title, status}` and `status_changed` rows `{id, title, old_status, new_status}`, from
   `### KI-<n>` headings with `- Status:` or `- **Status:**` lines in `docs/known-issues.md`.
-  With no earlier commit or an absent file, that side is treated as empty. Unreadable
-  or unrecognized files and categories without changes are omitted.
+  With no earlier commit or a file absent from that commit, the baseline is empty.
+  Files absent at `HEAD`, unreadable or unrecognized files, and categories without
+  changes are omitted.
 
 ### Compacting the ledger
 

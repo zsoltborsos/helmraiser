@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import time
 from collections import defaultdict
@@ -139,7 +140,7 @@ def _draft_summary(
                     {
                         "title": task["title"],
                         "reason": str(frontmatter.get("report_reason") or ""),
-                        "promote_command": f"helmraiser drafts promote {task['task_id']}",
+                        "promote_command": f"helmraiser drafts promote {shlex.quote(task['task_id'])}",
                     },
                 )
             )
@@ -327,13 +328,17 @@ def _read_plan_file(
     revision: str | None,
     path: str,
     parse: Callable[[str], dict[str, dict[str, str]] | None],
+    *,
+    missing_as_empty: bool = False,
 ) -> dict[str, dict[str, str]] | None:
     if revision is None:
         return {}  # No baseline commit.
     contents = _git(project, "show", f"{revision}:{path}")
     if contents is None:
-        # An absent path is an empty side of the comparison, not a corrupt revision.
-        return {} if _git(project, "ls-tree", revision, "--", path) == b"" else None
+        # Only a file absent from the baseline is treated as empty, not an unreadable file.
+        if missing_as_empty and _git(project, "ls-tree", revision, "--", path) == b"":
+            return {}
+        return None
     try:
         return parse(contents.decode("utf-8"))
     except UnicodeDecodeError:
@@ -354,9 +359,11 @@ def _plan_changes(
         ("tasks", "TASKS.md", _parse_tasks),
         ("known_issues", "docs/known-issues.md", _parse_issues),
     ):
-        before = _read_plan_file(project, previous, path, parse)
         after = _read_plan_file(project, head, path, parse)
-        if before is None or after is None:
+        if after is None:
+            continue
+        before = _read_plan_file(project, previous, path, parse, missing_as_empty=True)
+        if before is None:
             continue
         ordered_ids = sorted(
             before.keys() | after.keys(), key=lambda key: (int(key.split("-")[1]), key)

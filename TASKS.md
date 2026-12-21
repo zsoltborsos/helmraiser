@@ -166,17 +166,6 @@ them unpaired, with a test.
 
 ## Scouts
 
-### T-48 Make triage weigh who is affected; separate gate holds in agreement stats
-- Status: doing
-- Updated: 2026-12-20
-
-**Evidence:** first agreement figures: 46% over 28 owner-decided drafts, none queued that the
-owner dropped as `wrong`. Most disagreements are real-but-rare defects triage would queue, and
-size `M` or high-risk drafts the owner queued by hand that triage correctly holds back.
-
-**Acceptance:** the triage rubric asks who hits the problem in normal use today; stats count
-gate-held drafts separately from value disagreements (queued as `triage-value-rubric`).
-
 ### T-16 More scout lenses and a package-health check
 - Status: next
 - Updated: 2026-12-16

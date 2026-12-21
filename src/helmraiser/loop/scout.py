@@ -11,11 +11,12 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, Required, TypedDict
 
-from helmraiser.ledger.db import Ledger
+from helmraiser.config import DEFAULT_REPORTED_CLOSE_DAYS, validate_run_limit
+from helmraiser.ledger.db import Ledger, project_key
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.leeboard import find_lb, lb_environment, leeboard_identity
 from helmraiser.loop import spend
@@ -651,8 +652,72 @@ def promote_draft(ledger: Ledger, task: str, now: float | None = None) -> dict[s
     )
 
 
+def close_stale_reported(
+    ledger: Ledger,
+    config: dict[str, Any],
+    *,
+    project: str | Path | None = None,
+    now: float | None = None,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Close reports past the configured age, retaining their report metadata."""
+    days = validate_run_limit(
+        _routing_scout(config).get("reported_close_days", DEFAULT_REPORTED_CLOSE_DAYS),
+        key="routing.scout.reported_close_days",
+    )
+    timestamp = time.time() if now is None else now
+    project_filter = project_key(project) if project is not None else None
+    rows = ledger.list_tasks(status="reported", project=project_filter)
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        reported_at = parse_frontmatter(row["snapshot"])["frontmatter"].get("reported_at")
+        if isinstance(reported_at, date):
+            reported_at = reported_at.isoformat()
+        if not isinstance(reported_at, str):
+            continue
+        try:
+            reported = datetime.fromisoformat(reported_at)
+        except ValueError:
+            continue
+        if reported.tzinfo is None:
+            reported = reported.replace(tzinfo=UTC)
+        if timestamp - reported.timestamp() <= days * 86_400:
+            continue
+
+        entry = {"task_id": row["task_id"], "title": row["title"], "reported_at": reported_at}
+        if dry_run:
+            results.append({**entry, "action": "would_close"})
+            continue
+        try:
+            current = ledger.get_task(row["task_id"])
+            if current is None or any(
+                current[key] != row[key] for key in ("status", "snapshot", "source_path")
+            ):
+                raise ScoutError(f"reported task changed since selection: {row['task_id']}")
+            _write_draft_transition(
+                ledger,
+                row,
+                "dropped",
+                require_snapshot_match=True,
+                drop_class="unwanted",
+                drop_reason=f"reported {reported.date()} and not promoted within {days} days",
+                dropped_at=datetime.fromtimestamp(timestamp, tz=UTC).isoformat(),
+                closed_by="helmraiser",
+            )
+        except (ScoutError, sqlite3.Error) as exc:
+            results.append({**entry, "action": "error", "error": str(exc)})
+        else:
+            results.append({**entry, "action": "closed"})
+    return results
+
+
 def _write_draft_transition(
-    ledger: Ledger, row: dict[str, Any], status: str, **fields: str
+    ledger: Ledger,
+    row: dict[str, Any],
+    status: str,
+    *,
+    require_snapshot_match: bool = False,
+    **fields: str,
 ) -> dict[str, Any]:
     source = Path(row["source_path"])
     try:
@@ -665,6 +730,8 @@ def _write_draft_transition(
         dequeued = spec.status == "queued" and row["status"] == "draft" and text == row["snapshot"]
         if spec.status != row["status"] and not dequeued:
             raise ScoutError(f"draft file status does not match ledger task {row['task_id']}")
+        if require_snapshot_match and text != row["snapshot"]:
+            raise ScoutError(f"draft file does not match ledger snapshot for {row['task_id']}")
 
         frontmatter = parse_frontmatter(text)["frontmatter"]
         frontmatter.update(status=status, **fields)

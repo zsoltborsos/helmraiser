@@ -27,14 +27,17 @@ from helmraiser.loop.scout import (
     _state_documents,
     build_scout_prompt,
     classify_preflight_step,
+    close_stale_reported,
     collect_scout_inputs,
     draft_acceptance_scope_hash,
     draft_drop_class,
     drop_draft,
     normalize_scout_preflight,
     parse_candidates,
+    promote_draft,
     render_draft,
     render_scout_report,
+    report_draft,
 )
 from helmraiser.loop.scout_findings import collect_review_findings
 from helmraiser.loop.scout_state import draft_staleness, head_commit
@@ -46,6 +49,7 @@ from helmraiser.utils.markdown import parse_frontmatter, serialize_frontmatter
 from tests.conftest import FakeLb, FakePi
 from tests.loop.test_preflight import srt_calls
 from tests.loop.test_preflight import srt_log as _srt_log_fixture  # noqa: F401
+from tests.loop.test_scout_triage import seed_draft as seed_task_file
 
 runner = CliRunner()
 
@@ -951,6 +955,9 @@ def seed_draft(ledger: Ledger, repo: Path, **overrides: object) -> str:
     path.write_text(text)
     spec = parse_task(text, path.resolve(), {})
     return ledger.upsert_task(spec, text)
+
+
+REPORTED_SWEEP_NOW = datetime(2026, 1, 10, tzinfo=UTC).timestamp()
 
 
 def seed_scouted_draft(ledger: Ledger, repo: Path, commit: str | None, **overrides: object) -> str:
@@ -3693,6 +3700,130 @@ class TestDraftCommands:
         else:
             assert f"reported {task_id}: Not now" in result.output
 
+    def test_close_stale_reported_uses_strict_cutoff_and_preserves_report(self, tmp_path: Path):
+        ledger = Ledger(tmp_path / "data" / "helmraiser.db")
+        project = tmp_path / "project"
+        now = REPORTED_SWEEP_NOW
+        config = {"routing": {"scout": {"reported_close_days": 7}}}
+        cutoff = now - 7 * 86_400
+        stale = seed_draft(ledger, project, id="stale", title="Report to keep")
+        path = Path(ledger.get_task(stale)["source_path"])
+        path.write_bytes(path.read_bytes() + b"\n\r\n")
+        report = report_draft(ledger, stale, "Not now", now=cutoff - 1)
+        for slug, reported_at in (
+            ("boundary", cutoff),
+            ("recent", cutoff + 1),
+            ("future", now + 1),
+            ("promoted", cutoff - 1),
+        ):
+            task_id = seed_draft(ledger, project, id=slug)
+            report_draft(ledger, task_id, "Not now", now=reported_at)
+            if slug == "promoted":
+                promote_draft(ledger, task_id, now=now)
+        seed_task_file(ledger, project, None, "no-timestamp", status="reported")
+        seed_task_file(
+            ledger,
+            project,
+            None,
+            "bad-timestamp",
+            status="reported",
+            metadata="reported_at: soon\n",
+        )
+        seed_task_file(
+            ledger,
+            project,
+            None,
+            "numeric-timestamp",
+            status="reported",
+            metadata="reported_at: 1\n",
+        )
+        before = ledger.list_tasks()
+        files = {Path(row["source_path"]): Path(row["source_path"]).read_bytes() for row in before}
+        entry = {"task_id": stale, "title": "Report to keep", "reported_at": report["reported_at"]}
+
+        assert close_stale_reported(ledger, config, project=project, now=now, dry_run=True) == [
+            {**entry, "action": "would_close"}
+        ]
+        assert ledger.list_tasks() == before
+        assert all(file.read_bytes() == text for file, text in files.items())
+
+        assert close_stale_reported(ledger, config, project=str(project), now=now) == [
+            {**entry, "action": "closed"}
+        ]
+        closed = ledger.get_task(stale)
+        assert closed["status"] == "dropped"
+        assert path.read_bytes() == closed["snapshot"].encode()
+        assert path.read_bytes().split(b"---\n", 2)[2] == files[path].split(b"---\n", 2)[2]
+        assert parse_frontmatter(closed["snapshot"])["frontmatter"] == {
+            **parse_frontmatter(files[path].decode())["frontmatter"],
+            "status": "dropped",
+            "report_reason": "Not now",
+            "reported_at": report["reported_at"],
+            "drop_class": "unwanted",
+            "drop_reason": "reported 2026-01-02 and not promoted within 7 days",
+            "dropped_at": "2026-01-10T00:00:00+00:00",
+            "closed_by": "helmraiser",
+        }
+        assert all(
+            ledger.get_task(row["task_id"]) == row for row in before if row["task_id"] != stale
+        )
+        assert all(file.read_bytes() == text for file, text in files.items() if file != path)
+        assert close_stale_reported(ledger, config, now=now) == []
+
+    @pytest.mark.parametrize(
+        "stored, expected",
+        [
+            ("2025-12-01", "2025-12-01"),
+            ("2025-12-01 23:50:00 -05:00", "2025-12-01T23:50:00-05:00"),
+            ("'2025-12-01T23:50'", "2025-12-01T23:50"),
+        ],
+    )
+    def test_close_stale_reported_accepts_iso_and_yaml_timestamps(self, tmp_path, stored, expected):
+        ledger = Ledger(tmp_path / "data" / "helmraiser.db")
+        task_id = seed_task_file(
+            ledger, tmp_path, None, status="reported", metadata=f"reported_at: {stored}\n"
+        )
+        assert close_stale_reported(ledger, {}, now=REPORTED_SWEEP_NOW) == [
+            {
+                "task_id": task_id,
+                "title": "Task draft-id",
+                "reported_at": expected,
+                "action": "closed",
+            }
+        ]
+        meta = parse_frontmatter(ledger.get_task(task_id)["snapshot"])["frontmatter"]
+        assert meta["drop_reason"] == "reported 2025-12-01 and not promoted within 30 days"
+
+    def test_close_stale_reported_continues_after_file_mismatch(self, tmp_path: Path):
+        ledger = Ledger(tmp_path / "data" / "helmraiser.db")
+        mismatch = seed_draft(ledger, tmp_path, id="edited", title="Edited report")
+        valid = seed_draft(ledger, tmp_path, id="untouched", title="Untouched report")
+        for task_id in (mismatch, valid):
+            report_draft(ledger, task_id, "Later", now=0)
+        before = ledger.get_task(mismatch)
+        path = Path(before["source_path"])
+        edited = path.read_bytes() + b"\nEdited after reporting.\n"
+        path.write_bytes(edited)
+
+        assert close_stale_reported(ledger, {}, now=REPORTED_SWEEP_NOW) == [
+            {
+                "task_id": mismatch,
+                "title": "Edited report",
+                "reported_at": "1970-01-01T00:00:00+00:00",
+                "action": "error",
+                "error": f"draft file does not match ledger snapshot for {mismatch}",
+            },
+            {
+                "task_id": valid,
+                "title": "Untouched report",
+                "reported_at": "1970-01-01T00:00:00+00:00",
+                "action": "closed",
+            },
+        ]
+        assert path.read_bytes() == edited
+        assert ledger.get_task(mismatch) == before
+        assert ledger.get_task(valid)["status"] == "dropped"
+
     def test_report_rejects_wrong_task_and_blank_reason(self, tmp_path: Path):
         data_dir = tmp_path / "data"
         ledger = Ledger(data_dir / "helmraiser.db")
@@ -3977,8 +4108,10 @@ class TestDraftCommands:
         assert f"promoted {task_id}" in run("drafts", "promote", task_id)
         assert json.loads(status_path.read_text())["drafts"] == {str(tmp_path): 1}
 
+    @pytest.mark.parametrize("auto_closed", [False, True])
     def test_reported_draft_still_blocks_duplicate_scout_candidates(
         self,
+        auto_closed: bool,
         tmp_project: Path,
         tmp_path: Path,
         fake_pi: FakePi,
@@ -3992,6 +4125,14 @@ class TestDraftCommands:
             app, ["drafts", "report", task_id, "--reason", "Later", "--data-dir", str(data_dir)]
         )
         assert report.exit_code == 0, report.output
+        if auto_closed:
+            reported_at = parse_frontmatter(ledger.get_task(task_id)["snapshot"])["frontmatter"][
+                "reported_at"
+            ]
+            after_cutoff = datetime.fromisoformat(reported_at).timestamp() + 31 * 86_400
+            assert [
+                entry["action"] for entry in close_stale_reported(ledger, {}, now=after_cutoff)
+            ] == ["closed"]
         before = ledger.get_task(task_id)
         items = [
             candidate(id="remember", title="Reworded issue"),
@@ -4009,7 +4150,7 @@ class TestDraftCommands:
         assert payload["written_task_ids"] == [f"{project_slug(tmp_project)}:fresh"]
         assert (tmp_project / ".helmraiser/tasks/fresh.md").is_file()
         assert ledger.get_task(task_id) == before
-        assert before["status"] == "reported"
+        assert before["status"] == ("dropped" if auto_closed else "reported")
         assert Path(before["source_path"]).read_text() == before["snapshot"]
 
 

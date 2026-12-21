@@ -39,6 +39,7 @@ from helmraiser.config import save_config
 from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.loop import admission, spend
 from helmraiser.loop.batch import snapshot_items
+from helmraiser.loop.scout import report_draft
 from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.storage.state import StateManager
 from helmraiser.task.loader import render_task
@@ -49,6 +50,7 @@ from tests.cli.test_held_base_sync import seed_pr_dependency_chain, stub_sync
 from tests.conftest import FakePi, configured_test_config
 from tests.ledger.test_db import busy_error, make_spec, run_row
 from tests.loop.test_reconcile import FakeController
+from tests.loop.test_scout_triage import seed_draft
 
 runner = CliRunner()
 
@@ -907,6 +909,135 @@ class TestIdle:
         starts = [entry["at"] for entry in harness.spawned]
         assert len(starts) == 2 and starts[1] - starts[0] >= NO_RUN_BACKOFF_S
         assert result.outcomes == []
+
+
+class TestReportedDraftSweep:
+    def test_watch_closes_only_in_scope_on_periodic_sweep(
+        self, ledger, data_dir, harness, tmp_path, monkeypatch, capsys
+    ):
+        now = 10 * 86_400
+        broken, active, excluded = (
+            tmp_path / name for name in ("a-broken", "b-active", "c-excluded")
+        )
+        edited = seed_draft(ledger, broken, None, "edited")
+        boundary = seed_draft(ledger, active, None, "boundary")
+        out_of_scope = seed_draft(ledger, excluded, None, "outside")
+        report_draft(ledger, edited, "Later", now=0)
+        report = report_draft(ledger, boundary, "Later", now=now - 2 * 86_400)
+        report_draft(ledger, out_of_scope, "Later", now=0)
+        unchanged = ledger.get_task(edited)
+        path = Path(unchanged["source_path"])
+        edited_bytes = path.read_bytes() + b"\nOwner edit\n"
+        path.write_bytes(edited_bytes)
+        assert ledger.list_runs() == []
+
+        monkeypatch.setattr(supervisor, "WORKTREE_SWEEP_INTERVAL_S", 3)
+        publications = []
+        write_status = supervisor.write_status
+
+        def publish(db, directory):
+            publications.append((harness.now, db.get_task(boundary)["status"]))
+            write_status(db, directory)
+
+        monkeypatch.setattr(supervisor, "write_status", publish)
+
+        def before_sweep():
+            assert ledger.get_task(boundary)["status"] == "reported"
+            assert publications == [(0, "reported")]
+
+        def stop_after_sweep():
+            assert ledger.get_task(boundary)["status"] == "dropped"
+            assert publications == [(0, "reported"), (3, "dropped")]
+            (data_dir / "worker.stop").touch()
+
+        harness.hooks.update({1: before_sweep, 2: before_sweep, 4: stop_after_sweep})
+        worker, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            poll_s=1,
+            scope=ProjectScope.of(exclude=[excluded]),
+            run_config={"routing": {"scout": {"reported_close_days": 2}}},
+            wall_clock=lambda: now + harness.now,
+        )
+
+        assert worker.run().stopped
+        assert publications == [(0, "reported"), (3, "dropped"), (4, "dropped")]
+        assert ledger.get_task(out_of_scope)["status"] == "reported"
+        assert ledger.get_task(edited) == unchanged
+        assert path.read_bytes() == edited_bytes
+        assert worker.backoff == {} and worker.errors == {}
+        assert not harness.children
+        output = events(capsys.readouterr().out)
+        assert [event for event in output if "closed_reported" in event] == [
+            {
+                "closed_reported": [
+                    {
+                        "task_id": boundary,
+                        "title": "Task boundary",
+                        "reported_at": report["reported_at"],
+                        "action": "closed",
+                    }
+                ]
+            }
+        ]
+        error = {
+            "reported_close_error": f"draft file does not match ledger snapshot for {edited}",
+            "project": str(broken),
+            "task_id": edited,
+        }
+        assert [event for event in output if "reported_close_error" in event] == [error, error]
+        assert output.index(error) < next(
+            i for i, event in enumerate(output) if "closed_reported" in event
+        )
+
+    def test_non_watch_leaves_stale_report_alone(self, ledger, data_dir, harness, tmp_path):
+        task_id = seed_draft(ledger, tmp_path / "project", None)
+        report_draft(ledger, task_id, "Later", now=0)
+        before = ledger.get_task(task_id)
+
+        supervise(ledger, data_dir, harness, wall_clock=lambda: 31 * 86_400)
+
+        assert ledger.get_task(task_id) == before
+        assert Path(before["source_path"]).read_text() == before["snapshot"]
+
+    @pytest.mark.parametrize("fail_at", ["discovery", "status"])
+    def test_reported_sweep_failure_does_not_stop_worktree_cleanup(
+        self, ledger, data_dir, harness, tmp_path, monkeypatch, capsys, fail_at
+    ):
+        project = tmp_path / "run-project"
+        run_task = queue(ledger, project, "worked")
+        ledger.create_run(run_row("r1", run_task, str(project), status="failed"))
+        report = seed_draft(ledger, tmp_path / "report-project", None)
+        report_draft(ledger, report, "Later", now=0)
+        cleaned = []
+        monkeypatch.setattr(
+            supervisor,
+            "clean_worktrees",
+            lambda db, **kwargs: cleaned.append(kwargs["project"]) or [],
+        )
+
+        def fail(*args, **kwargs):
+            raise OSError(f"{fail_at} failed")
+
+        if fail_at == "discovery":
+            monkeypatch.setattr(ledger, "list_tasks", fail)
+        else:
+            monkeypatch.setattr(supervisor, "write_status", fail)
+        worker, _ = make_supervisor(
+            ledger, data_dir, harness, watch=True, wall_clock=lambda: 31 * 86_400
+        )
+        worker._sweep_worktrees()
+
+        assert cleaned == [project]
+        assert ledger.get_task(report)["status"] == (
+            "reported" if fail_at == "discovery" else "dropped"
+        )
+        (error,) = [
+            event for event in events(capsys.readouterr().out) if "reported_close_error" in event
+        ]
+        assert error["reported_close_error"] == f"{fail_at} failed"
 
 
 class TestScoutSupervisor:

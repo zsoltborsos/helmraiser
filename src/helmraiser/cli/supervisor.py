@@ -680,6 +680,7 @@ class Supervisor:
         ):
             return
         self.last_worktree_sweep = now
+        self._sweep_reported_drafts()
         try:
             busy = {child.project for child in self.children}
             projects = sorted(
@@ -728,6 +729,64 @@ class Supervisor:
                 self._say(
                     {"maintenance_error": str(exc), "project": project},
                     f"git maintenance failed for {project}: {exc}",
+                )
+
+    def _sweep_reported_drafts(self) -> None:
+        try:
+            from helmraiser.loop.scout import close_stale_reported
+
+            projects = sorted(
+                {
+                    row["project"]
+                    for row in self.ledger.list_tasks(status="reported")
+                    if self.scope.matches(row["project"])
+                }
+            )
+        except Exception as exc:
+            self._say({"reported_close_error": str(exc)}, f"reported draft sweep failed: {exc}")
+            return
+
+        now = self.wall_clock()
+        any_closed = False
+        for project in projects:
+            try:
+                entries = close_stale_reported(
+                    self.ledger, self.run_config, project=project, now=now
+                )
+            except Exception as exc:
+                self._say(
+                    {"reported_close_error": str(exc), "project": project},
+                    f"reported draft sweep failed for {project}: {exc}",
+                )
+                continue
+            closed = [entry for entry in entries if entry["action"] == "closed"]
+            if closed:
+                any_closed = True
+                self._say(
+                    {"closed_reported": closed},
+                    "\n".join(
+                        " ".join(
+                            f"closed {entry['task_id']} {entry['title']} "
+                            f"(reported at {entry['reported_at']})".splitlines()
+                        )
+                        for entry in closed
+                    ),
+                )
+            for entry in entries:
+                if entry["action"] == "error":
+                    task_id, error = entry["task_id"], entry["error"]
+                    self._say(
+                        {"reported_close_error": error, "project": project, "task_id": task_id},
+                        f"reported draft close failed for {task_id}: {error}",
+                    )
+
+        if any_closed:
+            try:
+                write_status(self.ledger, self.data_dir)
+            except Exception as exc:
+                self._say(
+                    {"reported_close_error": str(exc), "stage": "status"},
+                    f"status write after closing reported drafts failed: {exc}",
                 )
 
     def _batches_enabled(self) -> bool:

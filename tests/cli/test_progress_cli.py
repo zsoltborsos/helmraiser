@@ -198,7 +198,7 @@ def test_progress_json_and_text(
         "[scout] Build the report",
         "[manual] Document the report",
         "[manual] Review the guide",
-        "1 files, +2/-1",
+        "files changed: 1, +2/-1",
         "pending merge approval",
         "Make the report easier to use.",
         url,
@@ -244,6 +244,22 @@ def test_progress_invalid_input(tmp_project: Path, tmp_path: Path) -> None:
     assert json.loads(result.stdout) == {
         "error": "--since must look like 24h, 7d or 30d (got 'week')"
     }
+    assert not missing.exists()
+
+    result = runner.invoke(
+        app,
+        [
+            "progress",
+            str(tmp_project),
+            "--data-dir",
+            str(missing),
+            "--since",
+            "10000000000d",
+            "--json",
+        ],
+    )
+    assert result.exit_code == 2, result.output
+    assert set(json.loads(result.stdout)) == {"error"}
     assert not missing.exists()
 
     result = runner.invoke(

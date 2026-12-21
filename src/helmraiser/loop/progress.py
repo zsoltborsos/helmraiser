@@ -490,13 +490,13 @@ def render_progress(data: dict[str, Any]) -> str:
         lines += ["", "Landed"]
         for run in data["landed"]:
             diff = (
-                f"{run['files_changed']} files, +{run['insertions']}/-{run['deletions']}"
+                f"files changed: {run['files_changed']}, +{run['insertions']}/-{run['deletions']}"
                 if run["files_changed"] is not None
                 else "diff unavailable"
             )
             lines.append(
                 f"- [{run['source']}] {run['title']} ({run['run_id']}) — "
-                f"${run['cost_usd']:.4f}, {run['review_rounds']} review rounds, {diff}"
+                f"${run['cost_usd']:.4f}, review rounds: {run['review_rounds']}, {diff}"
             )
             if run["why"]:
                 lines.append(f"  Why: {run['why']}")

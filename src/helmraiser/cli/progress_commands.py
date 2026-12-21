@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import typer
@@ -21,13 +23,15 @@ def progress(
     from helmraiser.loop.progress import ProgressProjectError, build_progress, render_progress
     from helmraiser.loop.report import parse_since
 
+    now = time.time()
     try:
-        parse_since(since)
-    except (ValueError, OverflowError) as exc:
+        # The cutoff must also fit in a UTC ISO timestamp for the report.
+        datetime.fromtimestamp(now - parse_since(since), UTC)
+    except (ValueError, OverflowError, OSError) as exc:
         commands._fail(str(exc), as_json=as_json, code=commands.EXIT_VALIDATION)
     try:
         with commands._ledger(data_dir, read_only=True) as ledger:
-            data = build_progress(ledger, repo, since=since)
+            data = build_progress(ledger, repo, since=since, now=now)
     except ProgressProjectError as exc:
         commands._fail(str(exc), as_json=as_json, code=commands.EXIT_VALIDATION)
     except (sqlite3.Error, OSError, ValueError) as exc:

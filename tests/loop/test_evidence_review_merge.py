@@ -13,9 +13,10 @@ import pytest
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop.abort import abort_run
-from helmraiser.loop.evidence import expand_artifacts, run_evidence
+from helmraiser.loop.evidence import EvidenceResult, expand_artifacts, run_evidence
 from helmraiser.loop.merge import MergeDecision, decide
 from helmraiser.loop.review import EVIDENCE_INLINE_LIMIT, build_review_prompt, parse_verdict
+from helmraiser.loop.verify import VerifyResult
 from helmraiser.task.model import EvidenceStep, TaskSpec
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
@@ -51,6 +52,14 @@ def _review_prompt(make_task, evidence_dir: Path) -> str:
         evidence_results=[],
         evidence_dir=evidence_dir,
     )
+
+
+def _linked_readable_copy(prompt: str, label: str) -> Path:
+    prefix = f"- {label}: `"
+    links = [line for line in prompt.splitlines() if line.startswith(prefix)]
+    assert len(links) == 1, links
+    assert links[0].endswith("`")
+    return Path(links[0][len(prefix) : -1])
 
 
 def _summary_block(prompt: str, rel: str = "junit.xml") -> str:
@@ -269,6 +278,7 @@ def test_review_prompt_junit_malformed_falls_back(make_task, tmp_path: Path):
     assert "JUnit summary" not in prompt
     assert "readable copy" not in prompt
     assert not (evidence_dir / "junit.xml.readable.txt").exists()
+    assert not list(tmp_path.glob("review-readable-*"))
     assert junit.read_bytes() == original
 
 
@@ -343,12 +353,8 @@ def test_review_prompt_junit_summary_respects_inline_budget(
     available = limit if mode == "per_file" else 2000 - filler_bytes
     assert len(excerpt.encode("utf-8")) <= available
     assert "truncated" in excerpt
-    sidecar = evidence_dir / "junit.xml.readable.txt"
-    if not sidecar.exists():
-        candidates = sorted(evidence_dir.glob("junit.xml.readable*.txt"))
-        assert candidates, "expected a readable summary sidecar"
-        sidecar = candidates[0]
-    assert str(sidecar.resolve()) in prompt
+    sidecar = _linked_readable_copy(prompt, "junit.xml (derived JUnit summary)")
+    assert not sidecar.is_relative_to(evidence_dir)
     sidecar_text = sidecar.read_text(encoding="utf-8")
     for i in range(20):
         assert f"tests.\u00e9.test_\u00e9_{i} [failure]" in sidecar_text
@@ -368,17 +374,24 @@ def test_review_prompt_junit_readable_copy_is_safe(make_task, tmp_path: Path, mo
     junit.write_text(f'<testsuite name="s" tests="20" failures="20">{cases}</testsuite>')
     original = junit.read_bytes()
 
+    label = "junit.xml (derived JUnit summary)"
     first = _review_prompt(make_task, evidence_dir)
+    first_copy = _linked_readable_copy(first, label)
+    summary = first_copy.read_bytes()
     assert conflict.read_text(encoding="utf-8") == "do not touch\n"
-    chosen = evidence_dir / "junit.xml.readable.1.txt"
-    assert chosen.exists()
-    assert str(chosen.resolve()) in first
+    assert "### junit.xml.readable.txt\n```\ndo not touch\n```" in first
 
     second = _review_prompt(make_task, evidence_dir)
-    assert str(chosen.resolve()) in second
-    names = sorted(path.name for path in evidence_dir.glob("*.txt"))
-    assert "junit.xml.readable.txt" in names
-    assert "junit.xml.readable.txt.readable.txt" not in names
+    second_copy = _linked_readable_copy(second, label)
+    assert first_copy != second_copy
+    assert str(first_copy) not in second
+    assert first_copy.read_bytes() == second_copy.read_bytes() == summary
+    for copy in (first_copy, second_copy):
+        assert not copy.is_relative_to(evidence_dir)
+        assert copy.parent.stat().st_mode & 0o077 == 0
+    assert set(evidence_dir.iterdir()) == {junit, conflict}
+    assert "### junit.xml.readable.txt\n```\ndo not touch\n```" in second
+    assert conflict.read_text(encoding="utf-8") == "do not touch\n"
     assert junit.read_bytes() == original
 
 
@@ -411,6 +424,7 @@ def test_review_prompt_junit_readable_write_failure_falls_back(
     assert "unavailable" in prompt
     assert "junit.xml.readable.txt" not in prompt
     assert not (evidence_dir / "junit.xml.readable.txt").exists()
+    assert not list(tmp_path.glob("review-readable-*"))
 
 
 @pytest.mark.parametrize("name", ["big.txt", "data.xml"])
@@ -426,9 +440,9 @@ def test_review_prompt_long_line_readable_copy(make_task, tmp_path: Path, name):
 
     prompt = _review_prompt(make_task, evidence_dir)
 
-    readable = evidence_dir / f"{name}.readable.txt"
+    readable = _linked_readable_copy(prompt, f"{name} readable copy")
     assert f"- {name}: `{path.resolve()}`" in prompt
-    assert f"- {name} readable copy: `{readable.resolve()}`" in prompt
+    assert not readable.is_relative_to(evidence_dir)
     assert readable.exists()
     content = readable.read_text(encoding="utf-8")
     assert all(len(line) <= 2000 for line in content.split("\n"))
@@ -447,9 +461,9 @@ def test_review_prompt_readable_copy_for_total_budget_fallback(
 
     prompt = _review_prompt(make_task, evidence_dir)
 
-    readable = evidence_dir / "long.txt.readable.txt"
+    readable = _linked_readable_copy(prompt, "long.txt readable copy")
     assert f"- long.txt: `{path.resolve()}` (2500 bytes; not inlined)" in prompt
-    assert f"- long.txt readable copy: `{readable.resolve()}`" in prompt
+    assert not readable.is_relative_to(evidence_dir)
     assert readable.exists()
 
 
@@ -465,6 +479,7 @@ def test_review_prompt_short_lines_need_no_readable_copy(make_task, tmp_path: Pa
     assert f"- log.txt: `{path.resolve()}`" in prompt
     assert "readable copy" not in prompt
     assert not (evidence_dir / "log.txt.readable.txt").exists()
+    assert not list(tmp_path.glob("review-readable-*"))
 
 
 @pytest.mark.parametrize(
@@ -481,6 +496,7 @@ def test_review_prompt_binary_evidence_has_no_readable_copy(make_task, tmp_path:
     assert f"- blob.bin: `{path.resolve()}`" in prompt
     assert "readable copy" not in prompt
     assert not (evidence_dir / "blob.bin.readable.txt").exists()
+    assert not list(tmp_path.glob("review-readable-*"))
 
 
 def test_review_prompt_readable_copy_handles_write_failure(make_task, tmp_path: Path, monkeypatch):
@@ -503,6 +519,87 @@ def test_review_prompt_readable_copy_handles_write_failure(make_task, tmp_path: 
     assert f"- long.txt: `{path.resolve()}` (60000 bytes; not inlined)" in prompt
     assert "readable copy" not in prompt
     assert not (evidence_dir / "long.txt.readable.txt").exists()
+    assert not list(tmp_path.glob("review-readable-*"))
+
+
+@pytest.mark.parametrize(
+    ("filename", "label"),
+    [
+        ("report.txt", "report.txt readable copy"),
+        ("junit.xml", "junit.xml (derived JUnit summary)"),
+    ],
+)
+def test_review_prompt_excludes_earlier_readable_copies(make_task, tmp_path: Path, filename, label):
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+    source = evidence_dir / filename
+    companion = evidence_dir / f"{filename}.readable.txt"
+    companion_text = "Task-authored companion evidence"
+    companion.write_text(companion_text, encoding="utf-8")
+    task = make_task()
+
+    def large_report(marker: str) -> str:
+        if source.suffix != ".xml":
+            return (marker + " ") * 2000
+        cases = "".join(
+            f'<testcase name="case_{i}"><failure message="{marker} {"x" * 160}"/></testcase>'
+            for i in range(80)
+        )
+        return f'<testsuite name="reports" tests="80" failures="80">{cases}</testsuite>'
+
+    def prompt() -> str:
+        artifacts, missing = expand_artifacts(("**/*",), evidence_dir)
+        return build_review_prompt(
+            task,
+            diff_path=tmp_path / "diff.patch",
+            diff_text="",
+            verify_results=[VerifyResult("checks", True, 0, 0, "Current verify tail")],
+            evidence_results=[
+                EvidenceResult(
+                    name="reports",
+                    ok=True,
+                    exit_code=0,
+                    seconds=0,
+                    artifacts=artifacts,
+                    missing=missing,
+                    tail="Current evidence tail",
+                    criteria="Current review criterion",
+                )
+            ],
+            evidence_dir=evidence_dir,
+        )
+
+    obsolete = "OBSOLETE_REPORT_RESULT"
+    previous = large_report(obsolete)
+    source.write_text(previous, encoding="utf-8")
+    old_link = _linked_readable_copy(prompt(), label)
+    old_bytes = old_link.read_bytes()
+    assert obsolete.encode("utf-8") in old_bytes
+    assert source.read_bytes() == previous.encode("utf-8")
+
+    marker = "CURRENT_SMALL_REPORT_RESULT"
+    content = marker
+    if source.suffix == ".xml":
+        content = f'<testsuite name="{marker}" tests="0" failures="0"/>'
+    source.write_text(content, encoding="utf-8")
+    current = prompt()
+
+    assert str(old_link) not in current, "STALE_REVIEW_COPY_LISTED"
+    assert obsolete not in current
+    if old_link.is_relative_to(evidence_dir):
+        rel = old_link.relative_to(evidence_dir).as_posix()
+        assert f"### {rel}\n" not in current
+        assert f"- {rel}:" not in current
+    assert old_link.read_bytes() == old_bytes
+    assert source.read_bytes() == content.encode("utf-8")
+    assert companion.read_bytes() == companion_text.encode("utf-8")
+    assert f"- {filename}: `{source}`" in current
+    assert companion_text in current
+    assert "Criteria: Current review criterion" in current
+    assert "Current verify tail" in current
+    assert "Current evidence tail" in current
+    assert marker in current
+    assert f"- {label}: `" not in current
 
 
 class TestParseVerdict:

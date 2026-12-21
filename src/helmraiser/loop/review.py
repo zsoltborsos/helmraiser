@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import tempfile
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -145,28 +147,25 @@ def _wrap_readable_text(text: str) -> str:
     return "\n".join(wrapped)
 
 
-def _write_readable_copy(path: Path, text: str) -> Path | None:
-    """Write a line-wrapped copy beside ``path`` without overwriting existing files."""
+def _write_readable_copy(path: Path, text: str, evidence_dir: Path) -> Path | None:
+    """Keep a private copy outside evidence discovery without changing earlier links."""
     data = _wrap_readable_text(text).encode("utf-8")
-    stem = f"{path.name}.readable"
-    candidates = [path.with_name(f"{stem}.txt")]
-    candidates += [path.with_name(f"{stem}.{index}.txt") for index in range(1, 100)]
-    for candidate in candidates:
-        try:
-            if candidate.is_symlink():
-                continue
-            if candidate.exists():
-                if candidate.is_file() and candidate.read_bytes() == data:
-                    return candidate
-                continue
-            with candidate.open("xb") as handle:
-                handle.write(data)
-            return candidate
-        except FileExistsError:
-            continue
-        except OSError:
-            return None
-    return None
+    directory = None
+    complete = False
+    try:
+        directory = Path(
+            tempfile.mkdtemp(prefix="review-readable-", dir=evidence_dir.resolve().parent)
+        )
+        copy = directory / f"{path.name}.readable.txt"
+        with copy.open("xb") as handle:
+            handle.write(data)
+        complete = True
+        return copy
+    except OSError:
+        return None
+    finally:
+        if directory is not None and not complete:
+            shutil.rmtree(directory, ignore_errors=True)
 
 
 def _has_long_line(text: str) -> bool:
@@ -192,14 +191,14 @@ def _truncate_lines(text: str, budget: int, notice: str) -> str | None:
 
 
 def _inline_junit_summary(
-    parts: list[str], rel: str, path: Path, summary: str, available: int
+    parts: list[str], rel: str, path: Path, summary: str, available: int, evidence_dir: Path
 ) -> int:
     """Inline a JUnit summary, falling back to a readable sidecar when it is too large."""
     summary_bytes = summary.encode("utf-8")
     if len(summary_bytes) <= available:
         parts += [f"### {rel} (JUnit summary)", "```", summary, "```", ""]
         return len(summary_bytes)
-    sidecar = _write_readable_copy(path, summary)
+    sidecar = _write_readable_copy(path, summary, evidence_dir)
     if sidecar is not None:
         parts.append(f"- {rel} (derived JUnit summary): `{sidecar.resolve()}`")
     notice = "[JUnit summary truncated; see the readable copy for the complete failure list]"
@@ -484,10 +483,12 @@ def build_review_prompt(
                 continue
             if summary is not None:
                 available = min(EVIDENCE_INLINE_LIMIT, EVIDENCE_INLINE_TOTAL - inline_bytes)
-                inline_bytes += _inline_junit_summary(parts, rel, path, summary, available)
+                inline_bytes += _inline_junit_summary(
+                    parts, rel, path, summary, available, evidence_dir
+                )
                 continue
         if _has_long_line(text):
-            readable = _write_readable_copy(path, text)
+            readable = _write_readable_copy(path, text, evidence_dir)
             if readable is not None:
                 parts.append(f"- {rel} readable copy: `{readable.resolve()}`")
 

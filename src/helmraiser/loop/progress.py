@@ -90,7 +90,14 @@ def _goal(body: str) -> str:
         if not line or re.match(r"^#{1,6}(?:\s|$)", line):
             break
         paragraph.append(line)
-    return " ".join(paragraph)[:400]
+    goal = " ".join(paragraph)
+    if len(goal) <= 400:
+        return goal
+    prefix = goal[:400]
+    if not goal[400].isspace() and not prefix[-1].isspace():
+        words = prefix.rsplit(maxsplit=1)
+        prefix = words[0] if len(words) == 2 else ""
+    return prefix.rstrip() + "…"
 
 
 def _landed_at(run: dict[str, Any], events: list[dict[str, Any]]) -> float | None:

@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop.progress import build_progress
+from helmraiser.loop.progress import _goal, build_progress
 from helmraiser.utils.markdown import serialize_frontmatter
 
 NOW = 1_750_000_000.0
@@ -125,8 +125,7 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
         "task_id": scout,
         "title": "scouted",
         "source": "scout",
-        "why": "A reason wrapped across lines. "
-        + "x" * (400 - len("A reason wrapped across lines. ")),
+        "why": "A reason wrapped across lines.…",
         "cost_usd": 1.2346,
         "review_rounds": 2,
         "pr_url": PR_URL,
@@ -145,6 +144,20 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
             "pending": "merge",
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("goal", "expected"),
+    [
+        ("x" * 400, "x" * 400),
+        ("x" * 400 + " more", "x" * 400 + "…"),
+        ("x" * 399 + " more", "x" * 399 + "…"),
+        ("Keep this " + "x" * 400, "Keep this…"),
+        ("x" * 401, "…"),
+    ],
+)
+def test_goal_truncates_at_word_boundary(goal: str, expected: str) -> None:
+    assert _goal(f"## Goal\n\n{goal}") == expected
 
 
 def test_progress_draft_transitions_and_triage(

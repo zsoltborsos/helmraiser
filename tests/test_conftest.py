@@ -30,6 +30,14 @@ def test_pi_guard(_silent_notify_bin):
     assert "fake_pi" in result.stderr
 
 
+def test_fake_pi_overrides_guard(fake_pi):
+    fake_pi.write_script({"version": "99.0.0"})
+    assert shutil.which("pi") == str(fake_pi.bin)
+    result = subprocess.run(["pi", "--version"], capture_output=True, text=True)
+    assert result.returncode == 0
+    assert result.stdout.strip() == "99.0.0"
+
+
 class TestGitInitFixture:
     def test_git_init_creates_repo(self, git_init, tmp_path):
         repo = tmp_path / "repo"

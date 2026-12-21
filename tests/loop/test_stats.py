@@ -13,7 +13,12 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.loop import stats
 from helmraiser.loop.prompts import REBASE_NOTE
 from helmraiser.loop.reworks import coordinator_reworks, is_rebase_only
-from helmraiser.loop.scout import draft_acceptance_scope_hash, drop_draft, report_draft
+from helmraiser.loop.scout import (
+    close_stale_reported,
+    draft_acceptance_scope_hash,
+    drop_draft,
+    report_draft,
+)
 from helmraiser.loop.scout_lenses import LENSES
 from helmraiser.loop.severe import approvals_over_severe
 from helmraiser.task.loader import render_task
@@ -1073,7 +1078,7 @@ def test_triage_stats_window_and_agreement(ledger, tmp_path, monkeypatch):
     ledger.set_task_status(landed, "queued")
     ledger.set_task_status(landed, "landed")
     drop_draft(ledger, ledger.get_task(dropped), "Wrong premise.", NOW + 1, drop_class="wrong")
-    report_draft(ledger, reported, "Worth tracking.", NOW + 1)
+    report = report_draft(ledger, reported, "Worth tracking.", NOW - 31 * 86_400)
     # Change only the ledger snapshot after the verdict; the source still says size S.
     snapshot = ledger.get_task(size_held)["snapshot"]
     assert ledger.set_task_snapshot(size_held, snapshot.replace("\nsize: S\n", "\nsize: M\n"))
@@ -1161,6 +1166,18 @@ def test_triage_stats_window_and_agreement(ledger, tmp_path, monkeypatch):
     ]
     assert sum(row["cost_usd"] for row in all_time["scouts"]) == 10.0
     assert all_time["cost"]["total_usd"] == 0.0
+
+    assert close_stale_reported(ledger, {}, now=NOW) == [
+        {
+            "task_id": reported,
+            "title": "Task reported",
+            "reported_at": report["reported_at"],
+            "action": "closed",
+        }
+    ]
+    assert ledger.get_task(reported)["status"] == "dropped"
+    assert build(ledger)["triage"] == [expected, empty]
+    assert build(ledger, since="all")["triage"] == all_time["triage"]
 
 
 def test_triage_stats_cli_empty(tmp_path, monkeypatch):

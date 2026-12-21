@@ -476,6 +476,8 @@ def build_progress(
     ledger: Ledger, project: Path, *, since: str = "24h", now: float | None = None
 ) -> dict[str, Any]:
     """Summarize a project's work over an inclusive UTC window and its current in-flight runs."""
+    from helmraiser.loop.stats import _triage_summary
+
     now = time.time() if now is None else now
     cutoff = now - parse_since(since)
     window = {"since": since, "from": _iso(cutoff), "to": _iso(now)}
@@ -533,7 +535,8 @@ def build_progress(
                         )
                     )
         draft_counts, drafts = _draft_summary(tasks.values(), cutoff, now)
-        triage = _triage_totals(ledger, project_key, cutoff, now)
+        triage_totals = _triage_totals(ledger, project_key, cutoff, now)
+        triage_rows = _triage_summary(ledger, project_key, float("-inf"), now)
         costs = _cost_by_source(ledger, sources, cutoff, now)
 
     # All Git reads happen after releasing the ledger snapshot.
@@ -568,13 +571,22 @@ def build_progress(
             "runs_landed": len(landed_rows),
             "runs_in_flight": len(in_flight),
             "cost_by_source_usd": costs,
-            **triage,
+            **triage_totals,
         },
         "landed": landed_rows,
         "in_flight": in_flight,
         "drafts": drafts,
         "other_commits": other_commits,
         "plan": _plan_changes(primary, history, cutoff, now),
+        # Keep shadow verdicts blind: expose only aggregate numbers.
+        "triage": (
+            {
+                key: triage_rows[0][key]
+                for key in ("decided", "agreed", "agreement_rate", "gate_held", "queue_on_wrong")
+            }
+            if triage_rows
+            else None
+        ),
     }
 
 
@@ -646,4 +658,12 @@ def render_progress(data: dict[str, Any]) -> str:
             f"- {issue['id']} {issue['title']}: {issue['old_status']} -> {issue['new_status']}"
             for issue in issues.get("status_changed", [])
         )
+    if (triage := data["triage"]) is not None:
+        rate = "n/a" if triage["agreement_rate"] is None else f"{triage['agreement_rate']:.1%}"
+        lines += [
+            "",
+            "Triage",
+            f"Triage agreement to date: {triage['agreed']}/{triage['decided']} ({rate}); "
+            f"gate held: {triage['gate_held']}; queue on wrong: {triage['queue_on_wrong']}",
+        ]
     return "\n".join(lines)

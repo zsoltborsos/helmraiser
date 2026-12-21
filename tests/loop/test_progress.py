@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop.progress import _goal, build_progress
+from helmraiser.loop.progress import _goal, build_progress, render_progress
 from helmraiser.utils.markdown import serialize_frontmatter
 
 NOW = 1_750_000_000.0
@@ -117,6 +117,7 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
         "from": datetime.fromtimestamp(CUTOFF, UTC).isoformat(),
         "to": datetime.fromtimestamp(NOW, UTC).isoformat(),
     }
+    assert data["triage"] is None
     assert data["headline"]["runs_landed"] == 3
     assert data["headline"]["runs_in_flight"] == 1
     assert [row["run_id"] for row in data["landed"]] == ["pr", "outside", "local"]
@@ -283,6 +284,14 @@ def test_progress_draft_transitions_and_triage(
         "triage_sessions": 2,
         "triage_cost_usd": 0.3,
     }
+    assert data["triage"] == {
+        "decided": 0,
+        "agreed": 0,
+        "agreement_rate": None,
+        "gate_held": 0,
+        "queue_on_wrong": 0,
+    }
+    assert "Triage agreement to date: 0/0 (n/a)" in render_progress(data)
     assert data["drafts"] == {
         "reported": [
             {
@@ -324,6 +333,88 @@ def test_progress_without_triage_table(ledger: Ledger, tmp_project: Path) -> Non
         data = build_progress(older, tmp_project, now=NOW)
     assert data["headline"]["triage_sessions"] == 0
     assert data["headline"]["triage_cost_usd"] == 0.0
+    assert data["triage"] is None
+
+
+def test_progress_triage_agreement_is_all_time_and_aggregate_only(
+    ledger: Ledger, tmp_project: Path, tmp_path: Path
+) -> None:
+    other_project = tmp_path / "other"
+    shadow_reason = "This private shadow verdict must not be in progress."
+    old_time = datetime.fromtimestamp(OLD, UTC).isoformat()
+    reported = _seed_task(
+        ledger, tmp_project, "reported", source="scout", status="reported", reported_at=old_time
+    )
+    dropped = _seed_task(
+        ledger,
+        tmp_project,
+        "wrong",
+        source="scout",
+        status="dropped",
+        drop_class="wrong",
+        dropped_at=old_time,
+    )
+    queued = _seed_task(
+        ledger, tmp_project, "queued", source="scout", status="queued", queued_at=OLD, size="M"
+    )
+    future = _seed_task(ledger, tmp_project, "future", source="scout", status="reported")
+    other = _seed_task(ledger, other_project, "reported", source="scout", status="reported")
+    for tag, project, timestamp, verdicts in (
+        ("old", tmp_project, OLD, [(reported, "report"), (dropped, "queue"), (queued, "report")]),
+        ("future", tmp_project, NOW + 1, [(future, "report")]),
+        ("other", other_project, OLD, [(other, "report")]),
+    ):
+        scout_id = ledger.create_scout(
+            {
+                "id": f"scout-{tag}",
+                "project": str(project),
+                "model": "test/scout",
+                "report_path": "unused",
+            }
+        )
+        ledger.create_triage_session(
+            {
+                "id": tag,
+                "scout_id": scout_id,
+                "project": str(project),
+                "model": "test/triage",
+                "started_at": timestamp,
+                "cost_usd": 1.0,
+            }
+        )
+        ledger.record_triage_decisions(
+            tag,
+            [
+                {
+                    "task_id": task_id,
+                    "decision": decision,
+                    "reason": shadow_reason,
+                    "stale_files": None,
+                    "decided_at": timestamp,
+                }
+                for task_id, decision in verdicts
+            ],
+        )
+
+    subdir = tmp_project / "subdir"
+    subdir.mkdir()
+    data = build_progress(ledger, subdir, now=NOW)
+    assert data["triage"] == {
+        "decided": 2,
+        "agreed": 1,
+        "agreement_rate": 0.5,
+        "gate_held": 1,
+        "queue_on_wrong": 1,
+    }
+    assert data["headline"]["triage_sessions"] == 0
+    assert data["headline"]["triage_cost_usd"] == 0.0
+    text = render_progress(data)
+    assert text.splitlines()[-2:] == [
+        "Triage",
+        "Triage agreement to date: 1/2 (50.0%); gate held: 1; queue on wrong: 1",
+    ]
+    assert shadow_reason not in str(data)
+    assert shadow_reason not in text
 
 
 def test_progress_cost_is_windowed_and_project_scoped(

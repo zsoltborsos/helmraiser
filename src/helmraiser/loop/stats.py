@@ -334,6 +334,7 @@ def _triage_summary(
             "agreed": 0,
             "confusion": {f"{triage}->{owner}": 0 for triage in decisions for owner in decisions},
             "queue_on_wrong": 0,
+            "gate_held": 0,
             "disagreements": [],
         }
         for row in sessions
@@ -353,8 +354,13 @@ def _triage_summary(
             summary["undecided"] += 1
             continue
         triage, decision = row["triage_decision"], owner["decision"]
-        summary["decided"] += 1
         summary["confusion"][f"{triage}->{decision}"] += 1
+        if triage == "report" and decision == "queue":
+            meta = parse_frontmatter(row["snapshot"])["frontmatter"]
+            if meta.get("size") != "S" or meta.get("risk") == "high":
+                summary["gate_held"] += 1
+                continue
+        summary["decided"] += 1
         if triage == decision:
             summary["agreed"] += 1
         else:
@@ -958,7 +964,7 @@ def _render_triage(rows: list[dict[str, Any]]) -> list[str]:
         lines.append(
             f"Triage: {row['project']} agreed={row['agreed']}/{row['decided']} "
             f"({_percent(row['agreement_rate'])}) queue-on-wrong={row['queue_on_wrong']} "
-            f"undecided={row['undecided']} sessions={row['sessions']} "
+            f"gate-held={row['gate_held']} undecided={row['undecided']} sessions={row['sessions']} "
             f"(failed {row['failed_sessions']}) cost={_money(row['cost_usd'])}"
         )
         for item in row["disagreements"]:

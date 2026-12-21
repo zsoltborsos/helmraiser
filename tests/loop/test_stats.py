@@ -1029,6 +1029,9 @@ def test_triage_stats_window_and_agreement(ledger, tmp_path, monkeypatch):
         seed_draft(ledger, repo, scout, slug)
         for slug in ("landed", "dropped", "reported", "pending", "old", "future")
     )
+    size_held = seed_draft(ledger, repo, scout, "size-held", metadata="size: S\nrisk: normal\n")
+    risk_held = seed_draft(ledger, repo, scout, "risk-held", metadata="size: S\nrisk: high\n")
+    value = seed_draft(ledger, repo, scout, "value", metadata="size: S\nrisk: normal\n")
 
     def session(sid, started_at, cost, *decisions, outcome="succeeded", project=repo, source=scout):
         ledger.create_triage_session(
@@ -1060,6 +1063,9 @@ def test_triage_stats_window_and_agreement(ledger, tmp_path, monkeypatch):
         triage_verdict(landed, decision="queue"),
         triage_verdict(reported, decision="drop", reason="Not actionable."),
         triage_verdict(pending),
+        triage_verdict(size_held),
+        triage_verdict(risk_held),
+        triage_verdict(value),
     )
     session("failed", NOW - 50, 0.125, outcome="failed")
     session("future", NOW + 1, 4.0, triage_verdict(future, decided_at=NOW))
@@ -1068,12 +1074,17 @@ def test_triage_stats_window_and_agreement(ledger, tmp_path, monkeypatch):
     ledger.set_task_status(landed, "landed")
     drop_draft(ledger, ledger.get_task(dropped), "Wrong premise.", NOW + 1, drop_class="wrong")
     report_draft(ledger, reported, "Worth tracking.", NOW + 1)
+    # Change only the ledger snapshot after the verdict; the source still says size S.
+    snapshot = ledger.get_task(size_held)["snapshot"]
+    assert ledger.set_task_snapshot(size_held, snapshot.replace("\nsize: S\n", "\nsize: M\n"))
+    for task_id in (size_held, risk_held, value):
+        ledger.set_task_status(task_id, "queued")
 
     confusion = {
         "queue->queue": 1,
         "queue->report": 0,
         "queue->drop": 1,
-        "report->queue": 0,
+        "report->queue": 3,
         "report->report": 0,
         "report->drop": 0,
         "drop->queue": 0,
@@ -1099,19 +1110,29 @@ def test_triage_stats_window_and_agreement(ledger, tmp_path, monkeypatch):
             "owner_drop_class": None,
             "owner_reason": "Worth tracking.",
         },
+        {
+            "task_id": value,
+            "title": "Task value",
+            "triage_decision": "report",
+            "triage_reason": "Worth knowing.",
+            "owner_decision": "queue",
+            "owner_drop_class": None,
+            "owner_reason": None,
+        },
     ]
     expected = {
         "project": str(repo),
         "sessions": 3,
         "failed_sessions": 1,
         "cost_usd": 0.875,
-        "triaged": 4,
+        "triaged": 7,
         "undecided": 1,
-        "decided": 3,
+        "decided": 4,
         "agreed": 1,
-        "agreement_rate": 0.333,
+        "agreement_rate": 0.25,
         "confusion": confusion,
         "queue_on_wrong": 1,
+        "gate_held": 2,
         "disagreements": sorted(disagreements, key=lambda item: item["task_id"]),
     }
     empty = {
@@ -1126,6 +1147,7 @@ def test_triage_stats_window_and_agreement(ledger, tmp_path, monkeypatch):
         "agreement_rate": None,
         "confusion": dict.fromkeys(confusion, 0),
         "queue_on_wrong": 0,
+        "gate_held": 0,
         "disagreements": [],
     }
     assert build(ledger)["triage"] == [expected, empty]
@@ -1134,7 +1156,7 @@ def test_triage_stats_window_and_agreement(ledger, tmp_path, monkeypatch):
     assert build(ledger, project=str(tmp_path / "missing"))["triage"] == []
     all_time = build(ledger, since="all")
     assert all_time["triage"] == [
-        {**expected, "sessions": 4, "cost_usd": 2.875, "triaged": 5, "undecided": 2},
+        {**expected, "sessions": 4, "cost_usd": 2.875, "triaged": 8, "undecided": 2},
         empty,
     ]
     assert sum(row["cost_usd"] for row in all_time["scouts"]) == 10.0
@@ -1175,7 +1197,8 @@ def test_triage_stats_cli_json_and_text(tmp_path, monkeypatch):
             status="dropped",
             metadata="drop_class: wrong\ndrop_reason: |-\n  Wrong premise.\n  Already fixed.\n",
         )
-        queued = seed_draft(ledger, repo, scout, "queued", status="queued")
+        queued = seed_draft(ledger, repo, scout, "queued", status="queued", metadata="size: M\n")
+        held = seed_draft(ledger, repo, scout, "held", status="queued", metadata="size: M\n")
         reported = seed_draft(ledger, repo, scout, "reported", status="reported")
         pending = seed_draft(ledger, repo, scout, "pending")
         other_scout = seed_scout(ledger, other, "other-scout", started_at=NOW - 100)
@@ -1199,6 +1222,7 @@ def test_triage_stats_cli_json_and_text(tmp_path, monkeypatch):
             [
                 triage_verdict(dropped, decision="queue", reason=triage_reason),
                 triage_verdict(queued, decision="drop", reason="No gain."),
+                triage_verdict(held),
                 triage_verdict(reported),
                 triage_verdict(pending),
             ],
@@ -1212,6 +1236,10 @@ def test_triage_stats_cli_json_and_text(tmp_path, monkeypatch):
     assert populated["queue_on_wrong"] == populated["undecided"] == populated["agreed"] == 1
     assert populated["agreement_rate"] == 0.333
     assert empty["agreement_rate"] is None
+    assert populated["gate_held"] == 1
+    assert empty["gate_held"] == 0
+    assert populated["confusion"]["report->queue"] == 1
+    assert [item["task_id"] for item in populated["disagreements"]] == sorted([dropped, queued])
     disagreements = {item["task_id"]: item for item in populated["disagreements"]}
     assert disagreements[dropped]["triage_reason"] == triage_reason
     assert disagreements[dropped]["owner_reason"] == owner_reason
@@ -1223,7 +1251,7 @@ def test_triage_stats_cli_json_and_text(tmp_path, monkeypatch):
     lines = human.output.splitlines()
     start = lines.index(f"  {repo} docs: reported=1") + 1
     assert lines[start : start + 4] == [
-        f"Triage: {repo} agreed=1/3 (33%) queue-on-wrong=1 undecided=1 sessions=1 "
+        f"Triage: {repo} agreed=1/3 (33%) queue-on-wrong=1 gate-held=1 undecided=1 sessions=1 "
         "(failed 0) cost=$1.25",
         *sorted(
             [
@@ -1232,7 +1260,7 @@ def test_triage_stats_cli_json_and_text(tmp_path, monkeypatch):
                 f"  {queued}: triage drop — No gain. | owner queue — (no reason)",
             ]
         ),
-        f"Triage: {other} agreed=0/0 (-) queue-on-wrong=0 undecided=0 sessions=1 "
+        f"Triage: {other} agreed=0/0 (-) queue-on-wrong=0 gate-held=0 undecided=0 sessions=1 "
         "(failed 0) cost=$0.00",
     ]
     assert lines[start + 4] == f"Idle maintenance: {repo} idle_hours=0.00 scouts=1"

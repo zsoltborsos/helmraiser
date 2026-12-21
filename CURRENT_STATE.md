@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-21 (main @ 80d70c3)
+As of: 2026-12-21 (main @ f5aeff6)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -117,6 +117,8 @@ The ledger is at schema version 14 (`triage_sessions`, `triage_decisions`). With
 The triage rubric requires naming who hits a problem in ordinary use today before `queue`; a draft the owner queued that triage reported because it is larger than `S` or high-risk counts as `gate_held`, outside the agreement rate.
 
 Reported drafts end: the watching worker's hourly sweep and `helmraiser drafts close-reported [--project] [--dry-run] [--json]` drop drafts still reported after `routing.scout.reported_close_days` (default 30) as `unwanted`, marked `closed_by: helmraiser`; triage agreement still counts them as the owner's `report`, and a later owner drop clears the mark.
+
+Progress report: `helmraiser progress <repo> [--since 24h|7d|30d] [--json]` (`loop/progress.py`) lists a project's landed runs (why, cost, review rounds, PR, diff size) and in-flight runs labelled scout or manual, scout drafts proposed, reported (with a promote command) and dropped, commits on the checkout that came from no landed run, tasks added or removed in `TASKS.md`, known issues opened or changed status, and run spend by source. It is read-only; the HTML page and the daily and weekly writes are not built yet.
 
 Review evidence: a readable copy (wrapped long lines, or a JUnit summary too large to inline) is written to a new private directory beside the evidence directory for each review, so a later review round never lists an earlier round's copies as evidence.
 

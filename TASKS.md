@@ -166,17 +166,6 @@ them unpaired, with a test.
 
 ## Scouts
 
-### T-56 Per-project progress report
-- Status: doing
-- Updated: 2026-12-21
-
-**Evidence:** the owner wants to follow how each project improves without reading every run;
-step 4 of [the improvement cycle](docs/design/improvement-cycle.md).
-
-**Acceptance:** `helmraiser progress <repo> [--since] [--json]` lists landed and in-flight runs
-by source, scout drafts reported and dropped, other commits and plan progress (queued as
-`project-progress-report`). The HTML page, daily write and weekly roll-up follow.
-
 ### T-16 More scout lenses and a package-health check
 - Status: next
 - Updated: 2026-12-16

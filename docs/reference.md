@@ -1091,10 +1091,11 @@ is unchanged. No draft is queued, reported, dropped, or reordered by triage in s
 
 [`helmraiser stats`](#stats) compares triage with the owner's decision from the current
 ledger task. A `draft` is undecided, including a report promoted back to draft. `reported`
-maps to `report`; `dropped` maps to `drop` with its stored class, if present. Every other
-status maps to `queue`. Report and drop reasons and times come from the ledger snapshot's
-frontmatter. Queue time comes from `queued_at`. Missing or invalid decision times fall back
-to the task's update time.
+and reports automatically closed by Helmraiser map to `report`, with the original report
+reason and time. Other `dropped` tasks map to `drop` with their stored class, if present.
+Every other status maps to `queue`. Report and drop reasons and times come from the ledger
+snapshot's frontmatter. Queue time comes from `queued_at`. Missing or invalid decision
+times fall back to the task's update time.
 
 The shadow-mode bar is at least 80% agreement on **owner-decided drafts**, excluding
 gate-held drafts, and zero `queue` verdicts on drafts the owner dropped as `wrong`.
@@ -1137,6 +1138,27 @@ run intake or queue anything. Promotion includes the same `stale_files` field in
 prints the indented `Changed since scout: …` line when files changed. Like drop, report
 and promote accept a full ledger `task_id` or a bare ID unique across projects, for either
 scout or manual tasks.
+
+Use `helmraiser drafts close-reported [--project P] [--dry-run] [--json] [--data-dir PATH]`
+to close stale reports by hand, optionally for only one project. Set
+`routing.scout.reported_close_days` to a positive integer (default `30`). Only tasks still
+`reported` for strictly more than that many 24-hour days are eligible. Helmraiser skips
+missing or unparseable `reported_at` values and treats timestamps without a time zone as UTC.
+The watching worker checks projects in its scope on the same at-most-hourly sweep as
+worktree cleanup, while the queue is unpaused. It logs closures and errors without stopping
+the sweep. Both the command and the worker refresh `status.json` after closing any reports.
+
+Closing records `status: dropped`, `drop_class: unwanted`,
+`drop_reason: "reported <reported_at date> and not promoted within <n> days"`,
+`dropped_at` (UTC ISO timestamp), and `closed_by: helmraiser` in the file and ledger snapshot.
+The original `report_reason` and `reported_at` stay. The draft leaves `drafts list --reported`,
+but its file and ledger row remain, so its ID and title still block duplicate scout candidates.
+
+`--dry-run` is read-only. The command prints one line per result, or a JSON list (empty
+when nothing matches) with `task_id`, `title`, `reported_at`, and `action`: `closed`,
+`would_close` for a preview, or `error` with the message in `error`. A draft that fails to
+close (for example, because its file differs from the ledger snapshot) does not stop other
+closures. The command prints all results and exits 1 if any failed; invalid config exits 2.
 
 Intake refuses reported tasks until you promote them. To accept a pending draft,
 review it and run `helmraiser intake --yes <file>` as usual. If files changed, intake
@@ -3005,6 +3027,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser drafts [--project P]` / `drafts drop <task> --reason TEXT [--class CLASS]` | Lists pending scout drafts, or retains one as dropped with its reason and optional class |
 | `helmraiser drafts report <task> --reason TEXT [--json]` | Keeps a draft with its reason and removes it from pending drafts |
 | `helmraiser drafts promote <task> [--json]` | Returns a reported task to pending drafts without queueing |
+| `helmraiser drafts close-reported [--project P] [--dry-run] [--json]` | Closes reports past the configured age, or previews what would close |
 | `helmraiser drafts list --reported [--project P] [--json]` | Lists reported scout and manual tasks with their reasons and report times |
 | `helmraiser drafts request <repo>…` / `drafts request --cancel <repo>…` | Requests safe worker-driven scouts for chosen focus projects, or cancels pending requests |
 | `helmraiser wait <ref>` | Blocks silently until owner attention or completion; one result object with `--json` (see [Waiting for a run](#waiting-for-a-run)) |

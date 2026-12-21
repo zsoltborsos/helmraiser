@@ -193,6 +193,17 @@ def test_progress_draft_transitions_and_triage(
         dropped_at=at_cutoff,
         drop_reason="Not needed",
     )
+    _seed_task(
+        ledger,
+        tmp_project,
+        "auto-closed",
+        source="scout",
+        status="dropped",
+        dropped_at=datetime.fromtimestamp(NOW - 1, UTC).isoformat(),
+        drop_reason="Closed by triage",
+        drop_class="unwanted",
+        closed_by="helmraiser",
+    )
     _seed_task(ledger, tmp_project, "bad-date", source="scout", dropped_at="not a date")
     _seed_task(ledger, tmp_project, "not-scout", created_at=NOW, queued_at=NOW, reported_at=at_now)
     _seed_task(
@@ -252,6 +263,7 @@ def test_progress_draft_transitions_and_triage(
         "drafts_queued_by_hand": 1,
         "drafts_reported": 2,
         "drafts_dropped": 2,
+        "drafts_auto_closed": 1,
         "runs_landed": 0,
         "runs_in_flight": 0,
         "cost_by_source_usd": {"manual": 0.0, "scout": 0.0},
@@ -272,8 +284,19 @@ def test_progress_draft_transitions_and_triage(
             },
         ],
         "dropped": [
-            {"title": "duplicate", "class": "duplicate", "reason": "Already moved"},
-            {"title": "no-class", "class": None, "reason": "Not needed"},
+            {
+                "title": "duplicate",
+                "class": "duplicate",
+                "reason": "Already moved",
+                "auto_closed": False,
+            },
+            {
+                "title": "auto-closed",
+                "class": "unwanted",
+                "reason": "Closed by triage",
+                "auto_closed": True,
+            },
+            {"title": "no-class", "class": None, "reason": "Not needed", "auto_closed": False},
         ],
     }
 

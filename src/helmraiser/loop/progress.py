@@ -129,7 +129,7 @@ def _draft_timestamp(value: object) -> float | None:
 def _draft_summary(
     tasks: Iterable[dict[str, Any]], cutoff: float, now: float
 ) -> tuple[dict[str, int], dict[str, list[dict[str, Any]]]]:
-    proposed = queued = 0
+    proposed = queued = auto_closed_count = 0
     transitions: dict[str, list[tuple[float, str, dict[str, Any]]]] = {
         "reported": [],
         "dropped": [],
@@ -156,6 +156,8 @@ def _draft_summary(
         dropped_at = _draft_timestamp(frontmatter.get("dropped_at"))
         if dropped_at is not None and cutoff <= dropped_at <= now:
             drop_class = frontmatter.get("drop_class")
+            auto_closed = frontmatter.get("closed_by") == "helmraiser"
+            auto_closed_count += auto_closed
             transitions["dropped"].append(
                 (
                     dropped_at,
@@ -164,6 +166,7 @@ def _draft_summary(
                         "title": task["title"],
                         "class": str(drop_class) if drop_class is not None else None,
                         "reason": str(frontmatter.get("drop_reason") or ""),
+                        "auto_closed": auto_closed,
                     },
                 )
             )
@@ -171,7 +174,8 @@ def _draft_summary(
         "drafts_proposed": proposed,
         "drafts_queued_by_hand": queued,
         "drafts_reported": len(transitions["reported"]),
-        "drafts_dropped": len(transitions["dropped"]),
+        "drafts_dropped": len(transitions["dropped"]) - auto_closed_count,
+        "drafts_auto_closed": auto_closed_count,
     }
     drafts = {
         kind: [row for _, _, row in sorted(rows, key=lambda item: (-item[0], item[1]))]
@@ -575,7 +579,8 @@ def render_progress(data: dict[str, Any]) -> str:
     lines = [
         f"{data['project']} ({window['since']}: {window['from']} to {window['to']}) | "
         f"Drafts: {h['drafts_proposed']} proposed, {h['drafts_queued_by_hand']} queued by hand, "
-        f"{h['drafts_reported']} reported, {h['drafts_dropped']} dropped | "
+        f"{h['drafts_reported']} reported, {h['drafts_dropped']} dropped, "
+        f"{h['drafts_auto_closed']} closed automatically | "
         f"Runs: {h['runs_landed']} landed, {h['runs_in_flight']} in flight | "
         f"Run spend: {spend} | Triage: {h['triage_sessions']} sessions, ${h['triage_cost_usd']:.4f}"
     ]
@@ -610,6 +615,8 @@ def render_progress(data: dict[str, Any]) -> str:
         lines += ["", "Dropped"]
         for draft in data["drafts"]["dropped"]:
             label = f" ({draft['class']})" if draft["class"] else ""
+            if draft["auto_closed"]:
+                label += " (closed automatically)"
             lines.append(f"- {draft['title']}{label} — {draft['reason']}")
     if data["other_commits"]:
         lines += ["", "Other commits"]

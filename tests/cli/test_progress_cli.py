@@ -96,6 +96,18 @@ def test_progress_json_and_text(
             drop_reason="Already done",
             drop_class="duplicate",
         )
+        _task(
+            ledger,
+            repo,
+            "auto-closed",
+            "Unwanted idea",
+            source="scout abc",
+            status="dropped",
+            dropped_at=datetime.fromtimestamp(now - 1, UTC).isoformat(),
+            drop_reason="Closed by triage",
+            drop_class="unwanted",
+            closed_by="helmraiser",
+        )
         ledger.create_run(
             {
                 **run_row("scout-run", scout, str(repo), "landed"),
@@ -130,10 +142,11 @@ def test_progress_json_and_text(
     assert data["project"] == str(repo)
     assert data["window"]["since"] == "7d"
     assert data["headline"] == {
-        "drafts_proposed": 3,
+        "drafts_proposed": 4,
         "drafts_queued_by_hand": 1,
         "drafts_reported": 1,
         "drafts_dropped": 1,
+        "drafts_auto_closed": 1,
         "runs_landed": 2,
         "runs_in_flight": 1,
         "cost_by_source_usd": {"manual": 0.1, "scout": 0.2},
@@ -170,7 +183,20 @@ def test_progress_json_and_text(
                 "promote_command": promote,
             }
         ],
-        "dropped": [{"title": "Duplicate idea", "class": "duplicate", "reason": "Already done"}],
+        "dropped": [
+            {
+                "title": "Duplicate idea",
+                "class": "duplicate",
+                "reason": "Already done",
+                "auto_closed": False,
+            },
+            {
+                "title": "Unwanted idea",
+                "class": "unwanted",
+                "reason": "Closed by triage",
+                "auto_closed": True,
+            },
+        ],
     }
     assert [commit["sha"] for commit in data["other_commits"]] == [independent]
     assert data["plan"] == {
@@ -205,7 +231,9 @@ def test_progress_json_and_text(
         url,
         "Wait for owner input",
         promote,
+        "1 dropped, 1 closed automatically",
         "Duplicate idea (duplicate) — Already done",
+        "Unwanted idea (unwanted) (closed automatically) — Closed by triage",
         "Update the plan independently",
         "KI-1 Missing total: open -> fixed",
     ):
@@ -256,7 +284,9 @@ def test_progress_empty_sections(tmp_project: Path, tmp_path: Path) -> None:
 
     result = runner.invoke(app, [*args, "--json"])
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)["plan"] == {}
+    data = json.loads(result.stdout)
+    assert data["plan"] == {}
+    assert data["headline"]["drafts_auto_closed"] == 0
 
 
 def test_progress_invalid_input(tmp_project: Path, tmp_path: Path) -> None:

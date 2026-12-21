@@ -3018,6 +3018,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser status` | Queue depth, running runs, runs waiting for the worker to resume them, awaiting approvals, held tasks with their holder runs or unmet-dependency reasons, failures and landings in the last 24 h (`--json`: `failed` and `landed` lists, by when the run ended), provider spend and subscription routing headroom. It refreshes `status.json` only when its content changes |
 | `helmraiser stats [--since 24h\|7d\|30d\|90d\|all] [--project PATH] [--json]` | Read-only run outcomes (including rejected pair arms), review breakdowns, cost, quality, latency, scout funnel, draft triage agreement and weekly trends |
 | `helmraiser report [--since 24h\|7d\|30d] [--models [--by model\|setup\|pool]] [--json]` | Morning report: Landed, Awaiting your approval, Failed, Cost; `--models` appends a table grouped by implement model, whole setup, or implement model, task size, risk and pool control |
+| `helmraiser progress <repo> [--since 24h\|7d\|30d] [--json] [--data-dir PATH]` | What moved one project: runs and spend by source, scout drafts and triage, other commits, and changes to the committed plan |
 | `helmraiser preflight <repo> [--no-wait] [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
 | `helmraiser ledger compact [--no-vacuum] [--no-run-files] [--json] [--data-dir PATH]` | Manually slims stored pi tool results and vacuums the ledger with the worker stopped (see [Compacting the ledger](#compacting-the-ledger)) |
@@ -3053,6 +3054,59 @@ result content, in the ledger's `run_events` table and `runs/<run>/events.jsonl`
 The `helmraiser log` timeline shows these counts for `toolResult` messages, and
 `--json` shows the stored summary. The full content stays in pi's session file
 under `runs/<run>/sessions/`. Existing events are not rewritten automatically.
+
+### Project progress
+
+```bash
+helmraiser progress <repo> --since 7d --json
+```
+
+`progress` reads an existing ledger and the repository's Git history. A subdirectory or
+linked worktree resolves to the primary checkout. The default window is `24h`; it accepts
+`<n>h` and `<n>d` like `report`. Bounds are inclusive. Without `--json`, it prints a
+headline and only the sections with entries.
+
+A run is labelled `scout` if its task snapshot's `source` starts with `scout`; scout tasks
+are all queued by hand today. Other runs are labelled `manual`.
+
+The JSON object has these fields:
+
+- `project`: the primary checkout path. `window`: `{since, from, to}`, with UTC ISO times.
+- `headline`: `drafts_proposed`, `drafts_queued_by_hand`, `drafts_reported`, `drafts_dropped`,
+  `runs_landed`, `runs_in_flight`, `cost_by_source_usd` (`manual` and `scout`),
+  `triage_sessions`, and `triage_cost_usd`. Draft counts use the stored creation, queue,
+  report and drop times. Run spend includes failed and ongoing work and counts plan cost
+  at run start, iteration cost at iteration end (or start), and remaining run cost at run
+  end (or start), or at the start of the latest iteration if it is unfinished. It excludes
+  batch and triage spend. Triage sessions and their recorded cost are counted separately
+  by session start time.
+- `landed`: newest landing first, with `{run_id, task_id, title, source, why, cost_usd,
+  review_rounds, pr_url, files_changed, insertions, deletions}`. A locally merged run uses
+  its end time. A PR landing needs a current `landed` run and a successful latest `land`
+  attempt not superseded by rework; it uses the merge event time, not delivery time.
+  `record-landed` uses its `landed_outside` event time. `why` is the first paragraph of
+  the task snapshot's `## Goal`, capped at 400 characters. Cost is for the whole run.
+  Diff counts compare the recorded base and head; all three are `null` when Git cannot
+  calculate them, and zero for an empty diff.
+- `in_flight`: `{run_id, title, source, status, pending}` for current nonterminal runs,
+  regardless of age. `pending` is the pending approval kind or `null`. An open PR whose
+  run is already terminal is not in flight or counted as landed just for being open.
+- `drafts`: `reported` rows `{title, reason, promote_command}` and `dropped` rows
+  `{title, class, reason}` (`class` can be `null`). Each list uses the latest recorded
+  transition of its kind, even if the draft has since moved on. The copied promote
+  command works only while the draft is still reported.
+- `other_commits`: `{sha, subject, committed_at}` on the primary checkout's current
+  branch, oldest first by committer time. It excludes commits in any confirmed landed
+  run's recorded `base_commit..head_commit` range for this project, even if the run
+  landed outside the window. The list is empty if no branch is checked out.
+- `plan`: changes from the latest reachable commit strictly before the window (by
+  committer time) to the primary checkout's `HEAD`. Working-tree edits are ignored.
+  `tasks` has `added` and `removed` lists of `{id, title}`, matched by ID from
+  `### T-<n> <title>` headings in `TASKS.md`. `known_issues` has `opened` rows
+  `{id, title, status}` and `status_changed` rows `{id, title, old_status, new_status}`, from
+  `### KI-<n>` headings with `- Status:` or `- **Status:**` lines in `docs/known-issues.md`.
+  With no earlier commit or an absent file, that side is treated as empty. Unreadable
+  or unrecognized files and categories without changes are omitted.
 
 ### Compacting the ledger
 

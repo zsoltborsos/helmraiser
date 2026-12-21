@@ -472,3 +472,71 @@ def build_progress(
         "other_commits": other_commits,
         "plan": _plan_changes(primary, head, history, cutoff) if head and history else {},
     }
+
+
+def render_progress(data: dict[str, Any]) -> str:
+    """Render the report without terminal markup or empty sections."""
+    h = data["headline"]
+    window = data["window"]
+    spend = ", ".join(f"{source} ${cost:.4f}" for source, cost in h["cost_by_source_usd"].items())
+    lines = [
+        f"{data['project']} ({window['since']}: {window['from']} to {window['to']}) | "
+        f"Drafts: {h['drafts_proposed']} proposed, {h['drafts_queued_by_hand']} queued by hand, "
+        f"{h['drafts_reported']} reported, {h['drafts_dropped']} dropped | "
+        f"Runs: {h['runs_landed']} landed, {h['runs_in_flight']} in flight | "
+        f"Run spend: {spend} | Triage: {h['triage_sessions']} sessions, ${h['triage_cost_usd']:.4f}"
+    ]
+    if data["landed"]:
+        lines += ["", "Landed"]
+        for run in data["landed"]:
+            diff = (
+                f"{run['files_changed']} files, +{run['insertions']}/-{run['deletions']}"
+                if run["files_changed"] is not None
+                else "diff unavailable"
+            )
+            lines.append(
+                f"- [{run['source']}] {run['title']} ({run['run_id']}) — "
+                f"${run['cost_usd']:.4f}, {run['review_rounds']} review rounds, {diff}"
+            )
+            if run["why"]:
+                lines.append(f"  Why: {run['why']}")
+            if run["pr_url"]:
+                lines.append(f"  PR: {run['pr_url']}")
+    if data["in_flight"]:
+        lines += ["", "In flight"]
+        for run in data["in_flight"]:
+            pending = f"; pending {run['pending']} approval" if run["pending"] else ""
+            lines.append(
+                f"- [{run['source']}] {run['title']} ({run['run_id']}) — {run['status']}{pending}"
+            )
+    if data["drafts"]["reported"]:
+        lines += ["", "Reported"]
+        for draft in data["drafts"]["reported"]:
+            lines += [f"- {draft['title']} — {draft['reason']}", f"  {draft['promote_command']}"]
+    if data["drafts"]["dropped"]:
+        lines += ["", "Dropped"]
+        for draft in data["drafts"]["dropped"]:
+            label = f" ({draft['class']})" if draft["class"] else ""
+            lines.append(f"- {draft['title']}{label} — {draft['reason']}")
+    if data["other_commits"]:
+        lines += ["", "Other commits"]
+        lines.extend(
+            f"- {commit['sha'][:12]} {commit['subject']}" for commit in data["other_commits"]
+        )
+    if data["plan"]:
+        lines += ["", "Plan"]
+        tasks = data["plan"].get("tasks", {})
+        for change in ("added", "removed"):
+            lines.extend(
+                f"- {change}: {task['id']} {task['title']}" for task in tasks.get(change, [])
+            )
+        issues = data["plan"].get("known_issues", {})
+        lines.extend(
+            f"- opened: {issue['id']} {issue['title']} ({issue['status']})"
+            for issue in issues.get("opened", [])
+        )
+        lines.extend(
+            f"- {issue['id']} {issue['title']}: {issue['old_status']} -> {issue['new_status']}"
+            for issue in issues.get("status_changed", [])
+        )
+    return "\n".join(lines)

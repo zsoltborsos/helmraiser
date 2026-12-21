@@ -3257,9 +3257,11 @@ def register_commands(app: typer.Typer) -> None:
     from helmraiser.cli.monitor import register_monitor_commands  # avoids an import cycle
     from helmraiser.cli.pick_commands import pick, pick_packet
     from helmraiser.cli.preflight_commands import preflight
+    from helmraiser.cli.progress_commands import progress
     from helmraiser.cli.scout_commands import drafts_app, scout
 
     register_monitor_commands(app)
+    app.command("progress")(progress)
     app.command("preflight")(preflight)
     app.command("compare")(compare)
     app.add_typer(eval_app, name="eval")

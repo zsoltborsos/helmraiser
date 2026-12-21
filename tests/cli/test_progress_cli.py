@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -140,6 +141,7 @@ def test_progress_json_and_text(
     assert result.exit_code == 0, result.output
     data = json.loads(result.stdout)
     assert data["project"] == str(repo)
+    assert data["triage"] is None
     assert data["window"]["since"] == "7d"
     assert data["headline"] == {
         "drafts_proposed": 4,
@@ -216,8 +218,6 @@ def test_progress_json_and_text(
             ],
         },
     }
-    assert not default_dir.exists()
-
     text = runner.invoke(app, args)
     assert text.exit_code == 0, text.output
     assert [line for line in text.stdout.splitlines() if line in SECTIONS] == SECTIONS
@@ -244,6 +244,14 @@ def test_progress_json_and_text(
     )
     assert current.exit_code == 0, current.output
     assert [line for line in current.stdout.splitlines() if line in SECTIONS] == ["In flight"]
+
+    html = runner.invoke(app, [*args, "--html"])
+    assert html.exit_code == 0, html.output
+    assert html.stdout.startswith("<!doctype html>")
+    assert "<strong>Build the report</strong>" in html.stdout
+    assert f'<a href="{url}">{url}</a>' in html.stdout
+    assert "(unwanted) (closed automatically) — Closed by triage" in html.stdout
+    assert not default_dir.exists()
 
 
 def test_progress_promote_command_quotes_full_task_id(tmp_path: Path, git_init) -> None:
@@ -287,6 +295,19 @@ def test_progress_empty_sections(tmp_project: Path, tmp_path: Path) -> None:
     data = json.loads(result.stdout)
     assert data["plan"] == {}
     assert data["headline"]["drafts_auto_closed"] == 0
+
+
+def test_progress_rejects_html_and_json_together(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("COLUMNS", "120")
+    missing = tmp_path / "absent-data"
+    result = runner.invoke(
+        app,
+        ["progress", str(tmp_path), "--data-dir", str(missing), "--html", "--json"],
+    )
+    assert result.exit_code == 2, result.output
+    output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "Use either --html or --json, not both." in output
+    assert not missing.exists()
 
 
 def test_progress_invalid_input(tmp_project: Path, tmp_path: Path) -> None:

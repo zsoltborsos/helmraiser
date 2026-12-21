@@ -10,6 +10,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
+from itertools import batched
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -31,6 +32,7 @@ class _Commit(NamedTuple):
     sha: str
     timestamp: int
     subject: str
+    is_merge: bool
 
 
 class _RunCommits(NamedTuple):
@@ -43,12 +45,13 @@ class ProgressProjectError(ValueError):
     """The supplied path has no usable primary checkout."""
 
 
-def _git(project: Path, *args: str) -> bytes | None:
+def _git(project: Path, *args: str, input_data: bytes | None = None) -> bytes | None:
     try:
         return subprocess.run(
             ["git", *args],
             cwd=project,
             env={**os.environ, "LC_ALL": "C", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+            input=input_data,
             capture_output=True,
             check=True,
             timeout=30,
@@ -285,7 +288,7 @@ def _history(project: Path, head: str) -> list[_Commit]:
         "--no-show-signature",
         "--encoding=UTF-8",
         "-z",
-        "--format=%H%x00%ct%x00%s",
+        "--format=%H%x00%ct%x00%s%x00%P",
         head,
         "--",
     )
@@ -294,31 +297,73 @@ def _history(project: Path, head: str) -> list[_Commit]:
     fields = output.removesuffix(b"\0").decode("utf-8", errors="replace").split("\0")
     try:
         return [
-            _Commit(sha, int(timestamp), subject)
-            for sha, timestamp, subject in zip(fields[::3], fields[1::3], fields[2::3], strict=True)
+            _Commit(sha, int(timestamp), subject, len(parents.split()) > 1)
+            for sha, timestamp, subject, parents in zip(
+                fields[::4], fields[1::4], fields[2::4], fields[3::4], strict=True
+            )
         ]
     except ValueError:
         return []
 
 
+def _patch_ids(project: Path, *revisions: str, no_walk: bool = False) -> dict[str, str]:
+    patches = _git(
+        project,
+        "log",
+        "--format=commit %H",
+        "--patch",
+        "--root",
+        "--no-diff-merges",
+        "--no-show-signature",
+        "--no-notes",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+        "--full-index",
+        "--binary",
+        *(["--no-walk=unsorted"] if no_walk else []),
+        *revisions,
+        "--",
+    )
+    if not patches:
+        return {}
+    output = _git(project, "patch-id", "--stable", input_data=patches)
+    ids = {}
+    for line in (output or b"").decode("ascii", errors="replace").splitlines():
+        fields = line.split()
+        if len(fields) == 2 and (patch_id := _oid(fields[0])) and (sha := _oid(fields[1])):
+            ids[sha] = patch_id
+    return ids
+
+
 def _other_commits(
     project: Path,
-    history: list[_Commit],
+    candidates: list[_Commit],
     delivered_ranges: set[tuple[str, str]],
-    cutoff: float,
-    now: float,
+    recorded_heads: set[str],
 ) -> list[dict[str, str]]:
-    candidates = {commit.sha: commit for commit in history if cutoff <= commit.timestamp <= now}
-    for base, head in sorted(delivered_ranges):
-        if not candidates:
-            break
-        output = _git(project, "rev-list", f"{base}..{head}", "--")
-        if output is not None:
-            for sha in output.decode("ascii", errors="replace").splitlines():
-                candidates.pop(sha, None)
+    matched = {
+        commit.sha for commit in candidates if commit.is_merge and commit.sha in recorded_heads
+    }
+    ordinary = [commit.sha for commit in candidates if not commit.is_merge]
+    if ordinary:
+        delivered_patches = {
+            patch_id
+            for base, tip in sorted(delivered_ranges)
+            for patch_id in _patch_ids(project, f"{base}..{tip}").values()
+        }
+        if delivered_patches:
+            for batch in batched(ordinary, 128):
+                matched.update(
+                    sha
+                    for sha, patch_id in _patch_ids(project, *batch, no_walk=True).items()
+                    if patch_id in delivered_patches
+                )
     return [
         {"sha": commit.sha, "subject": commit.subject, "committed_at": _iso(commit.timestamp)}
-        for commit in sorted(candidates.values(), key=lambda commit: (commit.timestamp, commit.sha))
+        for commit in sorted(candidates, key=lambda commit: (commit.timestamp, commit.sha))
+        if commit.sha not in matched
     ]
 
 
@@ -420,7 +465,6 @@ def build_progress(
     project_key = str(primary)
     landed: list[tuple[float, dict[str, Any]]] = []
     run_commits: dict[str, _RunCommits] = {}
-    delivered_ranges: set[tuple[str, str]] = set()
     in_flight: list[dict[str, Any]] = []
     with ledger.read_snapshot():
         tasks = {}
@@ -454,8 +498,6 @@ def build_progress(
                 run_commits[run_id] = _RunCommits(
                     base, head, _last_iteration_commit(ledger, run_id)
                 )
-                if base and head:
-                    delivered_ranges.add((base, head))
                 if cutoff <= timestamp <= now:
                     landed.append(
                         (
@@ -477,17 +519,28 @@ def build_progress(
         costs = _cost_by_source(ledger, sources, cutoff, now)
 
     # All Git reads happen after releasing the ledger snapshot.
-    landed.sort(key=lambda item: (-item[0], item[1]["run_id"]))
-    landed_rows = [
-        {**entry, **_shortstat(primary, _own_commit_range(primary, run_commits[entry["run_id"]]))}
-        for _, entry in landed
-    ]
     output = _git(primary, "rev-parse", "--verify", "HEAD^{commit}")
     head = output.decode("ascii").strip() if output else None
     history = _history(primary, head) if head else []
     attached = _git(primary, "symbolic-ref", "--quiet", "HEAD") is not None
-    other_commits = (
-        _other_commits(primary, history, delivered_ranges, cutoff, now) if attached else []
+    candidates = (
+        [commit for commit in history if cutoff <= commit.timestamp <= now] if attached else []
+    )
+    # Historical landings are needed only for patch attribution to branch commits.
+    displayed_ids = {entry["run_id"] for _, entry in landed}
+    needed_ids = (
+        run_commits.keys() if any(not commit.is_merge for commit in candidates) else displayed_ids
+    )
+    own_ranges = {run_id: _own_commit_range(primary, run_commits[run_id]) for run_id in needed_ids}
+    landed.sort(key=lambda item: (-item[0], item[1]["run_id"]))
+    landed_rows = [
+        {**entry, **_shortstat(primary, own_ranges[entry["run_id"]])} for _, entry in landed
+    ]
+    other_commits = _other_commits(
+        primary,
+        candidates,
+        {commits for commits in own_ranges.values() if commits is not None},
+        {commits.head for commits in run_commits.values() if commits.head is not None},
     )
     return {
         "project": project_key,

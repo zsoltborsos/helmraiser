@@ -532,13 +532,17 @@ def test_progress_rebased_onto_moved_base(
     assert [row["run_id"] for row in data["landed"]] == ["rebased", "other-run"]
     row = data["landed"][0]
     assert (row["files_changed"], row["insertions"], row["deletions"]) == (2, 3, 0)
+    assert [commit["sha"] for commit in data["other_commits"]] == [coordinator]
 
 
 def test_progress_other_commits(ledger: Ledger, tmp_project: Path, tmp_path: Path) -> None:
     _commit_at(tmp_project, "Base", OLD, amend=True)
     late = _commit_at(tmp_project, "Independent change", CUTOFF + 10)
+    (tmp_project / "first.txt").write_text("First delivered patch\n")
     first_delivered = _commit_at(tmp_project, "First delivered change", CUTOFF + 2)
+    (tmp_project / "last.txt").write_text("Last delivered patch\n")
     last_delivered = _commit_at(tmp_project, "Last delivered change", CUTOFF + 3)
+    (tmp_project / "unconfirmed.txt").write_text("No confirmed landing\n")
     unmerged = _commit_at(tmp_project, "No confirmed land", CUTOFF, author_time=OLD)
     newest = _commit_at(tmp_project, "Most recent", NOW)
     _commit_at(tmp_project, "Future change", NOW + 1)
@@ -568,6 +572,7 @@ def test_progress_other_commits(ledger: Ledger, tmp_project: Path, tmp_path: Pat
         ended_at=NOW,
     )
     _append_event_at(ledger, "open-pr", NOW, "delivered")
+    _seed_run(ledger, tmp_project, "empty-land", task, base_commit=unmerged, head_commit=newest)
     _seed_run(
         ledger,
         tmp_project,
@@ -597,6 +602,60 @@ def test_progress_other_commits(ledger: Ledger, tmp_project: Path, tmp_path: Pat
     detached = build_progress(ledger, tmp_project, now=NOW)
     assert detached["other_commits"] == []
     assert detached["plan"] == {}
+
+
+def test_progress_excludes_only_recorded_merge_heads(ledger: Ledger, tmp_project: Path) -> None:
+    base = _commit_at(tmp_project, "Base", OLD, amend=True)
+    _git(tmp_project, "checkout", "-b", "reviewed")
+    (tmp_project / "reviewed.txt").write_text("Reviewed change\n")
+    reviewed = _commit_at(tmp_project, "Run change", NOW - 5)
+    _git(tmp_project, "checkout", "main")
+    (tmp_project / "coordinator.txt").write_text("Independent change\n")
+    coordinator = _commit_at(tmp_project, "Coordinator change", NOW - 4)
+    _git(
+        tmp_project,
+        "merge",
+        "--no-ff",
+        "-m",
+        "Recorded merge",
+        reviewed,
+        GIT_COMMITTER_DATE=f"@{int(NOW - 3)} +0000",
+    )
+    recorded_merge = _git(tmp_project, "rev-parse", "HEAD")
+    task = _seed_task(ledger, tmp_project, "work")
+    _seed_run(
+        ledger,
+        tmp_project,
+        "merged",
+        task,
+        delivery="pr",
+        base_commit=base,
+        head_commit=recorded_merge,
+    )
+    _seed_iteration_commits(ledger, "merged", reviewed)
+    _append_event_at(ledger, "merged", NOW - 3, "land", result="merged")
+
+    _git(tmp_project, "checkout", "-b", "unrecorded")
+    (tmp_project / "unrecorded.txt").write_text("Unrecorded change\n")
+    unrecorded = _commit_at(tmp_project, "Unrecorded change", NOW - 2)
+    _git(tmp_project, "checkout", "main")
+    _git(
+        tmp_project,
+        "merge",
+        "--no-ff",
+        "-m",
+        "Unrecorded merge",
+        unrecorded,
+        GIT_COMMITTER_DATE=f"@{int(NOW - 1)} +0000",
+    )
+    unrecorded_merge = _git(tmp_project, "rev-parse", "HEAD")
+
+    data = build_progress(ledger, tmp_project, now=NOW)
+    assert [commit["sha"] for commit in data["other_commits"]] == [
+        coordinator,
+        unrecorded,
+        unrecorded_merge,
+    ]
 
 
 def test_progress_compares_committed_plan(ledger: Ledger, tmp_project: Path) -> None:

@@ -352,7 +352,7 @@ own duration (git maintenance is the long part). Found in review of the reported
 closing task on 2026-12-21, whose new sweep uses the same handlers.
 
 ## KI-26 — `progress` counts a landed run's diff from its recorded range, which landing can widen
-- **Status:** open
+- **Status:** fixed
 - **Severity:** medium
 - **Discovered:** 2026-12-21
 - **Updated:** 2026-12-21
@@ -365,3 +365,5 @@ merged onto a moved base, `head_commit` is the merged head while the run's own c
 only those it was reviewed with (the last iteration's `commit_sha`). Seen on 2026-12-21: a
 docs run reviewed as 1 file, +24/-7, was reported as 6 files, +72/-22, and two state commits
 made while a later run was in flight were missing from "other commits".
+
+Fixed 2026-12-21: a run's line counts come from its last reviewed commit against its merge base, and branch commits are matched to runs by patch-id.

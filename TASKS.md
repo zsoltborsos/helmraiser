@@ -166,17 +166,6 @@ them unpaired, with a test.
 
 ## Scouts
 
-### T-57 Count only a landed run's own commits in the progress report
-- Status: doing
-- Updated: 2026-12-21
-
-**Evidence:** [KI-26](docs/known-issues.md): after a pull-request run's base moves, `progress`
-counts other runs' commits in its diff and leaves coordinator commits out of "other commits".
-
-**Acceptance:** line counts from the run's reviewed commit, other commits matched by patch-id,
-plan read at the window end, automatically closed drafts counted apart (queued as
-`progress-run-own-commits`).
-
 ### T-58 Render the progress report as an HTML page
 - Status: doing
 - Updated: 2026-12-21

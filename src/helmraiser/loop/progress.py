@@ -411,8 +411,15 @@ def _read_plan_file(
 
 
 def _plan_changes(
-    project: Path, head: str, history: list[_Commit], cutoff: float
+    project: Path, history: list[_Commit], cutoff: float, now: float
 ) -> dict[str, dict[str, list[dict[str, str]]]]:
+    end = max(
+        (commit for commit in history if commit.timestamp <= now),
+        key=lambda commit: commit.timestamp,
+        default=None,
+    )
+    if end is None:
+        return {}
     baseline = max(
         (commit for commit in history if commit.timestamp < cutoff),
         key=lambda commit: commit.timestamp,
@@ -424,7 +431,7 @@ def _plan_changes(
         ("tasks", "TASKS.md", _parse_tasks),
         ("known_issues", "docs/known-issues.md", _parse_issues),
     ):
-        after = _read_plan_file(project, head, path, parse)
+        after = _read_plan_file(project, end.sha, path, parse)
         if after is None:
             continue
         before = _read_plan_file(project, previous, path, parse, missing_as_empty=True)
@@ -556,7 +563,7 @@ def build_progress(
         "in_flight": in_flight,
         "drafts": drafts,
         "other_commits": other_commits,
-        "plan": _plan_changes(primary, head, history, cutoff) if head and history else {},
+        "plan": _plan_changes(primary, history, cutoff, now),
     }
 
 

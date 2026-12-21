@@ -678,6 +678,9 @@ def test_progress_compares_committed_plan(ledger: Ledger, tmp_project: Path) -> 
         "## KI-99 Not a level-three heading\n- Status: open\n"
     )
     _commit_at(tmp_project, "Update plan", NOW)
+    tasks.write_text(tasks.read_text() + "### T-11 Added after the window\n")
+    issues.write_text(issues.read_text() + "### KI-11 Later issue\n- Status: open\n")
+    _commit_at(tmp_project, "Extend the plan after the window", NOW + 1)
     tasks.write_text("### T-99 Dirty task list\n")
     issues.unlink()
 
@@ -699,6 +702,7 @@ def test_progress_compares_committed_plan(ledger: Ledger, tmp_project: Path) -> 
             ],
         },
     }
+    assert build_progress(ledger, tmp_project, now=OLD - 2)["plan"] == {}
 
 
 def test_progress_ignores_unrecognized_plan_files(ledger: Ledger, tmp_project: Path) -> None:

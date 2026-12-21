@@ -1062,12 +1062,18 @@ where available.
 - `queue`: the premise still holds after checking changed files and cited lines. It is a
   size `S` fix for a normal-use defect, a missing test for existing behaviour, or docs
   or state drift. It is worth running now and does not touch sandboxing, security,
-  locking, data, or migrations.
+  locking, data, or migrations. Before choosing `queue`, triage establishes who hits
+  the problem in ordinary use of the project as it is configured today and what they
+  would notice.
 - `report`: real work worth knowing about but not running now, such as a feature,
   refactor, larger or high-risk change, or hardening against cases normal use does not
   produce.
 - `drop`: the premise is false or obsolete, the work duplicates something tracked or
   finished, or it isn't worth doing.
+
+A real defect reachable only in a narrow timing window, through inputs nothing produces,
+in code nothing calls, or behind a feature that is switched off is not worth a run now.
+Triage chooses `report` if it may matter later and `drop` if it is not worth doing.
 
 Triage records one decision and reason per draft only if the complete verdict is valid.
 It does not start if the ledger has an upgrade pending, the review provider is held,
@@ -1089,8 +1095,9 @@ status maps to `queue`. Report and drop reasons and times come from the ledger s
 frontmatter. Queue time comes from `queued_at`. Missing or invalid decision times fall back
 to the task's update time.
 
-The shadow-mode bar is at least 80% agreement on **owner-decided drafts** and zero `queue`
-verdicts on drafts the owner dropped as `wrong`. Meeting this bar does not enable any action.
+The shadow-mode bar is at least 80% agreement on **owner-decided drafts**, excluding
+gate-held drafts, and zero `queue` verdicts on drafts the owner dropped as `wrong`.
+Meeting this bar does not enable any action.
 
 Use `helmraiser drafts [--project P] [--all] [--json]` (or `drafts list`) to list project, ID, title, size, source,
 age, kind, and the human preflight summary. Only scout drafts are listed by default;
@@ -3461,7 +3468,7 @@ After the scout lines, stats prints one `Triage:` line per project with selected
 sessions, followed by its disagreements:
 
 ```text
-Triage: <project> agreed=<agreed>/<decided> (<rate>) queue-on-wrong=<n> undecided=<u> sessions=<s> (failed <f>) cost=<money>
+Triage: <project> agreed=<agreed>/<decided> (<rate>) queue-on-wrong=<n> gate-held=<n> undecided=<u> sessions=<s> (failed <f>) cost=<money>
   <task_id>: triage <decision> — <reason> | owner <decision>[/<class>] — <reason or (no reason)>
 ```
 
@@ -3641,15 +3648,20 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
     `failed`), and `cost_usd` (sum of their triage spend, separate from scout, run,
     maintenance, and weekly costs).
   - `triaged` counts drafts with selected verdicts; `undecided` counts those still in
-    `draft` status. Of the remaining `decided` drafts, `agreed` counts matching verdicts.
-    `agreement_rate` is `agreed / decided`, or `null` when `decided` is zero.
-  - `confusion`: counts of decided drafts for all nine `triage->owner` pairs, including
-    zeros: `queue->queue`, `queue->report`, `queue->drop`, `report->queue`,
+    `draft` status. `decided` counts owner-decided drafts excluding gate-held drafts;
+    `agreed` counts matching verdicts among them. `agreement_rate` is `agreed / decided`,
+    or `null` when `decided` is zero.
+  - `confusion`: counts of all owner-decided drafts for all nine `triage->owner` pairs,
+    including zeros: `queue->queue`, `queue->report`, `queue->drop`, `report->queue`,
     `report->report`, `report->drop`, `drop->queue`, `drop->report`, `drop->drop`.
   - `queue_on_wrong` counts only `queue` verdicts on drafts the owner dropped with
     a class of exactly `wrong`.
-  - `disagreements`: one record per differing decision, in `task_id` order, with
-    `task_id`, `title`, `triage_decision`, `triage_reason`, `owner_decision`,
+  - `gate_held` counts `report` verdicts on drafts the owner queued whose current ledger
+    snapshot does not declare `size: S` or declares `risk: high`. The automatic gate would
+    hold these drafts regardless of value. They remain in `triaged` and `confusion` but
+    are excluded from `decided`, `agreed`, `agreement_rate`, and `disagreements`.
+  - `disagreements`: one record per differing decision among `decided` drafts, in
+    `task_id` order, with `task_id`, `title`, `triage_decision`, `triage_reason`, `owner_decision`,
     `owner_drop_class`, and `owner_reason`. Missing owner classes and reasons are `null`.
 - `maintenance`: idle-only scout cohorts, using the same window and project
   filter. An idle scout has both a scout row and an idle marker in the ledger.

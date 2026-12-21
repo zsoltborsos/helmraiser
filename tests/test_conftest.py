@@ -23,6 +23,13 @@ def test_gh_guard_can_be_overridden(tmp_path, monkeypatch):
     assert (result.returncode, result.stdout.strip()) == (0, "fake")
 
 
+def test_pi_guard(_silent_notify_bin):
+    assert shutil.which("pi") == str(_silent_notify_bin / "pi")
+    result = subprocess.run(["pi", "--mode", "json"], capture_output=True, text=True)
+    assert result.returncode == 97
+    assert "fake_pi" in result.stderr
+
+
 class TestGitInitFixture:
     def test_git_init_creates_repo(self, git_init, tmp_path):
         repo = tmp_path / "repo"

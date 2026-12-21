@@ -118,15 +118,21 @@ def _silent_notify_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
         " put a fake gh on PATH' >&2\nexit 97\n"
     )
     gh.chmod(0o755)
+    pi = bin_dir / "pi"
+    pi.write_text(
+        "#!/bin/sh\necho 'the test suite must not run the real pi;"
+        " use the fake_pi fixture' >&2\nexit 97\n"
+    )
+    pi.chmod(0o755)
     return bin_dir
 
 
 @pytest.fixture(autouse=True)
 def silence_desktop_notifications(monkeypatch, _silent_notify_bin: Path):
-    """No test may reach the real notify-send (it pops up on the desktop), srt, docker or gh.
+    """Prepend the shared PATH guards for notify-send, srt, docker, ss, gh and pi.
 
-    Tests that assert on notifications, wrap pi in srt or start services put their own
-    stub earlier on PATH.
+    Tests can put their own stubs earlier on PATH. The fake_pi fixture does this
+    to run the scripted pi executable instead of the guard.
     """
     monkeypatch.setenv("PATH", f"{_silent_notify_bin}{os.pathsep}{os.environ['PATH']}")
 

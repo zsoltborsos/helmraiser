@@ -1,8 +1,10 @@
 # Execution model
 
-Helmraiser has exactly one execution path: the governed loop in
-`src/helmraiser/loop/runner.py` (`GovernedRun`). Each queued task gets one run, and a
-run is one governed attempt with a canonical UUID4 run ID.
+Task runs use the governed loop in `src/helmraiser/loop/runner.py` (`GovernedRun`).
+The diagram follows one governed task run, identified by its canonical UUID4 run ID.
+A claim normally starts one run. An eligible experiment task can fork at claim time
+into a pair: two runs of the same task, one per arm, each with its own run ID and
+worktree. Batch jobs are not task runs and are outside this diagram.
 
 ```text
 helmraiser work
@@ -10,13 +12,16 @@ helmraiser work
   └─ until empty or paused:
        first, a run handed back to the worker (status resuming), oldest first, one
        run per project by default: GovernedRun.resume(run).run() from the run's stage
+       (`resuming` at stage `new` starts the pair's second run from the beginning)
        otherwise the next queued task (priority, then queue time):
        subscription stop_at ok? (else skip it)  isolation available? (else refuse)
        project capacity: nonterminal runs (awaiting_approval included) use slots;
        default 1; higher limits require disjoint paths and independent dependencies
        GovernedRun(task snapshot).run()
          claim       task lock (project state.db), before recording the run
-         record      run rows in the central ledger and project state.db
+         record      current run in the central ledger and project state.db
+                     a pair's claim also records the other run in the central ledger
+                     as `resuming` at stage `new`
          preflight   isolation check, pi auth for the implement model
          worktree    <worktree_root>/<repo-name>-<hash>/worktree-<id>-<run>, branch feature/<id>/<run>,
                      created from task `base`, project default `base`, or the checkout branch

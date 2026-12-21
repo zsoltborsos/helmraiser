@@ -166,16 +166,6 @@ them unpaired, with a test.
 
 ## Scouts
 
-### T-58 Render the progress report as an HTML page
-- Status: doing
-- Updated: 2026-12-21
-
-**Evidence:** step 4 of [the improvement cycle](docs/design/improvement-cycle.md) asks for a
-self-contained page per project; `progress` prints only text and JSON.
-
-**Acceptance:** `helmraiser progress <repo> --html` prints a self-contained page with every
-section and triage agreement to date (queued as `project-progress-html`, after T-57).
-
 ### T-59 Write each project's progress page daily, with a weekly roll-up
 - Status: waiting
 - Updated: 2026-12-21
@@ -184,8 +174,8 @@ section and triage agreement to date (queued as `project-progress-html`, after T
 per project and a weekly trend; nothing writes pages yet.
 
 **Acceptance:** the watching worker writes the previous day's page and the previous week's
-roll-up under `<data dir>/reports/` (task file `project-progress-daily-write`, queued once
-T-58 lands).
+roll-up under `<data dir>/reports/` (task file `project-progress-daily-write` is written;
+queue it on the owner's word).
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

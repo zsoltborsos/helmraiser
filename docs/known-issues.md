@@ -336,3 +336,17 @@ and the acceptance cache key leaves task `env` out. A step that depends on a tas
 can pass the check and fail in the run, or the reverse. Task-level `env` is rare (one task in
 the ledger has used it), so this is recorded rather than queued; a fix also has to cover the
 cache key and setup write roots. Found by a scout on 2026-12-19.
+
+## KI-25 — The watching worker's periodic sweeps can swallow a termination signal
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-21
+- **Updated:** 2026-12-21
+- **Summary:** a SIGTERM that arrives while the watching worker sweeps worktrees can be logged as a sweep failure instead of stopping the worker.
+
+The worker's SIGTERM handler raises `WorkerTerminated` (`cli/commands.py`), an ordinary
+`Exception`. `Supervisor._sweep_worktrees` (`cli/supervisor.py`) wraps its worktree pruning and
+git maintenance in `except Exception`, so a signal delivered during a sweep is reported as a
+failed sweep and the worker keeps running until the next signal. The window is the sweep's
+own duration (git maintenance is the long part). Found in review of the reported-draft
+closing task on 2026-12-21, whose new sweep uses the same handlers.

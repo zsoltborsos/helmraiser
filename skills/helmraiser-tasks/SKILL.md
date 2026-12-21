@@ -23,8 +23,10 @@ See [Trying commands in the sandbox](../../docs/reference.md#trying-commands-in-
 
 Queue with `helmraiser intake <file> --check --yes`: it queues only when each step
 is `green` or `expected red`. A fresh check runs every `verify` and `evidence`
-command on the unchanged base (the task's local `base:` branch, else the primary
-checkout's committed HEAD). Use `--check` alone to look first. The following
+command in a throwaway worktree at the committed tip of the task's local `base:`
+branch. If the task omits `base:`, it uses the project's `[defaults].base`. If no
+branch is selected, it uses the primary checkout's committed HEAD.
+Use `--check` alone to look first. The following
 `--check --yes` reuses a recent passing `--check` on the same base commit with
 unchanged check inputs, so looking first need not run the gates twice.
 For a single command, use `helmraiser preflight`.

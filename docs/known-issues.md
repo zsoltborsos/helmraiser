@@ -350,3 +350,18 @@ git maintenance in `except Exception`, so a signal delivered during a sweep is r
 failed sweep and the worker keeps running until the next signal. The window is the sweep's
 own duration (git maintenance is the long part). Found in review of the reported-draft
 closing task on 2026-12-21, whose new sweep uses the same handlers.
+
+## KI-26 — `progress` counts a landed run's diff from its recorded range, which landing can widen
+- **Status:** open
+- **Severity:** medium
+- **Discovered:** 2026-12-21
+- **Updated:** 2026-12-21
+- **Summary:** after a PR run's base moves, `helmraiser progress` counts other runs' commits in its diff and drops coordinator commits made meanwhile from "other commits".
+
+`build_progress` (`loop/progress.py`) takes a landed run's diff from
+`git diff --shortstat <base_commit> <head_commit>` and removes every commit in each landed
+run's `base_commit..head_commit` from the "other commits" list. Once a PR is rebased or
+merged onto a moved base, `head_commit` is the merged head while the run's own commits are
+only those it was reviewed with (the last iteration's `commit_sha`). Seen on 2026-12-21: a
+docs run reviewed as 1 file, +24/-7, was reported as 6 files, +72/-22, and two state commits
+made while a later run was in flight were missing from "other commits".

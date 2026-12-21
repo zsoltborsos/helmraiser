@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-57
+Next free ID: T-60
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -165,6 +165,38 @@ nothing (seen 2026-12-01).
 them unpaired, with a test.
 
 ## Scouts
+
+### T-57 Count only a landed run's own commits in the progress report
+- Status: doing
+- Updated: 2026-12-21
+
+**Evidence:** [KI-26](docs/known-issues.md): after a pull-request run's base moves, `progress`
+counts other runs' commits in its diff and leaves coordinator commits out of "other commits".
+
+**Acceptance:** line counts from the run's reviewed commit, other commits matched by patch-id,
+plan read at the window end, automatically closed drafts counted apart (queued as
+`progress-run-own-commits`).
+
+### T-58 Render the progress report as an HTML page
+- Status: doing
+- Updated: 2026-12-21
+
+**Evidence:** step 4 of [the improvement cycle](docs/design/improvement-cycle.md) asks for a
+self-contained page per project; `progress` prints only text and JSON.
+
+**Acceptance:** `helmraiser progress <repo> --html` prints a self-contained page with every
+section and triage agreement to date (queued as `project-progress-html`, after T-57).
+
+### T-59 Write each project's progress page daily, with a weekly roll-up
+- Status: waiting
+- Updated: 2026-12-21
+
+**Evidence:** step 4 of [the improvement cycle](docs/design/improvement-cycle.md): daily pages
+per project and a weekly trend; nothing writes pages yet.
+
+**Acceptance:** the watching worker writes the previous day's page and the previous week's
+roll-up under `<data dir>/reports/` (task file `project-progress-daily-write`, queued once
+T-58 lands).
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

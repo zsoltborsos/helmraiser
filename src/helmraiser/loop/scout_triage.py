@@ -64,7 +64,7 @@ def owner_decision(task: dict[str, Any]) -> dict[str, Any] | None:
     drop_class = reason = None
     if status in ("reported", "dropped"):
         meta = parse_frontmatter(task["snapshot"])["frontmatter"]
-        if status == "reported":
+        if status == "reported" or meta.get("closed_by") == "helmraiser":
             decision = "report"
             reason, at = meta.get("report_reason"), meta.get("reported_at")
         else:

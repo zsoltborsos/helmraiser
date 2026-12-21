@@ -250,6 +250,7 @@ def test_progress_draft_transitions_and_triage(
         "drafts_dropped": 2,
         "runs_landed": 0,
         "runs_in_flight": 0,
+        "cost_by_source_usd": {"manual": 0.0, "scout": 0.0},
         "triage_sessions": 2,
         "triage_cost_usd": 0.3,
     }
@@ -283,3 +284,74 @@ def test_progress_without_triage_table(ledger: Ledger, tmp_project: Path) -> Non
         data = build_progress(older, tmp_project, now=NOW)
     assert data["headline"]["triage_sessions"] == 0
     assert data["headline"]["triage_cost_usd"] == 0.0
+
+
+def test_progress_cost_is_windowed_and_project_scoped(
+    ledger: Ledger, tmp_project: Path, tmp_path: Path
+) -> None:
+    scout = _seed_task(ledger, tmp_project, "scout-work", source="scout abc")
+    manual = _seed_task(ledger, tmp_project, "manual-work")
+    _seed_run(
+        ledger,
+        tmp_project,
+        "old-scout",
+        scout,
+        ended_at=NOW,
+        cost_usd=1.6,
+        model_plan="test/plan",
+        plan_cost_usd=0.1,
+    )
+    _seed_run(
+        ledger,
+        tmp_project,
+        "active-scout",
+        scout,
+        status="running",
+        ended_at=None,
+        cost_usd=0.6,
+    )
+    _seed_run(
+        ledger,
+        tmp_project,
+        "failed",
+        manual,
+        status="failed",
+        started_at=CUTOFF,
+        ended_at=NOW,
+        cost_usd=0.42,
+        model_plan="test/plan",
+        plan_cost_usd=0.12,
+    )
+    _seed_run(
+        ledger,
+        tmp_project,
+        "ends-later",
+        manual,
+        started_at=NOW,
+        ended_at=NOW + 1,
+        cost_usd=20,
+        model_plan="test/plan",
+        plan_cost_usd=0.2,
+    )
+    _seed_run(
+        ledger, tmp_project, "future", scout, started_at=NOW + 1, ended_at=NOW + 1, cost_usd=9
+    )
+    other_project = tmp_path / "other"
+    other = _seed_task(ledger, other_project, "elsewhere", source="scout abc")
+    _seed_run(ledger, other_project, "other-cost", other, ended_at=NOW, cost_usd=5)
+    with ledger._write() as conn:
+        conn.executemany(
+            "INSERT INTO iterations (run_id, n, session_id, model, started_at, ended_at, cost_usd) "
+            "VALUES (?, ?, 'session', 'test/implement', ?, ?, ?)",
+            [
+                ("old-scout", 1, OLD - 1, OLD, 0.3),
+                ("old-scout", 2, OLD, CUTOFF, 0.7),
+                ("active-scout", 1, CUTOFF, None, 0.25),
+                ("ends-later", 1, NOW, NOW + 1, 9),
+            ],
+        )
+
+    data = build_progress(ledger, tmp_project, now=NOW)
+
+    assert data["headline"]["cost_by_source_usd"] == {"manual": 0.62, "scout": 1.8}
+    assert [(row["run_id"], row["cost_usd"]) for row in data["landed"]] == [("old-scout", 1.6)]

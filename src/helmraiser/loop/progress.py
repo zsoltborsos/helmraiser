@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+from collections import defaultdict
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -173,6 +174,43 @@ def _triage_totals(
     return {"triage_sessions": int(count), "triage_cost_usd": round(float(cost), 4)}
 
 
+def _cost_by_source(
+    ledger: Ledger, sources: dict[str, str], cutoff: float, now: float
+) -> dict[str, float]:
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in ledger.spend_rows(cutoff):
+        if row["run_id"] in sources:
+            grouped[row["run_id"]].append(row)
+
+    totals = {"manual": 0.0, "scout": 0.0}
+    for run_id, rows in grouped.items():
+        source = sources[run_id]
+        first = rows[0]
+        plan_cost = float(first["plan_cost_usd"] or 0.0)
+        if cutoff <= first["run_started_at"] <= now:
+            totals[source] += plan_cost
+        iteration_total = 0.0
+        for row in rows:
+            if row["n"] is None:
+                continue
+            cost = float(row["iteration_cost_usd"] or 0.0)
+            iteration_total += cost  # Even out-of-window iterations reduce the remainder.
+            ended = row["iteration_ended_at"]
+            timestamp = ended if ended is not None else row["iteration_started_at"]
+            if cutoff <= timestamp <= now:
+                totals[source] += cost
+        latest = rows[-1]  # spend_rows orders iterations by n.
+        if latest["n"] is not None and latest["iteration_ended_at"] is None:
+            timestamp = latest["iteration_started_at"]
+        else:
+            ended = first["run_ended_at"]
+            timestamp = ended if ended is not None else first["run_started_at"]
+        remainder = float(first["run_cost_usd"] or 0.0) - iteration_total - plan_cost
+        if remainder > 0 and cutoff <= timestamp <= now:
+            totals[source] += remainder
+    return {source: round(total, 4) for source, total in totals.items()}
+
+
 def build_progress(
     ledger: Ledger, project: Path, *, since: str = "24h", now: float | None = None
 ) -> dict[str, Any]:
@@ -196,10 +234,12 @@ def build_progress(
                 "why": _goal(parsed["body"]),
             }
         runs = ledger.list_runs(project=project_key)
+        sources: dict[str, str] = {}
         for run in sorted(runs, key=lambda r: (-r["started_at"], r["run_id"])):
             run_id, task_id, status = run["run_id"], run["task_id"], run["status"]
             task_data = tasks.get(task_id) or {"title": task_id, "source": _source({}), "why": ""}
-            entry = {"run_id": run_id, "title": task_data["title"], "source": task_data["source"]}
+            sources[run_id] = task_data["source"]
+            entry = {"run_id": run_id, "title": task_data["title"], "source": sources[run_id]}
             if status not in TERMINAL_RUN_STATUSES:
                 pending = ledger.pending_approval(run_id)
                 in_flight.append(
@@ -229,6 +269,7 @@ def build_progress(
                     )
         draft_counts, drafts = _draft_summary(tasks.values(), cutoff, now)
         triage = _triage_totals(ledger, project_key, cutoff, now)
+        costs = _cost_by_source(ledger, sources, cutoff, now)
 
     landed.sort(key=lambda item: (-item[0], item[1]["run_id"]))
     return {
@@ -238,6 +279,7 @@ def build_progress(
             **draft_counts,
             "runs_landed": len(landed),
             "runs_in_flight": len(in_flight),
+            "cost_by_source_usd": costs,
             **triage,
         },
         "landed": [entry for _, entry in landed],

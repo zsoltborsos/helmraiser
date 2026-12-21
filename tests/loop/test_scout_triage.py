@@ -278,6 +278,16 @@ def test_prompt_history_excludes_ids_already_selected_for_judging(ledger, tmp_pa
         ),
         (
             "dropped",
+            "reported_at: 1970-01-02\nreport_reason: Worth tracking\nclosed_by: helmraiser\n",
+            {
+                "decision": "report",
+                "drop_class": None,
+                "reason": "Worth tracking",
+                "decided_at": 86_400.0,
+            },
+        ),
+        (
+            "dropped",
             "dropped_at: invalid\ndrop_reason: Premise fixed\ndrop_class: wrong\n",
             {
                 "decision": "drop",

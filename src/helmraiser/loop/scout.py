@@ -608,6 +608,7 @@ def drop_draft(
         raise ScoutError(f"draft file identity does not match ledger task {row['task_id']}")
     timestamp = time.time() if now is None else now
     frontmatter["status"] = "dropped"
+    frontmatter.pop("closed_by", None)
     frontmatter["drop_reason"] = reason
     if drop_class is not None:
         frontmatter["drop_class"] = drop_class

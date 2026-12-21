@@ -13,7 +13,7 @@ import time
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -49,6 +49,8 @@ def _decision_timestamp(value: object, fallback: float) -> float:
             value = datetime.fromisoformat(value)
         if isinstance(value, datetime):
             value = (value if value.tzinfo else value.replace(tzinfo=UTC)).timestamp()
+        elif isinstance(value, date):
+            value = datetime(value.year, value.month, value.day, tzinfo=UTC).timestamp()
         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             return float(value)
     except (ValueError, OverflowError, OSError):

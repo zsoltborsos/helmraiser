@@ -433,6 +433,8 @@ def drafts_close_reported(
                     as_json=as_json or bool(ctx.parent.params.get("as_json")),
                     code=EXIT_VALIDATION,
                 )
+    if project == "":
+        _fail("--project must not be empty", as_json=as_json, code=EXIT_VALIDATION)
 
     from helmraiser.loop.preflight import interrupt_on_sigterm
     from helmraiser.loop.scout import close_stale_reported
@@ -453,7 +455,7 @@ def drafts_close_reported(
     try:
         base = data_dir.expanduser() if data_dir is not None else default_data_dir()
         db = base / "helmraiser.db"
-        project_filter = str(Path(project).expanduser().resolve()) if project else None
+        project_filter = str(Path(project).expanduser().resolve()) if project is not None else None
         if not dry_run or db.exists():
             with Ledger(db, read_only=dry_run) as ledger, interrupt_on_sigterm():
                 entries = close_stale_reported(

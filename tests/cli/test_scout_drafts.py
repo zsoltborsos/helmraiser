@@ -43,6 +43,7 @@ from helmraiser.loop.scout import (
 )
 from helmraiser.loop.scout_findings import collect_review_findings
 from helmraiser.loop.scout_state import draft_staleness, head_commit
+from helmraiser.loop.scout_triage import owner_decision
 from helmraiser.pi.directives import render_scout_directives
 from helmraiser.task.loader import parse_task
 from helmraiser.task.model import VerifyStep, project_slug
@@ -3187,6 +3188,26 @@ class TestDraftCommands:
         assert not alternate.exists()
         assert not config_module.CONFIG_FILE.exists()
 
+    def test_close_reported_cli_rejects_empty_project(self, tmp_path, monkeypatch):
+        data_dir = tmp_path / "data"
+        monkeypatch.setattr(scout_loop, "time", SimpleNamespace(time=lambda: REPORTED_SWEEP_NOW))
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            for project in (tmp_path / "a", tmp_path / "b"):
+                task_id = seed_draft(ledger, project, id="old")
+                report_draft(ledger, task_id, "Later", now=0)
+            before = ledger.list_tasks()
+
+            result = run_close_reported(data_dir, "--project", "", "--json")
+
+            assert result.exit_code == 2, result.output
+            assert json.loads(result.stdout) == {"error": "--project must not be empty"}
+            assert ledger.list_tasks() == before
+            assert all(
+                Path(row["source_path"]).read_bytes() == row["snapshot"].encode() for row in before
+            )
+        assert not (data_dir / "status.json").exists()
+        assert not config_module.CONFIG_FILE.exists()
+
     def test_close_reported_cli_prints_mixed_results_and_exits_one(self, tmp_path, monkeypatch):
         data_dir = tmp_path / "data"
         monkeypatch.setattr(scout_loop, "time", SimpleNamespace(time=lambda: REPORTED_SWEEP_NOW))
@@ -3703,6 +3724,57 @@ class TestDraftCommands:
         )
         assert bare.exit_code == 0 and ledger.get_task(other)["status"] == "dropped"
         assert "[class=unclassified]" in bare.output
+
+    def test_manual_drop_replaces_auto_closure_decision(self, tmp_path, monkeypatch):
+        data_dir = tmp_path / "data"
+        now = REPORTED_SWEEP_NOW
+        monkeypatch.setattr(scout_loop, "time", SimpleNamespace(time=lambda: now + 1))
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            task_id = seed_draft(ledger, tmp_path / "repo", id="old")
+            report_draft(ledger, task_id, "Later", now=0)
+            (result,) = close_stale_reported(ledger, {}, now=now)
+            assert result["action"] == "closed"
+            closed = ledger.get_task(task_id)
+            assert owner_decision(closed) == {
+                "decision": "report",
+                "drop_class": None,
+                "reason": "Later",
+                "decided_at": 0.0,
+            }
+
+            # Reopen the draft as intake --propose can, retaining the closure metadata.
+            path = Path(closed["source_path"])
+            reopened = closed["snapshot"].replace("\nstatus: dropped\n", "\nstatus: draft\n", 1)
+            path.write_text(reopened)
+            ledger.upsert_task(parse_task(reopened, path, {}), reopened)
+            assert parse_frontmatter(reopened)["frontmatter"]["closed_by"] == "helmraiser"
+
+            dropped = runner.invoke(
+                app,
+                [
+                    "drafts",
+                    "drop",
+                    task_id,
+                    "--reason",
+                    "Wrong premise",
+                    "--class",
+                    "wrong",
+                    "--data-dir",
+                    str(data_dir),
+                ],
+            )
+            assert dropped.exit_code == 0, dropped.output
+            row = ledger.get_task(task_id)
+            assert owner_decision(row) == {
+                "decision": "drop",
+                "drop_class": "wrong",
+                "reason": "Wrong premise",
+                "decided_at": now + 1,
+            }
+            assert row["status"] == "dropped" and row["snapshot"] == path.read_text()
+            meta = parse_frontmatter(row["snapshot"])["frontmatter"]
+            assert "closed_by" not in meta
+            assert meta["report_reason"] == "Later"
 
     @pytest.mark.parametrize("classification", ["wrong", "unwanted", "duplicate", "unusable"])
     @pytest.mark.parametrize("as_json", [True, False])

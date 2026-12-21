@@ -514,4 +514,75 @@ def test_progress_other_commits(ledger: Ledger, tmp_project: Path, tmp_path: Pat
         ]
     ]
     _git(tmp_project, "checkout", "--detach", newest)
-    assert build_progress(ledger, tmp_project, now=NOW)["other_commits"] == []
+    detached = build_progress(ledger, tmp_project, now=NOW)
+    assert detached["other_commits"] == []
+    assert detached["plan"] == {}
+
+
+def test_progress_compares_committed_plan(ledger: Ledger, tmp_project: Path) -> None:
+    tasks = tmp_project / "TASKS.md"
+    issues = tmp_project / "docs/known-issues.md"
+    issues.parent.mkdir()
+    tasks.write_text("# Tasks\n\n### T-1 Original title\n### T-4 Remove this task\n")
+    issues.write_text("### KI-3 Broken\n- Status: open\n### KI-5 Removed issue\n- Status: open\n")
+    _commit_at(tmp_project, "Baseline", OLD, amend=True)
+    tasks.write_text("### T-100 Not the latest pre-window commit by time\n")
+    _commit_at(tmp_project, "Clock skew", OLD - 1)
+    tasks.write_text("### T-1 Edited title\n### T-10 Added at the window start\n")
+    _commit_at(tmp_project, "At the window start", CUTOFF)
+    tasks.write_text(tasks.read_text() + "### T-2 Added last\n")
+    issues.write_text(
+        "### KI-3 Repaired\n- **Status:** fixed\n"
+        "### KI-4 Missing status\n"
+        "### KI-10 New issue\n- Status: open\n"
+        "### KI-2\n- Status: open\n"
+        "## KI-99 Not a level-three heading\n- Status: open\n"
+    )
+    _commit_at(tmp_project, "Update plan", NOW)
+    tasks.write_text("### T-99 Dirty task list\n")
+    issues.unlink()
+
+    assert build_progress(ledger, tmp_project, now=NOW)["plan"] == {
+        "tasks": {
+            "added": [
+                {"id": "T-2", "title": "Added last"},
+                {"id": "T-10", "title": "Added at the window start"},
+            ],
+            "removed": [{"id": "T-4", "title": "Remove this task"}],
+        },
+        "known_issues": {
+            "opened": [
+                {"id": "KI-2", "title": "", "status": "open"},
+                {"id": "KI-10", "title": "New issue", "status": "open"},
+            ],
+            "status_changed": [
+                {"id": "KI-3", "title": "Repaired", "old_status": "open", "new_status": "fixed"},
+            ],
+        },
+    }
+
+
+def test_progress_ignores_unrecognized_plan_files(ledger: Ledger, tmp_project: Path) -> None:
+    issues = tmp_project / "docs/known-issues.md"
+    issues.parent.mkdir()
+    issues.write_text("## KI-1 Old format\n- Status: open\n")
+    _commit_at(tmp_project, "Baseline with no task list", OLD, amend=True)
+    issues.write_text("### KI-1 New format\n- Status: fixed\n")
+    (tmp_project / "TASKS.md").write_text("### T-3 New task\n")
+    _commit_at(tmp_project, "Switch issue format and add tasks", NOW)
+
+    assert build_progress(ledger, tmp_project, now=NOW)["plan"] == {
+        "tasks": {"added": [{"id": "T-3", "title": "New task"}], "removed": []},
+    }
+
+
+def test_progress_plan_without_earlier_commit(ledger: Ledger, tmp_project: Path) -> None:
+    (tmp_project / "TASKS.md").write_text("### T-1 First task\n")
+    head = _commit_at(tmp_project, "Start the plan", CUTOFF, amend=True)
+    _git(tmp_project, "checkout", "--detach", head)
+
+    data = build_progress(ledger, tmp_project, now=NOW)
+    assert data["other_commits"] == []
+    assert data["plan"] == {
+        "tasks": {"added": [{"id": "T-1", "title": "First task"}], "removed": []}
+    }

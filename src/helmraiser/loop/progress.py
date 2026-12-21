@@ -7,7 +7,7 @@ import re
 import subprocess
 import time
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -21,6 +21,9 @@ _OID = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
 _SHORTSTAT = re.compile(
     rb"(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?"
 )
+_TASK_HEADING = re.compile(r"^###[ \t]+(T-[0-9]+)[ \t]+(.+)$")
+_ISSUE_HEADING = re.compile(r"^###[ \t]+(KI-[0-9]+)(?:[ \t]+(.+))?$")
+_ISSUE_STATUS = re.compile(r"(?m)^-[ \t]+(?:Status:|\*\*Status:\*\*)[ \t]*(\S[^\n]*)$")
 
 
 class _Commit(NamedTuple):
@@ -298,6 +301,87 @@ def _other_commits(
     ]
 
 
+def _parse_tasks(text: str) -> dict[str, dict[str, str]] | None:
+    tasks = {}
+    for line in text.splitlines():
+        if match := _TASK_HEADING.fullmatch(line.rstrip()):
+            task_id, title = match.groups()
+            tasks[task_id] = {"id": task_id, "title": title}
+    return tasks or None
+
+
+def _parse_issues(text: str) -> dict[str, dict[str, str]] | None:
+    issues = {}
+    for section in re.split(r"(?m)(?=^#{1,6}[ \t]+)", text):
+        heading, _, body = section.partition("\n")
+        match = _ISSUE_HEADING.fullmatch(heading.rstrip())
+        status = _ISSUE_STATUS.search(body)
+        if match and status:
+            issue_id, title = match.groups()
+            issues[issue_id] = {"id": issue_id, "title": title or "", "status": status[1].strip()}
+    return issues or None
+
+
+def _read_plan_file(
+    project: Path,
+    revision: str | None,
+    path: str,
+    parse: Callable[[str], dict[str, dict[str, str]] | None],
+) -> dict[str, dict[str, str]] | None:
+    if revision is None:
+        return {}  # No baseline commit.
+    contents = _git(project, "show", f"{revision}:{path}")
+    if contents is None:
+        # An absent path is an empty side of the comparison, not a corrupt revision.
+        return {} if _git(project, "ls-tree", revision, "--", path) == b"" else None
+    try:
+        return parse(contents.decode("utf-8"))
+    except UnicodeDecodeError:
+        return None
+
+
+def _plan_changes(
+    project: Path, head: str, history: list[_Commit], cutoff: float
+) -> dict[str, dict[str, list[dict[str, str]]]]:
+    baseline = max(
+        (commit for commit in history if commit.timestamp < cutoff),
+        key=lambda commit: commit.timestamp,
+        default=None,
+    )
+    previous = baseline.sha if baseline else None
+    plan = {}
+    for category, path, parse in (
+        ("tasks", "TASKS.md", _parse_tasks),
+        ("known_issues", "docs/known-issues.md", _parse_issues),
+    ):
+        before = _read_plan_file(project, previous, path, parse)
+        after = _read_plan_file(project, head, path, parse)
+        if before is None or after is None:
+            continue
+        ordered_ids = sorted(
+            before.keys() | after.keys(), key=lambda key: (int(key.split("-")[1]), key)
+        )
+        added = [after[key] for key in ordered_ids if key in after and key not in before]
+        if category == "tasks":
+            removed = [before[key] for key in ordered_ids if key in before and key not in after]
+            if added or removed:
+                plan[category] = {"added": added, "removed": removed}
+        else:
+            changed = [
+                {
+                    "id": key,
+                    "title": after[key]["title"],
+                    "old_status": before[key]["status"],
+                    "new_status": after[key]["status"],
+                }
+                for key in ordered_ids
+                if key in before and key in after and before[key]["status"] != after[key]["status"]
+            ]
+            if added or changed:
+                plan[category] = {"opened": added, "status_changed": changed}
+    return plan
+
+
 def build_progress(
     ledger: Ledger, project: Path, *, since: str = "24h", now: float | None = None
 ) -> dict[str, Any]:
@@ -365,8 +449,9 @@ def build_progress(
     # All Git reads happen after releasing the ledger snapshot.
     landed.sort(key=lambda item: (-item[0], item[1]["run_id"]))
     landed_rows = [{**entry, **_shortstat(primary, commits)} for _, entry, commits in landed]
-    head = _git(primary, "rev-parse", "--verify", "HEAD^{commit}")
-    history = _history(primary, head.decode("ascii").strip()) if head else []
+    output = _git(primary, "rev-parse", "--verify", "HEAD^{commit}")
+    head = output.decode("ascii").strip() if output else None
+    history = _history(primary, head) if head else []
     attached = _git(primary, "symbolic-ref", "--quiet", "HEAD") is not None
     other_commits = (
         _other_commits(primary, history, delivered_ranges, cutoff, now) if attached else []
@@ -385,5 +470,5 @@ def build_progress(
         "in_flight": in_flight,
         "drafts": drafts,
         "other_commits": other_commits,
-        "plan": {},
+        "plan": _plan_changes(primary, head, history, cutoff) if head and history else {},
     }

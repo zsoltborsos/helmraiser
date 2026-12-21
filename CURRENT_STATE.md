@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-21 (main @ 407b7be)
+As of: 2026-12-21 (main @ b759f2d)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -115,6 +115,10 @@ After a review fix fails verify and its round is rolled back, the PR body, `show
 The ledger is at schema version 14 (`triage_sessions`, `triage_decisions`). With `routing.scout.triage` on, a read-only review-model session after each successful scout judges its drafts `queue`, `report` or `drop` with a reason, in shadow mode: nothing acts on the decisions, and they are not shown in draft listings or scout reports so owner decisions stay independent. It is skipped while the review provider is held or at its `stop_at`. `helmraiser drafts triage <scout>` re-runs it and prints only counts.
 `helmraiser stats` reports, per project, how often triage agreed with the owner's later decision (rate, confusion table, `queue` on drafts dropped as `wrong`, and each disagreement with both reasons); this completes step 3 of docs/design/improvement-cycle.md.
 The triage rubric requires naming who hits a problem in ordinary use today before `queue`; a draft the owner queued that triage reported because it is larger than `S` or high-risk counts as `gate_held`, outside the agreement rate.
+
+Review evidence: a readable copy (wrapped long lines, or a JUnit summary too large to inline) is written to a new private directory beside the evidence directory for each review, so a later review round never lists an earlier round's copies as evidence.
+
+Test guardrails: `scripts/assertion-counts.sh` compares a renamed test file with its old path at the base, and the suite's PATH guard makes any unscripted `pi` subprocess exit 97 unless the test uses `fake_pi`.
 A scout candidate that fails task validation (for example a protected path) is listed under rejected candidates with its reason; the scout still saves its valid candidates.
 A scout stopped by SIGTERM or Ctrl-C (`helmraiser scout`, also when the worker started it) ends `failed` with an `interrupted` diagnostic, keeps the drafts it recorded, removes its throwaway worktree and restores the caller's signal handler. A pi session unwound by cancellation or an interrupt stops its child process group (`runner/engine.py`).
 

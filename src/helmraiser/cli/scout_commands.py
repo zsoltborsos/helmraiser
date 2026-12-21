@@ -363,10 +363,11 @@ def drafts_report(
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
     """Keep a draft without counting it as pending."""
+    from helmraiser.loop.preflight import interrupt_on_sigterm
     from helmraiser.loop.scout import report_draft
 
     base = data_dir.expanduser() if data_dir is not None else default_data_dir()
-    with Ledger(base / "helmraiser.db") as ledger:
+    with Ledger(base / "helmraiser.db") as ledger, interrupt_on_sigterm():
         try:
             reported = report_draft(ledger, task, reason)
         except ScoutError as exc:
@@ -391,10 +392,11 @@ def drafts_promote(
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
     """Return a reported task to the pending drafts."""
+    from helmraiser.loop.preflight import interrupt_on_sigterm
     from helmraiser.loop.scout import promote_draft
 
     base = data_dir.expanduser() if data_dir is not None else default_data_dir()
-    with Ledger(base / "helmraiser.db") as ledger:
+    with Ledger(base / "helmraiser.db") as ledger, interrupt_on_sigterm():
         try:
             promoted = promote_draft(ledger, task)
         except ScoutError as exc:
@@ -416,12 +418,23 @@ def drafts_promote(
 
 @drafts_app.command("close-reported")
 def drafts_close_reported(
+    ctx: typer.Context,
     project: str | None = typer.Option(None, "--project", help="Restrict to one repository"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without changing drafts"),
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
     """Close reported drafts that have not been promoted within the configured age."""
+    if ctx.parent is not None:
+        for name in ("project", "data_dir"):
+            if ctx.parent.params.get(name) is not None:
+                _fail(
+                    f"put --{name.replace('_', '-')} after drafts close-reported",
+                    as_json=as_json or bool(ctx.parent.params.get("as_json")),
+                    code=EXIT_VALIDATION,
+                )
+
+    from helmraiser.loop.preflight import interrupt_on_sigterm
     from helmraiser.loop.scout import close_stale_reported
 
     try:
@@ -442,7 +455,7 @@ def drafts_close_reported(
         db = base / "helmraiser.db"
         project_filter = str(Path(project).expanduser().resolve()) if project else None
         if not dry_run or db.exists():
-            with Ledger(db, read_only=dry_run) as ledger:
+            with Ledger(db, read_only=dry_run) as ledger, interrupt_on_sigterm():
                 entries = close_stale_reported(
                     ledger, config, project=project_filter, dry_run=dry_run
                 )

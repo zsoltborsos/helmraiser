@@ -19,7 +19,7 @@ from typer.testing import CliRunner
 
 from helmraiser import config as config_module
 from helmraiser.cli import app, scout_commands
-from helmraiser.ledger.db import Ledger, TaskActive
+from helmraiser.ledger.db import Ledger, TaskActive, default_data_dir
 from helmraiser.loop import scout as scout_loop
 from helmraiser.loop import spend
 from helmraiser.loop.scout import (
@@ -3156,6 +3156,37 @@ class TestDraftCommands:
         assert listed.exit_code == 0, listed.output
         assert [row["task_id"] for row in json.loads(listed.stdout)] == [outside]
 
+    @pytest.mark.parametrize("flag", ["--project", "--data-dir"])
+    def test_close_reported_cli_rejects_scope_before_subcommand(self, tmp_path, monkeypatch, flag):
+        alternate = tmp_path / "alternate-data"
+        selected = tmp_path / "selected-project"
+        data_dir = default_data_dir()
+        monkeypatch.setattr(scout_loop, "time", SimpleNamespace(time=lambda: REPORTED_SWEEP_NOW))
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            for project in (selected, tmp_path / "other-project"):
+                task_id = seed_draft(ledger, project, id="old")
+                report_draft(ledger, task_id, "Later", now=0)
+            before = ledger.list_tasks()
+            result = runner.invoke(
+                app,
+                [
+                    "drafts",
+                    flag,
+                    str(selected if flag == "--project" else alternate),
+                    "close-reported",
+                    "--json",
+                ],
+            )
+            assert result.exit_code == 2, result.output
+            assert json.loads(result.stdout) == {"error": f"put {flag} after drafts close-reported"}
+            assert ledger.list_tasks() == before
+            assert all(
+                Path(row["source_path"]).read_bytes() == row["snapshot"].encode() for row in before
+            )
+        assert not (data_dir / "status.json").exists()
+        assert not alternate.exists()
+        assert not config_module.CONFIG_FILE.exists()
+
     def test_close_reported_cli_prints_mixed_results_and_exits_one(self, tmp_path, monkeypatch):
         data_dir = tmp_path / "data"
         monkeypatch.setattr(scout_loop, "time", SimpleNamespace(time=lambda: REPORTED_SWEEP_NOW))
@@ -3925,7 +3956,8 @@ class TestDraftCommands:
         meta = parse_frontmatter(ledger.get_task(task_id)["snapshot"])["frontmatter"]
         assert meta["drop_reason"] == "reported 2025-12-01 and not promoted within 30 days"
 
-    def test_close_stale_reported_continues_after_file_mismatch(self, tmp_path: Path):
+    @pytest.mark.parametrize("edit", ["body", "unknown-project-user"])
+    def test_close_stale_reported_continues_after_file_mismatch(self, tmp_path: Path, edit: str):
         ledger = Ledger(tmp_path / "data" / "helmraiser.db")
         mismatch = seed_draft(ledger, tmp_path, id="edited", title="Edited report")
         valid = seed_draft(ledger, tmp_path, id="untouched", title="Untouched report")
@@ -3933,7 +3965,14 @@ class TestDraftCommands:
             report_draft(ledger, task_id, "Later", now=0)
         before = ledger.get_task(mismatch)
         path = Path(before["source_path"])
-        edited = path.read_bytes() + b"\nEdited after reporting.\n"
+        original = path.read_bytes()
+        if edit == "body":
+            edited = original + b"\nEdited after reporting.\n"
+        else:
+            edited = re.sub(
+                rb"(?m)^project:.*$", b"project: ~helmraiser-no-such-user-6cb/repo", original
+            )
+        assert edited != original
         path.write_bytes(edited)
 
         assert close_stale_reported(ledger, {}, now=REPORTED_SWEEP_NOW) == [
@@ -3954,6 +3993,57 @@ class TestDraftCommands:
         assert path.read_bytes() == edited
         assert ledger.get_task(mismatch) == before
         assert ledger.get_task(valid)["status"] == "dropped"
+
+    def test_close_stale_reported_preserves_promotion_during_preparation(
+        self, tmp_path, monkeypatch
+    ):
+        db_path = tmp_path / "data" / "helmraiser.db"
+        with Ledger(db_path) as sweeper, Ledger(db_path) as owner:
+            task_id = seed_draft(owner, tmp_path, id="old")
+            report_draft(owner, task_id, "Later", now=0)
+            validate_task = scout_loop.validate_task
+            promotions = []
+
+            def promote_while_validating(spec):
+                if spec.status == "dropped":
+                    promote_draft(owner, task_id, now=REPORTED_SWEEP_NOW)
+                    promotions.append(owner.get_task(task_id))
+                return validate_task(spec)
+
+            monkeypatch.setattr(scout_loop, "validate_task", promote_while_validating)
+            (result,) = close_stale_reported(sweeper, {}, now=REPORTED_SWEEP_NOW)
+            assert result["task_id"] == task_id
+            assert result["action"] == "error"
+            assert result["error"] == f"reported task changed since selection: {task_id}"
+            (promoted,) = promotions
+            assert owner.get_task(task_id) == promoted
+            assert promoted["status"] == "draft"
+            assert Path(promoted["source_path"]).read_bytes() == promoted["snapshot"].encode()
+
+    def test_close_stale_reported_does_not_write_while_promotion_commits(
+        self, tmp_path, monkeypatch
+    ):
+        db_path = tmp_path / "data" / "helmraiser.db"
+        with Ledger(db_path) as sweeper, Ledger(db_path) as owner:
+            task_id = seed_draft(owner, tmp_path, id="old")
+            report_draft(owner, task_id, "Later", now=0)
+            write_bytes = Path.write_bytes
+            sweeps = []
+
+            def sweep_before_writing_promotion(path, data):
+                if b"status: draft\n" in data:
+                    sweeps.extend(close_stale_reported(sweeper, {}, now=REPORTED_SWEEP_NOW))
+                return write_bytes(path, data)
+
+            monkeypatch.setattr(Path, "write_bytes", sweep_before_writing_promotion)
+            promote_draft(owner, task_id, now=REPORTED_SWEEP_NOW)
+            (result,) = sweeps
+            assert result["task_id"] == task_id
+            assert result["action"] == "error"
+            assert result["error"] == f"draft transition is already in progress for {task_id}"
+            promoted = owner.get_task(task_id)
+            assert promoted["status"] == "draft"
+            assert Path(promoted["source_path"]).read_bytes() == promoted["snapshot"].encode()
 
     def test_report_rejects_wrong_task_and_blank_reason(self, tmp_path: Path):
         data_dir = tmp_path / "data"

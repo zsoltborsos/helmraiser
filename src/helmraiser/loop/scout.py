@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -689,11 +691,6 @@ def close_stale_reported(
             results.append({**entry, "action": "would_close"})
             continue
         try:
-            current = ledger.get_task(row["task_id"])
-            if current is None or any(
-                current[key] != row[key] for key in ("status", "snapshot", "source_path")
-            ):
-                raise ScoutError(f"reported task changed since selection: {row['task_id']}")
             _write_draft_transition(
                 ledger,
                 row,
@@ -704,7 +701,7 @@ def close_stale_reported(
                 dropped_at=datetime.fromtimestamp(timestamp, tz=UTC).isoformat(),
                 closed_by="helmraiser",
             )
-        except (ScoutError, sqlite3.Error) as exc:
+        except (ScoutError, sqlite3.Error, RuntimeError) as exc:
             results.append({**entry, "action": "error", "error": str(exc)})
         else:
             results.append({**entry, "action": "closed"})
@@ -722,6 +719,8 @@ def _write_draft_transition(
     source = Path(row["source_path"])
     try:
         original = source.read_bytes()
+        if require_snapshot_match and original != row["snapshot"].encode("utf-8"):
+            raise ScoutError(f"draft file does not match ledger snapshot for {row['task_id']}")
         text = original.decode("utf-8")
         spec = parse_task(text, source.resolve(), {})
         if spec.task_id != row["task_id"] or str(spec.project) != row["project"]:
@@ -730,8 +729,6 @@ def _write_draft_transition(
         dequeued = spec.status == "queued" and row["status"] == "draft" and text == row["snapshot"]
         if spec.status != row["status"] and not dequeued:
             raise ScoutError(f"draft file status does not match ledger task {row['task_id']}")
-        if require_snapshot_match and text != row["snapshot"]:
-            raise ScoutError(f"draft file does not match ledger snapshot for {row['task_id']}")
 
         frontmatter = parse_frontmatter(text)["frontmatter"]
         frontmatter.update(status=status, **fields)
@@ -745,22 +742,49 @@ def _write_draft_transition(
         if errors:
             raise ScoutError(f"updated draft is invalid: {'; '.join(errors)}")
         encoded = updated.encode("utf-8")
-        source.write_bytes(encoded)
+        # Serialize the file and ledger writes with other report/promote/close commands.
+        # The sweep must not wait for an owner transition. Closing the handle releases
+        # the lock, without leaving a separate lock file behind.
+        with source.open("r+b") as handle:
+            flags = fcntl.LOCK_EX
+            if require_snapshot_match:
+                flags |= fcntl.LOCK_NB
+            try:
+                fcntl.flock(handle, flags)
+            except BlockingIOError as exc:
+                raise ScoutError(
+                    f"draft transition is already in progress for {row['task_id']}"
+                ) from exc
+            if require_snapshot_match:
+                current = ledger.get_task(row["task_id"])
+                if current is None or any(
+                    current[key] != row[key] for key in ("status", "snapshot", "source_path")
+                ):
+                    raise ScoutError(f"reported task changed since selection: {row['task_id']}")
+            if (
+                not os.path.samestat(os.fstat(handle.fileno()), source.stat())
+                or handle.read() != original
+            ):
+                raise ScoutError(
+                    f"draft file changed while preparing transition for {row['task_id']}"
+                )
+            source.write_bytes(encoded)
+            try:
+                ledger.upsert_task(updated_spec, updated)
+            except (sqlite3.Error, ValueError) as exc:  # Includes TaskActive.
+                try:
+                    if source.read_bytes() == encoded:
+                        source.write_bytes(original)
+                except FileNotFoundError:
+                    pass  # The file no longer contains this command's write.
+                except OSError as restore_error:
+                    raise ScoutError(
+                        f"{exc}; could not restore draft file: {restore_error}"
+                    ) from exc
+                raise ScoutError(str(exc)) from exc
     except FileNotFoundError as exc:
         raise ScoutError(f"draft file not found: {source}") from exc
     except (OSError, ValueError, TypeError, OverflowError) as exc:
-        raise ScoutError(str(exc)) from exc
-
-    try:
-        ledger.upsert_task(updated_spec, updated)
-    except (sqlite3.Error, ValueError) as exc:  # Includes TaskActive.
-        try:
-            if source.read_bytes() == encoded:
-                source.write_bytes(original)
-        except FileNotFoundError:
-            pass  # The file no longer contains this command's write.
-        except OSError as restore_error:
-            raise ScoutError(f"{exc}; could not restore draft file: {restore_error}") from exc
         raise ScoutError(str(exc)) from exc
     return {**row, "status": status, **fields}
 

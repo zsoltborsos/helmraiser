@@ -1140,7 +1140,8 @@ and promote accept a full ledger `task_id` or a bare ID unique across projects, 
 scout or manual tasks.
 
 Use `helmraiser drafts close-reported [--project P] [--dry-run] [--json] [--data-dir PATH]`
-to close stale reports by hand, optionally for only one project. Set
+to close stale reports by hand, optionally for only one project. Put `--project` and
+`--data-dir` after `close-reported`; the command refuses them before it. Set
 `routing.scout.reported_close_days` to a positive integer (default `30`). Only tasks still
 `reported` for strictly more than that many 24-hour days are eligible. Helmraiser skips
 missing or unparseable `reported_at` values and treats timestamps without a time zone as UTC.

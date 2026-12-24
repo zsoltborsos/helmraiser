@@ -41,7 +41,7 @@ def recover_dead_scouts(
                     lock = (directory / SCOUT_LOCK_NAME).open("r+b")
                 except FileNotFoundError:
                     lock = None
-                else:
+                if lock is not None:
                     stack.enter_context(lock)
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

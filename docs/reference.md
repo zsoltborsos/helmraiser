@@ -3124,9 +3124,12 @@ The live JSON object has these fields:
   latest reachable commit at or before the window end, both by committer time. Working-tree
   edits and later commits are ignored.
   `tasks` has `added` and `removed` lists of `{id, title}`, matched by ID from
-  `### T-<n> <title>` headings in `TASKS.md`. `known_issues` has `opened` rows
+  `T-<n>` headings in `TASKS.md`, which require a title. `known_issues` has `opened` rows
   `{id, title, status}` and `status_changed` rows `{id, title, old_status, new_status}`, from
-  `### KI-<n>` headings with `- Status:` or `- **Status:**` lines in `docs/known-issues.md`.
+  `KI-<n>` headings in `docs/known-issues.md`, which allow an optional title but require a
+  `- Status:` or `- **Status:**` line. Both heading types accept two, three, or four hashes
+  and strip one optional `—`, `–`, `-`, or `:` between the ID and title. A colon can follow
+  the ID directly, as in `KI-7: Title`.
   With no earlier commit or a file absent from that commit, the baseline is empty.
   Files absent at the window end, unreadable or unrecognized files, and categories
   without changes are omitted. The plan is empty if no commit is at or before the window end.

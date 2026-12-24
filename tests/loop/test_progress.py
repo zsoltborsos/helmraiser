@@ -811,6 +811,9 @@ def test_progress_other_commits(ledger: Ledger, tmp_project: Path, tmp_path: Pat
     detached = build_progress(ledger, tmp_project, now=NOW)
     assert detached["other_commits"] == []
     assert detached["plan"] == {}
+    historical = build_progress(ledger, tmp_project, now=NOW + 1, live=False)
+    assert historical["other_commits"] == []
+    assert historical["headline"]["runs_landed"] == 1
 
 
 def test_progress_excludes_only_recorded_merge_heads(ledger: Ledger, tmp_project: Path) -> None:

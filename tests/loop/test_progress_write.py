@@ -1,5 +1,6 @@
 import sqlite3
 import stat
+import subprocess
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -10,7 +11,7 @@ import pytest
 
 from helmraiser.cli.commands import WorkerTerminated
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop import progress_write
+from helmraiser.loop import progress, progress_write
 from helmraiser.loop.progress_write import write_progress_reports
 from tests.loop.test_progress import _commit_at, _seed_run, _seed_task
 
@@ -167,6 +168,45 @@ def test_project_errors_do_not_stop_writes(
         "skipped": [],
         "error": None,
     }
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_branch_probe_failure_does_not_publish_incomplete_reports(
+    ledger: Ledger,
+    data_dir: Path,
+    tmp_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timeout: bool,
+) -> None:
+    _seed_project(ledger, tmp_project, "work")
+    _commit_at(
+        tmp_project, "Other commit that must not disappear", MONDAY.timestamp() - 60, amend=True
+    )
+    real_run = subprocess.run
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        if argv == ["git", "symbolic-ref", "--quiet", "HEAD"]:
+            if timeout:
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            raise subprocess.CalledProcessError(128, argv, stderr=b"fatal: cannot read HEAD")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    [entry] = write_progress_reports(ledger, data_dir, now=NOW)
+
+    assert entry["project"] == str(tmp_project)
+    assert entry["written"] == entry["skipped"] == []
+    assert "git symbolic-ref HEAD" in entry["error"]
+    assert str(tmp_project) in entry["error"]
+    assert not (data_dir / "reports").exists()
+    assert (
+        progress.build_progress(ledger, tmp_project, now=MONDAY.timestamp())["other_commits"] == []
+    )
+
+    monkeypatch.setattr(subprocess, "run", real_run)
+    [retried] = write_progress_reports(ledger, data_dir, now=NOW)
+    assert retried["error"] is None and len(retried["written"]) == 2
+    assert "Other commit that must not disappear" in _daily(data_dir, tmp_project).read_text()
 
 
 @pytest.mark.parametrize("interrupt", [False, True])

@@ -46,19 +46,36 @@ class ProgressProjectError(ValueError):
     """The supplied path has no usable primary checkout."""
 
 
+def _run_git(project: Path, *args: str, input_data: bytes | None = None) -> bytes:
+    return subprocess.run(
+        ["git", *args],
+        cwd=project,
+        env={**os.environ, "LC_ALL": "C", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+        input=input_data,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    ).stdout
+
+
 def _git(project: Path, *args: str, input_data: bytes | None = None) -> bytes | None:
     try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=project,
-            env={**os.environ, "LC_ALL": "C", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
-            input=input_data,
-            capture_output=True,
-            check=True,
-            timeout=30,
-        ).stdout
+        return _run_git(project, *args, input_data=input_data)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
+
+
+def _branch_attached(project: Path, *, strict: bool) -> bool:
+    try:
+        _run_git(project, "symbolic-ref", "--quiet", "HEAD")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        # symbolic-ref exits 1 for a non-symbolic HEAD, not for operational failures.
+        if not strict or (isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 1):
+            return False
+        raise ProgressProjectError(
+            f"cannot determine Git branch for {project} (git symbolic-ref HEAD)"
+        ) from exc
+    return True
 
 
 def _primary_checkout(project: Path) -> Path:
@@ -563,7 +580,7 @@ def build_progress(
         if head is None:
             raise ProgressProjectError(f"cannot resolve Git HEAD for {project}")
     history = _history(primary, head, strict=not live) if head else []
-    attached = _git(primary, "symbolic-ref", "--quiet", "HEAD") is not None
+    attached = _branch_attached(primary, strict=not live)
     candidates = (
         [commit for commit in history if cutoff <= commit.timestamp <= through] if attached else []
     )

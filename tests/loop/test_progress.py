@@ -887,7 +887,7 @@ def test_progress_compares_committed_plan(ledger: Ledger, tmp_project: Path) -> 
         "### KI-4 Missing status\n"
         "### KI-10 New issue\n- Status: open\n"
         "### KI-2\n- Status: open\n"
-        "## KI-99 Not a level-three heading\n- Status: open\n"
+        "##### KI-99 Unsupported heading level\n- Status: open\n"
     )
     _commit_at(tmp_project, "Update plan", NOW)
     tasks.write_text(tasks.read_text() + "### T-11 Added after the window\n")
@@ -920,7 +920,7 @@ def test_progress_compares_committed_plan(ledger: Ledger, tmp_project: Path) -> 
 def test_progress_ignores_unrecognized_plan_files(ledger: Ledger, tmp_project: Path) -> None:
     issues = tmp_project / "docs/known-issues.md"
     issues.parent.mkdir()
-    issues.write_text("## KI-1 Old format\n- Status: open\n")
+    issues.write_text("##### KI-1 Old format\n- Status: open\n")
     _commit_at(tmp_project, "Baseline with no task list", OLD, amend=True)
     issues.write_text("### KI-1 New format\n- Status: fixed\n")
     (tmp_project / "TASKS.md").write_text("### T-3 New task\n")

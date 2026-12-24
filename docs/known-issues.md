@@ -369,7 +369,7 @@ made while a later run was in flight were missing from "other commits".
 Fixed 2026-12-21: a run's line counts come from its last reviewed commit against its merge base, and branch commits are matched to runs by patch-id.
 
 ## KI-27 — A scout whose process dies stays marked running
-- **Status:** open
+- **Status:** fixed
 - **Severity:** medium
 - **Discovered:** 2026-12-24
 - **Updated:** 2026-12-24
@@ -380,3 +380,8 @@ the worker closes only scouts it still supervises; `_reconcile` (`cli/supervisor
 runs, not scouts. `_fill_idle_scouts` skips a project that has any running scout, and `status`
 keeps listing it. Queued tasks are not affected. Seen on 2026-12-24, when a reboot interrupted
 two scouts.
+
+Fixed 2026-12-24: a scout holds a lock file for as long as it runs, and the watching worker's
+hourly sweep closes a running scout as failed once that lock is free, keeping its drafts
+(`loop/scout_recovery.py`). A record from before the fix has no lock file and is closed once it
+is more than 24 hours old.

@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-24 (main @ 776e459)
+As of: 2026-12-24 (main @ 2addc9e)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -117,6 +117,8 @@ The ledger is at schema version 14 (`triage_sessions`, `triage_decisions`). With
 The triage rubric requires naming who hits a problem in ordinary use today before `queue`; a draft the owner queued that triage reported because it is larger than `S` or high-risk counts as `gate_held`, outside the agreement rate.
 
 Reported drafts end: the watching worker's hourly sweep and `helmraiser drafts close-reported [--project] [--dry-run] [--json]` drop drafts still reported after `routing.scout.reported_close_days` (default 30) as `unwanted`, marked `closed_by: helmraiser`; triage agreement still counts them as the owner's `report`, and a later owner drop clears the mark.
+
+Dead scouts end: each scout holds `runs/<scout-id>/scout.lock` until its result is recorded, and the watching worker's hourly sweep closes a scout still marked running as failed once that lock is free, keeping the drafts it wrote (`loop/scout_recovery.py`). Records without a lock file are closed after 24 hours.
 
 Progress report: `helmraiser progress <repo> [--since 24h|7d|30d] [--json|--html]` (`loop/progress.py`, `loop/progress_html.py`) lists a project's landed runs (why, cost, review rounds, PR, diff size) and in-flight runs labelled scout or manual, scout drafts proposed, reported (with a promote command) and dropped, commits on the checkout that came from no landed run, tasks added or removed in `TASKS.md`, known issues opened or changed status, and run spend by source. Line counts come from each run's reviewed commit and branch commits are matched to runs by patch-id, so a run landed after its base moved counts only its own work; drafts closed automatically are counted apart from owner drops. It also shows all-time triage agreement as totals only. `--html` prints a self-contained page. Without `--write` it is read-only.
 

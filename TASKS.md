@@ -166,18 +166,6 @@ them unpaired, with a test.
 
 ## Scouts
 
-### T-60 Close scouts left running after their process died
-- Status: next
-- Updated: 2026-12-24
-- Summary: A restart of the machine during a scout can stop automatic scouting of that project.
-
-**Evidence:** [KI-27](docs/known-issues.md): a reboot on 2026-12-24 left two scouts marked
-running, and nothing closes such a record.
-
-**Acceptance:** the watching worker closes a scout whose process has died as failed, keeps the
-drafts it wrote, never closes a live one, and can scout the project again (task
-`scout-recover-dead-running-records`, queued once its acceptance check passes).
-
 ### T-16 More scout lenses and a package-health check
 - Status: next
 - Updated: 2026-12-16

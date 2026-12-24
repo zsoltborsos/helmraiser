@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shlex
@@ -473,13 +474,19 @@ def _plan_changes(
 
 
 def build_progress(
-    ledger: Ledger, project: Path, *, since: str = "24h", now: float | None = None
+    ledger: Ledger,
+    project: Path,
+    *,
+    since: str = "24h",
+    now: float | None = None,
+    live: bool = True,
 ) -> dict[str, Any]:
-    """Summarize a project's work over an inclusive UTC window and its current in-flight runs."""
+    """Summarize a UTC window; historical windows exclude the end and current in-flight runs."""
     from helmraiser.loop.stats import _triage_summary
 
     now = time.time() if now is None else now
     cutoff = now - parse_since(since)
+    through = now if live else math.nextafter(now, -math.inf)
     window = {"since": since, "from": _iso(cutoff), "to": _iso(now)}
     primary = _primary_checkout(project)
     project_key = str(primary)
@@ -504,7 +511,7 @@ def build_progress(
             task_data = tasks.get(task_id) or {"title": task_id, "source": _source({}), "why": ""}
             sources[run_id] = task_data["source"]
             entry = {"run_id": run_id, "title": task_data["title"], "source": sources[run_id]}
-            if status not in TERMINAL_RUN_STATUSES:
+            if live and status not in TERMINAL_RUN_STATUSES:
                 pending = ledger.pending_approval(run_id)
                 in_flight.append(
                     {**entry, "status": status, "pending": pending and pending["kind"]}
@@ -518,7 +525,7 @@ def build_progress(
                 run_commits[run_id] = _RunCommits(
                     base, head, _last_iteration_commit(ledger, run_id)
                 )
-                if cutoff <= timestamp <= now:
+                if cutoff <= timestamp <= through:
                     landed.append(
                         (
                             timestamp,
@@ -534,10 +541,10 @@ def build_progress(
                             },
                         )
                     )
-        draft_counts, drafts = _draft_summary(tasks.values(), cutoff, now)
-        triage_totals = _triage_totals(ledger, project_key, cutoff, now)
-        triage_rows = _triage_summary(ledger, project_key, float("-inf"), now)
-        costs = _cost_by_source(ledger, sources, cutoff, now)
+        draft_counts, drafts = _draft_summary(tasks.values(), cutoff, through)
+        triage_totals = _triage_totals(ledger, project_key, cutoff, through)
+        triage_rows = _triage_summary(ledger, project_key, float("-inf"), through)
+        costs = _cost_by_source(ledger, sources, cutoff, through)
 
     # All Git reads happen after releasing the ledger snapshot.
     output = _git(primary, "rev-parse", "--verify", "HEAD^{commit}")
@@ -545,7 +552,7 @@ def build_progress(
     history = _history(primary, head) if head else []
     attached = _git(primary, "symbolic-ref", "--quiet", "HEAD") is not None
     candidates = (
-        [commit for commit in history if cutoff <= commit.timestamp <= now] if attached else []
+        [commit for commit in history if cutoff <= commit.timestamp <= through] if attached else []
     )
     # Historical landings are needed only for patch attribution to branch commits.
     displayed_ids = {entry["run_id"] for _, entry in landed}
@@ -569,15 +576,15 @@ def build_progress(
         "headline": {
             **draft_counts,
             "runs_landed": len(landed_rows),
-            "runs_in_flight": len(in_flight),
+            **({"runs_in_flight": len(in_flight)} if live else {}),
             "cost_by_source_usd": costs,
             **triage_totals,
         },
         "landed": landed_rows,
-        "in_flight": in_flight,
+        **({"in_flight": in_flight} if live else {}),
         "drafts": drafts,
         "other_commits": other_commits,
-        "plan": _plan_changes(primary, history, cutoff, now),
+        "plan": _plan_changes(primary, history, cutoff, through),
         # Keep shadow verdicts blind: expose only aggregate numbers.
         "triage": (
             {

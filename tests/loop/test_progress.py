@@ -147,6 +147,56 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
     ]
 
 
+def test_historical_progress_partitions_midnight(
+    ledger: Ledger, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    midnight = datetime(2026, 12, 21, tzinfo=UTC)
+    start = midnight - timedelta(days=1)
+    end = midnight + timedelta(days=1)
+    scout = _seed_task(
+        ledger,
+        tmp_project,
+        "scouted",
+        source="scout-findings",
+        queued_at=start.timestamp(),
+        reported_at=midnight.isoformat(),
+    )
+    _seed_run(ledger, tmp_project, "start", scout, ended_at=start.timestamp(), cost_usd=1.0)
+    _seed_run(ledger, tmp_project, "midnight", scout, ended_at=midnight.timestamp(), cost_usd=2.0)
+    _seed_run(
+        ledger,
+        tmp_project,
+        "running",
+        scout,
+        status="implementing",
+        started_at=start.timestamp(),
+        ended_at=None,
+        cost_usd=0.5,
+    )
+
+    def no_approval_lookup(*args: object) -> None:
+        pytest.fail("historical progress must not query pending approvals")
+
+    monkeypatch.setattr(ledger, "pending_approval", no_approval_lookup)
+    for lower, upper, run, spend, queued, reported in (
+        (start, midnight, "start", 1.5, 1, 0),
+        (midnight, end, "midnight", 2.0, 0, 1),
+    ):
+        data = build_progress(ledger, tmp_project, now=upper.timestamp(), live=False)
+        assert data["window"] == {
+            "since": "24h",
+            "from": lower.isoformat(),
+            "to": upper.isoformat(),
+        }
+        assert [row["run_id"] for row in data["landed"]] == [run]
+        assert "in_flight" not in data
+        headline = data["headline"]
+        assert "runs_in_flight" not in headline
+        assert headline["cost_by_source_usd"] == {"manual": 0.0, "scout": spend}
+        assert headline["drafts_queued_by_hand"] == queued
+        assert headline["drafts_reported"] == reported
+
+
 @pytest.mark.parametrize(
     ("goal", "expected"),
     [

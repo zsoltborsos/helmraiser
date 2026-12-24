@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-60
+Next free ID: T-61
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -166,16 +166,17 @@ them unpaired, with a test.
 
 ## Scouts
 
-### T-59 Write each project's progress page daily, with a weekly roll-up
-- Status: waiting
-- Updated: 2026-12-21
+### T-60 Close scouts left running after their process died
+- Status: next
+- Updated: 2026-12-24
+- Summary: A restart of the machine during a scout can stop automatic scouting of that project.
 
-**Evidence:** step 4 of [the improvement cycle](docs/design/improvement-cycle.md): daily pages
-per project and a weekly trend; nothing writes pages yet.
+**Evidence:** [KI-27](docs/known-issues.md): a reboot on 2026-12-24 left two scouts marked
+running, and nothing closes such a record.
 
-**Acceptance:** the watching worker writes the previous day's page and the previous week's
-roll-up under `<data dir>/reports/` (task file `project-progress-daily-write` is written;
-queue it on the owner's word).
+**Acceptance:** the watching worker closes a scout whose process has died as failed, keeps the
+drafts it wrote, never closes a live one, and can scout the project again (task
+`scout-recover-dead-running-records`, queued once its acceptance check passes).
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

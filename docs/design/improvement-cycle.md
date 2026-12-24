@@ -135,6 +135,7 @@ Each step lands before the next starts.
 3. Triage in shadow mode, with the staleness check, recorded decisions and agreement in
    `helmraiser stats`. (Landed 2026-12-20.)
 4. `helmraiser progress --json` and the HTML report; closing reported items after 30 days.
+   (Landed 2026-12-24.)
 5. Automatic queueing behind the gates above, with the per-project opt-in, budget and
    per-lens back-off.
 6. The architecture lens.

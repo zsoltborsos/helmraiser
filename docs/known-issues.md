@@ -367,3 +367,16 @@ docs run reviewed as 1 file, +24/-7, was reported as 6 files, +72/-22, and two s
 made while a later run was in flight were missing from "other commits".
 
 Fixed 2026-12-21: a run's line counts come from its last reviewed commit against its merge base, and branch commits are matched to runs by patch-id.
+
+## KI-27 — A scout whose process dies stays marked running
+- **Status:** open
+- **Severity:** medium
+- **Discovered:** 2026-12-24
+- **Updated:** 2026-12-24
+- **Summary:** after a reboot or a kill during a scout, its record stays running for good, which stops automatic idle scouting of that project.
+
+`execute_scout` (`loop/scout.py`) records the outcome only from the scout's own process, and
+the worker closes only scouts it still supervises; `_reconcile` (`cli/supervisor.py`) covers
+runs, not scouts. `_fill_idle_scouts` skips a project that has any running scout, and `status`
+keeps listing it. Queued tasks are not affected. Seen on 2026-12-24, when a reboot interrupted
+two scouts.

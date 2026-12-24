@@ -293,7 +293,7 @@ def _shortstat(project: Path, commits: tuple[str, str] | None) -> dict[str, int 
     return dict(zip(("files_changed", "insertions", "deletions"), counts, strict=True))
 
 
-def _history(project: Path, head: str) -> list[_Commit]:
+def _history(project: Path, head: str, *, strict: bool = False) -> list[_Commit]:
     output = _git(
         project,
         "log",
@@ -305,16 +305,23 @@ def _history(project: Path, head: str) -> list[_Commit]:
         "--",
     )
     if not output:
+        if strict:
+            raise ProgressProjectError(f"cannot read Git history for {project}")
         return []
     fields = output.removesuffix(b"\0").decode("utf-8", errors="replace").split("\0")
     try:
-        return [
-            _Commit(sha, int(timestamp), subject, len(parents.split()) > 1)
-            for sha, timestamp, subject, parents in zip(
-                fields[::4], fields[1::4], fields[2::4], fields[3::4], strict=True
-            )
-        ]
-    except ValueError:
+        history = []
+        for sha, timestamp, subject, parents in zip(
+            fields[::4], fields[1::4], fields[2::4], fields[3::4], strict=True
+        ):
+            parent_ids = parents.split()
+            if strict and (_oid(sha) is None or any(_oid(parent) is None for parent in parent_ids)):
+                raise ValueError("invalid commit ID")
+            history.append(_Commit(sha, int(timestamp), subject, len(parent_ids) > 1))
+        return history
+    except ValueError as exc:
+        if strict:
+            raise ProgressProjectError(f"cannot parse Git history for {project}") from exc
         return []
 
 
@@ -548,8 +555,13 @@ def build_progress(
 
     # All Git reads happen after releasing the ledger snapshot.
     output = _git(primary, "rev-parse", "--verify", "HEAD^{commit}")
-    head = output.decode("ascii").strip() if output else None
-    history = _history(primary, head) if head else []
+    if live:
+        head = output.decode("ascii").strip() if output else None
+    else:
+        head = _oid((output or b"").decode("ascii", errors="replace").strip())
+        if head is None:
+            raise ProgressProjectError(f"cannot resolve Git HEAD for {project}")
+    history = _history(primary, head, strict=not live) if head else []
     attached = _git(primary, "symbolic-ref", "--quiet", "HEAD") is not None
     candidates = (
         [commit for commit in history if cutoff <= commit.timestamp <= through] if attached else []

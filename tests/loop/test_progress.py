@@ -7,7 +7,8 @@ from typing import Any
 import pytest
 
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop.progress import _goal, build_progress, render_progress
+from helmraiser.loop import progress
+from helmraiser.loop.progress import ProgressProjectError, _goal, build_progress, render_progress
 from helmraiser.utils.markdown import serialize_frontmatter
 
 NOW = 1_750_000_000.0
@@ -579,6 +580,37 @@ def _seed_iteration_commits(ledger: Ledger, run_id: str, *commits: str | None) -
             "VALUES (?, ?, 'session', 'test/implement', ?, ?, ?)",
             [(run_id, n, OLD, OLD, sha) for n, sha in enumerate(commits, start=1)],
         )
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "error"),
+    [
+        (("rev-parse", "--verify", "HEAD^{commit}"), None, "cannot resolve Git HEAD"),
+        (("log", "--no-show-signature"), None, "cannot read Git history"),
+        (("log", "--no-show-signature"), b"malformed\0history", "cannot parse Git history"),
+    ],
+)
+def test_historical_progress_requires_git_history(
+    ledger: Ledger,
+    tmp_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: tuple[str, ...],
+    output: bytes | None,
+    error: str,
+) -> None:
+    _commit_at(tmp_project, "In the window", NOW - 1, amend=True)
+    real_git = progress._git
+
+    def git(project: Path, *args: str, input_data: bytes | None = None) -> bytes | None:
+        if args[: len(command)] == command:
+            return output
+        return real_git(project, *args, input_data=input_data)
+
+    monkeypatch.setattr(progress, "_git", git)
+    with pytest.raises(ProgressProjectError, match=error) as exc:
+        build_progress(ledger, tmp_project, now=NOW, live=False)
+    assert str(tmp_project) in str(exc.value)
+    assert build_progress(ledger, tmp_project, now=NOW)["other_commits"] == []
 
 
 def test_progress_diff_stats(ledger: Ledger, tmp_project: Path) -> None:

@@ -51,6 +51,7 @@ from tests.cli.test_held_base_sync import seed_pr_dependency_chain, stub_sync
 from tests.conftest import FakePi, configured_test_config
 from tests.ledger.test_db import busy_error, make_spec, run_row
 from tests.loop.test_reconcile import FakeController
+from tests.loop.test_scout_recovery import make_scout_lock, seed_scout
 from tests.loop.test_scout_triage import seed_draft
 
 runner = CliRunner()
@@ -1039,6 +1040,154 @@ class TestReportedDraftSweep:
             event for event in events(capsys.readouterr().out) if "reported_close_error" in event
         ]
         assert error["reported_close_error"] == f"{fail_at} failed"
+
+
+class TestDeadScoutSweep:
+    def test_watch_recovers_in_scope_on_first_sweep_and_hourly(
+        self, ledger, data_dir, harness, tmp_path, monkeypatch, capsys
+    ):
+        project, excluded = tmp_path / "included", tmp_path / "excluded"
+        now = time.time()
+        first, first_report = seed_scout(ledger, data_dir, project, now - 1)
+        outside, outside_report = seed_scout(ledger, data_dir, excluded, now - 1)
+        make_scout_lock(first_report)
+        make_scout_lock(outside_report)
+        published = []
+        write_status = supervisor.write_status
+
+        def publish(db, directory):
+            snapshot = json.loads(write_status(db, directory).read_text(encoding="utf-8"))
+            published.append(
+                (harness.now, [row["scout_id"] for row in snapshot["scouts"]["running"]])
+            )
+
+        monkeypatch.setattr(supervisor, "write_status", publish)
+        worker, notices = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            wall_clock=lambda: now + harness.now,
+            scope=ProjectScope.of(exclude=[excluded]),
+        )
+        worker.backoff[str(project)] = 7200
+        worker._sweep_worktrees()
+        assert ledger.get_scout(first)["outcome"] == "failed"
+        assert ledger.get_scout(first)["ended_at"] == now
+        assert published == [(0, [outside])]
+
+        second, second_report = seed_scout(ledger, data_dir, project, now + 1)
+        make_scout_lock(second_report)
+        harness.now = 3599
+        worker._sweep_worktrees()
+        assert ledger.get_scout(second)["outcome"] == "running"
+        assert published == [(0, [outside])]
+
+        harness.now = 3600
+        worker._sweep_worktrees()
+        assert ledger.get_scout(second)["outcome"] == "failed"
+        assert ledger.get_scout(second)["ended_at"] == now + 3600
+        assert ledger.get_scout(outside)["outcome"] == "running"
+        assert published == [(0, [outside]), (3600, [outside])]
+        assert worker.backoff == {str(project): 7200} and worker.errors == {} and not notices
+        assert events(capsys.readouterr().out) == [
+            {"closed_scouts": [{"scout_id": scout_id, "project": str(project), "action": "closed"}]}
+            for scout_id in (first, second)
+        ]
+
+    def test_non_watch_does_not_close_dead_scouts(self, ledger, data_dir, harness, tmp_path):
+        scout_id, report = seed_scout(ledger, data_dir, tmp_path, 0)
+        make_scout_lock(report)
+        worker, _ = make_supervisor(ledger, data_dir, harness)
+
+        worker._sweep_worktrees()
+
+        assert ledger.get_scout(scout_id)["outcome"] == "running"
+        assert not report.exists()
+        assert not (data_dir / "status.json").exists()
+
+    def test_per_scout_error_is_logged_without_publishing(
+        self, ledger, data_dir, harness, tmp_path, monkeypatch, capsys
+    ):
+        scout_id, report = seed_scout(ledger, data_dir, tmp_path, 0)
+        lock = report.with_name("scout.lock")
+        lock.mkdir(parents=True)
+        monkeypatch.setattr(
+            supervisor, "write_status", lambda *a: pytest.fail("no scout was closed")
+        )
+        worker, notices = make_supervisor(ledger, data_dir, harness, watch=True)
+
+        worker._sweep_worktrees()
+
+        assert ledger.get_scout(scout_id)["outcome"] == "running"
+        assert worker.backoff == {} and worker.errors == {} and not notices
+        (error,) = events(capsys.readouterr().out)
+        assert error["scout_id"] == scout_id
+        assert error["project"] == str(tmp_path)
+        assert str(lock) in error["scout_recovery_error"]
+
+    @pytest.mark.parametrize("fail_at", ["discovery", "status"])
+    def test_recovery_failure_does_not_stop_worktree_cleanup(
+        self, ledger, data_dir, harness, tmp_path, monkeypatch, capsys, fail_at
+    ):
+        project = tmp_path / "run-project"
+        task = queue(ledger, project, "worked")
+        ledger.create_run(run_row("r1", task, str(project), status="failed"))
+        scout_id, report = seed_scout(ledger, data_dir, project, 0)
+        make_scout_lock(report)
+        cleaned = []
+        monkeypatch.setattr(
+            supervisor,
+            "clean_worktrees",
+            lambda db, **kwargs: cleaned.append(kwargs["project"]) or [],
+        )
+
+        def fail(*args):
+            raise OSError(f"{fail_at} failed")
+
+        if fail_at == "discovery":
+            monkeypatch.setattr(ledger, "list_running_scouts", fail)
+        else:
+            monkeypatch.setattr(supervisor, "write_status", fail)
+        worker, _ = make_supervisor(ledger, data_dir, harness, watch=True)
+        worker._sweep_worktrees()
+
+        assert cleaned == [project]
+        assert ledger.get_scout(scout_id)["outcome"] == (
+            "running" if fail_at == "discovery" else "failed"
+        )
+        error = {"scout_recovery_error": f"{fail_at} failed"}
+        if fail_at == "status":
+            error["stage"] = "status"
+        assert [e for e in events(capsys.readouterr().out) if "scout_recovery_error" in e] == [
+            error
+        ]
+
+    @pytest.mark.parametrize("stop_at", ["reread", "status"])
+    def test_worker_termination_escapes(
+        self, ledger, data_dir, harness, tmp_path, monkeypatch, capsys, stop_at
+    ):
+        scout_id, report = seed_scout(ledger, data_dir, tmp_path, 0)
+        lock = make_scout_lock(report)
+        termination = commands.WorkerTerminated(f"terminated during {stop_at}")
+
+        def terminate(*args):
+            raise termination
+
+        target = (ledger, "get_scout") if stop_at == "reread" else (supervisor, "write_status")
+        with monkeypatch.context() as patch:
+            patch.setattr(*target, terminate)
+            worker, _ = make_supervisor(ledger, data_dir, harness, watch=True)
+            with pytest.raises(commands.WorkerTerminated) as caught:
+                worker._sweep_worktrees()
+
+        assert caught.value is termination
+        assert "scout_recovery_error" not in capsys.readouterr().out
+        assert ledger.get_scout(scout_id)["outcome"] == (
+            "running" if stop_at == "reread" else "failed"
+        )
+        with lock.open("r+b") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 class TestProgressReportSweep:

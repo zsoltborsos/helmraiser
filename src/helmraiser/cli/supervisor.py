@@ -722,6 +722,7 @@ class Supervisor:
             return
         self.last_worktree_sweep = now
         self._sweep_reported_drafts()
+        self._sweep_dead_scouts()
         self._sweep_progress_reports()
         try:
             busy = {child.project for child in self.children}
@@ -829,6 +830,48 @@ class Supervisor:
                 self._say(
                     {"reported_close_error": str(exc), "stage": "status"},
                     f"status write after closing reported drafts failed: {exc}",
+                )
+
+    def _sweep_dead_scouts(self) -> None:
+        from helmraiser.cli.commands import WorkerTerminated
+
+        try:
+            from helmraiser.loop.scout_recovery import recover_dead_scouts
+
+            entries = recover_dead_scouts(
+                self.ledger, self.data_dir, now=self.wall_clock(), scope=self.scope.matches
+            )
+        except WorkerTerminated:
+            raise
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+            self._say({"scout_recovery_error": error}, f"scout recovery sweep failed: {error}")
+            return
+
+        closed = [entry for entry in entries if entry["action"] == "closed"]
+        if closed:
+            self._say(
+                {"closed_scouts": closed},
+                "\n".join(f"closed dead scout {e['scout_id']} for {e['project']}" for e in closed),
+            )
+        for entry in entries:
+            if "error" in entry:
+                scout_id, project, error = entry["scout_id"], entry["project"], entry["error"]
+                self._say(
+                    {"scout_recovery_error": error, "project": project, "scout_id": scout_id},
+                    f"scout recovery failed for {scout_id} ({project}): {error}",
+                )
+
+        if closed:
+            try:
+                write_status(self.ledger, self.data_dir)
+            except WorkerTerminated:
+                raise
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+                self._say(
+                    {"scout_recovery_error": error, "stage": "status"},
+                    f"status write after closing dead scouts failed: {error}",
                 )
 
     def _sweep_progress_reports(self) -> None:

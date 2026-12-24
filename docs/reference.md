@@ -3019,6 +3019,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser stats [--since 24h\|7d\|30d\|90d\|all] [--project PATH] [--json]` | Read-only run outcomes (including rejected pair arms), review breakdowns, cost, quality, latency, scout funnel, draft triage agreement and weekly trends |
 | `helmraiser report [--since 24h\|7d\|30d] [--models [--by model\|setup\|pool]] [--json]` | Morning report: Landed, Awaiting your approval, Failed, Cost; `--models` appends a table grouped by implement model, whole setup, or implement model, task size, risk and pool control |
 | `helmraiser progress <repo> [--since 24h\|7d\|30d] [--json\|--html] [--data-dir PATH]` | What moved one project: runs and spend by source, scout drafts and triage, other commits, and changes to the committed plan |
+| `helmraiser progress --write [<repo>] [--json] [--data-dir PATH]` | Writes the previous UTC day's and previous ISO week's progress pages for active projects |
 | `helmraiser preflight <repo> [--no-wait] [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
 | `helmraiser ledger compact [--no-vacuum] [--no-run-files] [--json] [--data-dir PATH]` | Manually slims stored pi tool results and vacuums the ledger with the worker stopped (see [Compacting the ledger](#compacting-the-ledger)) |
@@ -3062,17 +3063,18 @@ helmraiser progress <repo> --since 7d --json
 helmraiser progress <repo> --since 7d --html > progress.html
 ```
 
-`progress` reads an existing ledger and the repository's Git history. A subdirectory or
-linked worktree resolves to the primary checkout. The default window is `24h`; it accepts
-`<n>h` and `<n>d` like `report`. Bounds are inclusive. Plain text is the default;
-`--json` and `--html` are mutually exclusive. Both human formats show a headline and
-omit empty sections. `--html` prints a self-contained page to stdout, with light, dark,
-and print styles. The shell redirection in the example, not Helmraiser, writes the file.
+`progress <repo>` reads an existing ledger and the repository's Git history. In this live
+mode a subdirectory or linked worktree resolves to the primary checkout. The default window
+is `24h`; it accepts `<n>h` and `<n>d` like `report`. Live bounds are inclusive. Plain text is
+the default; `--json` and `--html` are mutually exclusive. Both human formats show a headline
+and omit empty sections. `--html` prints a self-contained page to stdout, with light, dark and
+print styles, minute-precision UTC times, and inline code in “Why” text. In the live example,
+the shell redirection, not Helmraiser, writes the file.
 
 A run is labelled `scout` if its task snapshot's `source` starts with `scout`; scout tasks
 are all queued by hand today. Other runs are labelled `manual`.
 
-The JSON object has these fields:
+The live JSON object has these fields:
 
 - `project`: the primary checkout path. `window`: `{since, from, to}`, with UTC ISO times.
 - `headline`: `drafts_proposed`, `drafts_queued_by_hand`, `drafts_reported`, `drafts_dropped`,
@@ -3129,6 +3131,46 @@ The JSON object has these fields:
   time. With a session but no comparable decisions, `agreement_rate` is `null`. Text and
   HTML show these aggregates as “Triage agreement to date”, without draft-level triage
   verdicts or reasons.
+
+#### Written progress pages
+
+```bash
+helmraiser progress --write
+helmraiser progress --write <repo> --json --data-dir PATH
+```
+
+`progress --write` runs one publication pass using the selected data directory
+(`--data-dir`, otherwise `$HELMRAISER_DATA_DIR` or `~/.helmraiser`). It selects projects with
+at least one ledger task created or updated in the last 30 days, using `tasks.updated_at`.
+Pass the registered project root to restrict the pass to that project; write mode does not
+map a subdirectory or linked worktree to its primary checkout. `--write` cannot be combined
+with `--html` or `--since`. Without `--write`, `<repo>` is required.
+
+Pages go in `<data-dir>/reports/<repo-name>-<hash>/`, where `<hash>` is the first eight hex
+digits of SHA-256 of the project path as stored in the ledger:
+
+- `daily-<YYYY-MM-DD>.html`: the previous UTC day, midnight to midnight.
+- `weekly-<YYYY>-W<ww>.html`: the previous ISO week, Monday 00:00 UTC to the next Monday
+  00:00 UTC. The filename uses the ISO week-year and week of the completed week.
+
+Written windows include the start and exclude the end. They omit in-flight runs, which
+only describe the present. The weekly page adds a trend table with one row per day: runs
+landed, windowed run spend, scout-sourced runs landed, and scout drafts queued by hand,
+reported, dropped by the owner or closed automatically. The share worth queueing is queued
+by hand divided by the sum of queued by hand, reported and owner-dropped. It is blank when
+that sum is zero. Automatic closures are excluded because they were already counted when
+reported.
+
+The watching worker checks for pages during its hourly sweep, attempting one publication
+pass per UTC day per worker process for projects in scope. It logs written paths and errors.
+Manual publication prints results by project; `--json` returns a list of
+`{project, written, skipped, error}` entries. `written` and `skipped` are lists of paths;
+`error` is a string or `null`. A project's failure does not stop the remaining projects.
+The command exits 1 on error, after printing the full list if project processing completed.
+
+Reports are private local files in mode `0700` directories, written atomically and never
+committed by Helmraiser. Existing pages are skipped before building their reports. Each
+pass considers only the previous day and previous week; there is no backfill or per-run page.
 
 ### Compacting the ledger
 

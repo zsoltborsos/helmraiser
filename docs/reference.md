@@ -3143,8 +3143,9 @@ helmraiser progress --write <repo> --json --data-dir PATH
 (`--data-dir`, otherwise `$HELMRAISER_DATA_DIR` or `~/.helmraiser`). It selects projects with
 at least one ledger task created or updated in the last 30 days, using `tasks.updated_at`.
 Pass the registered project root to restrict the pass to that project; write mode does not
-map a subdirectory or linked worktree to its primary checkout. `--write` cannot be combined
-with `--html` or `--since`. Without `--write`, `<repo>` is required.
+map a subdirectory or linked worktree to its primary checkout. Each page uses the registered
+path for ledger activity and the primary checkout for Git history. `--write` cannot be
+combined with `--html` or `--since`. Without `--write`, `<repo>` is required.
 
 Pages go in `<data-dir>/reports/<repo-name>-<hash>/`, where `<hash>` is the first eight hex
 digits of SHA-256 of the project path as stored in the ledger:

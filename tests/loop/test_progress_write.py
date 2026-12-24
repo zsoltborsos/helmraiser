@@ -12,17 +12,18 @@ from helmraiser.cli.commands import WorkerTerminated
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import progress_write
 from helmraiser.loop.progress_write import write_progress_reports
-from tests.loop.test_progress import _seed_task
+from tests.loop.test_progress import _commit_at, _seed_run, _seed_task
 
 MONDAY = datetime(2021, 1, 4, tzinfo=UTC)
 NOW = (MONDAY + timedelta(hours=12)).timestamp()
 RECENT_CUTOFF = NOW - 30 * 86400
 
 
-def _seed_project(ledger: Ledger, project: Path, slug: str, *, updated_at: float = NOW) -> None:
+def _seed_project(ledger: Ledger, project: Path, slug: str, *, updated_at: float = NOW) -> str:
     task_id = _seed_task(ledger, project, slug, created_at=RECENT_CUTOFF - 86400)
     with ledger._write() as conn:
         conn.execute("UPDATE tasks SET updated_at = ? WHERE task_id = ?", (updated_at, task_id))
+    return task_id
 
 
 def _daily(data_dir: Path, project: Path) -> Path:
@@ -86,6 +87,40 @@ def test_write_daily_pages(
     assert {
         path: (path.read_bytes(), path.stat().st_mtime_ns) for path in all_pages
     } == original_pages
+
+
+def test_writer_uses_stored_symlink_key_for_ledger_activity(
+    ledger: Ledger, data_dir: Path, tmp_project: Path, tmp_path: Path
+) -> None:
+    registered = tmp_path / "registered"
+    registered.symlink_to(tmp_project, target_is_directory=True)
+    landed_at = MONDAY.timestamp() - 60
+    _commit_at(tmp_project, "Git activity in the primary checkout", landed_at, amend=True)
+    selected = _seed_project(ledger, registered, "registered-work")
+    excluded = _seed_project(ledger, tmp_project, "other-project-work")
+    _seed_run(ledger, registered, "selected-run", selected, ended_at=landed_at, cost_usd=1.5)
+    _seed_run(ledger, tmp_project, "excluded-run", excluded, ended_at=landed_at, cost_usd=7.0)
+
+    [entry] = write_progress_reports(
+        ledger, data_dir, now=NOW, scope=lambda project: project == str(registered)
+    )
+
+    daily = _daily(data_dir, registered)
+    weekly = daily.with_name("weekly-2020-W53.html")
+    assert entry == {
+        "project": str(registered),
+        "written": [str(daily), str(weekly)],
+        "skipped": [],
+        "error": None,
+    }
+    for path in (daily, weekly):
+        page = path.read_text(encoding="utf-8")
+        assert f"<strong>{registered}</strong>" in page
+        assert "registered-work" in page
+        assert "other-project-work" not in page
+        assert "Git activity in the primary checkout" in page
+    assert "<td>2021-01-03</td><td>1</td><td>$1.5000</td>" in weekly.read_text(encoding="utf-8")
+    assert not _daily(data_dir, tmp_project).parent.exists()
 
 
 def test_project_errors_do_not_stop_writes(
@@ -210,9 +245,9 @@ def test_previous_iso_week_with_daily_trend(
     previous_monday = MONDAY - timedelta(days=7)
 
     def build(
-        passed_ledger: Ledger, checkout: Path, *, since: str, now: float, live: bool
+        passed_ledger: Ledger, project: str, *, since: str, now: float, live: bool
     ) -> dict[str, Any]:
-        assert passed_ledger is ledger and checkout == tmp_project and live is False
+        assert passed_ledger is ledger and project == str(tmp_project) and live is False
         end = datetime.fromtimestamp(now, UTC)
         calls.append((since, end))
         start = end - timedelta(days=7 if since == "7d" else 1)
@@ -233,7 +268,7 @@ def test_previous_iso_week_with_daily_trend(
             if first_day
         ]
         return {
-            "project": str(checkout),
+            "project": project,
             "window": {"since": since, "from": start.isoformat(), "to": end.isoformat()},
             "headline": {
                 "drafts_proposed": 0,

@@ -43,7 +43,7 @@ def _write_page(path: Path, html: str) -> None:
         Path(temp.name).replace(path)
 
 
-def _weekly_trend(ledger: Ledger, project: Path, monday: datetime) -> list[ProgressTrendDay]:
+def _weekly_trend(ledger: Ledger, project: str, monday: datetime) -> list[ProgressTrendDay]:
     rows = []
     for offset in range(7):
         day = monday + timedelta(days=offset)
@@ -112,18 +112,17 @@ def write_progress_reports(
                 for path, exists in ((daily, daily_exists), (weekly, weekly_exists))
                 if exists
             ]
-            checkout = Path(project)
             if not daily_exists:
                 data = build_progress(
-                    ledger, checkout, since="24h", now=midnight.timestamp(), live=False
+                    ledger, project, since="24h", now=midnight.timestamp(), live=False
                 )
                 _write_page(daily, render_progress_html(data))
                 result["written"].append(str(daily))
             if not weekly_exists:
                 data = build_progress(
-                    ledger, checkout, since="7d", now=this_monday.timestamp(), live=False
+                    ledger, project, since="7d", now=this_monday.timestamp(), live=False
                 )
-                trend = _weekly_trend(ledger, checkout, previous_monday)
+                trend = _weekly_trend(ledger, project, previous_monday)
                 _write_page(weekly, render_progress_html(data, trend=trend))
                 result["written"].append(str(weekly))
         except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:

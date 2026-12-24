@@ -482,7 +482,7 @@ def _plan_changes(
 
 def build_progress(
     ledger: Ledger,
-    project: Path,
+    project: Path | str,
     *,
     since: str = "24h",
     now: float | None = None,
@@ -495,8 +495,9 @@ def build_progress(
     cutoff = now - parse_since(since)
     through = now if live else math.nextafter(now, -math.inf)
     window = {"since": since, "from": _iso(cutoff), "to": _iso(now)}
-    primary = _primary_checkout(project)
-    project_key = str(primary)
+    primary = _primary_checkout(Path(project))
+    # The writer selects registered keys, including symlinks to a checkout shared by other keys.
+    project_key = str(primary) if live else str(project)
     landed: list[tuple[float, dict[str, Any]]] = []
     run_commits: dict[str, _RunCommits] = {}
     in_flight: list[dict[str, Any]] = []

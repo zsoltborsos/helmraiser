@@ -1,10 +1,13 @@
+from copy import deepcopy
+from dataclasses import replace
+from datetime import date
 from html import escape
 from html.parser import HTMLParser
 from typing import Any
 
 import pytest
 
-from helmraiser.loop.progress_html import render_progress_html
+from helmraiser.loop.progress_html import ProgressTrendDay, render_progress_html
 
 PR_URL = "https://example.test/project/pull/12"
 
@@ -125,7 +128,7 @@ def report() -> dict[str, Any]:
             {
                 "sha": "abcdef0123456789abcd" * 2,
                 "subject": "Update the plan independently",
-                "committed_at": "2026-12-20T18:30:00+00:00",
+                "committed_at": "2026-12-20T20:30:59.123456+02:00",
             },
         ],
         "plan": {
@@ -180,7 +183,7 @@ def test_progress_html_sections_and_content(report: dict[str, Any]) -> None:
     # Check that the content stays in report order, including rows within a section.
     text = " ".join("".join(page.text).split())
     fragments = [
-        "/work/project 24h: 2026-12-20T00:00:00+00:00 to 2026-12-21T00:00:00+00:00 (UTC)",
+        "/work/project 24h: 2026-12-20 00:00 to 2026-12-21 00:00 (UTC)",
         "Drafts: 5 proposed, 2 queued by hand, 1 reported, 1 dropped, 1 closed automatically",
         "Runs: 2 landed, 1 in flight",
         "Run spend: manual $0.1000, scout $0.2000",
@@ -194,7 +197,7 @@ def test_progress_html_sections_and_content(report: dict[str, Any]) -> None:
         "helmraiser drafts promote project/follow-up",
         "Duplicate idea (duplicate) — Already done",
         "Unwanted idea (unwanted) (closed automatically) — Past the limit",
-        "abcdef012345 Update the plan independently",
+        "abcdef012345 Update the plan independently — 2026-12-20 18:30 UTC",
         "added: T-2 Schedule the report",
         "removed: T-1 Ship the report",
         "opened: KI-2 Wrong total (open)",
@@ -229,6 +232,12 @@ def test_progress_html_escapes_values_and_limits_links(report: dict[str, Any]) -
         assert escape(value, quote=True) in html
         assert value in "".join(page.text)
     assert page.links == [("a", url)]
+    report["landed"][0]["why"] = f"Try `{special}` with ``literal`` and `unmatched."
+    report["landed"][0]["title"] = "Keep `title` literal"
+    code_html = render_progress_html(report)
+    assert f"Why: Try <code>{escape(special)}</code> with ``literal`` and `unmatched." in code_html
+    assert "Keep `title` literal" in code_html
+    assert "<script>" not in code_html
     assert {tag for tag, _ in page.tags}.isdisjoint({"script", "link", "img", "iframe", "object"})
     assert all("src" not in attrs for _, attrs in page.tags)
     assert "url(" not in html
@@ -283,3 +292,33 @@ def test_progress_html_empty_window(report: dict[str, Any], with_triage: bool) -
         assert "Triage agreement to date: 0/0 (n/a); gate held: 0; queue on wrong: 0" in html
     else:
         assert "Triage agreement to date" not in html
+
+
+def test_progress_html_historical_trend(report: dict[str, Any]) -> None:
+    del report["in_flight"]
+    del report["headline"]["runs_in_flight"]
+    original = deepcopy(report)
+    day = ProgressTrendDay(date(2026, 12, 14), 2, 0.6, 1, 0, 0, 0, 1, None)
+    tomorrow = replace(day, day=date(2026, 12, 15), drafts_reported=1, share_worth_queueing=0.0)
+
+    html = render_progress_html(report, trend=[day, tomorrow])
+
+    assert report == original
+    assert "Runs: 2 landed</p>" in html
+    assert "in flight" not in html.lower()
+    assert _Page(html).headings[-2:] == ["Triage", "Weekly trend"]
+    for heading in (
+        "UTC date",
+        "Runs landed",
+        "Run cost",
+        "Scout runs landed",
+        "Drafts queued by hand",
+        "Reported",
+        "Dropped by the owner",
+        "Closed automatically",
+        "Share worth queueing",
+    ):
+        assert f'<th scope="col">{heading}</th>' in html
+    assert "<td>2026-12-14</td><td>2</td><td>$0.6000</td>" in html
+    assert "<td>1</td><td></td></tr>" in html
+    assert "<td>1</td><td>0.0%</td></tr>" in html

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+import re
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from html import escape
 from typing import Any
 from urllib.parse import urlsplit
@@ -43,6 +46,10 @@ _STYLE = """
   ul { margin: 0; padding-inline-start: 1.4rem; }
   li + li { margin-top: 0.65rem; }
   a { color: var(--link); }
+  .trend { overflow-x: auto; }
+  table { border-collapse: collapse; min-width: 46rem; font-size: 0.9rem; }
+  th, td { padding: 0.4rem; border-bottom: 1px solid var(--rule); text-align: right; }
+  th:first-child, td:first-child { text-align: left; white-space: nowrap; }
   @media print {
     :root { color-scheme: light; }
     body { max-width: none; margin: 0; padding: 0; background: #fff; }
@@ -54,6 +61,10 @@ _STYLE = """
 
 def _text(value: object) -> str:
     return escape(str(value), quote=True)
+
+
+def _minute(timestamp: str) -> str:
+    return datetime.fromisoformat(timestamp).astimezone(UTC).strftime("%Y-%m-%d %H:%M")
 
 
 def _pr_link(url: str) -> str:
@@ -72,14 +83,15 @@ def _headline(data: dict[str, Any]) -> str:
     h = data["headline"]
     window = data["window"]
     spend = ", ".join(f"{source} ${cost:.4f}" for source, cost in h["cost_by_source_usd"].items())
+    in_flight = f", {_text(h['runs_in_flight'])} in flight" if "runs_in_flight" in h else ""
     return f"""<header>
 <h1>Project progress</h1>
 <p><strong>{_text(data['project'])}</strong></p>
-<p class="window">{_text(window['since'])}: {_text(window['from'])} to {_text(window['to'])} (UTC)</p>
+<p class="window">{_text(window['since'])}: {_minute(window['from'])} to {_minute(window['to'])} (UTC)</p>
 <p>Drafts: {_text(h['drafts_proposed'])} proposed, {_text(h['drafts_queued_by_hand'])} queued by hand,
 {_text(h['drafts_reported'])} reported, {_text(h['drafts_dropped'])} dropped,
 {_text(h['drafts_auto_closed'])} closed automatically</p>
-<p>Runs: {_text(h['runs_landed'])} landed, {_text(h['runs_in_flight'])} in flight</p>
+<p>Runs: {_text(h['runs_landed'])} landed{in_flight}</p>
 <p>Run spend: {_text(spend)}</p>
 <p>Triage: {_text(h['triage_sessions'])} sessions, ${_text(f"{h['triage_cost_usd']:.4f}")}</p>
 </header>"""
@@ -108,7 +120,8 @@ def _landed(run: dict[str, Any]) -> str:
     summary = f"${run['cost_usd']:.4f}, review rounds: {run['review_rounds']}, {diff}"
     row = f'{_run_title(run)}<p class="detail">{_text(summary)}</p>'
     if run["why"]:
-        row += f"<p>Why: {_text(run['why'])}</p>"
+        why = re.sub(r"(?<!`)`([^`]+)`(?!`)", r"<code>\1</code>", _text(run["why"]))
+        row += f"<p>Why: {why}</p>"
     if run["pr_url"]:
         row += f"<p>PR: {_pr_link(run['pr_url'])}</p>"
     return row
@@ -158,19 +171,77 @@ def _triage(triage: dict[str, Any] | None) -> str:
     return f"<section>\n<h2>Triage</h2>\n<p>{_text(summary)}</p>\n</section>"
 
 
-def render_progress_html(data: dict[str, Any]) -> str:
+@dataclass(frozen=True)
+class ProgressTrendDay:
+    day: date
+    runs_landed: int
+    run_cost_usd: float
+    scout_runs_landed: int
+    drafts_queued_by_hand: int
+    drafts_reported: int
+    drafts_dropped: int
+    drafts_auto_closed: int
+    share_worth_queueing: float | None
+
+
+def _trend_table(trend: Sequence[ProgressTrendDay]) -> str:
+    columns = (
+        "UTC date",
+        "Runs landed",
+        "Run cost",
+        "Scout runs landed",
+        "Drafts queued by hand",
+        "Reported",
+        "Dropped by the owner",
+        "Closed automatically",
+        "Share worth queueing",
+    )
+    headers = "".join(f'<th scope="col">{column}</th>' for column in columns)
+    rows = []
+    for row in trend:
+        share = row.share_worth_queueing
+        cells = (
+            row.day.isoformat(),
+            row.runs_landed,
+            f"${row.run_cost_usd:.4f}",
+            row.scout_runs_landed,
+            row.drafts_queued_by_hand,
+            row.drafts_reported,
+            row.drafts_dropped,
+            row.drafts_auto_closed,
+            "" if share is None else f"{share:.1%}",
+        )
+        rows.append("<tr>" + "".join(f"<td>{_text(value)}</td>" for value in cells) + "</tr>")
+    body = "\n".join(rows)
+    return f"""<section>
+<h2>Weekly trend</h2>
+<div class="trend">
+<table>
+<thead><tr>{headers}</tr></thead>
+<tbody>
+{body}
+</tbody>
+</table>
+</div>
+</section>"""
+
+
+def render_progress_html(
+    data: dict[str, Any], *, trend: Sequence[ProgressTrendDay] | None = None
+) -> str:
     """Render the data returned by build_progress, without reading or writing files."""
     activity = "\n".join(
         section
         for section in (
             _section("Landed", map(_landed, data["landed"])),
-            _section("In flight", map(_in_flight, data["in_flight"])),
+            _section("In flight", map(_in_flight, data.get("in_flight", []))),
             _section("Reported", map(_reported, data["drafts"]["reported"])),
             _section("Dropped", map(_dropped, data["drafts"]["dropped"])),
             _section(
                 "Other commits",
                 (
                     f"<code>{_text(commit['sha'][:12])}</code> {_text(commit['subject'])}"
+                    f" — {_minute(commit['committed_at'])} UTC"
                     for commit in data["other_commits"]
                 ),
             ),
@@ -180,7 +251,11 @@ def render_progress_html(data: dict[str, Any]) -> str:
     )
     content = "\n".join(
         part
-        for part in (activity or "<p>Nothing moved in the window.</p>", _triage(data["triage"]))
+        for part in (
+            activity or "<p>Nothing moved in the window.</p>",
+            _triage(data["triage"]),
+            _trend_table(trend) if trend is not None else "",
+        )
         if part
     )
     return f"""<!doctype html>

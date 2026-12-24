@@ -1189,6 +1189,43 @@ class TestDeadScoutSweep:
         with lock.open("r+b") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_sigterm_during_queued_task_parse_unwinds_real_status_write(
+        self, ledger, data_dir, harness, tmp_project, monkeypatch, capsys
+    ):
+        spec = make_spec(tmp_project, "terminate-during-status")
+        ledger.upsert_task(spec, render_task(spec))
+        scout_id, report = seed_scout(ledger, data_dir, tmp_project, 0)
+        make_scout_lock(report)
+        worker, _ = make_supervisor(ledger, data_dir, harness, watch=True)
+        termination = commands.WorkerTerminated("terminated while building status")
+        real_load = markdown.yaml.load
+        sent = False
+
+        def terminate(signum, frame):
+            raise termination
+
+        def load(snapshot, *args, **kwargs):
+            nonlocal sent
+            if not sent and "id: terminate-during-status\n" in snapshot:
+                sent = True
+                signal.raise_signal(signal.SIGTERM)
+            return real_load(snapshot, *args, **kwargs)
+
+        monkeypatch.setattr(markdown.yaml, "load", load)
+        previous = signal.signal(signal.SIGTERM, terminate)
+        try:
+            with pytest.raises(commands.WorkerTerminated) as caught:
+                worker._sweep_worktrees()
+            assert caught.value is termination
+            assert signal.getsignal(signal.SIGTERM) is terminate
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+        assert ledger.get_scout(scout_id)["outcome"] == "failed"
+        assert worker.last_progress_date is None
+        assert not (data_dir / "status.json").exists()
+        assert "scout_recovery_error" not in capsys.readouterr().out
+
 
 class TestProgressReportSweep:
     def test_watch_uses_hourly_gate_and_attempts_once_per_utc_date(

@@ -864,7 +864,8 @@ class Supervisor:
 
         if closed:
             try:
-                write_status(self.ledger, self.data_dir)
+                with _progress_sweep_sigterm():
+                    write_status(self.ledger, self.data_dir)
             except WorkerTerminated:
                 raise
             except Exception as exc:

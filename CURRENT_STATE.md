@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-24 (main @ 2addc9e)
+As of: 2026-12-24 (main @ 3c7772d)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -120,7 +120,7 @@ Reported drafts end: the watching worker's hourly sweep and `helmraiser drafts c
 
 Dead scouts end: each scout holds `runs/<scout-id>/scout.lock` until its result is recorded, and the watching worker's hourly sweep closes a scout still marked running as failed once that lock is free, keeping the drafts it wrote (`loop/scout_recovery.py`). Records without a lock file are closed after 24 hours.
 
-Progress report: `helmraiser progress <repo> [--since 24h|7d|30d] [--json|--html]` (`loop/progress.py`, `loop/progress_html.py`) lists a project's landed runs (why, cost, review rounds, PR, diff size) and in-flight runs labelled scout or manual, scout drafts proposed, reported (with a promote command) and dropped, commits on the checkout that came from no landed run, tasks added or removed in `TASKS.md`, known issues opened or changed status, and run spend by source. Line counts come from each run's reviewed commit and branch commits are matched to runs by patch-id, so a run landed after its base moved counts only its own work; drafts closed automatically are counted apart from owner drops. It also shows all-time triage agreement as totals only. `--html` prints a self-contained page. Without `--write` it is read-only.
+Progress report: `helmraiser progress <repo> [--since 24h|7d|30d] [--json|--html]` (`loop/progress.py`, `loop/progress_html.py`) lists a project's landed runs (why, cost, review rounds, PR, diff size) and in-flight runs labelled scout or manual, scout drafts proposed, reported (with a promote command) and dropped, commits on the checkout that came from no landed run, tasks added or removed in `TASKS.md`, known issues opened or changed status (headings of two to four hashes, as the state-files format allows), and run spend by source. Line counts come from each run's reviewed commit and branch commits are matched to runs by patch-id, so a run landed after its base moved counts only its own work; drafts closed automatically are counted apart from owner drops. It also shows all-time triage agreement as totals only. `--html` prints a self-contained page. Without `--write` it is read-only.
 
 Progress pages: the watching worker writes each active project's page for the previous UTC day, and for the previous ISO week with a per-day trend table, under `<data dir>/reports/<repo>-<hash>/`, at most one pass per UTC day per worker process; `helmraiser progress --write [<repo>] [--json]` runs the same pass by hand (`loop/progress_write.py`). Existing pages are kept and there is no backfill: a daily page that fails is not retried by that worker the same day and is not written later. The pass refuses report directories that are not mode 0700.
 

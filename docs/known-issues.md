@@ -387,7 +387,7 @@ hourly sweep closes a running scout as failed once that lock is free, keeping it
 is more than 24 hours old.
 
 ## KI-28 — `progress` misses known issues under two-hash headings
-- **Status:** open
+- **Status:** fixed
 - **Severity:** medium
 - **Discovered:** 2026-12-24
 - **Updated:** 2026-12-24
@@ -396,6 +396,9 @@ is more than 24 hours old.
 `_ISSUE_HEADING` (`loop/progress.py`) accepts only `### KI-<n>`, while the state-files format
 allows two to four hashes and uses two in its own example. With no heading recognized, the
 category is left out silently. Found by a housekeeping scout on 2026-12-24.
+
+Fixed 2026-12-24: `progress` reads task and issue headings of two to four hashes and drops the
+separator before the title. Pages written before the fix are kept as they were.
 
 ## KI-29 — A reboot leaves scout and preflight worktrees on disk
 - **Status:** open

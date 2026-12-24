@@ -34,7 +34,7 @@ Until its pick a pair is blind (`loop/blinding.py`): `show`, `log`, `status`, `w
 
 The next step printed for a pair awaiting its pick puts a blind review of the chosen arm before `pick`, and `show --json` carries each run's last review (`review`: verdict and findings). With `paths`, the implement and plan directives leave plan/status files (`TASKS.md`, `CURRENT_STATE.md`, …) to the queueing session.
 
-The ledger is at schema version 13: `experiments` and `pairs` tables for live experiments, and batch-job tables (version 13), written by `helmraiser batch submit|pause|resume|cancel` (input snapshot under `<data dir>/batches/<job>/`, size and cost estimate from pi's models store, `stop_at` refusal) and executed by hand with `helmraiser batch run JOB` (`loop/batch_run.py`: one no-session pi call per item on the job's model, results appended to `results.jsonl`, usage in `batch_calls` counted by spend; Ctrl-C drains in-flight calls and pauses the job).
+The ledger records `experiments` and `pairs` tables for live experiments, and batch-job tables (version 13), written by `helmraiser batch submit|pause|resume|cancel` (input snapshot under `<data dir>/batches/<job>/`, size and cost estimate from pi's models store, `stop_at` refusal) and executed by hand with `helmraiser batch run JOB` (`loop/batch_run.py`: one no-session pi call per item on the job's model, results appended to `results.jsonl`, usage in `batch_calls` counted by spend; Ctrl-C drains in-flight calls and pauses the job).
 
 `batch run` paces itself: a 429 or overloaded call waits out its retry hint (else 60 s, up to 5 retries); a usage-limit error holds the provider and pauses the job (kind `quota`); `--max-calls`, `--max-cost` and the provider's `stop_at` (checked at most every 30 s, skipped with caps off or `--no-caps`) pause it (kinds `limit` and `usage`); ten consecutive errors fail it. Calls already in flight finish, so a limit can be passed by up to `concurrency` calls.
 
@@ -46,7 +46,7 @@ It rereads subscription settings read-only each pass (skipping the pass if the c
 
 The bar widget shows running plus queued batch jobs as a `≣` count, marks a job paused for a reason other than quota or usage as urgent, and lists active jobs and those ended in the last 24 h in a read-only BATCH JOBS panel section.
 
-A version 11 or 12 ledger is backed up beside itself (`helmraiser.db.v<N>-<UTC time>.bak`) and upgraded directly on the first upgrade-enabled writable open with no live run (`starting`, `running`, `verifying`, `reviewing`, `aborting`), and until then opens at its old version with `Ledger.upgrade_pending` saying why.
+A version 11, 12 or 13 ledger is backed up beside itself (`helmraiser.db.v<N>-<UTC time>.bak`) and upgraded directly to version 14 on the first upgrade-enabled writable open with no live run (`starting`, `running`, `verifying`, `reviewing`, `aborting`), and until then opens at its old version with `Ledger.upgrade_pending` saying why.
 
 One process upgrades at a time under a file lock (`helmraiser.db.upgrade.lock`) taken before the backup, so other openers wait and then find the ledger already upgraded instead of copying it. `helmraiser status`, `doctor` and `drafts list` open with `upgrade=False` and never upgrade.
 

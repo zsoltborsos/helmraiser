@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-61
+Next free ID: T-62
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -176,3 +176,16 @@ practice, architecture and dependency health are not looked at.
 **Acceptance:** lenses `verification` (optional generic web research for current best
 practices) and `architecture` (with an import-graph summary as scout input), and a scheduled
 package-health check outside the scout.
+
+## Progress reports
+
+### T-61 Show known issues in progress reports (`state-align-issue-headings-and-ledger-version`)
+- Status: doing
+- Updated: 2026-12-24
+- Summary: Progress reports leave out issue changes in projects that write issue headings with two hashes.
+
+**Evidence:** [KI-28](docs/known-issues.md). `progress` reads only three-hash issue headings,
+while the state-files format allows two to four; this repository's own issues are all missed.
+
+**Acceptance:** `progress` lists opened and changed issues and tasks for headings of two to
+four hashes, with the separator before the title removed.

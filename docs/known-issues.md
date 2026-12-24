@@ -385,3 +385,27 @@ Fixed 2026-12-24: a scout holds a lock file for as long as it runs, and the watc
 hourly sweep closes a running scout as failed once that lock is free, keeping its drafts
 (`loop/scout_recovery.py`). A record from before the fix has no lock file and is closed once it
 is more than 24 hours old.
+
+## KI-28 — `progress` misses known issues under two-hash headings
+- **Status:** open
+- **Severity:** medium
+- **Discovered:** 2026-12-24
+- **Updated:** 2026-12-24
+- **Summary:** progress reports never list opened or fixed issues for a project that writes its issue headings with two hashes, as this one does.
+
+`_ISSUE_HEADING` (`loop/progress.py`) accepts only `### KI-<n>`, while the state-files format
+allows two to four hashes and uses two in its own example. With no heading recognized, the
+category is left out silently. Found by a housekeeping scout on 2026-12-24.
+
+## KI-29 — A reboot leaves scout and preflight worktrees on disk
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-24
+- **Updated:** 2026-12-24
+- **Summary:** worktrees of scouts and acceptance checks that a reboot interrupts are never removed.
+
+`execute_scout` and the preflight remove their throwaway worktree only from their own process.
+Dead-scout recovery closes the record but keeps the checkout, and `clean_worktrees`
+(`loop/cleanup.py`) looks only at runs. After one reboot on 2026-12-24, preflight worktrees took
+most of the leftover space, and they hold untracked sandbox files, so a sweep limited to clean
+scout worktrees would miss them. A fix should cover both kinds.

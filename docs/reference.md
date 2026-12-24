@@ -992,6 +992,13 @@ note, with finding and approval notes truncated to 600 characters each.
 Helmraiser then runs exactly one scout-model pi session under srt in a detached throwaway worktree
 of HEAD, with only `read`, `grep`, `find` and `ls`; the worktree is removed afterwards.
 The report is `<data-dir>/runs/<scout-id>/scout.md`.
+
+The watching worker's hourly maintenance sweep (also run on its first eligible tick)
+closes in-scope running scouts as failed when their lifetime lock is no longer held.
+The lock file is `scout.lock`, beside the report. For older records without a lock, the
+worker waits until they are more than 24 hours old. It keeps drafts already written,
+supplies a failure report if none exists, and does not retry the scout.
+
 Verify hints accept strings or structured command objects carrying purpose, timeout and
 red-on-base/output markers, with multiline commands preserved in drafts.
 Invalid candidates are skipped and listed under “Rejected candidates”; malformed JSON

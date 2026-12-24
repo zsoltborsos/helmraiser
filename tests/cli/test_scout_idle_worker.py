@@ -15,6 +15,7 @@ from helmraiser.loop import scout_state, status
 from tests.cli.test_scout_requests import config_for
 from tests.cli.test_supervisor import FakeChild, Harness, events, make_supervisor, supervise
 from tests.ledger.test_db import busy_error, make_spec
+from tests.loop.test_scout_recovery import make_scout_lock, seed_scout
 
 
 @pytest.fixture
@@ -266,6 +267,37 @@ def test_scout_idle_worker_waits_for_a_direct_scout(tmp_path, harness, heads):
     assert worker._fill() == 1
     assert [(s["project"], s["lens"], s["idle"]) for s in harness.scout_spawned] == [
         (project, "docs", True)
+    ]
+
+
+def test_scout_idle_worker_starts_after_dead_direct_scout_is_closed(tmp_path, harness, heads):
+    repo = tmp_path / "project"
+    ledger = harness.ledger
+    ledger.observe_head(str(repo), "head-1", 96000.0)
+    dead, report = seed_scout(ledger, ledger.db_path.parent, repo, harness.now - 1)
+    make_scout_lock(report)
+    worker = idle_worker(harness, idle_config(repo))
+    assert worker.children == []
+    assert ledger.idle_scout_marks() == []
+
+    assert worker._fill() == 1
+
+    assert ledger.get_scout(dead)["outcome"] == "failed"
+    (spawn,) = harness.scout_spawned
+    assert spawn["scout_id"] != dead
+    assert (spawn["project"], spawn["lens"], spawn["idle"], spawn["request_id"]) == (
+        str(repo),
+        "docs",
+        True,
+        None,
+    )
+    assert ledger.idle_scout_marks() == [
+        {
+            "scout_id": spawn["scout_id"],
+            "project": str(repo),
+            "head": "head-1",
+            "started_at": harness.now,
+        }
     ]
 
 

@@ -1191,6 +1191,19 @@ class Ledger:
             )
             return cursor.rowcount == 1
 
+    def fail_running_scout(self, scout_id: str, *, ended_at: float, error: str) -> bool:
+        """Settle a dead scout without replacing recorded usage or a terminal result."""
+        with self._write() as conn:
+            drafts = conn.execute(
+                "SELECT task_id FROM scout_drafts WHERE scout_id = ? ORDER BY task_id", (scout_id,)
+            ).fetchall()
+            cursor = conn.execute(
+                "UPDATE scouts SET outcome = 'failed', ended_at = ?, error = ?, drafts_written = ? "
+                "WHERE id = ? AND outcome = 'running'",
+                (ended_at, error, json.dumps([row["task_id"] for row in drafts]), scout_id),
+            )
+            return cursor.rowcount == 1
+
     @staticmethod
     def _decode_scout(row: sqlite3.Row) -> dict[str, Any]:
         decoded = dict(row)
@@ -1209,6 +1222,16 @@ class Ledger:
             params.append(project)
         sql += " ORDER BY started_at DESC"
         return [self._decode_scout(row) for row in self._get_conn().execute(sql, params).fetchall()]
+
+    def list_running_scouts(self) -> list[dict[str, Any]]:
+        rows = (
+            self._get_conn()
+            .execute(
+                "SELECT id, project FROM scouts WHERE outcome = 'running' ORDER BY started_at DESC, id"
+            )
+            .fetchall()
+        )
+        return [dict(row) for row in rows]
 
     def stats_iterations(self, project: str | None = None) -> list[dict[str, Any]]:
         return self._stats_rows(

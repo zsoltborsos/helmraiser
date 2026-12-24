@@ -931,6 +931,63 @@ def test_progress_ignores_unrecognized_plan_files(ledger: Ledger, tmp_project: P
     }
 
 
+def test_progress_accepts_state_file_headings(ledger: Ledger, tmp_project: Path) -> None:
+    issues = tmp_project / "docs/known-issues.md"
+    issues.parent.mkdir()
+    issues.write_text("## KI-7 — Report arrives late\n- Status: open\n")
+    _commit_at(tmp_project, "Start tracking issues", OLD, amend=True)
+    issues.write_text(
+        "## KI-7 — Report arrives late\n- **Status:** fixed\n"
+        "#### KI-8: Direct colon\n- Status: open\n"
+        "### KI-9 – Three hashes\n- Status: open\n"
+        "# KI-10 One hash\n- Status: open\n"
+        "###### KI-11 Six hashes\n- Status: open\n"
+    )
+    (tmp_project / "TASKS.md").write_text(
+        "## T-2 — Two hashes\n"
+        "### T-3 – Three hashes\n"
+        "#### T-4 - Four hashes\n"
+        "## T-5: Direct colon\n"
+        "#### T-6 Plain title\n"
+        "## T-7: — Keep this dash\n"
+        "# T-8 One hash\n"
+        "##### T-9 Five hashes\n"
+        "###### T-10 Six hashes\n"
+        "## T-11\n"
+        "#### T-12 —\n"
+        "#### T-4.3 Not T-4\n"
+    )
+    _commit_at(tmp_project, "Update the plan", NOW)
+
+    assert build_progress(ledger, tmp_project, now=NOW)["plan"] == {
+        "tasks": {
+            "added": [
+                {"id": "T-2", "title": "Two hashes"},
+                {"id": "T-3", "title": "Three hashes"},
+                {"id": "T-4", "title": "Four hashes"},
+                {"id": "T-5", "title": "Direct colon"},
+                {"id": "T-6", "title": "Plain title"},
+                {"id": "T-7", "title": "— Keep this dash"},
+            ],
+            "removed": [],
+        },
+        "known_issues": {
+            "opened": [
+                {"id": "KI-8", "title": "Direct colon", "status": "open"},
+                {"id": "KI-9", "title": "Three hashes", "status": "open"},
+            ],
+            "status_changed": [
+                {
+                    "id": "KI-7",
+                    "title": "Report arrives late",
+                    "old_status": "open",
+                    "new_status": "fixed",
+                },
+            ],
+        },
+    }
+
+
 def test_progress_omits_plan_file_deleted_at_head(ledger: Ledger, tmp_project: Path) -> None:
     tasks = tmp_project / "TASKS.md"
     issues = tmp_project / "docs/known-issues.md"

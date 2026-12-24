@@ -24,8 +24,8 @@ _OID = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
 _SHORTSTAT = re.compile(
     rb"(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?"
 )
-_TASK_HEADING = re.compile(r"^###[ \t]+(T-[0-9]+)[ \t]+(.+)$")
-_ISSUE_HEADING = re.compile(r"^###[ \t]+(KI-[0-9]+)(?:[ \t]+(.+))?$")
+_TASK_HEADING = re.compile(r"^#{2,4}[ \t]+(T-[0-9]+)(?=[ \t:])(.+)$")
+_ISSUE_HEADING = re.compile(r"^#{2,4}[ \t]+(KI-[0-9]+)(?=[ \t:]|$)(.*)$")
 _ISSUE_STATUS = re.compile(r"(?m)^-[ \t]+(?:Status:|\*\*Status:\*\*)[ \t]*(\S[^\n]*)$")
 
 
@@ -403,12 +403,20 @@ def _other_commits(
     ]
 
 
+def _heading_title(tail: str) -> str:
+    title = tail.lstrip(" \t")
+    if title and title[0] in "—–-:":
+        title = title[1:].lstrip(" \t")
+    return title
+
+
 def _parse_tasks(text: str) -> dict[str, dict[str, str]] | None:
     tasks = {}
     for line in text.splitlines():
         if match := _TASK_HEADING.fullmatch(line.rstrip()):
-            task_id, title = match.groups()
-            tasks[task_id] = {"id": task_id, "title": title}
+            task_id, tail = match.groups()
+            if title := _heading_title(tail):
+                tasks[task_id] = {"id": task_id, "title": title}
     return tasks or None
 
 
@@ -419,8 +427,12 @@ def _parse_issues(text: str) -> dict[str, dict[str, str]] | None:
         match = _ISSUE_HEADING.fullmatch(heading.rstrip())
         status = _ISSUE_STATUS.search(body)
         if match and status:
-            issue_id, title = match.groups()
-            issues[issue_id] = {"id": issue_id, "title": title or "", "status": status[1].strip()}
+            issue_id, tail = match.groups()
+            issues[issue_id] = {
+                "id": issue_id,
+                "title": _heading_title(tail),
+                "status": status[1].strip(),
+            }
     return issues or None
 
 

@@ -1,4 +1,4 @@
-"""Read-only per-project progress command."""
+"""Show project progress or publish completed windows as local pages."""
 
 from __future__ import annotations
 
@@ -14,19 +14,28 @@ from helmraiser.cli import commands
 
 
 def progress(
-    repo: Path = typer.Argument(..., help="Path to the project repository"),
-    since: str = typer.Option("24h", "--since", help="Window: 24h, 7d or 30d"),
+    repo: Path | None = typer.Argument(None, help="Path to the project repository"),
+    since: str | None = typer.Option(None, "--since", help="Window: 24h (default), 7d or 30d"),
+    write: bool = typer.Option(False, "--write", help="Write daily and weekly local reports"),
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     as_html: bool = typer.Option(False, "--html", help="Self-contained HTML output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
-    """Show what moved one project in a window, labelled by source."""
+    """Show what moved one project, or write daily and weekly progress pages."""
     if as_html and as_json:
         raise typer.BadParameter("Use either --html or --json, not both.")
+    if write:
+        if as_html or since is not None:
+            raise typer.BadParameter("--write cannot be combined with --html or --since.")
+        _write_progress(repo, data_dir, as_json=as_json)
+        return
+    if repo is None:
+        raise typer.BadParameter("Supply a project repository or use --write.")
 
     from helmraiser.loop.progress import ProgressProjectError, build_progress, render_progress
     from helmraiser.loop.report import parse_since
 
+    since = "24h" if since is None else since
     now = time.time()
     try:
         # The cutoff must also fit in a UTC ISO timestamp for the report.
@@ -46,3 +55,39 @@ def progress(
         typer.echo(render_progress_html(data))
     else:
         typer.echo(json.dumps(data) if as_json else render_progress(data))
+
+
+def _write_progress(repo: Path | None, data_dir: Path | None, *, as_json: bool) -> None:
+    from helmraiser.ledger.db import ProjectScope
+    from helmraiser.loop.preflight import interrupt_on_sigterm
+    from helmraiser.loop.progress_write import write_progress_reports
+
+    try:
+        directory = commands._data_dir(data_dir)
+        scope = (
+            ProjectScope.of([repo, repo.expanduser().resolve()]).matches
+            if repo is not None
+            else None
+        )
+        with interrupt_on_sigterm(), commands._ledger(directory, read_only=True) as ledger:
+            results = write_progress_reports(ledger, directory, scope=scope)
+    except KeyboardInterrupt:
+        commands._fail("interrupted", as_json=as_json, code=130)
+    except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+        commands._fail(str(exc), as_json=as_json, code=commands.EXIT_ERROR)
+
+    if as_json:
+        typer.echo(json.dumps(results))
+    elif not results:
+        typer.echo("No active projects.")
+    else:
+        for entry in results:
+            typer.echo(f"{entry['project']}:")
+            for path in entry["written"]:
+                typer.echo(f"  Written: {path}")
+            for path in entry["skipped"]:
+                typer.echo(f"  Skipped: {path}")
+            if entry["error"] is not None:
+                typer.echo(f"  Error: {entry['error']}")
+    if any(entry["error"] is not None for entry in results):
+        raise typer.Exit(code=commands.EXIT_ERROR)

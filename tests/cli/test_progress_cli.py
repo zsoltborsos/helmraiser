@@ -2,6 +2,8 @@ import json
 import os
 import re
 import shlex
+import signal
+import sqlite3
 import subprocess
 import time
 from datetime import UTC, datetime
@@ -13,6 +15,7 @@ from typer.testing import CliRunner
 
 from helmraiser.cli.app import app
 from helmraiser.ledger.db import Ledger
+from helmraiser.loop import progress_write
 from helmraiser.task.loader import parse_task
 from helmraiser.utils.markdown import serialize_frontmatter
 from tests.ledger.test_db import run_row
@@ -352,3 +355,142 @@ def test_progress_invalid_input(tmp_project: Path, tmp_path: Path) -> None:
     assert json.loads(result.stdout) == {
         "error": f"cannot use the primary Git checkout for {tmp_path}"
     }
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        ([], "Supply a project repository or use --write."),
+        (["--write", "--html"], "--write cannot be combined with --html or --since."),
+        (["--write", "--since", "24h"], "--write cannot be combined with --html or --since."),
+    ],
+)
+def test_progress_write_validation(tmp_path, monkeypatch, args, message) -> None:
+    monkeypatch.setenv("COLUMNS", "120")
+    missing = tmp_path / "absent-data"
+    result = runner.invoke(app, ["progress", "--data-dir", str(missing), *args])
+    assert result.exit_code == 2, result.output
+    output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert message in output
+    assert not missing.exists()
+
+
+def test_progress_write_empty_default_data_dir(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("HELMRAISER_DATA_DIR", str(tmp_path))
+    with Ledger(tmp_path / "helmraiser.db"):
+        pass
+
+    result = runner.invoke(app, ["progress", "--write", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == []
+    text = runner.invoke(app, ["progress", "--write"])
+    assert text.exit_code == 0, text.output
+    assert text.stdout.strip() == "No active projects."
+    assert not (tmp_path / "reports").exists()
+
+
+def test_progress_write_selected_data_dir_and_project(
+    tmp_project, tmp_path, git_init, monkeypatch
+) -> None:
+    other = tmp_path / "another-project"
+    other.mkdir()
+    git_init(other)
+    data_dir = tmp_path / "data"
+    default = tmp_path / "unused-default"
+    monkeypatch.setenv("HELMRAISER_DATA_DIR", str(default))
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        _task(ledger, tmp_project, "one", "Project one")
+        _task(ledger, other, "two", "Project two")
+
+    args = ["progress", "--write", "--data-dir", str(data_dir)]
+    result = runner.invoke(app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    entries = json.loads(result.stdout)
+    assert [entry["project"] for entry in entries] == [str(other), str(tmp_project)]
+    for entry in entries:
+        assert entry["error"] is None and entry["skipped"] == []
+        daily, weekly = map(Path, entry["written"])
+        assert daily.parent.parent == weekly.parent.parent == data_dir / "reports"
+        assert daily.name.startswith("daily-") and weekly.name.startswith("weekly-")
+        assert "<!doctype html>" in daily.read_text(encoding="utf-8")
+        assert "<h2>Weekly trend</h2>" in weekly.read_text(encoding="utf-8")
+    assert not default.exists()
+
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, [*args, tmp_project.name, "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == [
+        {
+            "project": str(tmp_project),
+            "written": [],
+            "skipped": entries[1]["written"],
+            "error": None,
+        }
+    ]
+    text = runner.invoke(app, [*args, str(tmp_project)])
+    assert text.exit_code == 0, text.output
+    assert text.stdout.splitlines() == [
+        f"{tmp_project}:",
+        *(f"  Skipped: {path}" for path in entries[1]["written"]),
+    ]
+
+
+def test_progress_write_prints_all_results_before_failing(
+    tmp_project, tmp_path, monkeypatch
+) -> None:
+    missing = tmp_path / "a-missing"
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("HELMRAISER_DATA_DIR", str(data_dir))
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        _task(ledger, missing, "one", "Missing checkout")
+        _task(ledger, tmp_project, "two", "Healthy checkout")
+
+    result = runner.invoke(app, ["progress", "--write", "--json"])
+
+    assert result.exit_code == 1, result.output
+    failed, healthy = json.loads(result.stdout)
+    assert failed == {
+        "project": str(missing),
+        "written": [],
+        "skipped": [],
+        "error": f"cannot use the primary Git checkout for {missing}",
+    }
+    assert healthy["project"] == str(tmp_project) and healthy["error"] is None
+    assert len(healthy["written"]) == 2
+    assert all(Path(path).is_file() for path in healthy["written"])
+
+
+def test_progress_write_open_and_discovery_errors(tmp_path, monkeypatch) -> None:
+    data_dir = tmp_path / "data"
+    args = ["progress", "--write", "--data-dir", str(data_dir), "--json"]
+    missing = runner.invoke(app, args)
+    assert missing.exit_code == 1, missing.output
+    assert json.loads(missing.stdout) == {"error": "unable to open database file"}
+    assert not data_dir.exists()
+    with Ledger(data_dir / "helmraiser.db"):
+        pass
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("discovery failed")
+
+    monkeypatch.setattr(progress_write, "write_progress_reports", fail)
+    result = runner.invoke(app, args)
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout) == {"error": "discovery failed"}
+
+
+def test_progress_write_interrupt(tmp_path, monkeypatch) -> None:
+    with Ledger(tmp_path / "helmraiser.db"):
+        pass
+    original = signal.getsignal(signal.SIGTERM)
+
+    def interrupt(ledger, *args, **kwargs):
+        assert ledger.read_only
+        assert signal.getsignal(signal.SIGTERM) is not original
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(progress_write, "write_progress_reports", interrupt)
+    result = runner.invoke(app, ["progress", "--write", "--data-dir", str(tmp_path), "--json"])
+    assert result.exit_code == 130, result.output
+    assert json.loads(result.stdout) == {"error": "interrupted"}
+    assert signal.getsignal(signal.SIGTERM) is original

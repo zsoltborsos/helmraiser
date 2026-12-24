@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import stat
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -146,6 +148,39 @@ def prepare(
     )
     assert outcome.outcome == "succeeded", outcome.error
     return Prepared(ledger, outcome, counts["intake"], counts["preflight"], preflight_kwargs)
+
+
+def test_scout_holds_lock_from_admission_through_finish(tmp_project, tmp_path, monkeypatch):
+    create_scout = Ledger.create_scout
+    finish_scout = Ledger.finish_scout
+    checked = []
+
+    def check_lock(scout_id):
+        path = tmp_path / "data" / "runs" / scout_id / "scout.lock"
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        with path.open("r+b") as handle:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        checked.append(path)
+
+    def create(self, record, **kwargs):
+        check_lock(record["id"])
+        assert self.get_scout(record["id"]) is None
+        return create_scout(self, record, **kwargs)
+
+    def finish(self, scout_id, **kwargs):
+        check_lock(scout_id)
+        return finish_scout(self, scout_id, **kwargs)
+
+    monkeypatch.setattr(Ledger, "create_scout", create)
+    monkeypatch.setattr(Ledger, "finish_scout", finish)
+    result = prepare(tmp_project, tmp_path, monkeypatch)
+
+    assert result.ledger.get_scout(result.outcome.scout_id)["outcome"] == "succeeded"
+    path = Path(result.outcome.report_path).with_name("scout.lock")
+    assert checked == [path, path]
+    with path.open("r+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 @pytest.mark.parametrize(

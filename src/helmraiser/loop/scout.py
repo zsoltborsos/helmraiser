@@ -15,7 +15,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Protocol, Required, TypedDict
+from typing import IO, Any, Protocol, Required, TypedDict
 
 from helmraiser.config import DEFAULT_REPORTED_CLOSE_DAYS, validate_run_limit
 from helmraiser.ledger.db import Ledger, project_key
@@ -28,6 +28,7 @@ from helmraiser.loop.preflight import create_throwaway_worktree, remove_throwawa
 from helmraiser.loop.preflight import failed_scout_preflight as failed_scout_preflight
 from helmraiser.loop.preflight import normalize_scout_preflight as normalize_scout_preflight
 from helmraiser.loop.scout_findings import collect_review_findings
+from helmraiser.loop.scout_recovery import SCOUT_LOCK_NAME
 from helmraiser.loop.scout_state import DROP_CLASSES as DROP_CLASSES
 from helmraiser.loop.scout_state import ScoutError as ScoutError
 from helmraiser.loop.scout_state import _routing_scout, select_scout_model
@@ -921,7 +922,10 @@ def execute_scout(
     model = ModelSpec.parse(model_text)
     commit = head_commit(repo)
     scout_id = scout_id or resolve_run_id(None)
-    rundir = RunDir(scout_id, data_dir).create()
+    rundir = RunDir(scout_id, data_dir)
+    rundir.path.parent.mkdir(parents=True, exist_ok=True)
+    rundir.path.mkdir(mode=0o700, exist_ok=True)
+    rundir.create()
     report_path = rundir.path / "scout.md"
     candidates: list[ScoutCandidate] = []
     written_ids: list[str] = []
@@ -935,7 +939,11 @@ def execute_scout(
     worktree: Path | None = None
     started_at = time.time()
     admitted = False
+    lock: IO[bytes] | None = None
     try:
+        # Publish the running record only once its lifetime lock is held.
+        lock = (rundir.path / SCOUT_LOCK_NAME).open("a+b")
+        fcntl.flock(lock, fcntl.LOCK_EX)
         ledger.create_scout(
             {
                 "id": scout_id,
@@ -1218,7 +1226,11 @@ def execute_scout(
             error=error,
         )
     finally:
-        if worktree is not None and worktree.exists():
-            problem = remove_throwaway_worktree(repo, worktree)
-            if problem is not None:
-                print(f"helmraiser scout: {problem}", file=sys.stderr)
+        try:
+            if worktree is not None and worktree.exists():
+                problem = remove_throwaway_worktree(repo, worktree)
+                if problem is not None:
+                    print(f"helmraiser scout: {problem}", file=sys.stderr)
+        finally:
+            if lock is not None:
+                lock.close()

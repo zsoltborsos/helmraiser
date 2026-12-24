@@ -435,6 +435,49 @@ def test_progress_write_selected_data_dir_and_project(
     ]
 
 
+@pytest.mark.parametrize("relative", [False, True])
+def test_progress_write_prefers_registered_symlink(tmp_project, tmp_path, monkeypatch, relative):
+    link = tmp_path / "registered"
+    link.symlink_to(tmp_project, target_is_directory=True)
+    data_dir = tmp_path / "data"
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        _task(ledger, link, "registered-work", "Registered work")
+        _task(ledger, tmp_project, "target-work", "Target work")
+
+    monkeypatch.chdir(tmp_path)
+    repo = link.name if relative else str(link)
+    result = runner.invoke(
+        app, ["progress", "--write", repo, "--data-dir", str(data_dir), "--json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    [entry] = json.loads(result.stdout)
+    assert entry["project"] == str(link)
+    assert len(entry["written"]) == 2
+    assert set((data_dir / "reports").glob("*/*.html")) == set(map(Path, entry["written"]))
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_progress_write_only_resolves_unregistered_symlink(tmp_project, tmp_path, registered):
+    link = tmp_path / "alias"
+    link.symlink_to(tmp_project, target_is_directory=True)
+    data_dir = tmp_path / "data"
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        _task(ledger, tmp_project, "target-work", "Target work")
+        if registered:
+            task_id = _task(ledger, link, "old-work", "Inactive project")
+            with ledger._write() as conn:
+                conn.execute("UPDATE tasks SET updated_at = 0 WHERE task_id = ?", (task_id,))
+
+    result = runner.invoke(
+        app, ["progress", "--write", str(link), "--data-dir", str(data_dir), "--json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    projects = [entry["project"] for entry in json.loads(result.stdout)]
+    assert projects == ([] if registered else [str(tmp_project)])
+
+
 def test_progress_write_prints_all_results_before_failing(
     tmp_project, tmp_path, monkeypatch
 ) -> None:

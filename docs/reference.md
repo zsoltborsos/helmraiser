@@ -3142,7 +3142,8 @@ helmraiser progress --write <repo> --json --data-dir PATH
 `progress --write` runs one publication pass using the selected data directory
 (`--data-dir`, otherwise `$HELMRAISER_DATA_DIR` or `~/.helmraiser`). It selects projects with
 at least one ledger task created or updated in the last 30 days, using `tasks.updated_at`.
-Pass the registered project root to restrict the pass to that project; write mode does not
+Pass the project root to restrict the pass to one project. Write mode uses the absolute
+path as registered, resolving symlinks only if that path has no ledger tasks. It does not
 map a subdirectory or linked worktree to its primary checkout. Each page uses the registered
 path for ledger activity and the primary checkout for Git history. `--write` cannot be
 combined with `--html` or `--since`. Without `--write`, `<repo>` is required.

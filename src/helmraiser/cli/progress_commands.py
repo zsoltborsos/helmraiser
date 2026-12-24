@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from datetime import UTC, datetime
@@ -64,12 +65,17 @@ def _write_progress(repo: Path | None, data_dir: Path | None, *, as_json: bool) 
 
     try:
         directory = commands._data_dir(data_dir)
-        scope = (
-            ProjectScope.of([repo, repo.expanduser().resolve()]).matches
-            if repo is not None
-            else None
-        )
         with interrupt_on_sigterm(), commands._ledger(directory, read_only=True) as ledger:
+            scope = None
+            if repo is not None:
+                # Even an inactive registration is distinct from its symlink target.
+                path = os.path.abspath(repo.expanduser())
+                registered = (
+                    ledger._get_conn()
+                    .execute("SELECT 1 FROM tasks WHERE project = ? LIMIT 1", (path,))
+                    .fetchone()
+                )
+                scope = ProjectScope.of([path if registered else Path(path).resolve()]).matches
             results = write_progress_reports(ledger, directory, scope=scope)
     except KeyboardInterrupt:
         commands._fail("interrupted", as_json=as_json, code=130)

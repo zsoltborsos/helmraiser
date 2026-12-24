@@ -1,7 +1,7 @@
 import sqlite3
 import stat
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -14,7 +14,8 @@ from helmraiser.loop import progress_write
 from helmraiser.loop.progress_write import write_progress_reports
 from tests.loop.test_progress import _seed_task
 
-NOW = datetime(2021, 1, 4, 12, tzinfo=UTC).timestamp()
+MONDAY = datetime(2021, 1, 4, tzinfo=UTC)
+NOW = (MONDAY + timedelta(hours=12)).timestamp()
 RECENT_CUTOFF = NOW - 30 * 86400
 
 
@@ -55,14 +56,13 @@ def test_write_daily_pages(
     projects = sorted([sibling, tmp_project])
     paths = [_daily(data_dir, project) for project in projects]
     assert paths[0].parent != paths[1].parent
+    pages = [(daily, daily.with_name("weekly-2020-W53.html")) for daily in paths]
     assert write_progress_reports(ledger, data_dir, now=NOW, scope=scope) == [
-        {"project": str(project), "written": [str(path)], "skipped": [], "error": None}
-        for project, path in zip(projects, paths, strict=True)
+        {"project": str(project), "written": [str(p) for p in pair], "skipped": [], "error": None}
+        for project, pair in zip(projects, pages, strict=True)
     ]
-    original_pages = []
     for project, path in zip(projects, paths, strict=True):
         html = path.read_text(encoding="utf-8")
-        original_pages.append((html, path.stat().st_mtime_ns))
         assert html.startswith("<!doctype html>")
         assert str(project) in html
         assert "24h: 2021-01-03 00:00 to 2021-01-04 00:00 (UTC)" in html
@@ -71,19 +71,21 @@ def test_write_daily_pages(
         assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE((data_dir / "reports").stat().st_mode) == 0o700
     assert data_dir.stat().st_mode == original_mode
-    assert set((data_dir / "reports").rglob("*.html")) == set(paths)
+    all_pages = {path for pair in pages for path in pair}
+    assert set((data_dir / "reports").rglob("*.html")) == all_pages
+    original_pages = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in all_pages}
 
     def no_build(*args: object, **kwargs: object) -> None:
         pytest.fail("must skip existing pages before building")
 
     monkeypatch.setattr(progress_write, "build_progress", no_build)
     assert write_progress_reports(ledger, data_dir, now=NOW, scope=scope) == [
-        {"project": str(project), "written": [], "skipped": [str(path)], "error": None}
-        for project, path in zip(projects, paths, strict=True)
+        {"project": str(project), "written": [], "skipped": [str(p) for p in pair], "error": None}
+        for project, pair in zip(projects, pages, strict=True)
     ]
-    assert [(path.read_text(encoding="utf-8"), path.stat().st_mtime_ns) for path in paths] == (
-        original_pages
-    )
+    assert {
+        path: (path.read_bytes(), path.stat().st_mtime_ns) for path in all_pages
+    } == original_pages
 
 
 def test_project_errors_do_not_stop_writes(
@@ -123,7 +125,10 @@ def test_project_errors_do_not_stop_writes(
     }
     assert healthy == {
         "project": str(tmp_project),
-        "written": [str(_daily(data_dir, tmp_project))],
+        "written": [
+            str(_daily(data_dir, tmp_project)),
+            str(_daily(data_dir, tmp_project).with_name("weekly-2020-W53.html")),
+        ],
         "skipped": [],
         "error": None,
     }
@@ -195,3 +200,115 @@ def test_writer_refuses_unsafe_report_directory(
     assert result["written"] == []
     assert reports.lstat().st_mode == mode
     assert not list(reports.glob("*/*.html"))
+
+
+def test_previous_iso_week_with_daily_trend(
+    ledger: Ledger, data_dir: Path, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_project(ledger, tmp_project, "work")
+    calls: list[tuple[str, datetime]] = []
+    previous_monday = MONDAY - timedelta(days=7)
+
+    def build(
+        passed_ledger: Ledger, checkout: Path, *, since: str, now: float, live: bool
+    ) -> dict[str, Any]:
+        assert passed_ledger is ledger and checkout == tmp_project and live is False
+        end = datetime.fromtimestamp(now, UTC)
+        calls.append((since, end))
+        start = end - timedelta(days=7 if since == "7d" else 1)
+        first_day = start == previous_monday and since == "24h"
+        second_day = start == previous_monday + timedelta(days=1)
+        landed = [
+            {
+                "title": source,
+                "source": source,
+                "run_id": source,
+                "why": "",
+                "pr_url": None,
+                "cost_usd": 99.0,
+                "review_rounds": 0,
+                "files_changed": None,
+            }
+            for source in ("manual", "scout")
+            if first_day
+        ]
+        return {
+            "project": str(checkout),
+            "window": {"since": since, "from": start.isoformat(), "to": end.isoformat()},
+            "headline": {
+                "drafts_proposed": 0,
+                "drafts_queued_by_hand": 1 if first_day else 0,
+                "drafts_reported": 1 if first_day or second_day else 0,
+                "drafts_dropped": 2 if first_day else 0,
+                "drafts_auto_closed": 3,
+                "runs_landed": len(landed),
+                "cost_by_source_usd": {"scout": 1.0, "manual": 2.5} if first_day else {},
+                "triage_sessions": 0,
+                "triage_cost_usd": 0.0,
+            },
+            "landed": landed,
+            "drafts": {"dropped": [], "reported": []},
+            "other_commits": [],
+            "plan": {},
+            "triage": None,
+        }
+
+    monkeypatch.setattr(progress_write, "build_progress", build)
+    daily = _daily(data_dir, tmp_project)
+    weekly = daily.with_name("weekly-2020-W53.html")
+    [result] = write_progress_reports(ledger, data_dir, now=NOW)
+    assert result["written"] == [str(daily), str(weekly)]
+    assert result["error"] is None
+    endpoints = [("24h", previous_monday + timedelta(days=offset)) for offset in range(1, 8)]
+    assert calls == [("24h", MONDAY), ("7d", MONDAY), *endpoints]
+    html = weekly.read_text(encoding="utf-8")
+    assert "7d: 2020-12-28 00:00 to 2021-01-04 00:00 (UTC)" in html
+    rows = html.split("<tbody>\n")[1].split("\n</tbody>")[0].splitlines()
+    assert [row.split("</td>")[0] for row in rows] == [
+        f"<tr><td>{(previous_monday + timedelta(days=offset)).date()}" for offset in range(7)
+    ]
+    assert rows[0] == (
+        "<tr><td>2020-12-28</td><td>2</td><td>$3.5000</td><td>1</td>"
+        "<td>1</td><td>1</td><td>2</td><td>3</td><td>25.0%</td></tr>"
+    )
+    assert rows[1].endswith("<td>3</td><td>0.0%</td></tr>")
+    assert rows[2].endswith("<td>3</td><td></td></tr>")
+
+    # The next day writes only the missing daily page, not another weekly roll-up.
+    calls.clear()
+    [result] = write_progress_reports(ledger, data_dir, now=NOW + 86400)
+    assert result["written"] == [str(daily.with_name("daily-2021-01-04.html"))]
+    assert result["skipped"] == [str(weekly)]
+    assert calls == [("24h", MONDAY + timedelta(days=1))]
+
+    # A missing weekly page is still eligible midweek even when the daily page exists.
+    weekly.unlink()
+    calls.clear()
+    [result] = write_progress_reports(ledger, data_dir, now=NOW + 86400)
+    assert result["written"] == [str(weekly)]
+    assert result["skipped"] == [str(daily.with_name("daily-2021-01-04.html"))]
+    assert calls == [("7d", MONDAY), *endpoints]
+
+
+def test_weekly_error_preserves_daily_page(
+    ledger: Ledger, data_dir: Path, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_project(ledger, tmp_project, "work")
+    real_build = progress_write.build_progress
+
+    def build(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        if kwargs["since"] == "7d":
+            raise sqlite3.OperationalError("weekly summary failed")
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(progress_write, "build_progress", build)
+    [result] = write_progress_reports(ledger, data_dir, now=NOW)
+    daily = _daily(data_dir, tmp_project)
+    assert result == {
+        "project": str(tmp_project),
+        "written": [str(daily)],
+        "skipped": [],
+        "error": "weekly summary failed",
+    }
+    assert daily.is_file()
+    assert not daily.with_name("weekly-2020-W53.html").exists()

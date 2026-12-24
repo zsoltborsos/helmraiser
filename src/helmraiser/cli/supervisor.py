@@ -49,7 +49,7 @@ import traceback
 import uuid
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -458,6 +458,7 @@ class Supervisor:
         self.alerted: set[tuple[str, str]] = set()
         self.paused: dict[str, Any] | None = None
         self.last_worktree_sweep: float | None = None
+        self.last_progress_date: date | None = None
         self.code: CodeVersion | None = None  # the code this process started on
         self.restart_to: CodeVersion | None = None  # new code detected by the latest poll
         self.result = SupervisorResult()
@@ -681,6 +682,7 @@ class Supervisor:
             return
         self.last_worktree_sweep = now
         self._sweep_reported_drafts()
+        self._sweep_progress_reports()
         try:
             busy = {child.project for child in self.children}
             projects = sorted(
@@ -787,6 +789,41 @@ class Supervisor:
                 self._say(
                     {"reported_close_error": str(exc), "stage": "status"},
                     f"status write after closing reported drafts failed: {exc}",
+                )
+
+    def _sweep_progress_reports(self) -> None:
+        from helmraiser.cli.commands import WorkerTerminated
+
+        try:
+            now = self.wall_clock()
+            today = datetime.fromtimestamp(now, UTC).date()
+            if self.last_progress_date is not None and today <= self.last_progress_date:
+                return
+            self.last_progress_date = today
+
+            from helmraiser.loop.progress_write import write_progress_reports
+
+            entries = write_progress_reports(
+                self.ledger, self.data_dir, now=now, scope=self.scope.matches
+            )
+        except WorkerTerminated:
+            raise
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+            self._say({"progress_write_error": error}, f"progress report sweep failed: {error}")
+            return
+
+        for entry in entries:
+            project, paths, error = entry["project"], entry["written"], entry["error"]
+            if paths:
+                self._say(
+                    {"progress_written": paths, "project": project},
+                    "\n".join(f"wrote progress report: {path}" for path in paths),
+                )
+            if error is not None:
+                self._say(
+                    {"progress_write_error": error, "project": project},
+                    f"progress report sweep failed for {project}: {error}",
                 )
 
     def _batches_enabled(self) -> bool:

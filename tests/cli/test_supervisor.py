@@ -37,7 +37,7 @@ from helmraiser.cli.supervisor import (
 from helmraiser.cli.worker_commands import update_record
 from helmraiser.config import save_config
 from helmraiser.ledger.db import Ledger, ProjectScope
-from helmraiser.loop import admission, spend
+from helmraiser.loop import admission, progress_write, spend
 from helmraiser.loop.batch import snapshot_items
 from helmraiser.loop.scout import report_draft
 from helmraiser.pi.adapter import PiJsonAdapter
@@ -1038,6 +1038,112 @@ class TestReportedDraftSweep:
             event for event in events(capsys.readouterr().out) if "reported_close_error" in event
         ]
         assert error["reported_close_error"] == f"{fail_at} failed"
+
+
+class TestProgressReportSweep:
+    def test_watch_uses_hourly_gate_and_attempts_once_per_utc_date(
+        self, ledger, data_dir, harness, tmp_path, monkeypatch, capsys
+    ):
+        project = str(tmp_path / "included")
+        excluded = str(tmp_path / "excluded")
+        wall = 10 * 86400 + 12 * 3600
+        calls = []
+        written = [str(data_dir / "reports" / "daily.html")]
+
+        def write(db, directory, *, now, scope):
+            assert db is ledger and directory == data_dir
+            assert scope(project) and not scope(excluded)
+            calls.append(now)
+            if len(calls) == 1:
+                return [
+                    {
+                        "project": project,
+                        "written": written,
+                        "skipped": [],
+                        "error": "weekly failed",
+                    }
+                ]
+            return [{"project": project, "written": [], "skipped": written, "error": None}]
+
+        monkeypatch.setattr(progress_write, "write_progress_reports", write)
+        worker, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            scope=ProjectScope.of([project, excluded], [excluded]),
+            wall_clock=lambda: wall,
+        )
+        # Admission backoff does not narrow report scope.
+        worker.backoff[project] = 100.0
+        worker._sweep_worktrees()
+        assert calls == [wall]
+        harness.now = 3600
+        worker._sweep_worktrees()
+        assert calls == [wall]
+
+        yesterday = wall
+        wall = 11 * 86400
+        harness.now = 7199
+        worker._sweep_worktrees()
+        assert calls == [yesterday]
+        harness.now = 7200
+        worker._sweep_worktrees()
+        assert calls == [yesterday, wall]
+        assert worker.backoff == {project: 100.0} and worker.errors == {}
+        assert events(capsys.readouterr().out) == [
+            {"progress_written": written, "project": project},
+            {"progress_write_error": "weekly failed", "project": project},
+        ]
+
+    def test_non_watch_does_not_write(self, ledger, data_dir, harness, monkeypatch):
+        def write(*args, **kwargs):
+            pytest.fail("a non-watching worker must not write progress reports")
+
+        monkeypatch.setattr(progress_write, "write_progress_reports", write)
+        worker, _ = make_supervisor(ledger, data_dir, harness)
+        worker._sweep_worktrees()
+        assert worker.last_progress_date is None
+
+    def test_discovery_error_does_not_stop_cleanup_or_retry_that_day(
+        self, ledger, data_dir, harness, tmp_path, monkeypatch, capsys
+    ):
+        project = tmp_path / "run-project"
+        task = queue(ledger, project, "worked")
+        ledger.create_run(run_row("r1", task, str(project), status="failed"))
+        cleaned = []
+        calls = []
+        monkeypatch.setattr(
+            supervisor,
+            "clean_worktrees",
+            lambda db, **kwargs: cleaned.append(kwargs["project"]) or [],
+        )
+
+        def write(*args, now, **kwargs):
+            calls.append(now)
+            raise sqlite3.OperationalError("project discovery failed")
+
+        monkeypatch.setattr(progress_write, "write_progress_reports", write)
+        worker, _ = make_supervisor(ledger, data_dir, harness, watch=True, wall_clock=lambda: 0.0)
+        worker._sweep_worktrees()
+        harness.now += 3600
+        worker._sweep_worktrees()
+
+        assert calls == [0.0]
+        assert cleaned == [project, project]
+        assert events(capsys.readouterr().out) == [
+            {"progress_write_error": "project discovery failed"}
+        ]
+
+    def test_worker_termination_escapes(self, ledger, data_dir, harness, monkeypatch, capsys):
+        def write(*args, **kwargs):
+            raise commands.WorkerTerminated("stopping")
+
+        monkeypatch.setattr(progress_write, "write_progress_reports", write)
+        worker, _ = make_supervisor(ledger, data_dir, harness, watch=True)
+        with pytest.raises(commands.WorkerTerminated, match="stopping"):
+            worker._sweep_worktrees()
+        assert "progress_write_error" not in capsys.readouterr().out
 
 
 class TestScoutSupervisor:

@@ -41,16 +41,20 @@ import fcntl
 import json
 import math
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
 import time
 import traceback
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
+from threading import current_thread, main_thread
+from types import FrameType
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import typer
@@ -375,6 +379,42 @@ def outcome_text(outcome: dict[str, Any]) -> list[str]:
         if hint is not None:
             lines.append(f"  next: {hint}")
     return lines
+
+
+@contextmanager
+def _progress_sweep_sigterm() -> Iterator[None]:
+    """Carry the worker's termination past best-effort readers such as YAML parsing."""
+    from helmraiser.cli.commands import WorkerTerminated
+
+    previous = signal.getsignal(signal.SIGTERM)
+    if not callable(previous) or current_thread() is not main_thread():
+        yield
+        return
+
+    class Interrupted(BaseException):
+        def __init__(self, termination: WorkerTerminated) -> None:
+            super().__init__(str(termination))
+            self.termination = termination
+
+    interrupted = False
+
+    def terminate(signum: int, frame: FrameType | None) -> None:
+        nonlocal interrupted
+        if interrupted:
+            return  # Do not interrupt the cleanup a second time.
+        try:
+            previous(signum, frame)
+        except WorkerTerminated as exc:
+            interrupted = True
+            raise Interrupted(exc) from None
+
+    try:
+        signal.signal(signal.SIGTERM, terminate)
+        yield
+    except Interrupted as exc:
+        raise exc.termination from None
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 class Supervisor:
@@ -801,11 +841,12 @@ class Supervisor:
                 return
             self.last_progress_date = today
 
-            from helmraiser.loop.progress_write import write_progress_reports
+            with _progress_sweep_sigterm():
+                from helmraiser.loop.progress_write import write_progress_reports
 
-            entries = write_progress_reports(
-                self.ledger, self.data_dir, now=now, scope=self.scope.matches
-            )
+                entries = write_progress_reports(
+                    self.ledger, self.data_dir, now=now, scope=self.scope.matches
+                )
         except WorkerTerminated:
             raise
         except Exception as exc:

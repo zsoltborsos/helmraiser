@@ -45,6 +45,7 @@ from helmraiser.storage.state import StateManager
 from helmraiser.task.loader import render_task
 from helmraiser.task.model import PRIORITY_RANK
 from helmraiser.task.project import effective_run_limit
+from helmraiser.utils import markdown
 from helmraiser.utils.process import process_start_token
 from tests.cli.test_held_base_sync import seed_pr_dependency_chain, stub_sync
 from tests.conftest import FakePi, configured_test_config
@@ -1143,6 +1144,38 @@ class TestProgressReportSweep:
         worker, _ = make_supervisor(ledger, data_dir, harness, watch=True)
         with pytest.raises(commands.WorkerTerminated, match="stopping"):
             worker._sweep_worktrees()
+        assert "progress_write_error" not in capsys.readouterr().out
+
+    def test_sigterm_during_yaml_load_unwinds_real_progress_sweep(
+        self, ledger, data_dir, harness, tmp_project, monkeypatch, capsys
+    ):
+        seed_draft(ledger, tmp_project, None, "terminate-during-parse")
+        worker, _ = make_supervisor(ledger, data_dir, harness, watch=True)
+        termination = commands.WorkerTerminated("terminated while loading YAML")
+
+        def terminate(signum, frame):
+            raise termination
+
+        real_load = markdown.yaml.load
+
+        def load(snapshot, *args, **kwargs):
+            if "id: terminate-during-parse\n" in snapshot:
+                handler = signal.getsignal(signal.SIGTERM)
+                assert callable(handler)
+                handler(signal.SIGTERM, None)  # Simulate delivery from inside YAML loading.
+            return real_load(snapshot, *args, **kwargs)
+
+        monkeypatch.setattr(markdown.yaml, "load", load)
+        previous = signal.signal(signal.SIGTERM, terminate)
+        try:
+            with pytest.raises(commands.WorkerTerminated) as exc:
+                worker._sweep_worktrees()
+            assert exc.value is termination
+            assert signal.getsignal(signal.SIGTERM) is terminate
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        assert not ledger._get_conn().in_transaction
+        assert not (data_dir / "reports").exists()
         assert "progress_write_error" not in capsys.readouterr().out
 
 

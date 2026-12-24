@@ -48,7 +48,9 @@ def _weekly_trend(ledger: Ledger, project: str, monday: datetime) -> list[Progre
     for offset in range(7):
         day = monday + timedelta(days=offset)
         end = day + timedelta(days=1)
-        data = build_progress(ledger, project, since="24h", now=end.timestamp(), live=False)
+        data = build_progress(
+            ledger, project, since="24h", now=end.timestamp(), live=False, trend_only=True
+        )
         headline = data["headline"]
         queued = headline["drafts_queued_by_hand"]
         reported = headline["drafts_reported"]

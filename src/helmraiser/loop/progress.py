@@ -504,15 +504,22 @@ def build_progress(
     since: str = "24h",
     now: float | None = None,
     live: bool = True,
+    trend_only: bool = False,
 ) -> dict[str, Any]:
-    """Summarize a UTC window; historical windows exclude the end and current in-flight runs."""
+    """Summarize a UTC window; historical windows exclude the end and current in-flight runs.
+
+    For a historical trend row, return only the ledger headline and landings, without
+    triage or Git details. This subset is not a renderable report.
+    """
     from helmraiser.loop.stats import _triage_summary
 
+    if trend_only and live:
+        raise ValueError("trend rows require a historical window")
     now = time.time() if now is None else now
     cutoff = now - parse_since(since)
     through = now if live else math.nextafter(now, -math.inf)
     window = {"since": since, "from": _iso(cutoff), "to": _iso(now)}
-    primary = _primary_checkout(Path(project))
+    primary = None if trend_only else _primary_checkout(Path(project))
     # The writer selects registered keys, including symlinks to a checkout shared by other keys.
     project_key = str(primary) if live else str(project)
     landed: list[tuple[float, dict[str, Any]]] = []
@@ -527,8 +534,9 @@ def build_progress(
                 "title": task["title"] or task["task_id"],
                 "frontmatter": parsed["frontmatter"],
                 "source": _source(parsed["frontmatter"]),
-                "why": _goal(parsed["body"]),
+                "why": "" if trend_only else _goal(parsed["body"]),
             }
+        event_types = _LANDING_EVENTS if trend_only else (*_LANDING_EVENTS, "review_feedback")
         runs = ledger.list_runs(project=project_key)
         sources: dict[str, str] = {}
         for run in sorted(runs, key=lambda r: (-r["started_at"], r["run_id"])):
@@ -542,34 +550,38 @@ def build_progress(
                     {**entry, "status": status, "pending": pending and pending["kind"]}
                 )
             elif status == "landed":
-                events = ledger.events(run_id, types=(*_LANDING_EVENTS, "review_feedback"))
+                events = ledger.events(run_id, types=event_types)
                 timestamp = _landed_at(run, events)
                 if timestamp is None:
                     continue
-                base, head = _oid(run["base_commit"]), _oid(run["head_commit"])
-                run_commits[run_id] = _RunCommits(
-                    base, head, _last_iteration_commit(ledger, run_id)
-                )
-                if cutoff <= timestamp <= through:
-                    landed.append(
-                        (
-                            timestamp,
-                            {
-                                **entry,
-                                "task_id": task_id,
-                                "why": task_data["why"],
-                                "cost_usd": round(float(run["cost_usd"] or 0.0), 4),
-                                "review_rounds": sum(
-                                    e["type"] == "review_feedback" for e in events
-                                ),
-                                "pr_url": run["pr_url"],
-                            },
-                        )
+                if not trend_only:
+                    run_commits[run_id] = _RunCommits(
+                        _oid(run["base_commit"]),
+                        _oid(run["head_commit"]),
+                        _last_iteration_commit(ledger, run_id),
                     )
+                if not cutoff <= timestamp <= through:
+                    continue
+                if not trend_only:
+                    entry.update(
+                        task_id=task_id,
+                        why=task_data["why"],
+                        cost_usd=round(float(run["cost_usd"] or 0.0), 4),
+                        review_rounds=sum(e["type"] == "review_feedback" for e in events),
+                        pr_url=run["pr_url"],
+                    )
+                landed.append((timestamp, entry))
         draft_counts, drafts = _draft_summary(tasks.values(), cutoff, through)
+        headline = {
+            **draft_counts,
+            "runs_landed": len(landed),
+            **({"runs_in_flight": len(in_flight)} if live else {}),
+            "cost_by_source_usd": _cost_by_source(ledger, sources, cutoff, through),
+        }
+        if primary is None:
+            return {"headline": headline, "landed": [entry for _, entry in landed]}
         triage_totals = _triage_totals(ledger, project_key, cutoff, through)
         triage_rows = _triage_summary(ledger, project_key, float("-inf"), through)
-        costs = _cost_by_source(ledger, sources, cutoff, through)
 
     # All Git reads happen after releasing the ledger snapshot.
     output = _git(primary, "rev-parse", "--verify", "HEAD^{commit}")
@@ -603,13 +615,7 @@ def build_progress(
     return {
         "project": project_key,
         "window": window,
-        "headline": {
-            **draft_counts,
-            "runs_landed": len(landed_rows),
-            **({"runs_in_flight": len(in_flight)} if live else {}),
-            "cost_by_source_usd": costs,
-            **triage_totals,
-        },
+        "headline": {**headline, **triage_totals},
         "landed": landed_rows,
         **({"in_flight": in_flight} if live else {}),
         "drafts": drafts,

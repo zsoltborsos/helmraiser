@@ -13,7 +13,7 @@ from helmraiser.cli.commands import WorkerTerminated
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import progress, progress_write
 from helmraiser.loop.progress_write import write_progress_reports
-from tests.loop.test_progress import _commit_at, _seed_run, _seed_task
+from tests.loop.test_progress import _append_event_at, _commit_at, _seed_run, _seed_task
 
 MONDAY = datetime(2021, 1, 4, tzinfo=UTC)
 NOW = (MONDAY + timedelta(hours=12)).timestamp()
@@ -277,6 +277,40 @@ def test_writer_refuses_unsafe_report_directory(
     assert not list(reports.glob("*/*.html"))
 
 
+def test_weekly_trend_needs_no_git_or_commit_attribution(
+    ledger: Ledger, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = MONDAY.timestamp()
+    scout = _seed_task(ledger, tmp_project, "scouted", source="scout", queued_at=start)
+    manual = _seed_task(ledger, tmp_project, "manual")
+    _seed_run(
+        ledger,
+        tmp_project,
+        "pr",
+        scout,
+        delivery="pr",
+        started_at=start,
+        ended_at=start,
+        cost_usd=1.5,
+    )
+    _append_event_at(ledger, "pr", start + 86400, "land", result="merged")
+    _seed_run(ledger, tmp_project, "local", manual, started_at=start, ended_at=start, cost_usd=0.5)
+
+    def no_commits(*args: object, **kwargs: object) -> None:
+        pytest.fail("trend rows must not read Git or look up iteration commits")
+
+    monkeypatch.setattr(progress, "_run_git", no_commits)
+    monkeypatch.setattr(progress, "_last_iteration_commit", no_commits)
+    rows = progress_write._weekly_trend(ledger, str(tmp_project), MONDAY)
+
+    assert len(rows) == 7
+    assert [row.runs_landed for row in rows] == [1, 1, 0, 0, 0, 0, 0]
+    assert [row.scout_runs_landed for row in rows] == [0, 1, 0, 0, 0, 0, 0]
+    assert [row.run_cost_usd for row in rows] == [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert rows[0].drafts_queued_by_hand == 1 and rows[0].share_worth_queueing == 1.0
+    assert rows[1].share_worth_queueing is None
+
+
 def test_previous_iso_week_with_daily_trend(
     ledger: Ledger, data_dir: Path, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -285,7 +319,13 @@ def test_previous_iso_week_with_daily_trend(
     previous_monday = MONDAY - timedelta(days=7)
 
     def build(
-        passed_ledger: Ledger, project: str, *, since: str, now: float, live: bool
+        passed_ledger: Ledger,
+        project: str,
+        *,
+        since: str,
+        now: float,
+        live: bool,
+        trend_only: bool = False,
     ) -> dict[str, Any]:
         assert passed_ledger is ledger and project == str(tmp_project) and live is False
         end = datetime.fromtimestamp(now, UTC)

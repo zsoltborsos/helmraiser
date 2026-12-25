@@ -405,12 +405,20 @@ def test_progress_write_empty_default_data_dir(tmp_path, monkeypatch) -> None:
     assert scoped.stdout.strip() == "No active projects."
 
 
+def _monday_with_sunday_commits(monkeypatch: pytest.MonkeyPatch, *projects: Path) -> None:
+    now = int(datetime(2026, 12, 28, 12, tzinfo=UTC).timestamp())
+    monkeypatch.setattr(time, "time", lambda: now)
+    for project in projects:
+        _commit(project, "Work in both windows", now - 86400, amend=True)
+
+
 def test_progress_write_selected_data_dir_and_project(
     tmp_project, tmp_path, git_init, monkeypatch
 ) -> None:
     other = tmp_path / "another-project"
     other.mkdir()
     git_init(other)
+    _monday_with_sunday_commits(monkeypatch, tmp_project, other)
     data_dir = tmp_path / "data"
     default = tmp_path / "unused-default"
     monkeypatch.setenv("HELMRAISER_DATA_DIR", str(default))
@@ -424,7 +432,7 @@ def test_progress_write_selected_data_dir_and_project(
     entries = json.loads(result.stdout)
     assert [entry["project"] for entry in entries] == [str(other), str(tmp_project), None]
     for entry in entries[:2]:
-        assert entry["error"] is None and entry["skipped"] == []
+        assert entry["error"] is None and entry["skipped"] == entry["quiet"] == []
         daily, weekly = map(Path, entry["written"])
         assert daily.parent.parent == weekly.parent.parent == data_dir / "reports"
         assert daily.name.startswith("daily-") and weekly.name.startswith("weekly-")
@@ -450,6 +458,7 @@ def test_progress_write_selected_data_dir_and_project(
             "project": str(tmp_project),
             "written": [],
             "skipped": entries[1]["written"],
+            "quiet": [],
             "error": None,
         }
     ]
@@ -465,6 +474,7 @@ def test_progress_write_selected_data_dir_and_project(
 def test_progress_write_prefers_registered_symlink(tmp_project, tmp_path, monkeypatch, relative):
     link = tmp_path / "registered"
     link.symlink_to(tmp_project, target_is_directory=True)
+    _monday_with_sunday_commits(monkeypatch, tmp_project)
     data_dir = tmp_path / "data"
     with Ledger(data_dir / "helmraiser.db") as ledger:
         _task(ledger, link, "registered-work", "Registered work")
@@ -509,6 +519,7 @@ def test_progress_write_prints_all_results_before_failing(
     tmp_project, tmp_path, monkeypatch
 ) -> None:
     missing = tmp_path / "a-missing"
+    _monday_with_sunday_commits(monkeypatch, tmp_project)
     data_dir = tmp_path / "data"
     monkeypatch.setenv("HELMRAISER_DATA_DIR", str(data_dir))
     with Ledger(data_dir / "helmraiser.db") as ledger:
@@ -523,6 +534,7 @@ def test_progress_write_prints_all_results_before_failing(
         "project": str(missing),
         "written": [],
         "skipped": [],
+        "quiet": [],
         "error": f"cannot use the primary Git checkout for {missing}",
     }
     assert healthy["project"] == str(tmp_project) and healthy["error"] is None
@@ -534,6 +546,7 @@ def test_progress_write_prints_all_results_before_failing(
 
 
 def test_progress_write_overview_error_preserves_projects(tmp_project, tmp_path, monkeypatch):
+    _monday_with_sunday_commits(monkeypatch, tmp_project)
     data_dir = tmp_path / "data"
     with Ledger(data_dir / "helmraiser.db") as ledger:
         _task(ledger, tmp_project, "work", "Healthy checkout")
@@ -569,8 +582,9 @@ def test_progress_write_overview_error_preserves_projects(tmp_project, tmp_path,
 def test_progress_write_keeps_project_updated_during_publication(
     tmp_project, tmp_path, monkeypatch
 ):
-    now = datetime(2026, 12, 25, 12, tzinfo=UTC).timestamp()
+    now = int(datetime(2026, 12, 25, 12, tzinfo=UTC).timestamp())
     monkeypatch.setattr(time, "time", lambda: now)
+    _commit(tmp_project, "Work on Thursday", now - 86400, amend=True)
     with Ledger(tmp_path / "helmraiser.db") as ledger:
         task = _task(ledger, tmp_project, "work", "Recent task")
         real_replace = Path.replace

@@ -45,6 +45,8 @@ def test_write_daily_pages(
     sibling = tmp_path / "another" / tmp_project.name
     sibling.mkdir(parents=True)
     git_init(sibling)
+    for project in (sibling, tmp_project):
+        _commit_at(project, "Work in both windows", MONDAY.timestamp() - 60, amend=True)
     _seed_project(ledger, tmp_project, "one", updated_at=RECENT_CUTOFF)
     _seed_project(ledger, tmp_project, "two")
     _seed_project(ledger, sibling, "sibling")
@@ -62,7 +64,13 @@ def test_write_daily_pages(
     assert paths[0].parent != paths[1].parent
     pages = [(daily, daily.with_name("weekly-2020-W53.html")) for daily in paths]
     assert write_progress_reports(ledger, data_dir, now=NOW, scope=scope) == [
-        {"project": str(project), "written": [str(p) for p in pair], "skipped": [], "error": None}
+        {
+            "project": str(project),
+            "written": [str(p) for p in pair],
+            "skipped": [],
+            "quiet": [],
+            "error": None,
+        }
         for project, pair in zip(projects, pages, strict=True)
     ]
     for project, path in zip(projects, paths, strict=True):
@@ -84,7 +92,13 @@ def test_write_daily_pages(
 
     monkeypatch.setattr(progress_write, "build_progress", no_build)
     assert write_progress_reports(ledger, data_dir, now=NOW, scope=scope) == [
-        {"project": str(project), "written": [], "skipped": [str(p) for p in pair], "error": None}
+        {
+            "project": str(project),
+            "written": [],
+            "skipped": [str(p) for p in pair],
+            "quiet": [],
+            "error": None,
+        }
         for project, pair in zip(projects, pages, strict=True)
     ]
     assert {
@@ -114,6 +128,7 @@ def test_writer_uses_stored_symlink_key_for_ledger_activity(
         "project": str(registered),
         "written": [str(daily), str(weekly)],
         "skipped": [],
+        "quiet": [],
         "error": None,
     }
     for path in (daily, weekly):
@@ -140,6 +155,7 @@ def test_project_errors_do_not_stop_writes(
     git_init(broken)
     for project in (missing, broken, tmp_project):
         _seed_project(ledger, project, "work")
+    _commit_at(tmp_project, "Work in both windows", MONDAY.timestamp() - 60, amend=True)
     real_list_tasks = ledger.list_tasks
 
     def list_tasks(*, project: str) -> list[dict[str, Any]]:
@@ -153,12 +169,14 @@ def test_project_errors_do_not_stop_writes(
         "project": str(missing),
         "written": [],
         "skipped": [],
+        "quiet": [],
         "error": f"cannot use the primary Git checkout for {missing}",
     }
     assert unreadable == {
         "project": str(broken),
         "written": [],
         "skipped": [],
+        "quiet": [],
         "error": "cannot read project tasks",
     }
     assert healthy == {
@@ -168,6 +186,7 @@ def test_project_errors_do_not_stop_writes(
             str(_daily(data_dir, tmp_project).with_name("weekly-2020-W53.html")),
         ],
         "skipped": [],
+        "quiet": [],
         "error": None,
     }
 
@@ -197,7 +216,7 @@ def test_branch_probe_failure_does_not_publish_incomplete_reports(
     [entry] = write_progress_reports(ledger, data_dir, now=NOW)
 
     assert entry["project"] == str(tmp_project)
-    assert entry["written"] == entry["skipped"] == []
+    assert entry["written"] == entry["skipped"] == entry["quiet"] == []
     assert "git symbolic-ref HEAD" in entry["error"]
     assert str(tmp_project) in entry["error"]
     assert not (data_dir / "reports").exists()
@@ -224,6 +243,8 @@ def test_failed_publication_cleans_its_temporary_file(
     later = tmp_path / "z-later"
     later.mkdir()
     git_init(later)
+    for project in (tmp_project, later):
+        _commit_at(project, "Work in both windows", MONDAY.timestamp() - 60, amend=True)
     _seed_project(ledger, tmp_project, "first")
     _seed_project(ledger, later, "second")
     daily = _daily(data_dir, tmp_project)
@@ -285,7 +306,7 @@ def test_writer_refuses_unsafe_report_directory(
     assert not list(reports.glob("*.html"))
 
 
-def test_weekly_trend_needs_no_git_or_commit_attribution(
+def test_seven_day_trend_needs_no_git_or_commit_attribution(
     ledger: Ledger, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     start = MONDAY.timestamp()
@@ -309,7 +330,7 @@ def test_weekly_trend_needs_no_git_or_commit_attribution(
 
     monkeypatch.setattr(progress, "_run_git", no_commits)
     monkeypatch.setattr(progress, "_last_iteration_commit", no_commits)
-    rows = progress_write._weekly_trend(ledger, str(tmp_project), MONDAY)
+    rows = progress_write._seven_day_trend(ledger, str(tmp_project), MONDAY)
 
     assert len(rows) == 7
     assert [row.runs_landed for row in rows] == [1, 1, 0, 0, 0, 0, 0]
@@ -323,7 +344,7 @@ def test_previous_iso_week_with_daily_trend(
     ledger: Ledger, data_dir: Path, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _seed_project(ledger, tmp_project, "work")
-    calls: list[tuple[str, datetime]] = []
+    calls: list[tuple[str, datetime, bool]] = []
     previous_monday = MONDAY - timedelta(days=7)
 
     def build(
@@ -337,18 +358,20 @@ def test_previous_iso_week_with_daily_trend(
     ) -> dict[str, Any]:
         assert passed_ledger is ledger and project == str(tmp_project) and live is False
         end = datetime.fromtimestamp(now, UTC)
-        calls.append((since, end))
+        calls.append((since, end, trend_only))
         start = end - timedelta(days=7 if since == "7d" else 1)
-        first_day = start == previous_monday and since == "24h"
+        first_day = start == previous_monday
         second_day = start == previous_monday + timedelta(days=1)
         landed = [
             {
                 "title": source,
                 "source": source,
                 "run_id": source,
+                "task_id": source,
+                "landed_at": start.isoformat(),
                 "why": "",
                 "pr_url": None,
-                "cost_usd": 99.0,
+                "cost_usd": 1.0 if source == "scout" else 2.5,
                 "review_rounds": 0,
                 "files_changed": None,
             }
@@ -371,7 +394,17 @@ def test_previous_iso_week_with_daily_trend(
             },
             "landed": landed,
             "drafts": {"dropped": [], "reported": []},
-            "other_commits": [],
+            "other_commits": (
+                []
+                if trend_only
+                else [
+                    {
+                        "sha": "f" * 40,
+                        "subject": "Work in this window",
+                        "committed_at": start.isoformat(),
+                    }
+                ]
+            ),
             "plan": {},
             "triage": None,
         }
@@ -382,9 +415,14 @@ def test_previous_iso_week_with_daily_trend(
     [result] = write_progress_reports(ledger, data_dir, now=NOW)
     assert result["written"] == [str(daily), str(weekly)]
     assert result["error"] is None
-    endpoints = [("24h", previous_monday + timedelta(days=offset)) for offset in range(1, 8)]
-    assert calls == [("24h", MONDAY), ("7d", MONDAY), *endpoints]
+    endpoints = [("24h", previous_monday + timedelta(days=offset), True) for offset in range(1, 8)]
+    assert calls == [("24h", MONDAY, False), *endpoints, ("7d", MONDAY, False), *endpoints]
+    daily_html = daily.read_text(encoding="utf-8")
+    assert "<svg" in daily_html
+    assert "Monday 28 December 2020: 1 scout, 1 manual" in daily_html
+    assert "<table" not in daily_html
     html = weekly.read_text(encoding="utf-8")
+    assert "<svg" in html and "<details><summary>Weekly trend</summary>" in html
     assert "7d: 2020-12-28 00:00 to 2021-01-04 00:00 (UTC)" in html
     rows = html.split("<tbody>\n")[1].split("\n</tbody>")[0].splitlines()
     assert [row.split("</td>")[0] for row in rows] == [
@@ -402,7 +440,11 @@ def test_previous_iso_week_with_daily_trend(
     [result] = write_progress_reports(ledger, data_dir, now=NOW + 86400)
     assert result["written"] == [str(daily.with_name("daily-2021-01-04.html"))]
     assert result["skipped"] == [str(weekly)]
-    assert calls == [("24h", MONDAY + timedelta(days=1))]
+    tuesday = MONDAY + timedelta(days=1)
+    assert calls == [("24h", tuesday, False), *endpoints[1:], ("24h", tuesday, True)]
+    next_daily = daily.with_name("daily-2021-01-04.html").read_text(encoding="utf-8")
+    assert "Monday 28 December 2020: 1 scout, 1 manual" not in next_daily
+    assert "Monday 4 January 2021: 0 scout, 0 manual" in next_daily
 
     # A missing weekly page is still eligible midweek even when the daily page exists.
     weekly.unlink()
@@ -410,13 +452,14 @@ def test_previous_iso_week_with_daily_trend(
     [result] = write_progress_reports(ledger, data_dir, now=NOW + 86400)
     assert result["written"] == [str(weekly)]
     assert result["skipped"] == [str(daily.with_name("daily-2021-01-04.html"))]
-    assert calls == [("7d", MONDAY), *endpoints]
+    assert calls == [("7d", MONDAY, False), *endpoints]
 
 
 def test_weekly_error_preserves_daily_page(
     ledger: Ledger, data_dir: Path, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _seed_project(ledger, tmp_project, "work")
+    _commit_at(tmp_project, "Work in the daily window", MONDAY.timestamp() - 60, amend=True)
     real_build = progress_write.build_progress
 
     def build(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -431,10 +474,100 @@ def test_weekly_error_preserves_daily_page(
         "project": str(tmp_project),
         "written": [str(daily)],
         "skipped": [],
+        "quiet": [],
         "error": "weekly summary failed",
     }
     assert daily.is_file()
     assert not daily.with_name("weekly-2020-W53.html").exists()
+
+
+def test_quiet_windows_do_not_publish_or_remove_existing_pages(
+    ledger: Ledger, data_dir: Path, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = (MONDAY - timedelta(days=8)).timestamp()
+    _commit_at(tmp_project, "Old baseline", old, amend=True)
+    _seed_project(ledger, tmp_project, "recent-task")
+    scout_id = ledger.create_scout(
+        {
+            "id": "earlier-scout",
+            "project": str(tmp_project),
+            "model": "test/scout",
+            "report_path": "unused",
+        }
+    )
+    ledger.create_triage_session(
+        {
+            "id": "earlier-triage",
+            "scout_id": scout_id,
+            "project": str(tmp_project),
+            "model": "test/triage",
+            "started_at": old,
+            "cost_usd": 0.5,
+        }
+    )
+    data = progress.build_progress(ledger, tmp_project, now=MONDAY.timestamp(), live=False)
+    assert data["triage"] is not None and data["headline"]["triage_sessions"] == 0
+
+    def no_trend(*args: object) -> None:
+        pytest.fail("a quiet window needs no trend reads")
+
+    monkeypatch.setattr(progress_write, "_seven_day_trend", no_trend)
+    daily = _daily(data_dir, tmp_project)
+    weekly = daily.with_name("weekly-2020-W53.html")
+    [result] = write_progress_reports(ledger, data_dir, now=NOW)
+    assert result == {
+        "project": str(tmp_project),
+        "written": [],
+        "skipped": [],
+        "quiet": [str(daily), str(weekly)],
+        "error": None,
+    }
+    assert not daily.parent.exists()
+
+    (data_dir / "reports").mkdir(mode=0o700)
+    daily.parent.mkdir(mode=0o700)
+    daily.write_bytes(b"Already published")
+    before = daily.read_bytes(), daily.stat().st_mtime_ns
+    [result] = write_progress_reports(ledger, data_dir, now=NOW)
+    assert result == {
+        "project": str(tmp_project),
+        "written": [],
+        "skipped": [str(daily)],
+        "quiet": [str(weekly)],
+        "error": None,
+    }
+    assert (daily.read_bytes(), daily.stat().st_mtime_ns) == before
+    assert not weekly.exists()
+
+
+@pytest.mark.parametrize("landed_on_monday", [False, True])
+def test_only_busy_window_is_written(
+    ledger: Ledger, data_dir: Path, tmp_project: Path, landed_on_monday: bool
+) -> None:
+    _commit_at(tmp_project, "Old baseline", (MONDAY - timedelta(days=8)).timestamp(), amend=True)
+    task = _seed_project(ledger, tmp_project, "recent-task")
+    # Saturday is in the previous week but not in Sunday's daily report.
+    # Monday is in Tuesday's daily report but not in the previous week.
+    landed_at = MONDAY + timedelta(days=0 if landed_on_monday else -2, hours=12)
+    _seed_run(ledger, tmp_project, "window-landing", task, ended_at=landed_at.timestamp())
+    daily = _daily(data_dir, tmp_project)
+    weekly = daily.with_name("weekly-2020-W53.html")
+    if landed_on_monday:
+        daily = daily.with_name("daily-2021-01-04.html")
+    busy, quiet = (daily, weekly) if landed_on_monday else (weekly, daily)
+    now = NOW + 86400 if landed_on_monday else NOW
+
+    [result] = write_progress_reports(ledger, data_dir, now=now)
+
+    assert result == {
+        "project": str(tmp_project),
+        "written": [str(busy)],
+        "skipped": [],
+        "quiet": [str(quiet)],
+        "error": None,
+    }
+    assert "window-landing" in busy.read_text(encoding="utf-8")
+    assert not quiet.exists()
 
 
 def test_write_overview_and_repair_index(

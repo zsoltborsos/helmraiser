@@ -52,10 +52,10 @@ def _write_page(reports: Path, path: Path, html: str) -> None:
         Path(temp.name).replace(path)
 
 
-def _weekly_trend(ledger: Ledger, project: str, monday: datetime) -> list[ProgressTrendDay]:
+def _seven_day_trend(ledger: Ledger, project: str, start: datetime) -> list[ProgressTrendDay]:
     rows = []
     for offset in range(7):
-        day = monday + timedelta(days=offset)
+        day = start + timedelta(days=offset)
         end = day + timedelta(days=1)
         data = build_progress(
             ledger, project, since="24h", now=end.timestamp(), live=False, trend_only=True
@@ -88,7 +88,7 @@ def write_progress_reports(
     now: float | None = None,
     scope: Callable[[str], bool] | None = None,
 ) -> list[dict[str, Any]]:
-    """Write missing progress pages for projects with recent task updates."""
+    """Write missing progress pages for completed windows with visible activity."""
     now = time.time() if now is None else now
     projects = progress_projects(ledger, now=now, scope=scope)
     midnight = datetime.fromtimestamp(now, UTC).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -99,7 +99,13 @@ def write_progress_reports(
     reports = data_dir / "reports"
     results: list[dict[str, Any]] = []
     for project in projects:
-        result: dict[str, Any] = {"project": project, "written": [], "skipped": [], "error": None}
+        result: dict[str, Any] = {
+            "project": project,
+            "written": [],
+            "skipped": [],
+            "quiet": [],
+            "error": None,
+        }
         results.append(result)
         try:
             daily = daily_progress_path(reports, project, yesterday)
@@ -112,19 +118,28 @@ def write_progress_reports(
                 for path, exists in ((daily, daily_exists), (weekly, weekly_exists))
                 if exists
             ]
-            if not daily_exists:
-                data = build_progress(
-                    ledger, project, since="24h", now=midnight.timestamp(), live=False
-                )
-                _write_page(reports, daily, render_progress_html(data))
-                result["written"].append(str(daily))
-            if not weekly_exists:
-                data = build_progress(
-                    ledger, project, since="7d", now=this_monday.timestamp(), live=False
-                )
-                trend = _weekly_trend(ledger, project, previous_monday)
-                _write_page(reports, weekly, render_progress_html(data, trend=trend))
-                result["written"].append(str(weekly))
+            for path, exists, since, end in (
+                (daily, daily_exists, "24h", midnight),
+                (weekly, weekly_exists, "7d", this_monday),
+            ):
+                if exists:
+                    continue
+                data = build_progress(ledger, project, since=since, now=end.timestamp(), live=False)
+                drafts = data["drafts"]
+                if not any(
+                    (
+                        data["landed"],
+                        drafts["reported"],
+                        drafts["dropped"],
+                        data["plan"],
+                        data["other_commits"],
+                    )
+                ):
+                    result["quiet"].append(str(path))
+                    continue
+                trend = _seven_day_trend(ledger, project, end - timedelta(days=7))
+                _write_page(reports, path, render_progress_html(data, trend=trend))
+                result["written"].append(str(path))
         except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
             result["error"] = str(exc) or type(exc).__name__
     return results

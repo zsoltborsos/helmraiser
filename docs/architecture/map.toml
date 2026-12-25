@@ -1,0 +1,241 @@
+# The parts of Helmraiser, for the architecture page. A file belongs to the part that lists it.
+# `at` is [column, row, width] on a grid of 4 columns.
+
+[parts.cli]
+name = "Commands"
+summary = "Queue, show, approve, land"
+at = [0, 0, 1]
+files = [
+  "src/helmraiser/__init__.py",
+  "src/helmraiser/__main__.py",
+  "src/helmraiser/cli/__init__.py",
+  "src/helmraiser/cli/app.py",
+  "src/helmraiser/cli/clean_commands.py",
+  "src/helmraiser/cli/commands.py",
+  "src/helmraiser/cli/ledger_commands.py",
+  "src/helmraiser/cli/resources.py",
+]
+
+[parts.worker]
+name = "Worker"
+summary = "Runs all day, picks and starts work"
+at = [1, 0, 2]
+files = [
+  "src/helmraiser/cli/base_sync.py",
+  "src/helmraiser/cli/supervisor.py",
+  "src/helmraiser/cli/worker_commands.py",
+  "src/helmraiser/code_snapshot.py",
+  "src/helmraiser/loop/admission.py",
+  "src/helmraiser/loop/cleanup.py",
+  "src/helmraiser/loop/reconcile.py",
+]
+
+[parts.reports]
+name = "Reports"
+summary = "Status, progress pages, statistics"
+at = [3, 0, 1]
+files = [
+  "src/helmraiser/cli/architecture_commands.py",
+  "src/helmraiser/cli/monitor.py",
+  "src/helmraiser/cli/progress_commands.py",
+  "src/helmraiser/loop/architecture.py",
+  "src/helmraiser/loop/architecture_html.py",
+  "src/helmraiser/loop/model_report.py",
+  "src/helmraiser/loop/progress.py",
+  "src/helmraiser/loop/progress_html.py",
+  "src/helmraiser/loop/progress_overview.py",
+  "src/helmraiser/loop/progress_style.py",
+  "src/helmraiser/loop/progress_write.py",
+  "src/helmraiser/loop/report.py",
+  "src/helmraiser/loop/reworks.py",
+  "src/helmraiser/loop/stats.py",
+  "src/helmraiser/loop/status.py",
+]
+
+[parts.scouts]
+name = "Scouts"
+summary = "Read a project and draft tasks"
+at = [0, 1, 1]
+files = [
+  "src/helmraiser/cli/scout_commands.py",
+  "src/helmraiser/loop/scout.py",
+  "src/helmraiser/loop/scout_findings.py",
+  "src/helmraiser/loop/scout_idle.py",
+  "src/helmraiser/loop/scout_lenses.py",
+  "src/helmraiser/loop/scout_recovery.py",
+  "src/helmraiser/loop/scout_state.py",
+  "src/helmraiser/loop/scout_triage.py",
+]
+
+[parts.intake]
+name = "Intake and checks"
+summary = "Prove the checks, then queue"
+at = [1, 1, 1]
+files = [
+  "src/helmraiser/cli/preflight_commands.py",
+  "src/helmraiser/loop/intake.py",
+  "src/helmraiser/loop/preflight.py",
+  "src/helmraiser/loop/preflight_slot.py",
+  "src/helmraiser/task/cochange.py",
+  "src/helmraiser/task/structural.py",
+]
+
+[parts.runs]
+name = "Runs"
+summary = "Plan, write, verify, review"
+at = [2, 1, 1]
+files = [
+  "src/helmraiser/loop/__init__.py",
+  "src/helmraiser/loop/abort.py",
+  "src/helmraiser/loop/budget.py",
+  "src/helmraiser/loop/evidence.py",
+  "src/helmraiser/loop/excerpt.py",
+  "src/helmraiser/loop/hints.py",
+  "src/helmraiser/loop/prompts.py",
+  "src/helmraiser/loop/redact.py",
+  "src/helmraiser/loop/review.py",
+  "src/helmraiser/loop/runner.py",
+  "src/helmraiser/loop/transitions.py",
+  "src/helmraiser/loop/verify.py",
+  "src/helmraiser/pipeline/**",
+]
+
+[parts.land]
+name = "Landing"
+summary = "Pull request, CI and merge"
+at = [3, 1, 1]
+files = [
+  "src/helmraiser/cli/land_commands.py",
+  "src/helmraiser/loop/delivery.py",
+  "src/helmraiser/loop/landing.py",
+  "src/helmraiser/loop/merge.py",
+  "src/helmraiser/loop/severe.py",
+]
+
+[parts.exp]
+name = "Experiments"
+summary = "Compare models and settings blind"
+at = [0, 2, 1]
+files = [
+  "src/helmraiser/cli/batch_commands.py",
+  "src/helmraiser/cli/compare_commands.py",
+  "src/helmraiser/cli/eval_commands.py",
+  "src/helmraiser/cli/experiment_commands.py",
+  "src/helmraiser/cli/pick_commands.py",
+  "src/helmraiser/loop/batch.py",
+  "src/helmraiser/loop/batch_run.py",
+  "src/helmraiser/loop/blinding.py",
+  "src/helmraiser/loop/compare.py",
+  "src/helmraiser/loop/eval_implement.py",
+  "src/helmraiser/loop/eval_review.py",
+  "src/helmraiser/loop/experiment_report.py",
+  "src/helmraiser/loop/experiments.py",
+  "src/helmraiser/loop/packet.py",
+  "src/helmraiser/loop/pairs.py",
+]
+
+[parts.models]
+name = "Models"
+summary = "Call pi, choose and track models"
+at = [1, 2, 1]
+files = [
+  "src/helmraiser/cli/caps_commands.py",
+  "src/helmraiser/cli/model_setup.py",
+  "src/helmraiser/loop/live_usage.py",
+  "src/helmraiser/loop/routing.py",
+  "src/helmraiser/loop/spend.py",
+  "src/helmraiser/pi/**",
+]
+
+[parts.sandbox]
+name = "Sandbox and hosts"
+summary = "Where commands may run"
+at = [2, 2, 1]
+files = [
+  "src/helmraiser/cli/host_commands.py",
+  "src/helmraiser/cli/host_exec_commands.py",
+  "src/helmraiser/hosts.py",
+  "src/helmraiser/isolation/**",
+  "src/helmraiser/loop/host_exec.py",
+  "src/helmraiser/loop/remote_steps.py",
+  "src/helmraiser/loop/services.py",
+  "src/helmraiser/loop/shell.py",
+  "src/helmraiser/runner/**",
+]
+
+[parts.ledger]
+name = "Ledger"
+summary = "The database of tasks, runs and scouts"
+at = [0, 3, 2]
+files = [
+  "src/helmraiser/ledger/**",
+  "src/helmraiser/storage/**",
+]
+shared = true  # used by nearly every part: listed, not drawn as arrows
+
+[parts.tasks]
+name = "Tasks and settings"
+summary = "Task files, project settings, notes"
+at = [2, 3, 2]
+files = [
+  "src/helmraiser/config.py",
+  "src/helmraiser/leeboard.py",
+  "src/helmraiser/project_notes.py",
+  "src/helmraiser/task/__init__.py",
+  "src/helmraiser/task/loader.py",
+  "src/helmraiser/task/model.py",
+  "src/helmraiser/task/paths.py",
+  "src/helmraiser/task/project.py",
+  "src/helmraiser/task/schema.py",
+  "src/helmraiser/utils/**",
+]
+shared = true  # used by nearly every part: listed, not drawn as arrows
+
+[[flows]]
+from = "cli"
+to = "worker"
+
+[[flows]]
+from = "worker"
+to = "scouts"
+label = "starts"
+
+[[flows]]
+from = "worker"
+to = "runs"
+label = "starts"
+
+[[flows]]
+from = "scouts"
+to = "intake"
+label = "drafts"
+
+[[flows]]
+from = "intake"
+to = "runs"
+label = "tasks"
+
+[[flows]]
+from = "runs"
+to = "land"
+label = "change"
+
+[[flows]]
+from = "runs"
+to = "sandbox"
+label = "runs commands in"
+
+[[flows]]
+from = "runs"
+to = "models"
+label = "asks"
+
+[[flows]]
+from = "scouts"
+to = "models"
+label = "asks"
+
+[[flows]]
+from = "exp"
+to = "models"
+label = "tests"

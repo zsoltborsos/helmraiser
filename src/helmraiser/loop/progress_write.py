@@ -1,4 +1,4 @@
-"""Publish completed project progress windows as private local pages."""
+"""Publish completed progress windows as private local pages."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from os import stat_result
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -36,7 +37,12 @@ def _write_page(reports: Path, path: Path, html: str) -> None:
         _private_dir(path.parent, create=True)
     # The context removes this temporary path on exit, even if publication is interrupted.
     with NamedTemporaryFile(
-        mode="w", encoding="utf-8", prefix=".progress-", dir=path.parent, delete_on_close=False
+        mode="w",
+        encoding="utf-8",
+        newline="",
+        prefix=".progress-",
+        dir=path.parent,
+        delete_on_close=False,
     ) as temp:
         temp.write(html)
         temp.close()
@@ -119,3 +125,58 @@ def write_progress_reports(
         except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
             result["error"] = str(exc) or type(exc).__name__
     return results
+
+
+def _page_stat(path: Path) -> stat_result | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"overview page must be a regular file: {path}")
+    return info
+
+
+def write_progress_overview(
+    ledger: Ledger,
+    data_dir: Path,
+    *,
+    now: float | None = None,
+    scope: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
+    """Publish the previous UTC day's overview and keep an index copy of it."""
+    now = time.time() if now is None else now
+    day = datetime.fromtimestamp(now, UTC).date() - timedelta(days=1)
+    reports = data_dir / "reports"
+    dated = reports / f"overview-{day.isoformat()}.html"
+    index = reports / "index.html"
+    result: dict[str, Any] = {"project": None, "written": [], "skipped": [], "error": None}
+    try:
+        _private_dir(reports, create=True)
+        dated_info = _page_stat(dated)
+        if dated_info is None:
+            from helmraiser.loop.progress_overview import (
+                build_progress_overview,
+                render_progress_overview,
+            )
+
+            html = render_progress_overview(
+                build_progress_overview(ledger, reports, now=now, scope=scope)
+            )
+            _write_page(reports, dated, html)
+            result["written"].append(str(dated))
+        else:
+            result["skipped"].append(str(dated))
+
+        index_info = _page_stat(index)
+        if dated_info is not None:
+            if index_info is not None and index_info.st_mtime_ns >= dated_info.st_mtime_ns:
+                result["skipped"].append(str(index))
+                return result
+            with dated.open(encoding="utf-8", newline="") as saved:
+                html = saved.read()
+        _write_page(reports, index, html)
+        result["written"].append(str(index))
+    except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
+        result["error"] = str(exc) or type(exc).__name__
+    return result

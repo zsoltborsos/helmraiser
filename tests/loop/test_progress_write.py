@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import stat
 import subprocess
@@ -11,8 +12,8 @@ import pytest
 
 from helmraiser.cli.commands import WorkerTerminated
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop import progress, progress_write
-from helmraiser.loop.progress_write import write_progress_reports
+from helmraiser.loop import progress, progress_overview, progress_write
+from helmraiser.loop.progress_write import write_progress_overview, write_progress_reports
 from tests.loop.test_progress import _append_event_at, _commit_at, _seed_run, _seed_task
 
 MONDAY = datetime(2021, 1, 4, tzinfo=UTC)
@@ -276,6 +277,12 @@ def test_writer_refuses_unsafe_report_directory(
     assert reports.lstat().st_mode == mode
     assert not list(reports.glob("*/*.html"))
 
+    overview = write_progress_overview(ledger, data_dir, now=NOW)
+    assert overview["error"] == result["error"]
+    assert overview["project"] is None and not overview["written"] and not overview["skipped"]
+    assert reports.lstat().st_mode == mode
+    assert not list(reports.glob("*.html"))
+
 
 def test_weekly_trend_needs_no_git_or_commit_attribution(
     ledger: Ledger, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
@@ -427,3 +434,97 @@ def test_weekly_error_preserves_daily_page(
     }
     assert daily.is_file()
     assert not daily.with_name("weekly-2020-W53.html").exists()
+
+
+def test_write_overview_and_repair_index(
+    ledger: Ledger, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reports = data_dir / "reports"
+    dated = reports / "overview-2021-01-03.html"
+    index = reports / "index.html"
+    mode = data_dir.stat().st_mode
+
+    def write() -> dict[str, Any]:
+        return write_progress_overview(ledger, data_dir, now=NOW)
+
+    assert write() == {
+        "project": None,
+        "written": [str(dated), str(index)],
+        "skipped": [],
+        "error": None,
+    }
+    original = dated.read_bytes()
+    assert b"Sunday 3 January 2021" in original
+    assert index.read_bytes() == original
+    assert stat.S_IMODE(reports.stat().st_mode) == 0o700
+    assert stat.S_IMODE(dated.stat().st_mode) == stat.S_IMODE(index.stat().st_mode) == 0o600
+    assert data_dir.stat().st_mode == mode
+    mtime = dated.stat().st_mtime_ns
+
+    def no_build(*args: object, **kwargs: object) -> None:
+        pytest.fail("must reuse the dated overview")
+
+    monkeypatch.setattr(progress_overview, "build_progress_overview", no_build)
+    assert write() == {
+        "project": None,
+        "written": [],
+        "skipped": [str(dated), str(index)],
+        "error": None,
+    }
+    assert (dated.read_bytes(), dated.stat().st_mtime_ns) == (original, mtime)
+
+    index.unlink()
+    repaired = {"project": None, "written": [str(index)], "skipped": [str(dated)], "error": None}
+    assert write() == repaired
+    assert index.read_bytes() == original
+    assert dated.stat().st_mtime_ns == mtime
+
+    # An older copy is replaced from the archive without normalizing its line endings.
+    archived = original.replace(b"\n", b"\r\n")
+    dated.write_bytes(archived)
+    mtime = dated.stat().st_mtime_ns
+    index.write_text("old index")
+    os.utime(index, ns=(mtime - 1, mtime - 1))
+    assert write() == repaired
+    assert index.read_bytes() == archived
+    assert (dated.read_bytes(), dated.stat().st_mtime_ns) == (archived, mtime)
+
+
+def test_overview_index_failure_preserves_dated_page(
+    ledger: Ledger, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reports = data_dir / "reports"
+    dated = reports / "overview-2021-01-03.html"
+    index = reports / "index.html"
+    real_replace = Path.replace
+
+    def replace(src: Path, dest: Path) -> Path:
+        if dest == index:
+            assert src.parent == dest.parent
+            assert dated.read_bytes() == src.read_bytes()
+            raise OSError("index publication failed")
+        return real_replace(src, dest)
+
+    monkeypatch.setattr(Path, "replace", replace)
+    assert write_progress_overview(ledger, data_dir, now=NOW) == {
+        "project": None,
+        "written": [str(dated)],
+        "skipped": [],
+        "error": "index publication failed",
+    }
+    assert list(reports.iterdir()) == [dated]
+
+
+@pytest.mark.parametrize("name", ["overview-2021-01-03.html", "index.html"])
+def test_overview_rejects_symlink_pages(ledger: Ledger, data_dir: Path, name: str) -> None:
+    reports = data_dir / "reports"
+    reports.mkdir(mode=0o700)
+    target = data_dir / "outside.html"
+    target.write_text("unrelated")
+    page = reports / name
+    page.symlink_to(target)
+
+    result = write_progress_overview(ledger, data_dir, now=NOW)
+    assert result["error"] == f"overview page must be a regular file: {page}"
+    assert page.is_symlink()
+    assert target.read_text() == "unrelated"

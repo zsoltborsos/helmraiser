@@ -89,7 +89,7 @@ def test_progress_json_and_text(
             reported_at=transition_time,
             report_reason="Wait for owner input",
         )
-        _task(
+        dropped = _task(
             ledger,
             repo,
             "not-needed",
@@ -100,7 +100,7 @@ def test_progress_json_and_text(
             drop_reason="Already done",
             drop_class="duplicate",
         )
-        _task(
+        auto_closed = _task(
             ledger,
             repo,
             "auto-closed",
@@ -170,6 +170,7 @@ def test_progress_json_and_text(
         )
         for r in data["landed"]
     ] == [("scout", 0.2, 1, url, 1, 2, 1), ("manual", 0.1, 0, None, 1, 1, 0)]
+    assert data["landed"][1]["landed_at"] == datetime.fromtimestamp(now - 200, UTC).isoformat()
     assert data["in_flight"] == [
         {
             "run_id": "pending-run",
@@ -183,6 +184,7 @@ def test_progress_json_and_text(
     assert data["drafts"] == {
         "reported": [
             {
+                "task_id": reported,
                 "title": "Write a follow-up",
                 "reason": "Wait for owner input",
                 "promote_command": promote,
@@ -190,12 +192,14 @@ def test_progress_json_and_text(
         ],
         "dropped": [
             {
+                "task_id": dropped,
                 "title": "Duplicate idea",
                 "class": "duplicate",
                 "reason": "Already done",
                 "auto_closed": False,
             },
             {
+                "task_id": auto_closed,
                 "title": "Unwanted idea",
                 "class": "unwanted",
                 "reason": "Closed by triage",

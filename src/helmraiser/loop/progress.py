@@ -194,6 +194,7 @@ def _draft_summary(
                     reported_at,
                     task["task_id"],
                     {
+                        "task_id": task["task_id"],
                         "title": task["title"],
                         "reason": str(frontmatter.get("report_reason") or ""),
                         "promote_command": f"helmraiser drafts promote {shlex.quote(task['task_id'])}",
@@ -210,6 +211,7 @@ def _draft_summary(
                     dropped_at,
                     task["task_id"],
                     {
+                        "task_id": task["task_id"],
                         "title": task["title"],
                         "class": str(drop_class) if drop_class is not None else None,
                         "reason": str(frontmatter.get("drop_reason") or ""),
@@ -646,6 +648,7 @@ def build_progress(
                 if not trend_only:
                     entry.update(
                         task_id=task_id,
+                        landed_at=_iso(timestamp),
                         why=task_data["why"],
                         cost_usd=round(float(run["cost_usd"] or 0.0), 4),
                         review_rounds=sum(e["type"] == "review_feedback" for e in events),

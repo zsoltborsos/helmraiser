@@ -125,6 +125,7 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
     assert data["landed"][0] == {
         "run_id": "pr",
         "task_id": scout,
+        "landed_at": datetime.fromtimestamp(NOW, UTC).isoformat(),
         "title": "scouted",
         "source": "scout",
         "why": "A reason wrapped across lines.…",
@@ -135,6 +136,8 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
         "insertions": None,
         "deletions": None,
     }
+    assert data["landed"][1]["landed_at"] == datetime.fromtimestamp(NOW - 1, UTC).isoformat()
+    assert data["landed"][-1]["landed_at"] == datetime.fromtimestamp(CUTOFF, UTC).isoformat()
     assert data["landed"][-1]["source"] == "manual"
     assert data["landed"][-1]["why"] == ""
     assert data["in_flight"] == [
@@ -189,7 +192,9 @@ def test_historical_progress_partitions_midnight(
             "from": lower.isoformat(),
             "to": upper.isoformat(),
         }
-        assert [row["run_id"] for row in data["landed"]] == [run]
+        assert [(row["run_id"], row["landed_at"]) for row in data["landed"]] == [
+            (run, lower.isoformat())
+        ]
         assert "in_flight" not in data
         headline = data["headline"]
         assert "runs_in_flight" not in headline
@@ -238,7 +243,7 @@ def test_progress_draft_transitions_and_triage(
         reported_at=at_now,
         report_reason="Owner decision needed",
     )
-    _seed_task(
+    duplicate = _seed_task(
         ledger,
         tmp_project,
         "duplicate",
@@ -249,7 +254,7 @@ def test_progress_draft_transitions_and_triage(
         drop_reason="Already moved",
         drop_class="duplicate",
     )
-    _seed_task(
+    no_class = _seed_task(
         ledger,
         tmp_project,
         "no-class",
@@ -258,7 +263,7 @@ def test_progress_draft_transitions_and_triage(
         dropped_at=at_cutoff,
         drop_reason="Not needed",
     )
-    _seed_task(
+    auto_closed = _seed_task(
         ledger,
         tmp_project,
         "auto-closed",
@@ -346,11 +351,13 @@ def test_progress_draft_transitions_and_triage(
     assert data["drafts"] == {
         "reported": [
             {
+                "task_id": reported,
                 "title": "reported",
                 "reason": "Owner decision needed",
                 "promote_command": f"helmraiser drafts promote {reported}",
             },
             {
+                "task_id": promoted,
                 "title": "promoted",
                 "reason": "Worth holding",
                 "promote_command": f"helmraiser drafts promote {promoted}",
@@ -358,18 +365,26 @@ def test_progress_draft_transitions_and_triage(
         ],
         "dropped": [
             {
+                "task_id": duplicate,
                 "title": "duplicate",
                 "class": "duplicate",
                 "reason": "Already moved",
                 "auto_closed": False,
             },
             {
+                "task_id": auto_closed,
                 "title": "auto-closed",
                 "class": "unwanted",
                 "reason": "Closed by triage",
                 "auto_closed": True,
             },
-            {"title": "no-class", "class": None, "reason": "Not needed", "auto_closed": False},
+            {
+                "task_id": no_class,
+                "title": "no-class",
+                "class": None,
+                "reason": "Not needed",
+                "auto_closed": False,
+            },
         ],
     }
 

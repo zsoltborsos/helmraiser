@@ -3026,7 +3026,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser stats [--since 24h\|7d\|30d\|90d\|all] [--project PATH] [--json]` | Read-only run outcomes (including rejected pair arms), review breakdowns, cost, quality, latency, scout funnel, draft triage agreement and weekly trends |
 | `helmraiser report [--since 24h\|7d\|30d] [--models [--by model\|setup\|pool]] [--json]` | Morning report: Landed, Awaiting your approval, Failed, Cost; `--models` appends a table grouped by implement model, whole setup, or implement model, task size, risk and pool control |
 | `helmraiser progress <repo> [--since 24h\|7d\|30d] [--json\|--html] [--data-dir PATH]` | What moved one project: runs and spend by source, scout drafts and triage, other commits, and changes to the committed plan |
-| `helmraiser progress --write [<repo>] [--json] [--data-dir PATH]` | Writes the previous UTC day's and previous ISO week's progress pages for active projects |
+| `helmraiser progress --write [<repo>] [--json] [--data-dir PATH]` | Writes daily and weekly pages for active projects and, without `<repo>`, a daily overview |
 | `helmraiser preflight <repo> [--no-wait] [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
 | `helmraiser ledger compact [--no-vacuum] [--no-run-files] [--json] [--data-dir PATH]` | Manually slims stored pi tool results and vacuums the ledger with the worker stopped (see [Compacting the ledger](#compacting-the-ledger)) |
@@ -3158,7 +3158,7 @@ map a subdirectory or linked worktree to its primary checkout. Each page uses th
 path for ledger activity and the primary checkout for Git history. `--write` cannot be
 combined with `--html` or `--since`. Without `--write`, `<repo>` is required.
 
-Pages go in `<data-dir>/reports/<repo-name>-<hash>/`, where `<hash>` is the first eight hex
+Project pages go in `<data-dir>/reports/<repo-name>-<hash>/`, where `<hash>` is the first eight hex
 digits of SHA-256 of the project path as stored in the ledger:
 
 - `daily-<YYYY-MM-DD>.html`: the previous UTC day, midnight to midnight.
@@ -3173,16 +3173,45 @@ by hand divided by the sum of queued by hand, reported and owner-dropped. It is 
 that sum is zero. Automatic closures are excluded because they were already counted when
 reported.
 
+After the project pages, `progress --write` without `<repo>` also publishes
+`<data-dir>/reports/overview-<YYYY-MM-DD>.html` for the previous UTC day and copies it to
+`<data-dir>/reports/index.html`. A repository-scoped command writes no overview. A saved dated
+overview is kept without rebuilding; if the index is missing or older than the dated page,
+it is repaired from that page.
+
+The overview is self-contained and records the UTC snapshot date and time. It shows a
+seven-day chart of scout and manual landings, counts of changes and of landed runs that
+needed no review fix (zero review rounds), spend on runs, scouts and draft triage, and draft
+counts for queued, reported and dropped. Scout spend is recorded cost for scouts started in
+the day, excluding those still running. Failed scouts are listed by when they ended, and
+landed runs are grouped by project with details folded. Every selected project is listed,
+including quiet ones. Links are relative and point only to existing daily pages for that
+date. A project whose data cannot be read is named with its diagnostic and excluded from totals.
+
+**Needs you** combines the completed day's activity with current ledger state at the snapshot:
+
+- Any run with a pending approval, regardless of when it started, with the approval kind
+  and how long it has been pending.
+- A run that failed during the day, unless its task is currently queued or has a later run.
+- Scout drafts still in `draft` more than 48 hours after creation, grouped by project with
+  the count and age of the oldest.
+- A committed `TASKS.md` task that was `waiting` at the window end but not at the start,
+  with its `Summary` if present. It uses the project page's plan revisions and accepts
+  `- Status:` and `- **Status:**`, and the same two styles for `Summary`.
+
 The watching worker checks for pages during its hourly sweep, attempting one publication
-pass per UTC day per worker process for projects in scope. It logs written paths and errors.
-Manual publication prints results by project; `--json` returns a list of
-`{project, written, skipped, error}` entries. `written` and `skipped` are lists of paths;
-`error` is a string or `null`. A project's failure does not stop the remaining projects.
-The command exits 1 on error, after printing the full list if project processing completed.
+pass per UTC day per worker process for projects in scope. It writes the overview after
+the project pages for that scope and logs written paths and errors separately.
+Manual publication prints results by project, with `Overview` last when written unscoped.
+`--json` returns `{project, written, skipped, error}` entries, with `project: null` for
+that final overview entry. `written` and `skipped` are lists of paths; `error` is a string
+or `null`. A project's failure does not stop the remaining projects, and an overview
+failure does not suppress project results. The command exits 1 on error, after printing
+the full list if project processing completed.
 
 Reports are private local files in mode `0700` directories, written atomically and never
-committed by Helmraiser. Existing pages are skipped before building their reports. Each
-pass considers only the previous day and previous week; there is no backfill or per-run page.
+committed by Helmraiser. Existing project pages are skipped before building their reports.
+Each pass considers only the previous day and previous week; there is no backfill or per-run page.
 
 ### Compacting the ledger
 

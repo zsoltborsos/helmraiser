@@ -48,6 +48,8 @@ def test_light_commands_do_not_load_heavy_modules(tmp_path, tmp_project):
                 "helmraiser.loop.scout_triage",
                 "helmraiser.loop.progress",
                 "helmraiser.loop.progress_html",
+                "helmraiser.loop.progress_overview",
+                "helmraiser.loop.progress_style",
                 "helmraiser.loop.progress_write",
                 "helmraiser.loop.eval_review",
                 "helmraiser.loop.experiments",
@@ -126,6 +128,8 @@ def test_light_commands_do_not_load_heavy_modules(tmp_path, tmp_project):
             )
             assert result.exit_code == 0, result.output
             assert "helmraiser.loop.progress_html" not in sys.modules, flags
+            assert "helmraiser.loop.progress_overview" not in sys.modules, flags
+            assert "helmraiser.loop.progress_style" not in sys.modules, flags
             assert "helmraiser.loop.progress_write" not in sys.modules, flags
         """)
     result = subprocess.run(

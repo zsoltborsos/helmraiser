@@ -244,11 +244,11 @@ def _build_prompt(eligible: _EligibleChange) -> str:
     task = parse_frontmatter(eligible.task_snapshot)
     if task["error"]:
         raise StructureNoteError("invalid task snapshot frontmatter")
-    env = task["frontmatter"].get("env", {})
-    if not isinstance(env, dict) or not all(
-        isinstance(k, str) and isinstance(v, str) for k, v in env.items()
-    ):
+    env_raw = task["frontmatter"].get("env") or {}
+    if not isinstance(env_raw, dict):
         raise StructureNoteError("invalid task snapshot environment")
+    # Match the task loader's coercion without loading checkout defaults.
+    env = {str(name): str(value) for name, value in env_raw.items()}
     referenced = {
         name: os.environ[name]
         for value in env.values()
@@ -321,6 +321,8 @@ def generate_structure_note(
     from helmraiser.task.loader import profile_models
 
     config = load_config() if config is None else config
+    if not isinstance(config.get("profiles", {}), dict):
+        raise StructureNoteError("profiles must be a mapping in Helmraiser configuration")
     model = profile_models(eligible.checkout, config).get("review")
     if model is None:
         raise StructureNoteError(models_not_configured_message(("review",)))

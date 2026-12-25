@@ -280,6 +280,21 @@ def test_structure_note_attempts(tmp_project, tmp_path, monkeypatch) -> None:
         ]
 
 
+def test_structure_note_reports_invalid_profile_config(tmp_project, tmp_path, monkeypatch):
+    from helmraiser import config
+
+    with Ledger(tmp_path / "helmraiser.db") as ledger:
+        run = _note_run(ledger, tmp_project, "dependency")
+    monkeypatch.setattr(config, "load_config", lambda: {"profiles": None})
+    result = runner.invoke(app, ["structure-note", run, "--json", "--data-dir", str(tmp_path)])
+    assert result.exit_code != 0
+    assert json.loads(result.stdout) == {
+        "error": "profiles must be a mapping in Helmraiser configuration"
+    }
+    with Ledger(tmp_path / "helmraiser.db") as ledger:
+        assert ledger.events(run, types=("structure_note",)) == []
+
+
 def test_structure_note_skips_and_refusals(tmp_project, tmp_path, monkeypatch) -> None:
     directory = tmp_path / "ledger"
     with Ledger(directory / "helmraiser.db") as ledger:

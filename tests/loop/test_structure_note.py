@@ -327,6 +327,16 @@ def test_redacts_before_cutting_decoded_patch(ledger, tmp_project, monkeypatch, 
     assert prompt["diff_truncated"] == ("Diff cut at 60,000 characters." if extra else None)
 
 
+@pytest.mark.parametrize("env", [None, {"PIN": 12345678}])
+def test_prompt_matches_task_loader_environment(ledger, tmp_project, env):
+    body = "A declared value: 12345678"
+    run = _note_run(ledger, tmp_project, "dependency", body=body, env=env)
+    eligible = _eligible_change(ledger, run)
+    assert eligible is not None
+    prompt = json.loads(_build_prompt(eligible))
+    assert prompt["task_body"] == (body.replace("12345678", "<redacted:PIN>") if env else body)
+
+
 _PROVIDER = "sample"
 _MODEL = "sample/configured:high"
 _NOTE_CONFIG = {"profiles": {"review": _MODEL}, "subscriptions": {_PROVIDER: {"stop_at": 0.8}}}

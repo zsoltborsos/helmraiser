@@ -8,6 +8,8 @@ from html import escape
 from typing import Any
 from urllib.parse import urlsplit
 
+from helmraiser.loop.progress import structure_lines
+
 _STYLE = """
   :root {
     color-scheme: light dark;
@@ -249,9 +251,15 @@ def landed_item(run: dict[str, Any]) -> str:
     reason = text_with_inline_code(run["why"])
     why = f"<p>Why: {reason}</p>" if reason else ""
     pr = f" · PR: {_pr_link(run['pr_url'])}" if run["pr_url"] else ""
-    return (
+    item = (
         f'<details class="run"><summary><b class="tag {css}">{_text(run["source"])}</b>'
         f'<span>{_text(run["title"])}</span><em>${run["cost_usd"]:.2f}</em></summary>'
         f'<div>{why}<p class="mute">{details} · run <code>{_text(run["run_id"])}</code>'
         f"{pr}</p></div></details>"
     )
+    lines = structure_lines(run)
+    if not lines:
+        return item
+    note = "<br>".join(_text(line) for line in lines)
+    style = ' class="mute"' if "unavailable" in run["structure"] else ""
+    return f'<div class="landing-with-structure">{item}<p{style}>{note}</p></div>'

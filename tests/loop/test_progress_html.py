@@ -604,3 +604,68 @@ def test_shared_landed_item(report: dict[str, Any]) -> None:
     assert "<code>full&lt;id&gt;</code> · PR: file:///pr" in html
     assert not page.links
     assert "diff unavailable" in landed_item(report["landed"][1])
+
+
+def test_landed_structure_block(report: dict[str, Any]) -> None:
+    run = report["landed"][0]
+    original = landed_item(run)
+    a = {"id": "a", "name": "<script>alert('a')</script>"}
+    b = {"id": "b", "name": "Tools & `more`"}
+    c = {"id": "c", "name": "Another"}
+    run["structure"] = {
+        "links_added": [
+            {"from": a, "to": b, "mutual": True},
+            {"from": b, "to": c, "mutual": False},
+        ],
+        "links_removed": [{"from": c, "to": a}],
+        "dependencies_added": ["new-api"],
+        "files_added": [
+            {"path": "src/<img>.py", "part": a},
+            {"path": "src/control\n.py", "part": None},
+            *({"path": f"src/new-{n}.py", "part": b} for n in range(2, 6)),
+        ],
+        "files_removed": [{"path": f"src/old-{n}.py", "part": None} for n in range(7)],
+    }
+    html = landed_item(run)
+    expected_lines = [
+        f"New connection: {a['name']} → {b['name']} — these two now depend on each other",
+        f"New connection: {b['name']} → Another",
+        f"Connection removed: Another → {a['name']}",
+        "New dependency: new-api",
+        f"New files: src/<img>.py [{a['name']}], 'src/control\\n.py' [unplaced], "
+        + ", ".join(f"src/new-{n}.py [{b['name']}]" for n in range(2, 5))
+        + ", and 1 more",
+        "Files removed: "
+        + ", ".join(f"src/old-{n}.py [unplaced]" for n in range(5))
+        + ", and 2 more",
+    ]
+    note = "<br>".join(escape(line) for line in expected_lines)
+    assert html == f'<div class="landing-with-structure">{original}<p>{note}</p></div>'
+    assert html.count("these two now depend on each other") == 1
+    assert "<script>" not in html and "<img>" not in html
+    assert "src/new-5.py" not in html and "src/old-5.py" not in html
+    assert html in render_progress_html(report)
+
+
+def test_no_structure_keeps_existing_html(report: dict[str, Any]) -> None:
+    run = report["landed"][0]
+    original = (
+        '<details class="run"><summary><b class="tag s">scout</b>'
+        "<span>Build progress</span><em>$0.20</em></summary>"
+        '<div><p>Why: See what moved.</p><p class="mute">'
+        "$0.2000 · Review rounds: 2 · 3 files, +8 −4 · run <code>scout-run</code>"
+        f' · PR: <a href="{PR_URL}">{PR_URL}</a></p></div></details>'
+    )
+    page = render_progress_html(report)
+    assert landed_item(run) == original
+    assert original in page
+    run["structure"] = None
+    assert landed_item(run) == original
+    assert render_progress_html(report) == page
+
+    run["structure"] = {"unavailable": "bad <map> & files"}
+    note = '<p class="mute">Structure unavailable: bad &lt;map&gt; &amp; files</p>'
+    assert landed_item(run) == f'<div class="landing-with-structure">{original}{note}</div>'
+    updated = render_progress_html(report)
+    assert original in updated
+    assert updated.count(note) == 1

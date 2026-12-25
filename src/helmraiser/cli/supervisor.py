@@ -886,11 +886,39 @@ class Supervisor:
             self.last_progress_date = today
 
             with _progress_sweep_sigterm():
-                from helmraiser.loop.progress_write import write_progress_reports
-
-                entries = write_progress_reports(
-                    self.ledger, self.data_dir, now=now, scope=self.scope.matches
+                from helmraiser.loop.progress_write import (
+                    write_progress_overview,
+                    write_progress_reports,
                 )
+
+                scope = self.scope.matches
+                try:
+                    entries = write_progress_reports(
+                        self.ledger, self.data_dir, now=now, scope=scope
+                    )
+                except WorkerTerminated:
+                    raise
+                except Exception as exc:
+                    error = str(exc) or type(exc).__name__
+                    self._say(
+                        {"progress_write_error": error}, f"progress report sweep failed: {error}"
+                    )
+                    entries = []
+                try:
+                    entries.append(
+                        write_progress_overview(self.ledger, self.data_dir, now=now, scope=scope)
+                    )
+                except WorkerTerminated:
+                    raise
+                except Exception as exc:
+                    entries.append(
+                        {
+                            "project": None,
+                            "written": [],
+                            "skipped": [],
+                            "error": str(exc) or type(exc).__name__,
+                        }
+                    )
         except WorkerTerminated:
             raise
         except Exception as exc:
@@ -901,15 +929,18 @@ class Supervisor:
         for entry in entries:
             project, paths, error = entry["project"], entry["written"], entry["error"]
             if paths:
+                label = "progress overview" if project is None else "progress report"
                 self._say(
                     {"progress_written": paths, "project": project},
-                    "\n".join(f"wrote progress report: {path}" for path in paths),
+                    "\n".join(f"wrote {label}: {path}" for path in paths),
                 )
             if error is not None:
-                self._say(
-                    {"progress_write_error": error, "project": project},
-                    f"progress report sweep failed for {project}: {error}",
+                message = (
+                    f"progress overview failed: {error}"
+                    if project is None
+                    else f"progress report sweep failed for {project}: {error}"
                 )
+                self._say({"progress_write_error": error, "project": project}, message)
 
     def _batches_enabled(self) -> bool:
         return self.spawn_batch is not None and self.scope.include is None

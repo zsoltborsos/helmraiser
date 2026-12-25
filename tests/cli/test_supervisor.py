@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Collection
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -1047,7 +1048,7 @@ class TestDeadScoutSweep:
         self, ledger, data_dir, harness, tmp_path, monkeypatch, capsys
     ):
         project, excluded = tmp_path / "included", tmp_path / "excluded"
-        now = time.time()
+        now = 10 * 86400 + 12 * 3600
         first, first_report = seed_scout(ledger, data_dir, project, now - 1)
         outside, outside_report = seed_scout(ledger, data_dir, excluded, now - 1)
         make_scout_lock(first_report)
@@ -1090,9 +1091,20 @@ class TestDeadScoutSweep:
         assert ledger.get_scout(outside)["outcome"] == "running"
         assert published == [(0, [outside]), (3600, [outside])]
         assert worker.backoff == {str(project): 7200} and worker.errors == {} and not notices
-        assert events(capsys.readouterr().out) == [
+        closed_first, closed_second = [
             {"closed_scouts": [{"scout_id": scout_id, "project": str(project), "action": "closed"}]}
             for scout_id in (first, second)
+        ]
+        assert events(capsys.readouterr().out) == [
+            closed_first,
+            {
+                "project": None,
+                "progress_written": [
+                    str(data_dir / "reports/overview-1970-01-10.html"),
+                    str(data_dir / "reports/index.html"),
+                ],
+            },
+            closed_second,
         ]
 
     def test_non_watch_does_not_close_dead_scouts(self, ledger, data_dir, harness, tmp_path):
@@ -1115,13 +1127,22 @@ class TestDeadScoutSweep:
         monkeypatch.setattr(
             supervisor, "write_status", lambda *a: pytest.fail("no scout was closed")
         )
-        worker, notices = make_supervisor(ledger, data_dir, harness, watch=True)
+        worker, notices = make_supervisor(
+            ledger, data_dir, harness, watch=True, wall_clock=lambda: 86400.0
+        )
 
         worker._sweep_worktrees()
 
         assert ledger.get_scout(scout_id)["outcome"] == "running"
         assert worker.backoff == {} and worker.errors == {} and not notices
-        (error,) = events(capsys.readouterr().out)
+        error, overview = events(capsys.readouterr().out)
+        assert overview == {
+            "project": None,
+            "progress_written": [
+                str(data_dir / "reports/overview-1970-01-01.html"),
+                str(data_dir / "reports/index.html"),
+            ],
+        }
         assert error["scout_id"] == scout_id
         assert error["project"] == str(tmp_path)
         assert str(lock) in error["scout_recovery_error"]
@@ -1235,12 +1256,17 @@ class TestProgressReportSweep:
         excluded = str(tmp_path / "excluded")
         wall = 10 * 86400 + 12 * 3600
         calls = []
+        call_order = []
         written = [str(data_dir / "reports" / "daily.html")]
+        overview_paths = [
+            str(data_dir / "reports" / name) for name in ("overview.html", "index.html")
+        ]
 
         def write(db, directory, *, now, scope):
             assert db is ledger and directory == data_dir
             assert scope(project) and not scope(excluded)
             calls.append(now)
+            call_order.append(("project", now, scope))
             if len(calls) == 1:
                 return [
                     {
@@ -1252,7 +1278,17 @@ class TestProgressReportSweep:
                 ]
             return [{"project": project, "written": [], "skipped": written, "error": None}]
 
+        def write_overview(db, directory, *, now, scope):
+            assert db is ledger and directory == data_dir
+            assert scope(project) and not scope(excluded)
+            assert call_order[-1] == ("project", now, scope)
+            call_order.append(("overview", now, scope))
+            if len(calls) == 1:
+                return {"project": None, "written": overview_paths, "skipped": [], "error": None}
+            return {"project": None, "written": [], "skipped": overview_paths, "error": None}
+
         monkeypatch.setattr(progress_write, "write_progress_reports", write)
+        monkeypatch.setattr(progress_write, "write_progress_overview", write_overview)
         worker, _ = make_supervisor(
             ledger,
             data_dir,
@@ -1277,10 +1313,17 @@ class TestProgressReportSweep:
         harness.now = 7200
         worker._sweep_worktrees()
         assert calls == [yesterday, wall]
+        assert [(kind, now) for kind, now, _ in call_order] == [
+            ("project", yesterday),
+            ("overview", yesterday),
+            ("project", wall),
+            ("overview", wall),
+        ]
         assert worker.backoff == {project: 100.0} and worker.errors == {}
         assert events(capsys.readouterr().out) == [
             {"progress_written": written, "project": project},
             {"progress_write_error": "weekly failed", "project": project},
+            {"progress_written": overview_paths, "project": None},
         ]
 
     def test_non_watch_does_not_write(self, ledger, data_dir, harness, monkeypatch):
@@ -1288,6 +1331,7 @@ class TestProgressReportSweep:
             pytest.fail("a non-watching worker must not write progress reports")
 
         monkeypatch.setattr(progress_write, "write_progress_reports", write)
+        monkeypatch.setattr(progress_write, "write_progress_overview", write)
         worker, _ = make_supervisor(ledger, data_dir, harness)
         worker._sweep_worktrees()
         assert worker.last_progress_date is None
@@ -1310,23 +1354,67 @@ class TestProgressReportSweep:
             calls.append(now)
             raise sqlite3.OperationalError("project discovery failed")
 
+        overview_calls = []
+
+        def write_overview(*args, now, **kwargs):
+            overview_calls.append(now)
+            return {"project": None, "written": ["index.html"], "skipped": [], "error": None}
+
         monkeypatch.setattr(progress_write, "write_progress_reports", write)
+        monkeypatch.setattr(progress_write, "write_progress_overview", write_overview)
         worker, _ = make_supervisor(ledger, data_dir, harness, watch=True, wall_clock=lambda: 0.0)
         worker._sweep_worktrees()
         harness.now += 3600
         worker._sweep_worktrees()
 
-        assert calls == [0.0]
+        assert calls == overview_calls == [0.0]
         assert cleaned == [project, project]
         assert events(capsys.readouterr().out) == [
-            {"progress_write_error": "project discovery failed"}
+            {"progress_write_error": "project discovery failed"},
+            {"progress_written": ["index.html"], "project": None},
         ]
 
-    def test_worker_termination_escapes(self, ledger, data_dir, harness, monkeypatch, capsys):
+    @pytest.mark.parametrize("fail_overview", [False, True])
+    def test_sweep_publishes_files_and_keeps_project_results_on_overview_error(
+        self, ledger, data_dir, harness, tmp_project, monkeypatch, capsys, fail_overview
+    ):
+        queue(ledger, tmp_project, "work")
+        now = time.time()
+        worker, _ = make_supervisor(ledger, data_dir, harness, watch=True, wall_clock=lambda: now)
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("could not publish overview")
+
+        if fail_overview:
+            monkeypatch.setattr(progress_write, "write_progress_overview", fail)
+        worker._sweep_worktrees()
+
+        project_event, overview_event = events(capsys.readouterr().out)
+        assert project_event["project"] == str(tmp_project)
+        daily, weekly = map(Path, project_event["progress_written"])
+        assert daily.is_file() and weekly.is_file()
+        reports = data_dir / "reports"
+        day = datetime.fromtimestamp(now, UTC).date() - timedelta(days=1)
+        dated, index = reports / f"overview-{day}.html", reports / "index.html"
+        if fail_overview:
+            assert overview_event == {
+                "project": None,
+                "progress_write_error": "could not publish overview",
+            }
+            assert not dated.exists() and not index.exists()
+        else:
+            assert overview_event == {"project": None, "progress_written": [str(dated), str(index)]}
+            assert dated.read_bytes() == index.read_bytes()
+            assert f'href="{daily.relative_to(reports)}"' in index.read_text()
+
+    @pytest.mark.parametrize("writer", ["write_progress_reports", "write_progress_overview"])
+    def test_worker_termination_escapes(
+        self, ledger, data_dir, harness, monkeypatch, capsys, writer
+    ):
         def write(*args, **kwargs):
             raise commands.WorkerTerminated("stopping")
 
-        monkeypatch.setattr(progress_write, "write_progress_reports", write)
+        monkeypatch.setattr(progress_write, writer, write)
         worker, _ = make_supervisor(ledger, data_dir, harness, watch=True)
         with pytest.raises(commands.WorkerTerminated, match="stopping"):
             worker._sweep_worktrees()
@@ -1362,6 +1450,44 @@ class TestProgressReportSweep:
             signal.signal(signal.SIGTERM, previous)
         assert not ledger._get_conn().in_transaction
         assert not (data_dir / "reports").exists()
+        assert "progress_write_error" not in capsys.readouterr().out
+
+    def test_sigterm_during_overview_publication_cleans_temp_file(
+        self, ledger, data_dir, harness, monkeypatch, capsys
+    ):
+        worker, _ = make_supervisor(
+            ledger, data_dir, harness, watch=True, wall_clock=lambda: 86400.0
+        )
+        termination = commands.WorkerTerminated("terminated while publishing index")
+        reports = data_dir / "reports"
+        index = reports / "index.html"
+        dated = reports / "overview-1970-01-01.html"
+        staged = []
+        real_replace = Path.replace
+
+        def terminate(signum, frame):
+            raise termination
+
+        def replace(src, dest):
+            if dest == index:
+                staged.append(src)
+                assert src.is_file() and src.parent == reports and dated.is_file()
+                handler = signal.getsignal(signal.SIGTERM)
+                assert callable(handler) and handler is not terminate
+                handler(signal.SIGTERM, None)
+            return real_replace(src, dest)
+
+        monkeypatch.setattr(Path, "replace", replace)
+        previous = signal.signal(signal.SIGTERM, terminate)
+        try:
+            with pytest.raises(commands.WorkerTerminated) as caught:
+                worker._sweep_worktrees()
+            assert caught.value is termination
+            assert signal.getsignal(signal.SIGTERM) is terminate
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        assert len(staged) == 1 and not staged[0].exists()
+        assert list(reports.iterdir()) == [dated]
         assert "progress_write_error" not in capsys.readouterr().out
 
 
@@ -3781,8 +3907,16 @@ class TestWorkCommand:
         assert instance.run_config["subscriptions"] is subscriptions
         assert ledger.get_batch_job(job_id) == paused
         assert spawned == 0 and harness.batch_spawned == []
-        (event,) = events(capsys.readouterr().out)
+        overview, event = events(capsys.readouterr().out)
         assert event["scheduling_error"]
+        day = instance.last_progress_date - timedelta(days=1)
+        assert overview == {
+            "project": None,
+            "progress_written": [
+                str(data_dir / f"reports/overview-{day}.html"),
+                str(data_dir / "reports/index.html"),
+            ],
+        }
 
     def test_child_argv(self, tmp_path: Path):
         argv = commands._child_argv("/p1", data_dir=tmp_path, no_caps=True)

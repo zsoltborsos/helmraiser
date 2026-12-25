@@ -3,8 +3,16 @@
 from __future__ import annotations
 
 import json
-from typing import TypedDict, cast
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from string import Template
+from typing import TYPE_CHECKING, TypedDict, cast
 from unicodedata import category
+
+if TYPE_CHECKING:
+    from helmraiser.ledger.db import Ledger
+    from helmraiser.loop.structure_change import StructureChange
 
 
 class StructureNoteError(ValueError):
@@ -165,3 +173,94 @@ def validate_structure_note(value: object) -> StructureNote:
         if box_id in before and before[box_id] != cell:
             raise StructureNoteError(f"after.boxes[{index}].at: shared box moved")
     return cast(StructureNote, value)
+
+
+@dataclass(frozen=True)
+class _EligibleChange:
+    checkout: Path
+    endpoints: tuple[str, str]
+    structure: StructureChange
+    task_snapshot: str
+
+
+def _eligible_change(ledger: Ledger, run_id: str) -> _EligibleChange | None:
+    from helmraiser.loop.blinding import blinded
+    from helmraiser.loop.progress import _own_commit_range, _primary_checkout, _recorded_run_commits
+    from helmraiser.loop.structure_change import compare_structure
+
+    with ledger.read_snapshot():
+        run = ledger.get_run(run_id)
+        if run is None:
+            raise StructureNoteError("unknown run ID")
+        if blinded(ledger, run_id):
+            raise StructureNoteError("cannot write a structure note for an unpicked pair")
+        if run["status"] != "landed":
+            raise StructureNoteError("structure notes require a landed run")
+        task = ledger.get_task(run["task_id"])
+        if task is None:
+            raise StructureNoteError("the run's task snapshot is missing")
+        task_snapshot = task["snapshot"]
+        project = Path(run["project"])
+        commits = _recorded_run_commits(ledger, run)
+
+    checkout = _primary_checkout(project)
+    endpoints = _own_commit_range(checkout, commits)
+    if endpoints is None:
+        raise StructureNoteError("run commit range is missing")
+    structure = compare_structure(checkout, *endpoints)
+    if structure is None:
+        return None
+    if "unavailable" in structure:
+        raise StructureNoteError(f"structure unavailable: {structure['unavailable']}")
+    if not (
+        structure["links_added"] or structure["links_removed"] or structure["dependencies_added"]
+    ):
+        return None
+    return _EligibleChange(checkout, endpoints, structure, task_snapshot)
+
+
+_DIFF_LIMIT = 60_000
+
+
+def _build_prompt(eligible: _EligibleChange) -> str:
+    from helmraiser.loop.redact import redact_output
+    from helmraiser.loop.structure_change import structure_note_material
+    from helmraiser.task.project import expand_env
+    from helmraiser.utils.markdown import parse_frontmatter
+
+    task = parse_frontmatter(eligible.task_snapshot)
+    if task["error"]:
+        raise StructureNoteError("invalid task snapshot frontmatter")
+    env = task["frontmatter"].get("env", {})
+    if not isinstance(env, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in env.items()
+    ):
+        raise StructureNoteError("invalid task snapshot environment")
+    referenced = {
+        name: os.environ[name]
+        for value in env.values()
+        for name in Template(value).get_identifiers()
+        if name in os.environ
+    }
+    expanded = expand_env(env, referenced)
+    expanded_values = set(expanded.values())
+    secrets = {
+        **{
+            f"{name} (environment)": value
+            for name, value in referenced.items()
+            if value not in expanded_values
+        },
+        **{f"{name} (literal)": value for name, value in env.items() if value != expanded[name]},
+        **expanded,
+    }
+    parts, patch = structure_note_material(eligible.checkout, *eligible.endpoints)
+    diff = redact_output(patch.decode("utf-8", errors="replace"), secrets)
+    return json.dumps(
+        {
+            "parts": parts,
+            "structure": eligible.structure,
+            "task_body": redact_output(task["body"], secrets),
+            "diff": diff[:_DIFF_LIMIT],
+            "diff_truncated": "Diff cut at 60,000 characters." if len(diff) > _DIFF_LIMIT else None,
+        }
+    )

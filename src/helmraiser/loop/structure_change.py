@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import tomllib
 from pathlib import Path
@@ -14,7 +15,10 @@ from helmraiser.loop.architecture import (
     ArchitectureMapError,
     ArchitectureMapMissing,
     _architecture_from_tree,
+    _assign_files,
     _map_blob_oid,
+    _parse_map,
+    _read_blobs,
     _read_source_blobs,
     _read_tree,
 )
@@ -31,6 +35,10 @@ _NAME_SEPARATORS = re.compile(r"[-_.]+")
 class _PartRef(TypedDict):
     id: str
     name: str
+
+
+class _PartSummary(_PartRef):
+    summary: str
 
 
 class _FileChange(TypedDict):
@@ -164,8 +172,7 @@ def _compare_relevant(repo: Path, before: str, after: str) -> StructureResult:
     return change if any(change.values()) else None
 
 
-def compare_structure(repo: Path, before: str, after: str) -> StructureResult:
-    """Return structure facts, no change, or a reason the range could not be compared."""
+def _changed_paths(repo: Path, before: str, after: str) -> list[bytes] | None:
     raw = _git(
         repo,
         "diff",
@@ -179,12 +186,18 @@ def compare_structure(repo: Path, before: str, after: str) -> StructureResult:
         f"{after}^{{commit}}",
         "--",
     )
-    if raw is None:
+    return None if raw is None else raw.split(b"\0")
+
+
+def compare_structure(repo: Path, before: str, after: str) -> StructureResult:
+    """Return structure facts, no change, or a reason the range could not be compared."""
+    paths = _changed_paths(repo, before, after)
+    if paths is None:
         return {"unavailable": "cannot read run commit range"}
     if not any(
         path.endswith(b".py")
         or any(path == metadata or path.startswith(metadata + b"/") for metadata in _METADATA_PATHS)
-        for path in raw.split(b"\0")
+        for path in paths
     ):
         return None
     try:
@@ -195,3 +208,56 @@ def compare_structure(repo: Path, before: str, after: str) -> StructureResult:
         return {"unavailable": "cannot read committed trees or files"}
     except _ManifestError:
         return {"unavailable": "invalid committed pyproject.toml"}
+
+
+def _exact_pathspec(path: str) -> str:
+    # Force glob matching even for plain names: a literal pathspec also matches
+    # descendants when a file at that path is replaced by a directory.
+    stem, dot, extension = path.rpartition(".")
+    assert dot and extension in ("py", "toml")
+    escaped = re.sub(r"([\\*?\[\]])", r"\\\1", stem)
+    return f":(top,glob){escaped}[.]{extension}"
+
+
+def structure_note_material(
+    repo: Path, before: str, after: str
+) -> tuple[list[_PartSummary], bytes]:
+    """Read part summaries and the selected patch from the same trees as the facts."""
+    after_tree = _read_tree(repo, after)
+    before_tree = _read_tree(repo, before)
+    map_oid = _map_blob_oid(repo, after, after_tree)
+    parts, _ = _parse_map(_read_blobs(repo, [map_oid])[map_oid])
+    before_files, _, _ = _assign_files(before_tree, parts)
+    after_files, _, _ = _assign_files(after_tree, parts)
+    scope = before_files.keys() | after_files.keys() | {_MANIFEST_PATH}
+    changed = _changed_paths(repo, before, after)
+    if changed is None:
+        raise ProgressProjectError("cannot read run commit range")
+    pathspecs = [_exact_pathspec(path) for raw in changed if (path := os.fsdecode(raw)) in scope]
+    patches = []
+    for i in range(0, len(pathspecs), 16):
+        patch = _git(
+            repo,
+            f"--attr-source={after}",
+            "diff",
+            "--patch",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-relative",
+            "--submodule=short",
+            "--ignore-submodules=none",
+            before,
+            after,
+            "--",
+            *pathspecs[i : i + 16],
+        )
+        if patch is None:
+            raise ProgressProjectError("cannot read run patch")
+        patches.append(patch)
+    summaries = [
+        _PartSummary(id=key, name=part["name"], summary=part["summary"])
+        for key, part in parts.items()
+    ]
+    return summaries, b"".join(patches)

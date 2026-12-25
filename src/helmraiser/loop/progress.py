@@ -321,6 +321,14 @@ def _last_iteration_commit(ledger: Ledger, run_id: str) -> str | None:
     return _oid(row[0]) if row is not None else None
 
 
+def _recorded_run_commits(ledger: Ledger, run: dict[str, Any]) -> _RunCommits:
+    return _RunCommits(
+        _oid(run["base_commit"]),
+        _oid(run["head_commit"]),
+        _last_iteration_commit(ledger, run["run_id"]),
+    )
+
+
 def _own_commit_range(project: Path, commits: _RunCommits) -> tuple[str, str] | None:
     base, head, reviewed = commits
     if base and reviewed:
@@ -669,11 +677,7 @@ def build_progress(
                 if timestamp is None:
                     continue
                 if not trend_only:
-                    run_commits[run_id] = _RunCommits(
-                        _oid(run["base_commit"]),
-                        _oid(run["head_commit"]),
-                        _last_iteration_commit(ledger, run_id),
-                    )
+                    run_commits[run_id] = _recorded_run_commits(ledger, run)
                 if not cutoff <= timestamp <= through:
                     continue
                 if not trend_only:

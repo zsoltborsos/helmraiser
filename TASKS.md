@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-65
+Next free ID: T-67
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -200,13 +200,36 @@ whose styles it reuses.
 
 **Acceptance:** daily and weekly pages match the design, and nothing they show today is lost.
 
-### T-64 Show each project's architecture and explain changes to it
+### T-64 Show a map of a project's main parts (`architecture-map-page`)
 - Status: next
 - Updated: 2026-12-25
-- Summary: A map of each project's main parts, and a short illustrated note when a change alters them.
+- Summary: A page per project shows its main parts, how they connect and where the week's changes went.
 
-**Evidence:** asked for by the owner on 2026-12-25. In a trial, reading the import links took
-under a second per project; of 102 recent landed tasks, 5 added a file and none changed how
-the main parts connect, so a change note must appear only when something changed.
+**Evidence:** agreed by the owner from a mock-up on 2026-12-25
+([design](docs/design/architecture-map.md)). The brief is written; queue it after T-63 lands, whose
+styles and pages it builds on.
 
-**Acceptance:** the owner agrees a mock-up of the map and of one change note before any build.
+**Acceptance:** this repository's page is written daily from its code, and adding a source file
+without placing it on the map fails the suite.
+
+### T-65 Show on the progress pages when a landed run changed the structure
+- Status: next
+- Updated: 2026-12-25
+- Summary: Pages name new files and new connections between parts; no model is involved.
+
+**Evidence:** of the last 80 landed runs here, 8 changed which parts import each other and 9 only
+added or removed a file; review does not call this out. Follows T-64.
+
+**Acceptance:** a run that adds a connection between two parts shows it on that day's pages, and a
+run that changes no structure adds nothing.
+
+### T-66 Explain a structure change with a short note and a before-and-after picture
+- Status: next
+- Updated: 2026-12-25
+- Summary: When a change alters how parts connect, a short illustrated note explains it.
+
+**Evidence:** the owner wants changes explained, not only listed; imports cannot show ideas such as
+a lock or an hourly check. Follows T-65.
+
+**Acceptance:** one separate `pi` session writes the note after landing, only when the structure
+changed; a bad answer leaves the facts from T-65 in place.

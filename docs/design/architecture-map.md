@@ -1,0 +1,55 @@
+# Architecture map and change notes
+
+Agreed with the owner on 2026-12-25 from a [mock-up](progress-pages/architecture.html) built from
+this repository. Follows [Progress pages](progress-pages.md) and uses the same look.
+
+## What the owner gets
+
+- **A map per project:** the main parts, one line on what each does, how work flows between them,
+  and which parts the week's landed changes touched.
+- **A change note**, only when a landed run changed the structure: what changed, in two or three
+  sentences, with a small before-and-after picture.
+
+## Parts are named, not guessed
+
+A map drawn from folders is unreadable: here one folder holds almost half the files and connects to
+nearly everything. So a project describes its parts once, in a tracked file,
+`docs/architecture/map.toml`: name, one line, file patterns, position, and the few labelled arrows
+that show how work flows. A project without that file has no map. It is tracked so that a change can
+update it in the same commit, and so that an old commit can be read.
+
+Everything else is read from the code: files per part, imports between parts, and how busy each
+part was. The page says which of the two a reader is looking at. A file that matches no part is
+listed as unplaced, never dropped.
+
+Trial on this repository: of the last 80 landed runs, 8 changed which parts import each other and 9
+only added or removed a file.
+
+## What counts as a structure change
+
+Compared between a landed run's merge base and its own last commit, both read with the newer map
+file:
+
+1. an import between two parts that had none, or the last one removed;
+2. a source file added or removed;
+3. a new direct dependency in the project's manifest;
+4. a new ledger schema version, or the project's equivalent when its map file names one.
+
+Kinds 1 and 2 come first. An import that makes two parts depend on each other for the first time is
+marked, because that is easy to miss in review.
+
+## Who writes the words
+
+The facts and the map need no model. The sentences and the before-and-after picture do: the
+picture shows ideas, such as a lock or an hourly check, that imports do not. One short, separate `pi`
+session writes both after the run has landed, and only when rule 1, 3 or 4 fires. It is separate from
+the reviewer so that it cannot affect a verdict. It returns boxes and arrows as data, Helmraiser
+checks them against limits and draws them, and an invalid answer leaves the note with facts only.
+
+## Order
+
+1. The map, for this repository (T-64).
+2. Structure facts on the progress pages, without a model (T-65).
+3. The written note and picture (T-66).
+4. Other projects: a model drafts each map file and the owner approves it. TypeScript needs its path
+   aliases read from the project's configuration.

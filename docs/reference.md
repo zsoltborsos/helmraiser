@@ -3026,7 +3026,8 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser stats [--since 24h\|7d\|30d\|90d\|all] [--project PATH] [--json]` | Read-only run outcomes (including rejected pair arms), review breakdowns, cost, quality, latency, scout funnel, draft triage agreement and weekly trends |
 | `helmraiser report [--since 24h\|7d\|30d] [--models [--by model\|setup\|pool]] [--json]` | Morning report: Landed, Awaiting your approval, Failed, Cost; `--models` appends a table grouped by implement model, whole setup, or implement model, task size, risk and pool control |
 | `helmraiser progress <repo> [--since 24h\|7d\|30d] [--json\|--html] [--data-dir PATH]` | What moved one project: runs and spend by source, scout drafts and triage, other commits, and changes to the committed plan |
-| `helmraiser progress --write [<repo>] [--json] [--data-dir PATH]` | Writes daily and weekly pages for active projects and, without `<repo>`, a daily overview |
+| `helmraiser progress --write [<repo>] [--json] [--data-dir PATH]` | Writes project progress pages, refreshes architecture maps and, without `<repo>`, writes a daily overview |
+| `helmraiser architecture <repo> [--json\|--html\|--check] [--data-dir PATH]` | Shows the project's [architecture map](#project-architecture) from committed Python or checks its file placement |
 | `helmraiser preflight <repo> [--no-wait] [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
 | `helmraiser ledger compact [--no-vacuum] [--no-run-files] [--json] [--data-dir PATH]` | Manually slims stored pi tool results and vacuums the ledger with the worker stopped (see [Compacting the ledger](#compacting-the-ledger)) |
@@ -3174,8 +3175,14 @@ digits of SHA-256 of the project path as stored in the ledger:
 - `daily-<YYYY-MM-DD>.html`: the previous UTC day, midnight to midnight.
 - `weekly-<YYYY>-W<ww>.html`: the previous ISO week, Monday 00:00 UTC to the next Monday
   00:00 UTC. The filename uses the ISO week-year and week of the completed week.
+- `architecture.html`: the current map from the primary checkout's `HEAD`, with activity
+  measured through the time of the pass. It is refreshed before the dated pages, even when
+  both dated windows are quiet or their pages already exist. Newly written project pages
+  link to an existing regular `architecture.html` file; dated pages already on disk are
+  unchanged. A missing map skips publication, and a failure is reported separately in the
+  project's `error` without stopping its dated pages. Neither case deletes a previous map.
 
-Written windows include the start and exclude the end. They omit in-flight runs, which
+Written daily and weekly windows include the start and exclude the end. They omit in-flight runs, which
 only describe the present. Both pages chart scout and manual landings over the seven UTC days
 ending at the window's exclusive end. The weekly page groups landings by UTC date, newest
 first, with each day folded under its date, count and whole-run cost. Its folded “Weekly trend”
@@ -3185,7 +3192,7 @@ The share worth queueing is queued by hand divided by the sum of queued by hand,
 owner-dropped. It is blank when that sum is zero. Automatic closures are excluded because they
 were already counted when reported.
 
-A missing project page is written only if the window contains a landing, a reported or dropped
+A missing dated project page is written only if the window contains a landing, a reported or dropped
 draft to show, a committed issue or task change, or another commit. Triage agreement, spend and
 earlier chart activity do not make a window active. Existing pages are skipped, never deleted,
 even if the window would now be quiet.
@@ -3238,8 +3245,54 @@ suppress project results. The command exits 1 on error, after printing the full 
 project processing completed.
 
 Reports are private local files in mode `0700` directories, written atomically and never
-committed by Helmraiser. Existing project pages are skipped before building their reports.
-Each pass considers only the previous day and previous week; there is no backfill or per-run page.
+committed by Helmraiser. Existing dated project pages are skipped before building their reports.
+Dated publication considers only the previous day and previous week; there is no backfill or
+per-run page.
+
+### Project architecture
+
+```bash
+helmraiser architecture <repo>
+helmraiser architecture <repo> --json
+helmraiser architecture <repo> --html > architecture.html
+helmraiser architecture <repo> --check
+```
+
+The command reads the map and Python files from `HEAD` in the named checkout, including a linked
+worktree or a subdirectory. Uncommitted and staged edits do not appear. Text is the default;
+`--json` returns data and `--html` writes a self-contained SVG map with foldable part details.
+These modes open the ledger read-only and use the canonical primary checkout path for its project
+key. Choose the ledger with `--data-dir PATH` (otherwise `$HELMRAISER_DATA_DIR` or
+`~/.helmraiser`). A missing ledger or a default ledger hidden by the sandbox leaves activity
+unavailable; it does not prevent reading the map. No ledger is created.
+
+`--check` does not open the ledger. It exits 0 for a valid map with no unplaced files or stale
+patterns, or 1 with the placement diagnostics or a keyed error. A file that fails to parse is
+listed in reports, but does not by itself fail the check. A missing committed map prints a plain
+message and exits 2 in every mode. Other map and read errors exit 1 (`--json` emits an error object).
+
+Define parts and arrows in the committed UTF-8 `docs/architecture/map.toml`. See
+[Helmraiser's map](architecture/map.toml) for a complete example:
+
+- `[parts.ID]`: 1–16 parts, with IDs of 1–48 ASCII letters, digits, underscores or hyphens.
+  Each requires `name` (up to 64 characters), `summary` (up to 160), `at = [column, row, width]`,
+  and a nonempty `files` array. Use zero-based columns and rows, positive widths and
+  nonoverlapping positions inside the four-column grid. Optional `shared = true` puts the
+  part at the bottom of the map and omits its arrows.
+- `[[flows]]`: up to 24 arrows, each with `from` and `to` part IDs and an optional `label`
+  (up to 64 characters). These arrows describe how work flows, not which parts import each other.
+- File patterns are case-sensitive, repo-relative `.py` paths or directory paths ending in `/**`,
+  up to 512 characters. An exact path wins over a directory match. Two different parts may not
+  claim the same file at the same rank. Tracked regular Python files under those directories
+  (including the parent directories of exact paths) are checked for placement. Unclaimed files
+  are unplaced; patterns matching no such file are stale. A shadowed match is not stale.
+
+Import counts come from Python syntax, including imports inside functions. Relative imports and
+`from package import module` resolve against committed Python files, not installed packages.
+A name re-exported by a package counts as a link to its `__init__.py`. Each directed file pair
+counts once, grouped by the two parts involved. The activity count is the number of runs that
+landed in the seven days through the report time and touched the part in their own Git range.
+Each run counts once per part; ranges that could not be read are reported separately.
 
 ### Compacting the ledger
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -11,14 +12,21 @@ from string import punctuation, whitespace
 from typing import Any
 
 from helmraiser.loop.progress import drafts_without_landings
-from helmraiser.loop.progress_style import _text, document, landed_item
+from helmraiser.loop.progress_style import (
+    LandedDay,
+    _text,
+    day_bars,
+    document,
+    full_date,
+    landed_item,
+)
 
 
 def _minute(timestamp: str) -> str:
     return datetime.fromisoformat(timestamp).astimezone(UTC).strftime("%Y-%m-%d %H:%M")
 
 
-def _headline(data: dict[str, Any]) -> str:
+def _headline(data: dict[str, Any], trend: Sequence[ProgressTrendDay]) -> str:
     h = data["headline"]
     window = data["window"]
     project = data["project"]
@@ -29,18 +37,32 @@ def _headline(data: dict[str, Any]) -> str:
         if "runs_in_flight" in h
         else ""
     )
-    return f"""<header class="band top"><div class="in hero"><div>
+    figures = f"<div><dt>Run spend in the window</dt><dd>${sum(by_source.values()):.2f}</dd></div>"
+    chart = ""
+    if trend:
+        days = [
+            LandedDay(row.day, row.scout_runs_landed, row.runs_landed - row.scout_runs_landed)
+            for row in trend
+        ]
+        figures += (
+            f"<div><dt>Landed in 7 days</dt><dd>{sum(row.runs_landed for row in trend)}</dd></div>"
+            f"<div><dt>Run spend in 7 days</dt><dd>${sum(row.run_cost_usd for row in trend):.2f}</dd></div>"
+        )
+        chart = f"""<div>{day_bars(days)}<p class="key"><i class="s" aria-hidden="true"></i>Scout
+<i class="m" aria-hidden="true"></i>Manual</p></div>"""
+    layout = "in hero" if chart else "in"
+    return f"""<header class="band top"><div class="{layout}"><div>
 <p class="date">{_text(window['since'])}: {_minute(window['from'])} to {_minute(window['to'])} (UTC)</p>
 <p class="note">{_text(project)}</p>
 <h1>{_text(Path(project).name or project)}: {_text(h['runs_landed'])} landed</h1>
-<dl class="nums"><div><dt>Run spend in the window</dt><dd>${sum(by_source.values()):.2f}</dd></div></dl>
+<dl class="nums">{figures}</dl>
 <p class="note">Run spend: {_text(spend)}</p>
 <p class="note">Drafts: {_text(h['drafts_proposed'])} proposed, {_text(h['drafts_queued_by_hand'])} queued by hand,
 {_text(h['drafts_reported'])} reported, {_text(h['drafts_dropped'])} dropped,
 {_text(h['drafts_auto_closed'])} closed automatically</p>
 {in_flight}
 <p class="note">Triage: {_text(h['triage_sessions'])} sessions, ${h['triage_cost_usd']:.4f}</p>
-</div></div></header>"""
+</div>{chart}</div></header>"""
 
 
 def _band(content: str, *, soft: bool = False) -> str:
@@ -59,6 +81,25 @@ def _list(rows: Iterable[str]) -> str:
 
 def _fold(title: str, content: str) -> str:
     return f"<details><summary>{_text(title)}</summary>\n{content}</details>" if content else ""
+
+
+def _landed_section(runs: list[dict[str, Any]], *, weekly: bool) -> str:
+    if not weekly:
+        return _section("What landed", "\n".join(map(landed_item, runs)))
+    groups: dict[date, list[dict[str, Any]]] = defaultdict(list)
+    for run in runs:
+        day = datetime.fromisoformat(run["landed_at"]).astimezone(UTC).date()
+        groups[day].append(run)
+    rows = []
+    for day in sorted(groups, reverse=True):
+        group = groups[day]
+        cost = sum(run["cost_usd"] for run in group)
+        items = "\n".join(map(landed_item, group))
+        rows.append(
+            f'<details class="day"><summary>{_text(full_date(day))}: {len(group)} landed, '
+            f"${cost:.2f}</summary>\n{items}</details>"
+        )
+    return _section("What landed", "\n".join(rows))
 
 
 def _in_flight(run: dict[str, Any]) -> str:
@@ -188,28 +229,29 @@ def _trend_table(trend: Sequence[ProgressTrendDay]) -> str:
         )
         rows.append("<tr>" + "".join(f"<td>{_text(value)}</td>" for value in cells) + "</tr>")
     body = "\n".join(rows)
-    return f"""<section>
-<h2>Weekly trend</h2>
-<div class="trend">
+    return _fold(
+        "Weekly trend",
+        f"""<div class="trend">
 <table>
 <thead><tr>{headers}</tr></thead>
 <tbody>
 {body}
 </tbody>
 </table>
-</div>
-</section>"""
+</div>""",
+    )
 
 
 def render_progress_html(
     data: dict[str, Any], *, trend: Sequence[ProgressTrendDay] | None = None
 ) -> str:
     """Render the data returned by build_progress, without reading or writing files."""
+    weekly = "in_flight" not in data and data["window"]["since"] == "7d"
     activity = "\n".join(
         filter(
             None,
             (
-                _band(_section("What landed", "\n".join(map(landed_item, data["landed"])))),
+                _band(_landed_section(data["landed"], weekly=weekly)),
                 _band(_section("In flight", "\n".join(map(_in_flight, data.get("in_flight", []))))),
                 _band(
                     _section("Issues and tasks that changed", _list(_plan_items(data["plan"]))),
@@ -236,10 +278,11 @@ def render_progress_html(
             (
                 activity or _band("<p>Nothing moved in the window.</p>"),
                 _band(_triage(data["triage"])),
-                _band(_trend_table(trend)) if trend is not None else "",
+                _band(_trend_table(trend)) if weekly and trend else "",
             ),
         )
     )
     return document(
-        f"Project progress — {data['project']}", f"<main>\n{_headline(data)}\n{content}\n</main>"
+        f"Project progress — {data['project']}",
+        f"<main>\n{_headline(data, trend or ())}\n{content}\n</main>",
     )

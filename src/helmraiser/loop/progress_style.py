@@ -80,6 +80,8 @@ _STYLE = """
   .mute, .note { color: var(--mute); font-size: 15px; }
   details > summary { cursor: pointer; }
   details > summary:hover { text-decoration: underline; }
+  .day { border-top: 1px solid var(--rule); }
+  .day > summary { padding: 11px 0; font-weight: 600; }
   .run { border-top: 1px solid var(--rule); }
   .run summary {
     display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; gap: 12px;

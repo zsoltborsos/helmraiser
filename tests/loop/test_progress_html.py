@@ -70,6 +70,7 @@ def report() -> dict[str, Any]:
             {
                 "run_id": "scout-run",
                 "task_id": "scout-task",
+                "landed_at": "2026-12-20T08:30:00+00:00",
                 "title": "Build progress",
                 "source": "scout",
                 "why": "See what moved.",
@@ -83,6 +84,7 @@ def report() -> dict[str, Any]:
             {
                 "run_id": "manual-run",
                 "task_id": "manual-task",
+                "landed_at": "2026-12-20T00:00:00+00:00",
                 "title": "Document progress",
                 "source": "manual",
                 "why": "",
@@ -239,6 +241,7 @@ def test_progress_html_sections_and_content(report: dict[str, Any]) -> None:
     assert html.count("Why:") == 1
     assert html.count("PR:") == 1
     assert "Nothing moved" not in html
+    assert "<svg" not in html and "<table" not in html and '<p class="key">' not in html
 
 
 def test_progress_html_escapes_values_and_limits_links(report: dict[str, Any]) -> None:
@@ -396,9 +399,16 @@ def test_progress_html_empty_window(report: dict[str, Any], with_triage: bool) -
         assert "Triage agreement to date" not in html
 
 
-def test_progress_html_historical_trend(report: dict[str, Any]) -> None:
+def _historical(report: dict[str, Any], *, weekly: bool = False) -> None:
     del report["in_flight"]
     del report["headline"]["runs_in_flight"]
+    if weekly:
+        report["window"]["since"] = "7d"
+        report["window"]["from"] = "2026-12-14T00:00:00+00:00"
+
+
+def test_progress_html_historical_trend(report: dict[str, Any]) -> None:
+    _historical(report, weekly=True)
     original = deepcopy(report)
     day = ProgressTrendDay(date(2026, 12, 14), 2, 0.6, 1, 0, 0, 0, 1, None)
     tomorrow = replace(day, day=date(2026, 12, 15), drafts_reported=1, share_worth_queueing=0.0)
@@ -408,7 +418,11 @@ def test_progress_html_historical_trend(report: dict[str, Any]) -> None:
     assert report == original
     assert "<h1>project: 2 landed</h1>" in html
     assert "in flight" not in html.lower()
-    assert html.index("<summary>Triage agreement</summary>") < html.index("<h2>Weekly trend</h2>")
+    assert "<svg" in html
+    summary = "<details><summary>Weekly trend</summary>"
+    assert html.index("<summary>Triage agreement</summary>") < html.index(summary)
+    table = html.split(summary, 1)[1].split("</details>", 1)[0]
+    assert "<table>" in table
     for heading in (
         "UTC date",
         "Runs landed",
@@ -420,10 +434,64 @@ def test_progress_html_historical_trend(report: dict[str, Any]) -> None:
         "Closed automatically",
         "Share worth queueing",
     ):
-        assert f'<th scope="col">{heading}</th>' in html
-    assert "<td>2026-12-14</td><td>2</td><td>$0.6000</td>" in html
-    assert "<td>1</td><td></td></tr>" in html
-    assert "<td>1</td><td>0.0%</td></tr>" in html
+        assert f'<th scope="col">{heading}</th>' in table
+    assert (
+        "<td>2026-12-14</td><td>2</td><td>$0.6000</td><td>1</td><td>0</td>"
+        "<td>0</td><td>0</td><td>1</td><td></td></tr>" in table
+    )
+    assert "<td>1</td><td>0.0%</td></tr>" in table
+    assert table.index("2026-12-14") < table.index("2026-12-15")
+
+
+def test_progress_html_daily_chart_without_table(report: dict[str, Any]) -> None:
+    _historical(report)
+    day = ProgressTrendDay(date(2026, 12, 14), 0, 0.0, 0, 0, 0, 0, 0, None)
+    trend = [replace(day, day=day.day + timedelta(days=i)) for i in range(7)]
+    trend[-2] = replace(trend[-2], runs_landed=1, run_cost_usd=0.1)
+    trend[-1] = replace(trend[-1], runs_landed=3, run_cost_usd=0.6, scout_runs_landed=2)
+
+    html = render_progress_html(report, trend=trend)
+    header, _, activity = html.partition("</header>")
+
+    assert "<svg" in header and "<svg" not in activity
+    assert "Saturday 19 December 2026: 0 scout, 1 manual" in header
+    assert "Sunday 20 December 2026: 2 scout, 1 manual" in header
+    assert "</i>Scout" in header and "</i>Manual" in header
+    assert "<dt>Landed in 7 days</dt><dd>4</dd>" in header
+    assert "<dt>Run spend in 7 days</dt><dd>$0.70</dd>" in header
+    assert '<details class="day">' not in activity
+    assert "<table" not in html and "Weekly trend" not in html
+    assert "<svg" not in render_progress_html(report, trend=[])
+
+
+def test_progress_html_weekly_landings_grouped_by_utc_day(report: dict[str, Any]) -> None:
+    _historical(report, weekly=True)
+    scout, manual = report["landed"]
+    earlier = dict(
+        manual,
+        run_id="earlier",
+        title="Landed just before midnight UTC",
+        cost_usd=0.4,
+        landed_at="2026-12-20T00:59:59+01:00",  # Still Saturday in UTC.
+    )
+    report["landed"] = [earlier, scout, manual]
+    report["headline"]["runs_landed"] = 3
+
+    html = render_progress_html(report)
+
+    days = re.findall(
+        r'<details class="day"><summary>(.*?)</summary>(.*?)</details>(?=\n<details class="day"|</section>)',
+        html,
+        re.S,
+    )
+    sunday, saturday = days
+    assert sunday[0] == "Sunday 20 December 2026: 2 landed, $0.30"
+    assert sunday[1].count('<details class="run">') == 2
+    assert sunday[1].index("Build progress") < sunday[1].index("Document progress")
+    assert saturday[0] == "Saturday 19 December 2026: 1 landed, $0.40"
+    assert saturday[1].count('<details class="run">') == 1
+    assert "Landed just before midnight UTC" in saturday[1]
+    assert "<svg" not in html and "<table" not in html
 
 
 def test_shared_day_bars() -> None:

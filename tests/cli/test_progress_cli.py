@@ -258,6 +258,8 @@ def test_progress_json_and_text(
     assert "<span>Build the report</span><em>$0.20</em></summary>" in html.stdout
     assert f'<a href="{url}">{url}</a>' in html.stdout
     assert "(unwanted) (closed automatically) — Closed by triage" in html.stdout
+    for absent in ("<svg", "<table", "Weekly trend", '<details class="day">'):
+        assert absent not in html.stdout
     assert not default_dir.exists()
 
 
@@ -427,7 +429,7 @@ def test_progress_write_selected_data_dir_and_project(
         assert daily.parent.parent == weekly.parent.parent == data_dir / "reports"
         assert daily.name.startswith("daily-") and weekly.name.startswith("weekly-")
         assert "<!doctype html>" in daily.read_text(encoding="utf-8")
-        assert "<h2>Weekly trend</h2>" in weekly.read_text(encoding="utf-8")
+        assert "<details><summary>Weekly trend</summary>" in weekly.read_text(encoding="utf-8")
     overview = entries[-1]
     dated, index = map(Path, overview["written"])
     assert overview["error"] is None and overview["skipped"] == []

@@ -91,6 +91,8 @@ def structure_note(
             row = commands._find_run(ledger, run, as_json=as_json, failure=_structure_note_failure)
             run_id = str(row["run_id"])
             result = generate_structure_note(ledger, run_id)
+    except typer.Exit:
+        raise
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
         _structure_note_failure(str(exc), as_json=as_json, code=commands.EXIT_ERROR)
     except KeyboardInterrupt:

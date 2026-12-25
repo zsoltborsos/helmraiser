@@ -10,9 +10,12 @@ from typer.testing import CliRunner
 from helmraiser.cli import architecture_commands, commands
 from helmraiser.cli.app import app
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop import architecture
+from helmraiser.loop import architecture, spend
+from helmraiser.pi import adapter as pi_adapter
 from tests.loop.test_architecture import FLOW, PART, SECOND, _commit_map, _put
 from tests.loop.test_progress import NOW, _git, _seed_run, _seed_task
+from tests.loop.test_structure_note import SAMPLE, _note_run
+from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 runner = CliRunner()
 
@@ -207,3 +210,97 @@ def test_helmraiser_own_committed_map_passes_check() -> None:
     root = Path(__file__).resolve().parents[2]
     result = runner.invoke(app, ["architecture", str(root), "--check"])
     assert result.exit_code == 0, result.output
+
+
+def test_structure_note_help(monkeypatch) -> None:
+    monkeypatch.setenv("COLUMNS", "120")
+    result = runner.invoke(app, ["structure-note", "--help"])
+    assert result.exit_code == 0, result.output
+    output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    for value in ("RUN", "--json", "--data-dir"):
+        assert value in output
+
+
+def test_structure_note_attempts(tmp_project, tmp_path, monkeypatch) -> None:
+    from helmraiser import config
+
+    directory = tmp_path / "ledger"
+    with Ledger(directory / "helmraiser.db") as ledger:
+        run = _note_run(ledger, tmp_project, "dependency")
+    monkeypatch.setattr(
+        config,
+        "load_config",
+        lambda: {"profiles": {"review": "test/reviewer"}, "subscriptions": {}},
+    )
+    monkeypatch.setattr(spend, "live_for", lambda *_: {})
+    note = {**SAMPLE, "title": "[bold] The note stays plain"}
+    adapter = ScriptedPiAdapter(
+        {
+            "structure_note": [
+                PiScript(final_text=json.dumps(note)),
+                PiScript(final_text="private model reply"),
+                PiScript(final_text=json.dumps(note)),
+            ]
+        }
+    )
+    monkeypatch.setattr(pi_adapter, "PiJsonAdapter", lambda **_: adapter)
+    args = ["structure-note", run[:5], "--data-dir", str(directory)]
+    result = runner.invoke(app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload == {
+        "run_id": run,
+        "outcome": "succeeded",
+        "model": "test/reviewer",
+        "cost_usd": 0.0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "note": note,
+    }
+    failed = runner.invoke(app, [*args, "--json"])
+    assert failed.exit_code != 0 and "private model reply" not in failed.output
+    failure_payload = json.loads(failed.stdout)
+    assert failure_payload == {
+        "run_id": run,
+        "outcome": "failed",
+        "model": "test/reviewer",
+        "cost_usd": 0.0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "error": "reply: invalid JSON",
+    }
+    text = runner.invoke(app, args)
+    assert text.exit_code == 0, text.output
+    assert text.stdout == f'{note["title"]}\n{note["text"]}\n'
+    with Ledger(directory / "helmraiser.db") as ledger:
+        events = ledger.events(run, types=("structure_note",))
+        assert [event["payload"] for event in events] == [
+            {key: value for key, value in item.items() if key != "run_id"}
+            for item in (payload, failure_payload, payload)
+        ]
+
+
+def test_structure_note_skips_and_refusals(tmp_project, tmp_path, monkeypatch) -> None:
+    directory = tmp_path / "ledger"
+    with Ledger(directory / "helmraiser.db") as ledger:
+        run = _note_run(ledger, tmp_project, "file")
+        other = _seed_run(
+            ledger, tmp_project, "open", ledger.get_run(run)["task_id"], status="awaiting_approval"
+        )
+    monkeypatch.setattr(
+        pi_adapter, "PiJsonAdapter", lambda **_: pytest.fail("unexpected Pi adapter")
+    )
+    options = ["--data-dir", str(directory)]
+    skipped = runner.invoke(app, ["structure-note", run, *options])
+    assert skipped.exit_code == 0, skipped.output
+    assert skipped.stdout == "Skipped: no added or removed connections or new dependencies.\n"
+    for ref, message in [
+        (other, "structure notes require a landed run"),
+        ("typo", "unknown run: typo"),
+    ]:
+        result = runner.invoke(app, ["structure-note", ref, "--json", *options])
+        assert result.exit_code != 0
+        assert json.loads(result.stdout) == {"error": message}
+    with Ledger(directory / "helmraiser.db") as ledger:
+        assert ledger.events(run, types=("structure_note",)) == []
+        assert ledger.events(other, types=("structure_note",)) == []

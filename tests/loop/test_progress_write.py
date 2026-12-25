@@ -15,6 +15,7 @@ from helmraiser.cli.commands import WorkerTerminated
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import progress, progress_overview, progress_write
 from helmraiser.loop.progress_write import write_progress_overview, write_progress_reports
+from tests.loop.test_architecture import PART, _commit_map
 from tests.loop.test_progress import _append_event_at, _commit_at, _git, _seed_run, _seed_task
 
 MONDAY = datetime(2021, 1, 4, tzinfo=UTC)
@@ -104,6 +105,156 @@ def test_write_daily_pages(
     assert {
         path: (path.read_bytes(), path.stat().st_mtime_ns) for path in all_pages
     } == original_pages
+
+
+def test_writer_replaces_architecture_and_links_new_progress_pages(
+    ledger: Ledger, data_dir: Path, tmp_project: Path, tmp_path: Path
+) -> None:
+    registered = tmp_path / "registered"
+    registered.symlink_to(tmp_project, target_is_directory=True)
+    task = _seed_project(ledger, registered, "work")
+    base = _git(tmp_project, "rev-parse", "HEAD")
+    _commit_map(tmp_project, PART, {"src/pkg/a.py": "pass\n"})
+    head = _commit_at(tmp_project, "Map and Python file", MONDAY.timestamp() - 60, amend=True)
+    (tmp_project / "README.md").write_text("Independent change in the completed windows\n")
+    published = _commit_at(tmp_project, "Independent progress", MONDAY.timestamp() - 30)
+    _seed_run(ledger, registered, "run", task, base_commit=base, head_commit=head, ended_at=NOW - 1)
+    daily = _daily(data_dir, registered)
+    weekly = daily.with_name("weekly-2020-W53.html")
+    page = daily.with_name("architecture.html")
+    [first] = write_progress_reports(ledger, data_dir, now=NOW)
+    assert first == {
+        "project": str(registered),
+        "written": [str(page), str(daily), str(weekly)],
+        "skipped": [],
+        "quiet": [],
+        "error": None,
+    }
+    link = '<a href="architecture.html">Architecture map</a>'
+    original_pages = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (daily, weekly)
+    }
+    assert all(link.encode() in html for html, _ in original_pages.values())
+    first_html = page.read_text(encoding="utf-8")
+    assert "First part" in first_html and published in first_html
+    assert "1 landed run in 7 days" in first_html
+
+    changed = _commit_map(tmp_project, PART.replace("First", "Renamed"))
+    [second] = write_progress_reports(ledger, data_dir, now=NOW)
+    assert second == {
+        "project": str(registered),
+        "written": [str(page)],
+        "skipped": [str(daily), str(weekly)],
+        "quiet": [],
+        "error": None,
+    }
+    current = page.read_text(encoding="utf-8")
+    assert "Renamed part" in current and "First part" not in current and changed in current
+    assert original_pages == {
+        path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (daily, weekly)
+    }
+
+    _git(tmp_project, "rm", "docs/architecture/map.toml")
+    _git(tmp_project, "commit", "-qm", "Remove the map")
+    [removed] = write_progress_reports(ledger, data_dir, now=NOW)
+    assert removed == {**second, "written": []}
+    assert page.read_text(encoding="utf-8") == current
+
+
+def test_writer_publishes_architecture_on_a_quiet_day(
+    ledger: Ledger, data_dir: Path, tmp_project: Path
+) -> None:
+    _seed_project(ledger, tmp_project, "work")
+    old = NOW - 10 * 86400
+    _commit_at(tmp_project, "Old initial commit", old, amend=True)
+    _commit_map(tmp_project, PART, {"src/pkg/a.py": "pass\n"})
+    head = _commit_at(tmp_project, "Old map commit", old, amend=True)
+    daily = _daily(data_dir, tmp_project)
+    page = daily.with_name("architecture.html")
+    assert write_progress_reports(ledger, data_dir, now=NOW) == [
+        {
+            "project": str(tmp_project),
+            "written": [str(page)],
+            "skipped": [],
+            "quiet": [str(daily), str(daily.with_name("weekly-2020-W53.html"))],
+            "error": None,
+        }
+    ]
+    assert set(page.parent.iterdir()) == {page}
+    assert head in page.read_text(encoding="utf-8")
+    assert stat.S_IMODE(page.stat().st_mode) == 0o600
+    assert stat.S_IMODE(page.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(page.parent.parent.stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("progress_fails", [False, True])
+def test_architecture_error_does_not_stop_progress_pages(
+    ledger: Ledger,
+    data_dir: Path,
+    tmp_project: Path,
+    tmp_path: Path,
+    git_init,
+    monkeypatch,
+    progress_fails: bool,
+) -> None:
+    later = tmp_path / "z-later"
+    later.mkdir()
+    git_init(later)
+    for project in (tmp_project, later):
+        _seed_project(ledger, project, "work")
+        _commit_map(project, PART, {"src/pkg/a.py": "pass\n"})
+        _commit_at(project, "Work in both windows", MONDAY.timestamp() - 60, amend=True)
+    daily = _daily(data_dir, tmp_project)
+    page = daily.with_name("architecture.html")
+    page.parent.parent.mkdir(mode=0o700)
+    page.parent.mkdir(mode=0o700)
+    page.write_text("previous map", encoding="utf-8")
+    replace = Path.replace
+
+    def fail_replacement(src: Path, dest: Path) -> Path:
+        if dest == page:
+            assert src.read_text(encoding="utf-8").startswith("<!doctype html>")
+            raise OSError("cannot replace map")
+        if progress_fails and dest == daily:
+            raise OSError("cannot replace daily page")
+        return replace(src, dest)
+
+    monkeypatch.setattr(Path, "replace", fail_replacement)
+    first, following = write_progress_reports(ledger, data_dir, now=NOW)
+    assert first["project"] == str(tmp_project)
+    expected = "architecture.html: cannot replace map"
+    if progress_fails:
+        assert first["error"] == expected + "; cannot replace daily page"
+        assert first["written"] == []
+    else:
+        assert first["error"] == expected
+        weekly = daily.with_name("weekly-2020-W53.html")
+        assert first["written"] == [str(daily), str(weekly)]
+        assert 'href="architecture.html"' in daily.read_text(encoding="utf-8")
+    assert page.read_text(encoding="utf-8") == "previous map"
+    assert list(page.parent.glob(".progress-*")) == []
+    assert following["project"] == str(later) and following["error"] is None
+    assert [Path(path).name for path in following["written"]] == [
+        "architecture.html",
+        "daily-2021-01-03.html",
+        "weekly-2020-W53.html",
+    ]
+
+
+def test_writer_does_not_link_a_symlink_as_architecture(
+    ledger: Ledger, data_dir: Path, tmp_project: Path
+) -> None:
+    _seed_project(ledger, tmp_project, "work")
+    _commit_at(tmp_project, "Work in both windows", MONDAY.timestamp() - 60, amend=True)
+    daily = _daily(data_dir, tmp_project)
+    page = daily.with_name("architecture.html")
+    page.parent.parent.mkdir(mode=0o700)
+    page.parent.mkdir(mode=0o700)
+    page.symlink_to(tmp_project / "README.md")
+    [entry] = write_progress_reports(ledger, data_dir, now=NOW)
+    assert entry["error"] is None and len(entry["written"]) == 2
+    assert 'href="architecture.html"' not in daily.read_text(encoding="utf-8")
+    assert page.is_symlink()
 
 
 def test_writer_uses_stored_symlink_key_for_ledger_activity(

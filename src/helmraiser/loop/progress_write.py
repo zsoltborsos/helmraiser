@@ -17,7 +17,12 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop.progress import build_progress, daily_progress_path, progress_projects
+from helmraiser.loop.progress import (
+    _primary_checkout,
+    build_progress,
+    daily_progress_path,
+    progress_projects,
+)
 from helmraiser.loop.progress_html import ProgressTrendDay, render_progress_html
 
 
@@ -81,6 +86,33 @@ def _seven_day_trend(ledger: Ledger, project: str, start: datetime) -> list[Prog
     return rows
 
 
+def _write_architecture_page(
+    ledger: Ledger, reports: Path, page: Path, repo: Path, *, project: str, now: float
+) -> bool:
+    from helmraiser.loop.architecture import (
+        ArchitectureMapMissing,
+        read_architecture,
+        with_architecture_activity,
+    )
+
+    try:
+        data = read_architecture(repo)
+    except ArchitectureMapMissing:
+        return False
+
+    from helmraiser.loop.architecture_html import render_architecture_html
+
+    data = with_architecture_activity(data, ledger, repo, project_key=project, now=now)
+    _write_page(reports, page, render_architecture_html(data, project=Path(project).name))
+    return True
+
+
+def _page_error(result: dict[str, Any], exc: Exception, *, prefix: str = "") -> None:
+    message = prefix + (str(exc) or type(exc).__name__)
+    previous = result["error"]
+    result["error"] = f"{previous}; {message}" if previous is not None else message
+
+
 def write_progress_reports(
     ledger: Ledger,
     data_dir: Path,
@@ -88,7 +120,7 @@ def write_progress_reports(
     now: float | None = None,
     scope: Callable[[str], bool] | None = None,
 ) -> list[dict[str, Any]]:
-    """Write missing progress pages for completed windows with visible activity."""
+    """Publish current architecture and missing progress pages with visible activity."""
     now = time.time() if now is None else now
     projects = progress_projects(ledger, now=now, scope=scope)
     midnight = datetime.fromtimestamp(now, UTC).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -118,6 +150,22 @@ def write_progress_reports(
                 for path, exists in ((daily, daily_exists), (weekly, weekly_exists))
                 if exists
             ]
+            primary = _primary_checkout(Path(project))
+            architecture = daily.with_name("architecture.html")
+            try:
+                if _write_architecture_page(
+                    ledger, reports, architecture, primary, project=project, now=now
+                ):
+                    result["written"].append(str(architecture))
+            except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
+                _page_error(result, exc, prefix="architecture.html: ")
+            has_architecture = False
+            try:
+                has_architecture = stat.S_ISREG(architecture.lstat().st_mode)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                _page_error(result, exc, prefix="architecture.html: ")
             trends: dict[datetime, list[ProgressTrendDay]] = {}
             for path, exists, since, end in (
                 (daily, daily_exists, "24h", midnight),
@@ -140,10 +188,13 @@ def write_progress_reports(
                     continue
                 if end not in trends:
                     trends[end] = _seven_day_trend(ledger, project, end - timedelta(days=7))
-                _write_page(reports, path, render_progress_html(data, trend=trends[end]))
+                html = render_progress_html(
+                    data, trend=trends[end], has_architecture=has_architecture
+                )
+                _write_page(reports, path, html)
                 result["written"].append(str(path))
         except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
-            result["error"] = str(exc) or type(exc).__name__
+            _page_error(result, exc)
     return results
 
 

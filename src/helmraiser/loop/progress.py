@@ -14,11 +14,14 @@ from datetime import UTC, date, datetime
 from hashlib import sha256
 from itertools import batched
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
 from helmraiser.loop.report import parse_since
 from helmraiser.utils.markdown import parse_frontmatter
+
+if TYPE_CHECKING:
+    from helmraiser.loop.structure_change import StructureCache, StructureResult
 
 _LANDING_EVENTS = ("land", "rework_requested", "landed_outside")
 _OID = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
@@ -343,6 +346,19 @@ def _shortstat(project: Path, commits: tuple[str, str] | None) -> dict[str, int 
     return dict(zip(("files_changed", "insertions", "deletions"), counts, strict=True))
 
 
+def _structure_for_range(
+    project: Path, commits: tuple[str, str] | None, cache: StructureCache
+) -> StructureResult:
+    if commits is None:
+        return {"unavailable": "run commit range is missing"}
+    key = (project, *commits)
+    if key not in cache:
+        from helmraiser.loop.structure_change import compare_structure
+
+        cache[key] = compare_structure(project, *commits)
+    return cache[key]
+
+
 def _history(project: Path, head: str, *, strict: bool = False) -> list[_Commit]:
     output = _git(
         project,
@@ -594,6 +610,7 @@ def build_progress(
     live: bool = True,
     trend_only: bool = False,
     include_waiting_tasks: bool = False,
+    structure_cache: StructureCache | None = None,
 ) -> dict[str, Any]:
     """Summarize a UTC window; historical windows exclude the end and current in-flight runs.
 
@@ -696,9 +713,17 @@ def build_progress(
     )
     own_ranges = {run_id: _own_commit_range(primary, run_commits[run_id]) for run_id in needed_ids}
     landed.sort(key=lambda item: (-item[0], item[1]["run_id"]))
-    landed_rows = [
-        {**entry, **_shortstat(primary, own_ranges[entry["run_id"]])} for _, entry in landed
-    ]
+    cache = {} if structure_cache is None else structure_cache
+    landed_rows = []
+    for _, entry in landed:
+        commits = own_ranges[entry["run_id"]]
+        landed_rows.append(
+            {
+                **entry,
+                **_shortstat(primary, commits),
+                "structure": _structure_for_range(primary, commits, cache),
+            }
+        )
     other_commits = _other_commits(
         primary,
         candidates,

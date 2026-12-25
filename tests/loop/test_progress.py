@@ -135,6 +135,7 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
         "files_changed": None,
         "insertions": None,
         "deletions": None,
+        "structure": {"unavailable": "run commit range is missing"},
     }
     assert data["landed"][1]["landed_at"] == datetime.fromtimestamp(NOW - 1, UTC).isoformat()
     assert data["landed"][-1]["landed_at"] == datetime.fromtimestamp(CUTOFF, UTC).isoformat()
@@ -149,6 +150,19 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
             "pending": "merge",
         }
     ]
+
+
+def test_progress_trend_has_no_structure(
+    ledger: Ledger, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = _seed_task(ledger, tmp_project, "work")
+    _seed_run(ledger, tmp_project, "local", task, ended_at=NOW - 1)
+    monkeypatch.setattr(
+        progress, "_structure_for_range", lambda *a: pytest.fail("compared a trend row")
+    )
+    trend = build_progress(ledger, tmp_project, now=NOW, live=False, trend_only=True)
+    assert set(trend) == {"headline", "landed"}
+    assert trend["landed"] == [{"run_id": "local", "title": "work", "source": "manual"}]
 
 
 def test_historical_progress_partitions_midnight(
@@ -694,14 +708,20 @@ def test_progress_diff_stats(ledger: Ledger, tmp_project: Path) -> None:
 def test_progress_rebased_onto_moved_base(
     ledger: Ledger, tmp_project: Path, base_updated: bool
 ) -> None:
+    map_dir = tmp_project / "docs/architecture"
+    map_dir.mkdir(parents=True)
+    (map_dir / "map.toml").write_text(
+        '[parts.work]\nname = "Work"\nsummary = "Fixture"\nat = [0, 0, 1]\n'
+        'files = ["second.py", "other.py"]\n'
+    )
     base = _commit_at(tmp_project, "Base", OLD, amend=True)
     _git(tmp_project, "checkout", "-b", "reviewed")
     (tmp_project / "first.txt").write_text("One line\n")
     first = _commit_at(tmp_project, "First iteration", CUTOFF)
-    (tmp_project / "second.txt").write_text("Two\nlines\n")
+    (tmp_project / "second.py").write_text("Two\nlines\n")
     reviewed = _commit_at(tmp_project, "Second iteration", CUTOFF + 1)
     _git(tmp_project, "checkout", "-b", "other-reviewed", base)
-    (tmp_project / "other.txt").write_text("Other run\n")
+    (tmp_project / "other.py").write_text("Other run\n")
     other_reviewed = _commit_at(tmp_project, "Other run", CUTOFF + 2)
 
     _git(tmp_project, "checkout", "main")
@@ -756,6 +776,13 @@ def test_progress_rebased_onto_moved_base(
     assert [row["run_id"] for row in data["landed"]] == ["rebased", "other-run"]
     row = data["landed"][0]
     assert (row["files_changed"], row["insertions"], row["deletions"]) == (2, 3, 0)
+    assert row["structure"] == {
+        "files_added": [{"path": "second.py", "part": {"id": "work", "name": "Work"}}],
+        "files_removed": [],
+        "links_added": [],
+        "links_removed": [],
+        "dependencies_added": [],
+    }
     assert [commit["sha"] for commit in data["other_commits"]] == [coordinator]
 
 

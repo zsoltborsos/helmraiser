@@ -64,6 +64,7 @@ class UnavailableProject:
     error: str
     daily_href: str | None = None
     needs_you: list[NeedsYou] = field(default_factory=list)
+    failed_scouts: list[FailedScout] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -176,9 +177,10 @@ def _project_overview(
     start = end - timedelta(days=1)
     day = start.date()
     needs_you: list[NeedsYou] = []
+    failed_scouts: list[FailedScout] = []
     try:
-        # Release the ledger snapshot before reading Git. Ledger alerts still
-        # stand if the checkout or committed plan cannot be read.
+        # Release the ledger snapshot before reading Git. Keep ledger alerts and
+        # scout failures if the checkout or committed plan cannot be read.
         needs_you, scout_spend, failed_scouts = _collect_ledger_items(
             ledger, project, start=start.timestamp(), end=end.timestamp(), now=now
         )
@@ -199,7 +201,13 @@ def _project_overview(
             days.append(_landed_day(day - timedelta(days=offset), trend["landed"]))
         days.append(_landed_day(day, daily["landed"]))
     except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
-        return UnavailableProject(project, str(exc) or type(exc).__name__, daily_href, needs_you)
+        return UnavailableProject(
+            project=project,
+            error=str(exc) or type(exc).__name__,
+            daily_href=daily_href,
+            needs_you=needs_you,
+            failed_scouts=failed_scouts,
+        )
     for task in daily["waiting_tasks"]:
         detail = task["id"] + (f" · {task['summary']}" if task.get("summary") else "")
         needs_you.append(NeedsYou(f"Task now waits: {task['title']}", detail))
@@ -335,7 +343,7 @@ def _landed(projects: list[ProjectOverview]) -> str:
     )
 
 
-def _scout_failures(projects: list[ProjectOverview]) -> str:
+def _scout_failures(projects: list[ProjectOverview | UnavailableProject]) -> str:
     rows = []
     for project in projects:
         for scout in project.failed_scouts:
@@ -378,7 +386,7 @@ def render_progress_overview(data: ProgressOverview) -> str:
             ("Dropped", sum(project.dropped for project in projects)),
         ]
     )
-    failed = _scout_failures(projects)
+    failed = _scout_failures(data.projects)
     failure_section = (
         f'<section class="band soft"><div class="in"><h2>What went wrong</h2>{failed}</div></section>'
         if failed

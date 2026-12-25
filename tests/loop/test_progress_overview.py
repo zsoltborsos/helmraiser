@@ -384,6 +384,39 @@ def test_overview_reports_incomplete_check_instead_of_all_clear(
     assert "Data unavailable: cannot read committed TASKS.md" in html
 
 
+@pytest.mark.parametrize("missing_checkout", [True, False])
+def test_overview_keeps_scout_failures_for_unavailable_project(
+    ledger: Ledger, tmp_project: Path, tmp_path: Path, missing_checkout: bool
+) -> None:
+    project = tmp_path / "missing-checkout" if missing_checkout else tmp_project
+    _task(ledger, project, "Recent task")
+    if not missing_checkout:
+        (project / "TASKS.md").write_bytes(b"\xff")
+        _commit_at(project, "Unreadable tasks", START, amend=True)
+    _scout(
+        ledger,
+        project,
+        "failed-scout",
+        lens="tests",
+        started_at=START,
+        ended_at=START + 60,
+        outcome="failed",
+        cost_usd=1.25,
+        error="Cannot open <results>",
+    )
+
+    html = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
+
+    assert "<h2>What went wrong</h2>" in html
+    assert (
+        f"{project.name}: tests scout failed at Thursday 24 December 2026, 00:01 UTC"
+        " — Cannot open &lt;results&gt;"
+    ) in html
+    assert "Totals exclude projects with unavailable data." in html
+    assert "total spend</dt><dd>$0.00" in html
+    assert "<b>$0.00</b>Scouts" in html
+
+
 def test_overview_renders_sections_and_totals(
     ledger: Ledger, tmp_project: Path, tmp_path: Path, git_init: Callable[[Path], None]
 ) -> None:

@@ -273,7 +273,7 @@ def _parse_source(content: bytes, path: str) -> ast.Module | None:
         # Parser warnings are not parse failures and should not escape into report output.
         with warnings.catch_warnings(action="ignore", category=SyntaxWarning):
             return ast.parse(content, filename=path)
-    except (ValueError, SyntaxError, RecursionError):
+    except (ValueError, SyntaxError, RecursionError, MemoryError):
         return None
 
 
@@ -299,29 +299,23 @@ def _import_targets(
     path: str,
     index: dict[tuple[str, ...], str],
     exports: dict[str, set[str]],
-    *,
-    src_layout: bool,
-    root_package: bool,
+    package_dirs: set[tuple[str, ...]],
 ) -> Iterator[str]:
     package = tuple(path.split("/")[:-1])
-    in_src = src_layout and path.startswith("src/")
-    depth = len(package)
-    if root_package:
-        depth += 1
-    elif in_src and depth > 1:
-        # Packages under src are top-level. For a module directly in src,
-        # `from .` instead refers to the src namespace package itself.
-        depth -= 1
+    import_root = package
+    while import_root and import_root in package_dirs:
+        import_root = import_root[:-1]
+    roots = [import_root, ()]
+    # Without src/__init__.py both `import src.worker` (namespace package)
+    # and `import worker` (src layout) can refer to src/worker.py.
+    if ("src",) not in package_dirs:
+        roots.insert(1 if path.startswith("src/") else 2, ("src",))
 
     def absolute(name: tuple[str, ...]) -> str | None:
-        # Without src/__init__.py both `import src.worker` (namespace package)
-        # and `import worker` (src layout) can refer to src/worker.py.
-        if not src_layout:
-            return index.get(name)
-        src_name = ("src", *name)
-        if in_src:
-            return index.get(src_name) or index.get(name)
-        return index.get(name) or index.get(src_name)
+        for root in roots:
+            if target := index.get(root + name):
+                return target
+        return None
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -331,9 +325,10 @@ def _import_targets(
         elif isinstance(node, ast.ImportFrom):
             base = tuple(node.module.split(".")) if node.module else ()
             if node.level:
-                if node.level > depth:
+                up = node.level - 1
+                if up > len(package):
                     continue
-                base = package[: len(package) - node.level + 1] + base
+                base = package[: len(package) - up] + base
             resolve = index.get if node.level else absolute
             base_path = resolve(base)
             # Within the initializer itself, `from . import child` still links to the child
@@ -357,10 +352,11 @@ def _count_imports(
     tree_entries: dict[str, tuple[bytes, str]],
 ) -> tuple[list[ImportCount], list[str]]:
     # Package boundaries matter even when the map doesn't cover the initializer.
-    src_init = tree_entries.get("src/__init__.py")
-    src_layout = src_init is None or src_init[0] not in _REGULAR
-    root_init = tree_entries.get("__init__.py")
-    root_package = root_init is not None and root_init[0] in _REGULAR
+    package_dirs = {
+        tuple(path.split("/")[:-1])
+        for path, (mode, _) in tree_entries.items()
+        if mode in _REGULAR and path.rpartition("/")[2] == "__init__.py"
+    }
     index = _module_index(sources)
     initializers = {
         path: _parse_source(blobs[oid], path)
@@ -381,9 +377,7 @@ def _count_imports(
         if path not in owners:
             continue
         source = owners[path]
-        targets = _import_targets(
-            tree, path, index, exports, src_layout=src_layout, root_package=root_package
-        )
+        targets = _import_targets(tree, path, index, exports, package_dirs)
         for target in set(targets):
             if target in owners and owners[target] != source:
                 counts[source, owners[target]] += 1

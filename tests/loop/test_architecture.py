@@ -249,7 +249,7 @@ files = ["src/pkg/a.py", "src/pkg/nested/**", "pkg/**"]
             ),
             "src/pkg/modules/one.py": "class ExportedName: pass\n",
             "src/pkg/modules/two.py": "from .. import ExportedName\n",
-            "src/pkg/nested/call.py": "from ..modules import two\nfrom ...pkg.modules import one\n",
+            "src/pkg/nested/call.py": "from ..modules import two\nfrom .....src.pkg.modules import one\n",
             "src/pkg/unplaced.py": "import pkg.a\n",
             "pkg/__init__.py": "pass\n",
             "pkg/nested/call.py": "import pkg\n",
@@ -342,6 +342,53 @@ def test_architecture_indexes_src_namespace_and_source_root(tmp_project: Path) -
     ]
 
 
+def test_architecture_resolves_relative_imports_in_nested_src_namespace(tmp_project: Path) -> None:
+    callers = PART.replace('"src/pkg/a.py"', '"main.py", "src/web/page.py"')
+    workers = SECOND.replace('"src/pkg/sub/**"', '"src/store.py", "store.py"')
+    _commit_map(
+        tmp_project,
+        callers + workers,
+        {
+            "main.py": "import src.web.page\n",
+            "src/web/page.py": "from ..store import load\nfrom ....store import load\n",
+            "src/store.py": "def load(): pass\n",
+            "store.py": "def load(): pass\n",
+        },
+    )
+    assert read_architecture(tmp_project)["imports"] == [
+        {"from": "first", "to": "second", "count": 1},
+    ]
+
+
+def test_architecture_uses_nested_import_root_before_top_level_roots(tmp_project: Path) -> None:
+    callers = PART.replace(
+        '"src/pkg/a.py"', '"backend/src/app/a.py", "backend/src/app/__init__.py"'
+    )
+    workers = SECOND.replace("src/pkg/sub/**", "backend/src/app/b.py")
+    outside = """[parts.outside]
+name = "Outside"
+summary = "Fallback source roots"
+at = [3, 0, 1]
+files = ["app/b.py", "src/app/b.py", "src/app/fallback.py"]
+"""
+    _commit_map(
+        tmp_project,
+        callers + workers + outside,
+        {
+            "backend/src/app/__init__.py": "pass\n",
+            "backend/src/app/a.py": "import app.b\nfrom app import fallback\n",
+            "backend/src/app/b.py": "pass\n",
+            "app/b.py": "pass\n",
+            "src/app/b.py": "pass\n",
+            "src/app/fallback.py": "pass\n",
+        },
+    )
+    assert read_architecture(tmp_project)["imports"] == [
+        {"from": "first", "to": "outside", "count": 1},
+        {"from": "first", "to": "second", "count": 1},
+    ]
+
+
 def test_architecture_resolves_relative_imports_and_reexports_at_repo_root(
     tmp_project: Path,
 ) -> None:
@@ -389,6 +436,32 @@ def test_architecture_lists_unparsed_files(tmp_project: Path) -> None:
         "src/pkg/sub/encoding.py",
         "src/pkg/unplaced.py",
     ]
+    assert data["imports"] == [{"from": "first", "to": "second", "count": 1}]
+
+
+def test_architecture_lists_parser_memory_error_and_continues(
+    tmp_project: Path, monkeypatch
+) -> None:
+    _commit_map(
+        tmp_project,
+        PART + SECOND,
+        {
+            "src/pkg/a.py": "from .sub import worker\n",
+            "src/pkg/sub/deep.py": "pass\n",
+            "src/pkg/sub/worker.py": "pass\n",
+        },
+    )
+    parse = architecture.ast.parse
+
+    def parse_source(source, filename="<unknown>", *args, **kwargs):
+        if filename.endswith("/deep.py"):
+            raise MemoryError("source too deeply nested")
+        return parse(source, filename, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(architecture.ast, "parse", parse_source)
+        data = read_architecture(tmp_project)
+    assert data["unparsed"] == ["src/pkg/sub/deep.py"]
     assert data["imports"] == [{"from": "first", "to": "second", "count": 1}]
 
 

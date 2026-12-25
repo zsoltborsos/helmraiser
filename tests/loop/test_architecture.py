@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from itertools import pairwise
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -369,22 +370,51 @@ def test_architecture_uses_nested_import_root_before_top_level_roots(tmp_project
 name = "Outside"
 summary = "Fallback source roots"
 at = [3, 0, 1]
-files = ["app/b.py", "src/app/b.py", "src/app/fallback.py"]
+files = ["app/b.py", "src/app/b.py", "src/app/missing.py", "src/elsewhere/fallback.py"]
 """
     _commit_map(
         tmp_project,
         callers + workers + outside,
         {
             "backend/src/app/__init__.py": "pass\n",
-            "backend/src/app/a.py": "import app.b\nfrom app import fallback\n",
+            "backend/src/app/a.py": "import app.b\nfrom elsewhere import fallback\nfrom app import missing\n",
             "backend/src/app/b.py": "pass\n",
             "app/b.py": "pass\n",
             "src/app/b.py": "pass\n",
-            "src/app/fallback.py": "pass\n",
+            "src/app/missing.py": "pass\n",
+            "src/elsewhere/fallback.py": "pass\n",
         },
     )
     assert read_architecture(tmp_project)["imports"] == [
         {"from": "first", "to": "outside", "count": 1},
+        {"from": "first", "to": "second", "count": 1},
+    ]
+
+
+def test_architecture_keeps_from_import_in_one_source_root(tmp_project: Path) -> None:
+    callers = PART.replace(
+        '"src/pkg/a.py"', '"backend/src/app/a.py", "backend/src/app/__init__.py"'
+    )
+    local = SECOND.replace("src/pkg/sub/**", "backend/src/config.py")
+    outside = """[parts.outside]
+name = "Outside"
+summary = "An unrelated package"
+at = [3, 0, 1]
+files = ["config/__init__.py", "config/settings.py", "config/options.py"]
+"""
+    _commit_map(
+        tmp_project,
+        callers + local + outside,
+        {
+            "backend/src/app/__init__.py": "pass\n",
+            "backend/src/app/a.py": "from config import settings, options\n",
+            "backend/src/config.py": "settings = {}\noptions = {}\n",
+            "config/__init__.py": "pass\n",
+            "config/settings.py": "pass\n",
+            "config/options.py": "pass\n",
+        },
+    )
+    assert read_architecture(tmp_project)["imports"] == [
         {"from": "first", "to": "second", "count": 1},
     ]
 
@@ -646,6 +676,34 @@ def _rect(node: ET.Element) -> tuple[int, int, int, int]:
         int(node.attrib["width"]),
         int(node.attrib["height"]),
     )
+
+
+@pytest.mark.parametrize(
+    ("name", "advances"),
+    [
+        # Reference advances at 17 px, measured with Noto Sans Bold and Liberation Sans Bold.
+        ("Background job processing", {"Background": 103, "job": 27, "processing": 93, " ": 4}),
+        ("!" * 40, {"!": 6}),
+    ],
+)
+def test_architecture_svg_bold_name_fits_rightmost_box(
+    tmp_project: Path, name: str, advances: dict[str, int]
+) -> None:
+    _commit_map(
+        tmp_project,
+        PART.replace('name = "First"', f'name = "{name}"').replace("[0, 0, 2]", "[3, 0, 1]"),
+        {"src/pkg/a.py": "pass\n"},
+    )
+    svg = _svg(render_architecture_html(read_architecture(tmp_project), project="Project"))
+    box = svg.find('./g[@class="architecture-box"]/rect')
+    assert box is not None
+    x, _, width, _ = _rect(box)
+    headings = svg.findall('./g/text[@class="architecture-name"]')
+    assert len(headings) > 1
+    assert (" " if " " in name else "").join(node.text or "" for node in headings) == name
+    for node in headings:
+        advance = sum(advances[token] for token in re.findall(r"[A-Za-z]+|.", node.text or ""))
+        assert int(node.attrib["x"]) + advance <= x + width - 14
 
 
 def test_architecture_svg_routes_around_boxes(tmp_project: Path) -> None:

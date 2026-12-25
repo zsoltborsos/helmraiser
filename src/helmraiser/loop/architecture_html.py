@@ -66,14 +66,18 @@ def _text_width(value: str, size: int) -> int:
     return ceil(sum(map(_glyph_width, value)) * size)
 
 
-def _wrap_text(value: str, width: int, size: int) -> list[str]:
+def _wrap_text(value: str, width: int, size: int, *, bold: bool = False) -> list[str]:
     lines = []
     remaining = " ".join(value.split())
     while remaining:
         advance = 0.0
         end = 0
         for char in remaining:
-            advance += _glyph_width(char) * size
+            em = _glyph_width(char)
+            if bold and em:
+                # Box names use weight 700. Even narrow glyphs such as ! need more room.
+                em = max(0.47, 1.32 * em)
+            advance += em * size
             if advance > width:
                 break
             end += 1
@@ -158,7 +162,7 @@ def _layout(
             part = data["parts"][part_id]
             col, _, span = part["at"]
             width = span * _BOX + (span - 1) * _GUTTER
-            name = _wrap_text(part["name"], width - 28, _NAME_SIZE)
+            name = _wrap_text(part["name"], width - 28, _NAME_SIZE, bold=True)
             summary = _wrap_text(part["summary"], width - 28, _SUMMARY_SIZE)
             height = max(height, 40 + 21 * len(name) + 17 * len(summary))
             row_boxes.append((part_id, _MARGIN + col * (_BOX + _GUTTER), width, name, summary))

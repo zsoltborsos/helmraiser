@@ -298,6 +298,7 @@ def _import_targets(
     tree: ast.AST,
     path: str,
     index: dict[tuple[str, ...], str],
+    module_names: set[tuple[str, ...]],
     exports: dict[str, set[str]],
     package_dirs: set[tuple[str, ...]],
 ) -> Iterator[str]:
@@ -329,18 +330,30 @@ def _import_targets(
                 if up > len(package):
                     continue
                 base = package[: len(package) - up] + base
-            resolve = index.get if node.level else absolute
-            base_path = resolve(base)
+            else:
+                # Choose the base (including a namespace package) before looking for its children.
+                # A child found elsewhere must not replace a module chosen from an earlier root.
+                qualified = next(
+                    (name for root in roots if (name := root + base) in module_names), None
+                )
+                if qualified is None:
+                    continue
+                base = qualified
+            base_path = index.get(base)
+            is_package = base in package_dirs or base_path is None
             # Within the initializer itself, `from . import child` still links to the child
             # that supplies the export; only consumers see the initializer as the target.
             explicit = (
                 exports.get(base_path) if base_path is not None and base_path != path else None
             )
             for alias in node.names:
-                if alias.name == "*" or (explicit is not None and alias.name in explicit):
-                    target = base_path
-                else:
-                    target = resolve((*base, alias.name)) or base_path
+                target = base_path
+                if (
+                    is_package
+                    and alias.name != "*"
+                    and (explicit is None or alias.name not in explicit)
+                ):
+                    target = index.get((*base, alias.name)) or base_path
                 if target is not None:
                     yield target
 
@@ -358,6 +371,8 @@ def _count_imports(
         if mode in _REGULAR and path.rpartition("/")[2] == "__init__.py"
     }
     index = _module_index(sources)
+    # Prefixes with no initializer can still be importable namespace packages.
+    module_names = {name[:depth] for name in index for depth in range(1, len(name) + 1)}
     initializers = {
         path: _parse_source(blobs[oid], path)
         for path, oid in sources.items()
@@ -377,7 +392,7 @@ def _count_imports(
         if path not in owners:
             continue
         source = owners[path]
-        targets = _import_targets(tree, path, index, exports, package_dirs)
+        targets = _import_targets(tree, path, index, module_names, exports, package_dirs)
         for target in set(targets):
             if target in owners and owners[target] != source:
                 counts[source, owners[target]] += 1

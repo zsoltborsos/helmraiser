@@ -7,7 +7,7 @@ import stat
 import subprocess
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import quote
 
 from helmraiser.ledger.db import Ledger
+from helmraiser.loop import blinding
 from helmraiser.loop.progress import _source, build_progress, daily_progress_path, progress_projects
 from helmraiser.loop.progress_style import (
     LandedDay,
@@ -60,6 +61,7 @@ class ProjectOverview:
 class UnavailableProject:
     project: str
     error: str
+    daily_href: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,16 @@ def _collect_ledger_items(
     with ledger.read_snapshot():
         tasks = {task["task_id"]: task for task in ledger.list_tasks(project=project)}
         runs = ledger.list_runs(project=project)
+        # Later IDs replace earlier pending rows, matching Ledger.pending_approval.
+        approvals = {
+            row["run_id"]: row
+            for row in ledger._get_conn().execute(
+                "SELECT a.run_id, a.kind, a.decided_at FROM approvals AS a "
+                "JOIN runs AS r ON r.run_id = a.run_id "
+                "WHERE r.project = ? AND a.decision = 'pending' ORDER BY a.id",
+                (project,),
+            )
+        }
         latest_start: dict[str, float] = {}
         for run in runs:
             task_id, started = run["task_id"], run["started_at"]
@@ -96,7 +108,7 @@ def _collect_ledger_items(
             task_id, run_id = run["task_id"], run["run_id"]
             task = tasks.get(task_id, {})
             title = task.get("title") or task_id
-            if approval := ledger.pending_approval(run_id):
+            if approval := approvals.get(run_id):
                 age = _age(now - approval["decided_at"])
                 needs_you.append(
                     NeedsYou(f"Run waits for approval: {title}", f"{approval['kind']} · {age}")
@@ -109,7 +121,7 @@ def _collect_ledger_items(
                 and task.get("status") != "queued"
                 and latest_start[task_id] == run["started_at"]
             ):
-                reason = run["failure_reason"]
+                reason = blinding.failure_reason(ledger, run)
                 detail = f"Run {run_id}" + (f" · {reason}" if reason else "")
                 needs_you.append(NeedsYou(f"Run failed: {title}", detail))
 
@@ -157,7 +169,7 @@ def _landed_day(day: date, landed: list[dict[str, Any]]) -> LandedDay:
 
 
 def _project_overview(
-    ledger: Ledger, reports: Path, project: str, end: datetime, now: float
+    ledger: Ledger, project: str, end: datetime, now: float, daily_href: str | None
 ) -> ProjectOverview:
     start = end - timedelta(days=1)
     day = start.date()
@@ -181,7 +193,7 @@ def _project_overview(
     headline = daily["headline"]
     return ProjectOverview(
         project=project,
-        daily_href=_daily_href(reports, project, day),
+        daily_href=daily_href,
         days=days,
         landed=daily["landed"],
         run_spend=sum(headline["cost_by_source_usd"].values()),
@@ -201,18 +213,25 @@ def build_progress_overview(
     *,
     now: float | None = None,
     scope: Callable[[str], bool] | None = None,
+    projects: Sequence[str] | None = None,
 ) -> ProgressOverview:
-    """Collect the prior UTC day's activity and current items needing the owner."""
+    """Collect the prior UTC day's activity and current items needing the owner.
+
+    Use the already scoped project keys from the publication pass when provided.
+    """
     now = time.time() if now is None else now
     snapshot = datetime.fromtimestamp(now, UTC)
     end = snapshot.replace(hour=0, minute=0, second=0, microsecond=0)
     day = (end - timedelta(days=1)).date()
     rows: list[ProjectOverview | UnavailableProject] = []
-    for project in progress_projects(ledger, now=now, scope=scope):
+    if projects is None:
+        projects = progress_projects(ledger, now=now, scope=scope)
+    for project in projects:
+        daily_href = _daily_href(reports, project, day)
         try:
-            rows.append(_project_overview(ledger, reports, project, end, now))
+            rows.append(_project_overview(ledger, project, end, now, daily_href))
         except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
-            rows.append(UnavailableProject(project, str(exc) or type(exc).__name__))
+            rows.append(UnavailableProject(project, str(exc) or type(exc).__name__, daily_href))
     return ProgressOverview(day, snapshot, rows)
 
 
@@ -271,17 +290,14 @@ def _by_project(projects: list[ProjectOverview | UnavailableProject]) -> str:
     for project in projects:
         name = f'<strong title="{_text(project.project)}">{_project_name(project.project)}</strong>'
         if isinstance(project, UnavailableProject):
-            rows.append(
-                f'<div class="proj">{name}<span class="error">'
-                f"Data unavailable: {_text(project.error)}</span></div>"
+            content = f'{name}<span class="error">Data unavailable: {_text(project.error)}</span>'
+        else:
+            content = (
+                f"{name}<span>{day_bars(project.days, compact=True)}</span>"
+                f"<span><b>{_count(len(project.landed), 'change')} landed</b><br>"
+                f'<span class="mute">{project.reported} reported, {project.dropped} dropped</span></span>'
+                f'<span aria-label="Run spend: ${project.run_spend:.2f}">${project.run_spend:.2f}</span>'
             )
-            continue
-        content = (
-            f"{name}<span>{day_bars(project.days, compact=True)}</span>"
-            f"<span><b>{_count(len(project.landed), 'change')} landed</b><br>"
-            f'<span class="mute">{project.reported} reported, {project.dropped} dropped</span></span>'
-            f'<span aria-label="Run spend: ${project.run_spend:.2f}">${project.run_spend:.2f}</span>'
-        )
         if project.daily_href is None:
             rows.append(f'<div class="proj">{content}</div>')
         else:

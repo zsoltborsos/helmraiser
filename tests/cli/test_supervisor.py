@@ -1278,9 +1278,10 @@ class TestProgressReportSweep:
                 ]
             return [{"project": project, "written": [], "skipped": written, "error": None}]
 
-        def write_overview(db, directory, *, now, scope):
+        def write_overview(db, directory, *, now, scope, projects):
             assert db is ledger and directory == data_dir
             assert scope(project) and not scope(excluded)
+            assert projects == [project]
             assert call_order[-1] == ("project", now, scope)
             call_order.append(("overview", now, scope))
             if len(calls) == 1:
@@ -1341,6 +1342,8 @@ class TestProgressReportSweep:
     ):
         project = tmp_path / "run-project"
         task = queue(ledger, project, "worked")
+        with ledger._write() as conn:
+            conn.execute("UPDATE tasks SET updated_at = 0 WHERE task_id = ?", (task,))
         ledger.create_run(run_row("r1", task, str(project), status="failed"))
         cleaned = []
         calls = []
@@ -1355,10 +1358,12 @@ class TestProgressReportSweep:
             raise sqlite3.OperationalError("project discovery failed")
 
         overview_calls = []
+        real_overview = progress_write.write_progress_overview
 
-        def write_overview(*args, now, **kwargs):
+        def write_overview(*args, now, projects, **kwargs):
+            assert projects is None  # No project result list to reuse after the exception.
             overview_calls.append(now)
-            return {"project": None, "written": ["index.html"], "skipped": [], "error": None}
+            return real_overview(*args, now=now, projects=projects, **kwargs)
 
         monkeypatch.setattr(progress_write, "write_progress_reports", write)
         monkeypatch.setattr(progress_write, "write_progress_overview", write_overview)
@@ -1369,10 +1374,16 @@ class TestProgressReportSweep:
 
         assert calls == overview_calls == [0.0]
         assert cleaned == [project, project]
+        dated = data_dir / "reports/overview-1969-12-31.html"
+        index = data_dir / "reports/index.html"
         assert events(capsys.readouterr().out) == [
             {"progress_write_error": "project discovery failed"},
-            {"progress_written": ["index.html"], "project": None},
+            {"progress_written": [str(dated), str(index)], "project": None},
         ]
+        assert (
+            f"Data unavailable: cannot use the primary Git checkout for {project}"
+            in index.read_text()
+        )
 
     @pytest.mark.parametrize("fail_overview", [False, True])
     def test_sweep_publishes_files_and_keeps_project_results_on_overview_error(
@@ -1488,6 +1499,11 @@ class TestProgressReportSweep:
             signal.signal(signal.SIGTERM, previous)
         assert len(staged) == 1 and not staged[0].exists()
         assert list(reports.iterdir()) == [dated]
+        fd = os.open(reports, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
         assert "progress_write_error" not in capsys.readouterr().out
 
 

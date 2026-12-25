@@ -3177,7 +3177,8 @@ After the project pages, `progress --write` without `<repo>` also publishes
 `<data-dir>/reports/overview-<YYYY-MM-DD>.html` for the previous UTC day and copies it to
 `<data-dir>/reports/index.html`. A repository-scoped command writes no overview. A saved dated
 overview is kept without rebuilding; if the index is missing or older than the dated page,
-it is repaired from that page.
+it is repaired from that page. Manual and worker overview writes are serialized so they
+cannot replace each other's dated snapshot.
 
 The overview is self-contained and records the UTC snapshot date and time. It shows a
 seven-day chart of scout and manual landings, counts of changes and of landed runs that
@@ -3193,6 +3194,7 @@ date. A project whose data cannot be read is named with its diagnostic and exclu
 - Any run with a pending approval, regardless of when it started, with the approval kind
   and how long it has been pending.
 - A run that failed during the day, unless its task is currently queued or has a later run.
+  Failure reasons for unpicked experiment pairs hide model names and worker skill paths.
 - Scout drafts still in `draft` more than 48 hours after creation, grouped by project with
   the count and age of the oldest.
 - A committed `TASKS.md` task that was `waiting` at the window end but not at the start,
@@ -3200,8 +3202,9 @@ date. A project whose data cannot be read is named with its diagnostic and exclu
   `- Status:` and `- **Status:**`, and the same two styles for `Summary`.
 
 The watching worker checks for pages during its hourly sweep, attempting one publication
-pass per UTC day per worker process for projects in scope. It writes the overview after
-the project pages for that scope and logs written paths and errors separately.
+pass per UTC day per worker process for projects in scope. The overview reuses the project
+selection from the same publication pass. If project discovery fails, the worker still
+attempts the overview, and it logs written paths and errors separately.
 Manual publication prints results by project, with `Overview` last when written unscoped.
 `--json` returns `{project, written, skipped, error}` entries, with `project: null` for
 that final overview entry. `written` and `skipped` are lists of paths; `error` is a string

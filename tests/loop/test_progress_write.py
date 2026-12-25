@@ -1,3 +1,4 @@
+import fcntl
 import os
 import sqlite3
 import stat
@@ -488,6 +489,55 @@ def test_write_overview_and_repair_index(
     assert write() == repaired
     assert index.read_bytes() == archived
     assert (dated.read_bytes(), dated.stat().st_mtime_ns) == (archived, mtime)
+
+
+def test_overview_serializes_collection_and_both_publications(
+    ledger: Ledger, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reports = data_dir / "reports"
+    dated = reports / "overview-2021-01-03.html"
+    index = reports / "index.html"
+    stages = []
+    real_build = progress_overview.build_progress_overview
+    real_write = progress_write._write_page
+    real_stat = progress_write._page_stat
+
+    def try_lock(root: Path) -> None:
+        # Open independently, as a second writer would, to check real lock contention.
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    def assert_exclusive(root: Path) -> None:
+        with pytest.raises(BlockingIOError):
+            try_lock(root)
+
+    def page_stat(path):
+        assert_exclusive(path.parent)
+        return real_stat(path)
+
+    def build(ledger, reports, **kwargs):
+        stages.append("collect")
+        assert_exclusive(reports)
+        return real_build(ledger, reports, **kwargs)
+
+    def publish(reports, path, html):
+        stages.append(path.name)
+        assert_exclusive(reports)
+        return real_write(reports, path, html)
+
+    monkeypatch.setattr(progress_overview, "build_progress_overview", build)
+    monkeypatch.setattr(progress_write, "_write_page", publish)
+    monkeypatch.setattr(progress_write, "_page_stat", page_stat)
+    first = write_progress_overview(ledger, data_dir, now=NOW)
+    assert first["written"] == [str(dated), str(index)] and first["error"] is None
+    try_lock(reports)
+    second = write_progress_overview(ledger, data_dir, now=NOW + 3600)
+    assert second["skipped"] == [str(dated), str(index)] and second["error"] is None
+    assert dated.read_bytes() == index.read_bytes()
+    assert stages == ["collect", dated.name, index.name]
 
 
 def test_overview_index_failure_preserves_dated_page(

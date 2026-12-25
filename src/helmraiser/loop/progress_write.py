@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
+import os
 import sqlite3
 import stat
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from os import stat_result
 from pathlib import Path
@@ -137,12 +140,26 @@ def _page_stat(path: Path) -> stat_result | None:
     return info
 
 
+@contextmanager
+def _overview_lock(reports: Path) -> Iterator[None]:
+    _private_dir(reports, create=True)
+    # Lock the directory itself: all overview dates share one index, and no lock
+    # file needs to be created or removed. Closing the fd releases the lock.
+    fd = os.open(reports, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def write_progress_overview(
     ledger: Ledger,
     data_dir: Path,
     *,
     now: float | None = None,
     scope: Callable[[str], bool] | None = None,
+    projects: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Publish the previous UTC day's overview and keep an index copy of it."""
     now = time.time() if now is None else now
@@ -152,31 +169,33 @@ def write_progress_overview(
     index = reports / "index.html"
     result: dict[str, Any] = {"project": None, "written": [], "skipped": [], "error": None}
     try:
-        _private_dir(reports, create=True)
-        dated_info = _page_stat(dated)
-        if dated_info is None:
-            from helmraiser.loop.progress_overview import (
-                build_progress_overview,
-                render_progress_overview,
-            )
+        with _overview_lock(reports):
+            dated_info = _page_stat(dated)
+            if dated_info is None:
+                from helmraiser.loop.progress_overview import (
+                    build_progress_overview,
+                    render_progress_overview,
+                )
 
-            html = render_progress_overview(
-                build_progress_overview(ledger, reports, now=now, scope=scope)
-            )
-            _write_page(reports, dated, html)
-            result["written"].append(str(dated))
-        else:
-            result["skipped"].append(str(dated))
+                html = render_progress_overview(
+                    build_progress_overview(
+                        ledger, reports, now=now, scope=scope, projects=projects
+                    )
+                )
+                _write_page(reports, dated, html)
+                result["written"].append(str(dated))
+            else:
+                result["skipped"].append(str(dated))
 
-        index_info = _page_stat(index)
-        if dated_info is not None:
-            if index_info is not None and index_info.st_mtime_ns >= dated_info.st_mtime_ns:
-                result["skipped"].append(str(index))
-                return result
-            with dated.open(encoding="utf-8", newline="") as saved:
-                html = saved.read()
-        _write_page(reports, index, html)
-        result["written"].append(str(index))
+            index_info = _page_stat(index)
+            if dated_info is not None:
+                if index_info is not None and index_info.st_mtime_ns >= dated_info.st_mtime_ns:
+                    result["skipped"].append(str(index))
+                    return result
+                with dated.open(encoding="utf-8", newline="") as saved:
+                    html = saved.read()
+            _write_page(reports, index, html)
+            result["written"].append(str(index))
     except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
         result["error"] = str(exc) or type(exc).__name__
     return result

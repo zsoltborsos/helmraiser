@@ -53,16 +53,26 @@ def test_needs_you_approvals(ledger: Ledger, tmp_project: Path, tmp_path: Path) 
         run = _seed_run(
             ledger, tmp_project, slug, task, status="awaiting_approval", started_at=START - 86400
         )
+        if slug == "Pending plan":
+            ledger.record_approval(run, "scope", "pending")  # The latest pending row wins.
         approval = ledger.record_approval(run, kind, "pending")
         with ledger._write() as conn:
             conn.execute("UPDATE approvals SET decided_at = ? WHERE id = ?", (created, approval))
         if slug == "Resolved":
             assert ledger.decide_approval(approval, "approved")
 
-    assert set(_project_row(ledger, tmp_path).needs_you) == {
-        NeedsYou("Run waits for approval: Pending plan", "plan · 1 minute"),
-        NeedsYou("Run waits for approval: Old pending merge", "merge · 2 days"),
-    }
+    queries: list[str] = []
+    conn = ledger._get_conn()
+    conn.set_trace_callback(queries.append)
+    try:
+        assert set(_project_row(ledger, tmp_path).needs_you) == {
+            NeedsYou("Run waits for approval: Pending plan", "plan · 1 minute"),
+            NeedsYou("Run waits for approval: Old pending merge", "merge · 2 days"),
+        }
+    finally:
+        conn.set_trace_callback(None)
+    [query] = [query for query in queries if "FROM approvals" in query]
+    assert str(tmp_project) in query
 
 
 def test_needs_you_failed_runs(ledger: Ledger, tmp_project: Path, tmp_path: Path) -> None:
@@ -100,6 +110,43 @@ def test_needs_you_failed_runs(ledger: Ledger, tmp_project: Path, tmp_path: Path
         NeedsYou("Run failed: Start boundary", "Run Start boundary · Tests failed"),
         NeedsYou("Run failed: Equal starts", "Run Equal starts"),
     }
+
+
+def test_overview_hides_unpicked_pair_failure_reason(ledger: Ledger, tmp_project: Path) -> None:
+    model = "example/private-model"
+    reason = f"{model} did not respond"
+    task = _task(ledger, tmp_project, "Compare the runs", status="failed")
+    failed = _seed_run(
+        ledger,
+        tmp_project,
+        "run-x",
+        task,
+        model_implement=model,
+        started_at=START,
+        ended_at=START + 1,
+        status="failed",
+        failure_reason=reason,
+    )
+    other = _seed_run(
+        ledger, tmp_project, "run-y", task, started_at=START, ended_at=START + 1, status="aborted"
+    )
+    experiment = ledger.start_experiment("trial", {"A": {}, "B": {}}, quota_brake=0.85)
+    pair = ledger.create_pair(experiment, task, "A", "B")
+    with ledger._write() as conn:
+        conn.execute("UPDATE pairs SET run_x = ?, run_y = ? WHERE id = ?", (failed, other, pair))
+
+    def render() -> str:
+        return render_progress_overview(
+            build_progress_overview(ledger, tmp_project.parent / "reports", now=NOW)
+        )
+
+    html = render()
+    assert "Run failed: Compare the runs" in html
+    assert "Run run-x · hidden did not respond" in html
+    assert model not in html and "private-model" not in html
+
+    assert ledger.set_pair_pick(pair, "Y", decided_by="judged")
+    assert f"Run run-x · {reason}" in render()
 
 
 def test_needs_you_old_scout_drafts(ledger: Ledger, tmp_project: Path, tmp_path: Path) -> None:
@@ -234,6 +281,24 @@ def test_overview_collection_scope_and_windows(
     html = render_progress_overview(data)
     assert "Totals exclude projects with unavailable data." in html
     assert f"Data unavailable: cannot use the primary Git checkout for {missing}" in html
+
+
+def test_overview_links_unavailable_project_to_existing_daily_page(
+    ledger: Ledger, tmp_path: Path
+) -> None:
+    project = tmp_path / "missing # project"
+    _task(ledger, project, "No checkout")
+    reports = tmp_path / "reports"
+    reports.mkdir(mode=0o700)
+    daily = daily_progress_path(reports, str(project), DAY)
+    daily.parent.mkdir(mode=0o700)
+    daily.write_text("Previously published")
+
+    html = render_progress_overview(build_progress_overview(ledger, reports, now=NOW))
+
+    assert "Data unavailable: cannot use the primary Git checkout" in html
+    assert "Totals exclude projects with unavailable data." in html
+    assert _Page(html).links == [("a", quote(daily.relative_to(reports).as_posix()))]
 
 
 def test_overview_renders_sections_and_totals(

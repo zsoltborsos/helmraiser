@@ -560,6 +560,37 @@ def test_progress_write_overview_error_preserves_projects(tmp_project, tmp_path,
     ]
 
 
+def test_progress_write_keeps_project_updated_during_publication(
+    tmp_project, tmp_path, monkeypatch
+):
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now)
+    with Ledger(tmp_path / "helmraiser.db") as ledger:
+        task = _task(ledger, tmp_project, "work", "Recent task")
+        real_replace = Path.replace
+
+        def replace(src: Path, dest: Path) -> Path:
+            if dest.name == "daily-2026-12-24.html":
+                with ledger._write() as conn:
+                    conn.execute(
+                        "UPDATE tasks SET updated_at = ? WHERE task_id = ?", (now + 1, task)
+                    )
+            return real_replace(src, dest)
+
+        monkeypatch.setattr(Path, "replace", replace)
+        result = runner.invoke(app, ["progress", "--write", "--data-dir", str(tmp_path), "--json"])
+        assert ledger.get_task(task)["updated_at"] == now + 1
+
+    assert result.exit_code == 0, result.output
+    project, overview = json.loads(result.stdout)
+    daily = Path(project["written"][0])
+    reports = tmp_path / "reports"
+    dated = reports / "overview-2026-12-24.html"
+    assert project["project"] == str(tmp_project) and daily.is_file()
+    assert overview["written"] == [str(dated), str(reports / "index.html")]
+    assert f'href="{daily.relative_to(reports)}"' in dated.read_text(encoding="utf-8")
+
+
 def test_progress_write_open_and_discovery_errors(tmp_path, monkeypatch) -> None:
     data_dir = tmp_path / "data"
     args = ["progress", "--write", "--data-dir", str(data_dir), "--json"]

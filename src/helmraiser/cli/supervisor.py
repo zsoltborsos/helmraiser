@@ -892,6 +892,7 @@ class Supervisor:
                 )
 
                 scope = self.scope.matches
+                projects: list[str] | None = None
                 try:
                     entries = write_progress_reports(
                         self.ledger, self.data_dir, now=now, scope=scope
@@ -904,9 +905,13 @@ class Supervisor:
                         {"progress_write_error": error}, f"progress report sweep failed: {error}"
                     )
                     entries = []
+                else:
+                    projects = [entry["project"] for entry in entries]
                 try:
                     entries.append(
-                        write_progress_overview(self.ledger, self.data_dir, now=now, scope=scope)
+                        write_progress_overview(
+                            self.ledger, self.data_dir, now=now, scope=scope, projects=projects
+                        )
                     )
                 except WorkerTerminated:
                     raise

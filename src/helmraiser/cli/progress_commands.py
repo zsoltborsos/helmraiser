@@ -82,7 +82,14 @@ def _write_progress(repo: Path | None, data_dir: Path | None, *, as_json: bool) 
             results = write_progress_reports(ledger, directory, now=now, scope=scope)
             if repo is None:
                 try:
-                    results.append(write_progress_overview(ledger, directory, now=now))
+                    results.append(
+                        write_progress_overview(
+                            ledger,
+                            directory,
+                            now=now,
+                            projects=[entry["project"] for entry in results],
+                        )
+                    )
                 except Exception as exc:
                     results.append(
                         {

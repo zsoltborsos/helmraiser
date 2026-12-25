@@ -77,6 +77,7 @@ def _commit_map(
         (PART.replace(".first]", '."invalid id"]'), "parts.invalid id"),
         (PART.replace(".first]", "." + "x" * 49 + "]"), "parts." + "x" * 49),
         (PART + "extra = true", "parts.first.extra"),
+        (PART + '"extra\\nkey" = true', r"parts.first.extra\x0akey"),
         (PART.replace('name = "First"\n', ""), "parts.first.name"),
         (PART.replace('summary = "First part"\n', ""), "parts.first.summary"),
         (PART.replace("at = [0, 0, 2]\n", ""), "parts.first.at"),
@@ -265,12 +266,13 @@ files = ["src/pkg/a.py", "src/pkg/nested/**", "pkg/**"]
     assert data["unparsed"] == []
 
 
+@pytest.mark.filterwarnings("error::SyntaxWarning")
 def test_architecture_lists_unparsed_files(tmp_project: Path) -> None:
     _commit_map(
         tmp_project,
         PART + SECOND,
         {
-            "src/pkg/a.py": b"# coding: latin-1\n# Caf\xe9\nfrom .sub import valid\n",
+            "src/pkg/a.py": b'# coding: latin-1\n# Caf\xe9\nfrom .sub import valid\npattern = "\\d"\n',
             "src/pkg/sub/bad.py": "def broken(:\n",
             "src/pkg/sub/encoding.py": b"# coding: not-an-encoding\n",
             "src/pkg/sub/valid.py": "pass\n",

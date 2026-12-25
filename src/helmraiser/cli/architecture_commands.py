@@ -106,7 +106,9 @@ def _add_activity_if_available(
 
 def _diagnostics(data: Architecture, *, parsing: bool = True) -> list[str]:
     return [
-        title + ":\n" + "\n".join(f"  {path}" for path in data[key])
+        title
+        + ":\n"
+        + "\n".join(f"  {path if path.isprintable() else repr(path)}" for path in data[key])
         for title, key in _DIAGNOSTICS
         if data[key] and (parsing or key != "unparsed")
     ]
@@ -117,8 +119,10 @@ def _print_check(data: Architecture) -> None:
     if problems:
         typer.echo("\n".join(problems))
         raise typer.Exit(1)
+    count = len(data["parts"])
     typer.echo(
-        f'Architecture map is valid: {len(data["parts"])} parts, no unplaced files or stale patterns.'
+        f"Architecture map is valid: {count} {'part' if count == 1 else 'parts'}, "
+        "no unplaced files or stale patterns."
     )
 
 
@@ -136,7 +140,8 @@ def _render_text(data: Architecture) -> str:
     parts = data["parts"]
     for key in sorted(parts, key=lambda part_id: (-parts[part_id]["busy"], part_id)):
         part = parts[key]
-        counts = f'{len(part["files"])} files'
+        count = len(part["files"])
+        counts = f"{count} {'file' if count == 1 else 'files'}"
         if activity is not None:
             counts += f', {part["busy"]} landed runs touched this part'
         lines.append(f'{part["name"]} ({key}) — {part["summary"]} [{counts}]')

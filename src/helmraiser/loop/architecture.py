@@ -6,6 +6,7 @@ import ast
 import os
 import re
 import tomllib
+import warnings
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -113,6 +114,7 @@ def _read_blobs(repo: Path, oids: list[str]) -> dict[str, bytes]:
 
 
 def _error(key: str, message: str) -> ArchitectureMapError:
+    key = _CONTROL.sub(lambda match: f"\\x{ord(match[0]):02x}", key)
     where = f"{MAP_PATH}: {key}" if key else MAP_PATH
     return ArchitectureMapError(f"{where}: {message}")
 
@@ -306,8 +308,10 @@ def _count_imports(
     unparsed = []
     for path, oid in sources.items():
         try:
-            tree = ast.parse(blobs[oid], filename=path)
-        except (ValueError, SyntaxError, UnicodeError, RecursionError):
+            # Parser warnings are not parse failures and should not escape into report output.
+            with warnings.catch_warnings(action="ignore", category=SyntaxWarning):
+                tree = ast.parse(blobs[oid], filename=path)
+        except (ValueError, SyntaxError, RecursionError):
             unparsed.append(path)
             continue
         if path not in owners:

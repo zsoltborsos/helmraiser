@@ -62,7 +62,7 @@ def test_architecture_check(tmp_project: Path, tmp_path: Path, monkeypatch) -> N
     result = runner.invoke(app, args)
     assert result.exit_code == 0, result.output
     assert (
-        "Architecture map is valid: 1 parts, no unplaced files or stale patterns." in result.stdout
+        "Architecture map is valid: 1 part, no unplaced files or stale patterns." in result.stdout
     )
     _commit_map(tmp_project, PART + SECOND)
     result = runner.invoke(app, args)

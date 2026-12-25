@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from textwrap import wrap
+from typing import Literal
 
 from helmraiser.loop.architecture import Architecture, Flow, Part
 from helmraiser.loop.progress_style import _text, document, text_with_inline_code
@@ -107,6 +108,11 @@ def _busy(part: Part, available: bool) -> str:
     return f"{count} landed {'run' if count == 1 else 'runs'} in 7 days"
 
 
+def _file_count(part: Part) -> str:
+    count = len(part["files"])
+    return f"{count} {'file' if count == 1 else 'files'}"
+
+
 def _render_box(box: _Box, part: Part, *, peak: int, available: bool) -> str:
     heat = 12 + 30 * part["busy"] // peak if available and part["busy"] else 0
     pieces = [
@@ -121,7 +127,7 @@ def _render_box(box: _Box, part: Part, *, peak: int, available: bool) -> str:
     for line in box.summary:
         pieces.append(_svg_text("architecture-summary", x, y, line, box.width - 28, font=12))
         y += 17
-    count = f'{len(part["files"])} files · {_busy(part, available)}'
+    count = f"{_file_count(part)} · {_busy(part, available)}"
     pieces.append(f'<text x="{x}" y="{box.y + box.height - 13}">{_text(count)}</text></g>')
     return "".join(pieces)
 
@@ -142,8 +148,10 @@ def _render_map(data: Architecture, project: str) -> str:
     # Space all ports along each top/bottom edge, including both ends of a self-flow.
     edges: dict[tuple[str, bool], int] = defaultdict(int)
     for route in routes:
-        for end, (band, _) in (("from", route.source), ("to", route.target)):
-            part_id = route.flow[end]
+        for part_id, (band, _) in (
+            (route.flow["from"], route.source),
+            (route.flow["to"], route.target),
+        ):
             edges[part_id, band == rows[part_id]] += 1
     used: dict[tuple[str, bool], int] = defaultdict(int)
 
@@ -207,15 +215,14 @@ def _render_map(data: Architecture, project: str) -> str:
 
 
 def _display_path(path: str) -> str:
-    # Git permits paths that are not UTF-8. Show their escaped bytes in HTML.
-    return _text(path.encode("utf-8", errors="backslashreplace").decode("utf-8"))
+    return _text(path if path.isprintable() else repr(path))
 
 
 def _render_part(data: Architecture, part_id: str) -> str:
     parts = data["parts"]
     part = parts[part_id]
 
-    def links(here: str, there: str) -> str:
+    def links(here: Literal["from", "to"], there: Literal["from", "to"]) -> str:
         return (
             ", ".join(
                 f'{_text(parts[link[there]]["name"])} ({link["count"]})'
@@ -228,7 +235,7 @@ def _render_part(data: Architecture, part_id: str) -> str:
     files = ", ".join(f"<code>{_display_path(path)}</code>" for path in part["files"]) or "None"
     return f"""<details class="architecture-part"><summary><strong>{_text(part["name"])}</strong>
  <span class="mute">{text_with_inline_code(part["summary"])}</span>
- <em>{len(part["files"])} files · {_text(_busy(part, data["activity"] is not None))}</em></summary>
+ <em>{_text(_file_count(part))} · {_text(_busy(part, data["activity"] is not None))}</em></summary>
 <div><p><b>Imports:</b> {links("from", "to")}</p><p><b>Imported by:</b> {links("to", "from")}</p>
 <p><b>Files:</b> {files}</p></div></details>"""
 

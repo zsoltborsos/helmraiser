@@ -11,7 +11,18 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, TypedDict
 
-from helmraiser.loop.progress import ProgressProjectError, _git, _oid
+from helmraiser.ledger.db import Ledger
+from helmraiser.loop.progress import (
+    _LANDING_EVENTS,
+    ProgressProjectError,
+    _git,
+    _iso,
+    _landed_at,
+    _last_iteration_commit,
+    _oid,
+    _own_commit_range,
+    _RunCommits,
+)
 
 MAP_PATH = "docs/architecture/map.toml"
 _PART_ID = re.compile(r"[A-Za-z0-9_-]{1,48}")
@@ -351,3 +362,74 @@ def read_architecture(repo: Path, *, revision: str = "HEAD") -> Architecture:
         stale=stale,
         unparsed=unparsed,
     )
+
+
+def _changed_python_paths(repo: Path, commits: _RunCommits) -> list[str] | None:
+    endpoints = _own_commit_range(repo, commits)
+    if endpoints is None:
+        return None
+    raw = _git(
+        repo,
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        *endpoints,
+        "--",
+    )
+    if raw is None:
+        return None
+    return [os.fsdecode(path) for path in raw.split(b"\0") if path.endswith(b".py")]
+
+
+def with_architecture_activity(
+    data: Architecture, ledger: Ledger, repo: Path, *, project_key: str, now: float
+) -> Architecture:
+    """Count landings that touched each part once per run in the last seven days."""
+    cutoff = now - 7 * 86400
+    ranges = []
+    with ledger.read_snapshot():
+        for run in ledger.list_runs(project=project_key, status="landed"):
+            run_id = run["run_id"]
+            at = _landed_at(run, ledger.events(run_id, types=_LANDING_EVENTS))
+            if at is not None and cutoff <= at <= now:
+                ranges.append(
+                    _RunCommits(
+                        _oid(run["base_commit"]),
+                        _oid(run["head_commit"]),
+                        _last_iteration_commit(ledger, run_id),
+                    )
+                )
+
+    parts = data["parts"]
+    counts: Counter[str] = Counter()
+    unavailable = 0
+    for commits in ranges:
+        paths = _changed_python_paths(repo, commits)
+        if paths is None:
+            unavailable += 1
+            continue
+        touched = set()
+        for path in paths:
+            try:
+                part_id = _match_file(path, parts)
+            except ArchitectureMapError:
+                # A path absent at the map revision can have ambiguous historical ownership.
+                continue
+            if part_id is not None:
+                touched.add(part_id)
+        counts.update(touched)
+    activity: Activity = {
+        "from": _iso(cutoff),
+        "to": _iso(now),
+        "landed_runs": len(ranges),
+        "unavailable_runs": unavailable,
+    }
+    enriched: Architecture = {
+        **data,
+        "activity": activity,
+        "parts": {part_id: {**part, "busy": counts[part_id]} for part_id, part in parts.items()},
+    }
+    return enriched

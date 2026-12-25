@@ -4,15 +4,25 @@ from pathlib import Path
 
 import pytest
 
+from helmraiser.ledger.db import Ledger
 from helmraiser.loop import architecture
 from helmraiser.loop.architecture import (
     MAP_PATH,
     ArchitectureMapError,
     ArchitectureMapMissing,
     read_architecture,
+    with_architecture_activity,
 )
-from helmraiser.loop.progress import ProgressProjectError
-from tests.loop.test_progress import _git
+from helmraiser.loop.progress import ProgressProjectError, _iso
+from tests.loop.test_progress import (
+    NOW,
+    _append_event_at,
+    _commit_at,
+    _git,
+    _seed_iteration_commits,
+    _seed_run,
+    _seed_task,
+)
 
 PART = """[parts.first]
 name = "First"
@@ -271,3 +281,105 @@ def test_architecture_lists_unparsed_files(tmp_project: Path) -> None:
         "src/pkg/unplaced.py",
     ]
     assert data["imports"] == [{"from": "first", "to": "second", "count": 1}]
+
+
+def test_architecture_counts_run_ranges_in_the_landing_window(
+    ledger: Ledger, tmp_project: Path, tmp_path: Path, monkeypatch
+) -> None:
+    cutoff = NOW - 7 * 86400
+    third = """[parts.third]
+name = "Third"
+summary = "Unrelated and historical files"
+at = [3, 0, 1]
+files = ["src/pkg/extra.py", "src/pkg/sub/nested/**"]
+"""
+    base = _commit_map(
+        tmp_project,
+        PART.replace('"src/pkg/a.py"', '"src/pkg/a.py", "src/pkg/b.py"') + SECOND + third,
+        dict.fromkeys(
+            [
+                "src/pkg/a.py",
+                "src/pkg/b.py",
+                "src/pkg/extra.py",
+                "src/pkg/sub/stays.py",
+                "src/pkg/sub/deleted.py",
+                "src/pkg/sub/nested/ambiguous.py",
+            ],
+            "value = 1\n",
+        ),
+    )
+    for path in ("src/pkg/a.py", "src/pkg/b.py"):
+        _put(tmp_project, path, "value = 2\n")
+    reviewed = _commit_at(tmp_project, "Reviewed changes", cutoff - 10)
+    _put(tmp_project, "src/pkg/extra.py", "value = 3\n")
+    landed = _commit_at(tmp_project, "Additional, unrelated landing change", cutoff - 9)
+    for path in ("src/pkg/sub/deleted.py", "src/pkg/sub/nested/ambiguous.py"):
+        (tmp_project / path).unlink()
+    end = _commit_at(tmp_project, "Remove files in the second part", cutoff - 8)
+    task = _seed_task(ledger, tmp_project, "work")
+    _seed_run(
+        ledger,
+        tmp_project,
+        "boundary-pr",
+        task,
+        base_commit=base,
+        head_commit=landed,
+        delivery="pr",
+    )
+    _seed_iteration_commits(ledger, "boundary-pr", reviewed, None)
+    _append_event_at(ledger, "boundary-pr", cutoff, "land", result="merged")
+    for name, start, tip, at in (
+        ("delete", landed, end, NOW),
+        ("too-old", base, end, cutoff - 1),
+        ("future", base, end, NOW + 1),
+        ("empty-diff", end, end, NOW - 1),
+        ("failed-diff", "7" * 40, end, NOW - 1),
+        ("missing-range", None, end, NOW - 1),
+    ):
+        _seed_run(ledger, tmp_project, name, task, base_commit=start, head_commit=tip, ended_at=at)
+    _seed_run(
+        ledger,
+        tmp_project,
+        "undelivered",
+        task,
+        base_commit=base,
+        head_commit=end,
+        delivery="pr",
+        ended_at=NOW,
+    )
+    other = tmp_path / "other"
+    _seed_run(
+        ledger,
+        other,
+        "other-project",
+        _seed_task(ledger, other, "work"),
+        base_commit=base,
+        head_commit=end,
+        ended_at=NOW,
+    )
+    data = read_architecture(tmp_project)
+    assert data["revision"] == end
+    assert data["activity"] is None
+    real_git = architecture._git
+
+    def without_snapshot(repo, *args, **kwargs):
+        assert not ledger._get_conn().in_transaction
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(architecture, "_git", without_snapshot)
+    enriched = with_architecture_activity(
+        data, ledger, tmp_project, project_key=str(tmp_project), now=NOW
+    )
+    assert {key: part["busy"] for key, part in enriched["parts"].items()} == {
+        "first": 1,
+        "second": 1,
+        "third": 0,
+    }
+    assert enriched["activity"] == {
+        "from": _iso(cutoff),
+        "to": _iso(NOW),
+        "landed_runs": 5,
+        "unavailable_runs": 2,
+    }
+    assert data["activity"] is None
+    assert all(part["busy"] == 0 for part in data["parts"].values())

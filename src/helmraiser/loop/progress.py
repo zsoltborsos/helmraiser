@@ -14,14 +14,19 @@ from datetime import UTC, date, datetime
 from hashlib import sha256
 from itertools import batched
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
 from helmraiser.loop.report import parse_since
 from helmraiser.utils.markdown import parse_frontmatter
 
 if TYPE_CHECKING:
-    from helmraiser.loop.structure_change import StructureCache, StructureResult
+    from helmraiser.loop.structure_change import (
+        StructureCache,
+        StructureResult,
+        StructureUnavailable,
+        _FileChange,
+    )
 
 _LANDING_EVENTS = ("land", "rework_requested", "landed_outside")
 _OID = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
@@ -757,6 +762,44 @@ def build_progress(
     }
 
 
+def structure_lines(run: dict[str, Any]) -> list[str]:
+    """Format the same plain structure note for the text and HTML reports."""
+    change: StructureResult = run.get("structure")
+    if change is None:
+        return []
+    if "unavailable" in change:
+        reason = cast("StructureUnavailable", change)["unavailable"]
+        return [f"Structure unavailable: {reason}"]
+    lines = []
+    for link in change["links_added"]:
+        line = f"New connection: {link['from']['name']} → {link['to']['name']}"
+        if link["mutual"]:
+            line += " — these two now depend on each other"
+        lines.append(line)
+    lines.extend(
+        f"Connection removed: {link['from']['name']} → {link['to']['name']}"
+        for link in change["links_removed"]
+    )
+    lines.extend(f"New dependency: {name}" for name in change["dependencies_added"])
+
+    def file_label(row: _FileChange) -> str:
+        path, part = row["path"], row["part"]
+        return (
+            f"{path if path.isprintable() else repr(path)} [{part['name'] if part else 'unplaced'}]"
+        )
+
+    for label, files in (
+        ("New files", change["files_added"]),
+        ("Files removed", change["files_removed"]),
+    ):
+        if files:
+            line = f"{label}: " + ", ".join(map(file_label, files[:5]))
+            if len(files) > 5:
+                line += f", and {len(files) - 5} more"
+            lines.append(line)
+    return lines
+
+
 def render_progress(data: dict[str, Any]) -> str:
     """Render the report without terminal markup or empty sections."""
     h = data["headline"]
@@ -786,6 +829,7 @@ def render_progress(data: dict[str, Any]) -> str:
                 lines.append(f"  Why: {run['why']}")
             if run["pr_url"]:
                 lines.append(f"  PR: {run['pr_url']}")
+            lines.extend(f"  {line}" for line in structure_lines(run))
     if data["in_flight"]:
         lines += ["", "In flight"]
         for run in data["in_flight"]:

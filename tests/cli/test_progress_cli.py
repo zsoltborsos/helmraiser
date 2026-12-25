@@ -20,6 +20,8 @@ from helmraiser.loop.progress import daily_progress_path
 from helmraiser.task.loader import parse_task
 from helmraiser.utils.markdown import serialize_frontmatter
 from tests.ledger.test_db import run_row
+from tests.loop.test_architecture import PART, _put
+from tests.loop.test_progress import _seed_run
 
 runner = CliRunner()
 SECTIONS = ["Landed", "In flight", "Reported", "Dropped", "Other commits", "Plan"]
@@ -171,6 +173,7 @@ def test_progress_json_and_text(
         )
         for r in data["landed"]
     ] == [("scout", 0.2, 1, url, 1, 2, 1), ("manual", 0.1, 0, None, 1, 1, 0)]
+    assert all(row["structure"] is None for row in data["landed"])
     assert data["landed"][1]["landed_at"] == datetime.fromtimestamp(now - 200, UTC).isoformat()
     assert data["in_flight"] == [
         {
@@ -262,6 +265,52 @@ def test_progress_json_and_text(
     for absent in ("<svg", "<table", "Weekly trend", '<details class="day">'):
         assert absent not in html.stdout
     assert not default_dir.exists()
+
+
+def test_progress_prints_structure_facts(tmp_project: Path, tmp_path: Path) -> None:
+    repo = tmp_project
+    data_dir = tmp_path / "data"
+    now = int(time.time())
+    _put(repo, "docs/architecture/map.toml", PART)
+    base = _commit(repo, "Establish map", now - 200)
+    _put(repo, "src/pkg/a.py", "pass\n")
+    _put(repo, "pyproject.toml", '[project]\ndependencies = ["New_API>=1"]\n')
+    head = _commit(repo, "Add source and dependency", now - 100)
+    _put(repo, "pyproject.toml", "[project")
+    bad = _commit(repo, "Break manifest", now - 50)
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        build = _task(ledger, repo, "build", "Build the report")
+        fix = _task(ledger, repo, "edit", "Edit configuration")
+        _seed_run(
+            ledger, repo, "built", build, base_commit=base, head_commit=head, ended_at=now - 100
+        )
+        _seed_run(ledger, repo, "edited", fix, base_commit=head, head_commit=bad, ended_at=now - 50)
+
+    args = ["progress", str(repo), "--data-dir", str(data_dir)]
+    result = runner.invoke(app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    edited, built = json.loads(result.stdout)["landed"]
+    assert edited["run_id"] == "edited"
+    assert edited["structure"] == {"unavailable": "invalid committed pyproject.toml"}
+    assert built["run_id"] == "built"
+    assert built["structure"] == {
+        "files_added": [{"path": "src/pkg/a.py", "part": {"id": "first", "name": "First"}}],
+        "files_removed": [],
+        "links_added": [],
+        "links_removed": [],
+        "dependencies_added": ["new-api"],
+    }
+
+    text = runner.invoke(app, args)
+    assert text.exit_code == 0, text.output
+    assert "[manual] Edit configuration (edited)" in text.stdout
+    assert "[manual] Build the report (built)" in text.stdout
+    assert "  Structure unavailable: invalid committed pyproject.toml" in text.stdout.splitlines()
+    assert (
+        "  Why: Make the report easier to use.\n"
+        "  New dependency: new-api\n"
+        "  New files: src/pkg/a.py [First]"
+    ) in text.stdout
 
 
 def test_progress_promote_command_quotes_full_task_id(tmp_path: Path, git_init) -> None:

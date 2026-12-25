@@ -255,21 +255,16 @@ def _assign_files(
     return sources, unplaced, sorted(patterns - matched)
 
 
-def _module_location(path: str, *, src_layout: bool) -> tuple[str, str, str]:
-    root = "src/" if src_layout and path.startswith("src/") else ""
-    pieces = path.removeprefix(root).removesuffix(".py").split("/")
-    package = ".".join(pieces[:-1])
-    module = package if pieces[-1] == "__init__" else ".".join(pieces)
-    return root, package, module
-
-
-def _module_index(sources: dict[str, str], *, src_layout: bool) -> dict[tuple[str, str], str]:
-    index = {}
+def _module_index(sources: dict[str, str]) -> dict[tuple[str, ...], str]:
+    # Keep repository-relative names, including () for the root package. A package
+    # takes precedence over a same-named .py file, regardless of iteration order.
+    index: dict[tuple[str, ...], str] = {}
     for path in sources:
-        root, _, module = _module_location(path, src_layout=src_layout)
-        key = (root, module)
-        if module and (key not in index or path.endswith("/__init__.py")):
-            index[key] = path
+        pieces = tuple(path.removesuffix(".py").split("/"))
+        if pieces[-1] == "__init__":
+            index[pieces[:-1]] = path
+        else:
+            index.setdefault(pieces, path)
     return index
 
 
@@ -302,30 +297,44 @@ def _package_exports(tree: ast.Module) -> set[str]:
 def _import_targets(
     tree: ast.AST,
     path: str,
-    index: dict[tuple[str, str], str],
+    index: dict[tuple[str, ...], str],
     exports: dict[str, set[str]],
     *,
     src_layout: bool,
+    root_package: bool,
 ) -> Iterator[str]:
-    root, package, _ = _module_location(path, src_layout=src_layout)
-    other = "" if root else "src/"
+    package = tuple(path.split("/")[:-1])
+    in_src = src_layout and path.startswith("src/")
+    depth = len(package)
+    if root_package:
+        depth += 1
+    elif in_src and depth > 1:
+        # Packages under src are top-level. For a module directly in src,
+        # `from .` instead refers to the src namespace package itself.
+        depth -= 1
 
-    def resolve(name: str) -> str | None:
-        return index.get((root, name)) or index.get((other, name))
+    def absolute(name: tuple[str, ...]) -> str | None:
+        # Without src/__init__.py both `import src.worker` (namespace package)
+        # and `import worker` (src layout) can refer to src/worker.py.
+        if not src_layout:
+            return index.get(name)
+        src_name = ("src", *name)
+        if in_src:
+            return index.get(src_name) or index.get(name)
+        return index.get(name) or index.get(src_name)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if target := resolve(alias.name):
+                if target := absolute(tuple(alias.name.split("."))):
                     yield target
         elif isinstance(node, ast.ImportFrom):
-            base = node.module or ""
+            base = tuple(node.module.split(".")) if node.module else ()
             if node.level:
-                parents = package.split(".") if package else []
-                if node.level > len(parents):
+                if node.level > depth:
                     continue
-                prefix = ".".join(parents[: len(parents) - node.level + 1])
-                base = f"{prefix}.{base}" if base else prefix
+                base = package[: len(package) - node.level + 1] + base
+            resolve = index.get if node.level else absolute
             base_path = resolve(base)
             # Within the initializer itself, `from . import child` still links to the child
             # that supplies the export; only consumers see the initializer as the target.
@@ -336,7 +345,7 @@ def _import_targets(
                 if alias.name == "*" or (explicit is not None and alias.name in explicit):
                     target = base_path
                 else:
-                    target = resolve(f"{base}.{alias.name}") or base_path
+                    target = resolve((*base, alias.name)) or base_path
                 if target is not None:
                     yield target
 
@@ -345,14 +354,18 @@ def _count_imports(
     sources: dict[str, str],
     blobs: dict[str, bytes],
     parts: dict[str, Part],
-    *,
-    src_layout: bool,
+    tree_entries: dict[str, tuple[bytes, str]],
 ) -> tuple[list[ImportCount], list[str]]:
-    index = _module_index(sources, src_layout=src_layout)
+    # Package boundaries matter even when the map doesn't cover the initializer.
+    src_init = tree_entries.get("src/__init__.py")
+    src_layout = src_init is None or src_init[0] not in _REGULAR
+    root_init = tree_entries.get("__init__.py")
+    root_package = root_init is not None and root_init[0] in _REGULAR
+    index = _module_index(sources)
     initializers = {
         path: _parse_source(blobs[oid], path)
         for path, oid in sources.items()
-        if path.endswith("/__init__.py")
+        if path.rpartition("/")[2] == "__init__.py"
     }
     exports = {
         path: _package_exports(tree) for path, tree in initializers.items() if tree is not None
@@ -368,7 +381,10 @@ def _count_imports(
         if path not in owners:
             continue
         source = owners[path]
-        for target in set(_import_targets(tree, path, index, exports, src_layout=src_layout)):
+        targets = _import_targets(
+            tree, path, index, exports, src_layout=src_layout, root_package=root_package
+        )
+        for target in set(targets):
             if target in owners and owners[target] != source:
                 counts[source, owners[target]] += 1
     links: list[ImportCount] = [
@@ -406,10 +422,7 @@ def read_architecture(repo: Path, *, revision: str = "HEAD") -> Architecture:
     blobs = _read_blobs(repo, oids)
     parts, flows = _parse_map(blobs[map_oid])
     sources, unplaced, stale = _assign_files(tree, parts)
-    # Use the committed tree, even when the map's patterns do not cover the initializer.
-    src_init = tree.get("src/__init__.py")
-    src_layout = src_init is None or src_init[0] not in _REGULAR
-    imports, unparsed = _count_imports(sources, blobs, parts, src_layout=src_layout)
+    imports, unparsed = _count_imports(sources, blobs, parts, tree)
     return Architecture(
         revision=commit,
         parts=parts,

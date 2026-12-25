@@ -3289,8 +3289,10 @@ Define parts and arrows in the committed UTF-8 `docs/architecture/map.toml`. See
 
 Import counts come from Python syntax, including imports inside functions. Relative imports and
 `from package import module` resolve against committed Python files, not installed packages.
-A committed `src/__init__.py` makes `src` a package rather than a source root. An explicit
-package re-export counts as a link to its `__init__.py`, even if a submodule has the same name.
+A root `__init__.py` makes the repository itself a package for relative imports. Without
+`src/__init__.py`, both `from src import worker` and `import worker` can link to `src/worker.py`.
+With that initializer, `src` is a package, not a source root. An explicit package re-export
+counts as a link to its `__init__.py`, even if a submodule has the same name.
 Each directed file pair counts once, grouped by the two parts involved. The activity count is the
 number of runs that landed in the seven days through the report time and touched the part in their
 own Git range.

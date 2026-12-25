@@ -321,6 +321,55 @@ def test_architecture_resolves_relative_and_absolute_imports_in_src_package(
     ]
 
 
+def test_architecture_indexes_src_namespace_and_source_root(tmp_project: Path) -> None:
+    callers = PART.replace(
+        '"src/pkg/a.py"', '"main.py", "direct.py", "conventional.py", "src/relative.py"'
+    )
+    workers = SECOND.replace("src/pkg/sub/**", "src/worker.py")
+    _commit_map(
+        tmp_project,
+        callers + workers,
+        {
+            "main.py": "from src import worker\n",
+            "direct.py": "import src.worker\n",
+            "conventional.py": "import worker\n",
+            "src/relative.py": "from . import worker\n",
+            "src/worker.py": "pass\n",
+        },
+    )
+    assert read_architecture(tmp_project)["imports"] == [
+        {"from": "first", "to": "second", "count": 4},
+    ]
+
+
+def test_architecture_resolves_relative_imports_and_reexports_at_repo_root(
+    tmp_project: Path,
+) -> None:
+    package = PART.replace("src/pkg/a.py", "__init__.py")
+    workers = SECOND.replace("src/pkg/sub/**", "worker.py")
+    callers = """[parts.callers]
+name = "Callers"
+summary = "Call the worker"
+at = [3, 0, 1]
+files = ["client.py", "nested/call.py"]
+"""
+    _commit_map(
+        tmp_project,
+        package + workers + callers,
+        {
+            "__init__.py": "from . import worker\n",
+            "worker.py": "def run(): pass\n",
+            "client.py": "from . import worker\n",
+            "nested/call.py": "from ..worker import run\n",
+        },
+    )
+    assert read_architecture(tmp_project)["imports"] == [
+        {"from": "callers", "to": "first", "count": 1},  # The root re-exports worker.
+        {"from": "callers", "to": "second", "count": 1},
+        {"from": "first", "to": "second", "count": 1},
+    ]
+
+
 @pytest.mark.filterwarnings("error::SyntaxWarning")
 def test_architecture_lists_unparsed_files(tmp_project: Path) -> None:
     _commit_map(

@@ -414,7 +414,7 @@ most of the leftover space, and they hold untracked sandbox files, so a sweep li
 scout worktrees would miss them. A fix should cover both kinds.
 
 ## KI-30 — Architecture map labels can be cut off in wider system fonts
-- **Status:** open
+- **Status:** fixed
 - **Severity:** low
 - **Discovered:** 2026-12-25
 - **Updated:** 2026-12-25
@@ -422,10 +422,10 @@ scout worktrees would miss them. A fix should cover both kinds.
 
 The map estimates text width and clips each label to its slot. For regular-weight text the
 estimate is up to 1 unit short in Liberation Sans, and more in Noto Sans: `enqueue` at 13px is
-estimated at 50 units and is 54.1. This repository's own labels fit. Fix: T-67.
+estimated at 50 units and is 54.1. This repository's own labels fit. Fixed 2026-12-25 (880c056).
 
 ## KI-31 — The architecture map can miss imports of a package that shares a plain folder's name
-- **Status:** open
+- **Status:** fixed
 - **Severity:** low
 - **Discovered:** 2026-12-25
 - **Updated:** 2026-12-25
@@ -434,4 +434,4 @@ estimated at 50 units and is 54.1. This repository's own labels fit. Fix: T-67.
 `_import_targets` (`loop/architecture.py`) stops at the first root where the name exists, even when
 it is a folder without `__init__.py`. With `tests/conftest.py` importing `from app import worker`,
 a plain `tests/app/` and the package `src/app/`, Python loads `src/app/worker.py` and the map
-records nothing. This repository's counts are not affected. Fix: T-67.
+records nothing. This repository's counts are not affected. Fixed 2026-12-25 (880c056).

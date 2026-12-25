@@ -179,23 +179,13 @@ package-health check outside the scout.
 
 ## Progress pages
 
-### T-67 Fit map text in wider fonts and resolve shadowed imports (`architecture-map-font-and-import-fixes`)
-- Status: doing
-- Updated: 2026-12-25
-- Summary: Two small fixes to the architecture map, for other system fonts and other project layouts.
-
-**Evidence:** KI-30 and KI-31, both reproduced while reviewing the map.
-
-**Acceptance:** both issues are fixed with tests, and this repository's map keeps its layout and
-its connection counts.
-
 ### T-65 Show on the progress pages when a landed run changed the structure (`structure-changes-on-progress-pages`)
 - Status: doing
 - Updated: 2026-12-25
 - Summary: Pages name new files, new dependencies and new connections between parts; no model is involved.
 
 **Evidence:** of the last 80 landed runs here, 8 changed which parts import each other and 9 only
-added or removed a file; review does not call this out. Follows T-67, which changes the same module.
+added or removed a file; review does not call this out.
 
 **Acceptance:** a run that adds a connection between two parts shows it on that day's pages, and a
 run that changes no structure adds nothing.

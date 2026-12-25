@@ -10,6 +10,8 @@ import pytest
 
 from helmraiser.loop.progress_html import ProgressTrendDay, render_progress_html
 from helmraiser.loop.progress_style import LandedDay, day_bars, landed_item
+from helmraiser.loop.structure_note import validate_structure_note
+from tests.loop.test_structure_note import SAMPLE
 
 PR_URL = "https://example.test/project/pull/12"
 
@@ -647,6 +649,44 @@ def test_landed_structure_block(report: dict[str, Any]) -> None:
     assert html in render_progress_html(report)
 
 
+@pytest.mark.parametrize("weekly", [False, True])
+@pytest.mark.parametrize("facts", [False, True])
+def test_landed_structure_note_below_run_and_before_facts(report, weekly, facts):
+    _historical(report, weekly=weekly)
+    run = report["landed"][0]
+    original = landed_item(run)
+    run["structure_note"] = validate_structure_note(
+        {
+            **SAMPLE,
+            "title": '<img onerror="x">',
+            "text": "It used to run alone. Now it calls <script>'x'</script>.",
+        }
+    )
+    if facts:
+        run["structure"] = {
+            "files_added": [],
+            "files_removed": [],
+            "links_added": [],
+            "links_removed": [],
+            "dependencies_added": ["tiny-dep"],
+        }
+    page = render_progress_html(report)
+    item = landed_item(run)
+    assert item in page
+    title = '<p class="structure-note-title">&lt;img onerror=&quot;x&quot;&gt;</p>'
+    text = '<p class="structure-note-text">It used to run alone. Now it calls &lt;script&gt;&#x27;x&#x27;&lt;/script&gt;.</p>'
+    assert item.startswith(
+        f'<div class="landing-with-structure">{original}<div class="structure-note">{title}{text}'
+    )
+    assert item.index(text) < item.index("<h4>Before</h4>") < item.index("<h4>After</h4>")
+    assert page.count('class="structure-picture"') == 2
+    assert "<img" not in page and "<script>" not in page
+    if facts:
+        assert item.endswith("</div><p>New dependency: tiny-dep</p></div>")
+    else:
+        assert "New dependency:" not in item
+
+
 def test_no_structure_keeps_existing_html(report: dict[str, Any]) -> None:
     run = report["landed"][0]
     original = (
@@ -660,6 +700,7 @@ def test_no_structure_keeps_existing_html(report: dict[str, Any]) -> None:
     assert landed_item(run) == original
     assert original in page
     run["structure"] = None
+    run["structure_note"] = None
     assert landed_item(run) == original
     assert render_progress_html(report) == page
 

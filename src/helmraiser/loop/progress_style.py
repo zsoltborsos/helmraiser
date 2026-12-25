@@ -258,7 +258,7 @@ def day_bars(days: Sequence[LandedDay], *, compact: bool = False) -> str:
     return "".join(parts)
 
 
-def landed_item(run: dict[str, Any]) -> str:
+def landed_item(run: dict[str, Any], *, pictures: bool = True) -> str:
     css = "s" if run["source"] == "scout" else "m"
     diff = (
         f"{run['files_changed']} files, +{run['insertions']} −{run['deletions']}"
@@ -275,9 +275,21 @@ def landed_item(run: dict[str, Any]) -> str:
         f'<div>{why}<p class="mute">{details} · run <code>{_text(run["run_id"])}</code>'
         f"{pr}</p></div></details>"
     )
-    lines = structure_lines(run)
-    if not lines:
-        return item
-    note = "<br>".join(_text(line) for line in lines)
-    style = ' class="mute"' if "unavailable" in run["structure"] else ""
-    return f'<div class="landing-with-structure">{item}<p{style}>{note}</p></div>'
+    note_html = ""
+    if note := run.get("structure_note"):
+        drawings = ""
+        if pictures:
+            from helmraiser.loop.structure_note_html import render_structure_pictures
+
+            drawings = render_structure_pictures(note)
+        note_html = (
+            f'<div class="structure-note"><p class="structure-note-title">{_text(note["title"])}</p>'
+            f'<p class="structure-note-text">{_text(note["text"])}</p>{drawings}</div>'
+        )
+    facts = ""
+    if lines := structure_lines(run):
+        style = ' class="mute"' if "unavailable" in run["structure"] else ""
+        facts = f'<p{style}>{"<br>".join(_text(line) for line in lines)}</p>'
+    if note_html or facts:
+        return f'<div class="landing-with-structure">{item}{note_html}{facts}</div>'
+    return item

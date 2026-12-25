@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-67
+Next free ID: T-68
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -179,25 +179,23 @@ package-health check outside the scout.
 
 ## Progress pages
 
-### T-64 Show a map of a project's main parts (`architecture-map-page`)
+### T-67 Fit map text in wider fonts and resolve shadowed imports (`architecture-map-font-and-import-fixes`)
 - Status: doing
 - Updated: 2026-12-25
-- Summary: A page per project shows its main parts, how they connect and where the week's changes went.
+- Summary: Two small fixes to the architecture map, for other system fonts and other project layouts.
 
-**Evidence:** agreed by the owner from a mock-up on 2026-12-25
-([design](docs/design/architecture-map.md)). It builds on the styles and
-pages of the project progress pages.
+**Evidence:** KI-30 and KI-31, both reproduced while reviewing the map.
 
-**Acceptance:** this repository's page is written daily from its code, and adding a source file
-without placing it on the map fails the suite.
+**Acceptance:** both issues are fixed with tests, and this repository's map keeps its layout and
+its connection counts.
 
-### T-65 Show on the progress pages when a landed run changed the structure
-- Status: next
+### T-65 Show on the progress pages when a landed run changed the structure (`structure-changes-on-progress-pages`)
+- Status: doing
 - Updated: 2026-12-25
-- Summary: Pages name new files and new connections between parts; no model is involved.
+- Summary: Pages name new files, new dependencies and new connections between parts; no model is involved.
 
 **Evidence:** of the last 80 landed runs here, 8 changed which parts import each other and 9 only
-added or removed a file; review does not call this out. Follows T-64.
+added or removed a file; review does not call this out. Follows T-67, which changes the same module.
 
 **Acceptance:** a run that adds a connection between two parts shows it on that day's pages, and a
 run that changes no structure adds nothing.

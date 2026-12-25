@@ -412,3 +412,26 @@ Dead-scout recovery closes the record but keeps the checkout, and `clean_worktre
 (`loop/cleanup.py`) looks only at runs. After one reboot on 2026-12-24, preflight worktrees took
 most of the leftover space, and they hold untracked sandbox files, so a sweep limited to clean
 scout worktrees would miss them. A fix should cover both kinds.
+
+## KI-30 — Architecture map labels can be cut off in wider system fonts
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-25
+- **Updated:** 2026-12-25
+- **Summary:** on a computer whose system font is wide, a map label near its size limit can lose its last letters.
+
+The map estimates text width and clips each label to its slot. For regular-weight text the
+estimate is up to 1 unit short in Liberation Sans, and more in Noto Sans: `enqueue` at 13px is
+estimated at 50 units and is 54.1. This repository's own labels fit. Fix: T-67.
+
+## KI-31 — The architecture map can miss imports of a package that shares a plain folder's name
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-25
+- **Updated:** 2026-12-25
+- **Summary:** when a test folder has the same name as a code package, connections to that package can be missing.
+
+`_import_targets` (`loop/architecture.py`) stops at the first root where the name exists, even when
+it is a folder without `__init__.py`. With `tests/conftest.py` importing `from app import worker`,
+a plain `tests/app/` and the package `src/app/`, Python loads `src/app/worker.py` and the map
+records nothing. This repository's counts are not affected. Fix: T-67.

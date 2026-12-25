@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import pairwise
 from textwrap import wrap
 from typing import Literal
 
@@ -145,22 +146,23 @@ def _render_map(data: Architecture, project: str) -> str:
     boxes, bottoms, shared_y, height = _layout(data, rows, tracks)
     width = max((route.rail or _GRID_RIGHT for route in routes), default=_GRID_RIGHT) + _MARGIN
 
-    # Space all ports along each top/bottom edge, including both ends of a self-flow.
-    edges: dict[tuple[str, bool], int] = defaultdict(int)
-    for route in routes:
-        for part_id, (band, _) in (
-            (route.flow["from"], route.source),
-            (route.flow["to"], route.target),
-        ):
-            edges[part_id, band == rows[part_id]] += 1
-    used: dict[tuple[str, bool], int] = defaultdict(int)
+    # Both edges of a band share vertical tracks. Split the widest free interval
+    # on the box edge, but let a single flow go straight between adjacent rows.
+    used: dict[int, list[int]] = defaultdict(list)
 
-    def port(part_id: str, band: int, *, incoming: bool = False) -> tuple[int, int]:
+    def port(
+        part_id: str, band: int, *, incoming: bool = False, align: int | None = None
+    ) -> tuple[int, int]:
         bottom = band == rows[part_id]
-        key = (part_id, bottom)
-        used[key] += 1
         box = boxes[part_id]
-        x = box.x + 14 + (box.width - 28) * used[key] // (edges[key] + 1)
+        left, right = box.x + 14, box.x + box.width - 14
+        if align is not None and left <= align <= right:
+            x = align
+        else:
+            inside = sorted(x for x in used[band] if left < x < right)
+            a, b = max(pairwise([left, *inside, right]), key=lambda gap: gap[1] - gap[0])
+            x = (a + b) // 2
+            used[band].append(x)
         y = box.y + box.height if bottom else box.y
         return x, y + ((4 if bottom else -4) if incoming else 0)
 
@@ -168,8 +170,10 @@ def _render_map(data: Architecture, project: str) -> str:
     for route in routes:
         source, slot = route.source
         target, target_slot = route.target
-        sx, sy = port(route.flow["from"], source)
-        tx, ty = port(route.flow["to"], target, incoming=True)
+        start, end = route.flow["from"], route.flow["to"]
+        sx, sy = port(start, source)
+        align = sx if abs(rows[start] - rows[end]) == 1 else None
+        tx, ty = port(end, target, incoming=True, align=align)
         y1 = bottoms[source] + _TRACK * (slot + 1)
         y2 = bottoms[target] + _TRACK * (target_slot + 1)
         points = [(sx, sy), (sx, y1)]

@@ -542,6 +542,26 @@ def test_architecture_html_escapes_values(tmp_project: Path) -> None:
         assert forbidden not in html
 
 
+def test_architecture_svg_crossing_flows_have_distinct_vertical_tracks(tmp_project: Path) -> None:
+    mapping = (
+        "".join(
+            f'[parts.{key}]\nname = "{key}"\nsummary = "Part {key}"\n'
+            f'at = [{i % 2}, {i // 2}, 1]\nfiles = ["{key}.py"]\n'
+            for i, key in enumerate("abcd")
+        )
+        + '[[flows]]\nfrom = "a"\nto = "d"\n[[flows]]\nfrom = "b"\nto = "c"\n'
+    )
+    _commit_map(tmp_project, mapping, {f"{key}.py": "pass\n" for key in "abcd"})
+    svg = _svg(render_architecture_html(read_architecture(tmp_project), project="Project"))
+    tracks = []
+    for arrow in svg.findall('.//path[@class="architecture-arrow"]'):
+        points = [tuple(map(int, point.split())) for point in arrow.attrib["d"][1:].split("L")]
+        tracks.append({x for (x, y), (x2, y2) in pairwise(points) if x == x2 and y != y2})
+    assert len(tracks) == 2
+    assert len(tracks[0]) == len(tracks[1]) == 2
+    assert tracks[0].isdisjoint(tracks[1])
+
+
 def test_architecture_svg_routes_around_boxes(tmp_project: Path) -> None:
     parts = [
         ("a", (0, 0, 1), False),

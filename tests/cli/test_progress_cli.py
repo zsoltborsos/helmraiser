@@ -382,11 +382,21 @@ def test_progress_write_empty_default_data_dir(tmp_path, monkeypatch) -> None:
 
     result = runner.invoke(app, ["progress", "--write", "--json"])
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout) == []
+    [overview] = json.loads(result.stdout)
+    dated, index = map(Path, overview["written"])
+    assert overview["project"] is None and overview["error"] is None and overview["skipped"] == []
+    assert dated.parent == tmp_path / "reports" and dated.name.startswith("overview-")
+    assert index == tmp_path / "reports/index.html"
+    original = dated.read_bytes(), dated.stat().st_mtime_ns
+    assert index.read_bytes() == original[0]
     text = runner.invoke(app, ["progress", "--write"])
     assert text.exit_code == 0, text.output
-    assert text.stdout.strip() == "No active projects."
-    assert not (tmp_path / "reports").exists()
+    assert text.stdout.splitlines() == ["Overview:", f"  Skipped: {dated}", f"  Skipped: {index}"]
+    assert (dated.read_bytes(), dated.stat().st_mtime_ns) == original
+
+    scoped = runner.invoke(app, ["progress", "--write", str(tmp_path / "absent")])
+    assert scoped.exit_code == 0, scoped.output
+    assert scoped.stdout.strip() == "No active projects."
 
 
 def test_progress_write_selected_data_dir_and_project(
@@ -406,16 +416,26 @@ def test_progress_write_selected_data_dir_and_project(
     result = runner.invoke(app, [*args, "--json"])
     assert result.exit_code == 0, result.output
     entries = json.loads(result.stdout)
-    assert [entry["project"] for entry in entries] == [str(other), str(tmp_project)]
-    for entry in entries:
+    assert [entry["project"] for entry in entries] == [str(other), str(tmp_project), None]
+    for entry in entries[:2]:
         assert entry["error"] is None and entry["skipped"] == []
         daily, weekly = map(Path, entry["written"])
         assert daily.parent.parent == weekly.parent.parent == data_dir / "reports"
         assert daily.name.startswith("daily-") and weekly.name.startswith("weekly-")
         assert "<!doctype html>" in daily.read_text(encoding="utf-8")
         assert "<h2>Weekly trend</h2>" in weekly.read_text(encoding="utf-8")
+    overview = entries[-1]
+    dated, index = map(Path, overview["written"])
+    assert overview["error"] is None and overview["skipped"] == []
+    assert dated.parent == data_dir / "reports" and dated.name.startswith("overview-")
+    assert index == data_dir / "reports/index.html"
+    assert dated.read_bytes() == index.read_bytes()
     assert not default.exists()
 
+    def no_overview(*args, **kwargs):
+        pytest.fail("a repository-scoped write must not attempt the overview")
+
+    monkeypatch.setattr(progress_write, "write_progress_overview", no_overview)
     monkeypatch.chdir(tmp_path)
     result = runner.invoke(app, [*args, tmp_project.name, "--json"])
     assert result.exit_code == 0, result.output
@@ -455,6 +475,7 @@ def test_progress_write_prefers_registered_symlink(tmp_project, tmp_path, monkey
     assert entry["project"] == str(link)
     assert len(entry["written"]) == 2
     assert set((data_dir / "reports").glob("*/*.html")) == set(map(Path, entry["written"]))
+    assert not list((data_dir / "reports").glob("*.html"))
 
 
 @pytest.mark.parametrize("registered", [False, True])
@@ -491,7 +512,7 @@ def test_progress_write_prints_all_results_before_failing(
     result = runner.invoke(app, ["progress", "--write", "--json"])
 
     assert result.exit_code == 1, result.output
-    failed, healthy = json.loads(result.stdout)
+    failed, healthy, overview = json.loads(result.stdout)
     assert failed == {
         "project": str(missing),
         "written": [],
@@ -501,6 +522,42 @@ def test_progress_write_prints_all_results_before_failing(
     assert healthy["project"] == str(tmp_project) and healthy["error"] is None
     assert len(healthy["written"]) == 2
     assert all(Path(path).is_file() for path in healthy["written"])
+    assert overview["project"] is None and overview["error"] is None
+    assert len(overview["written"]) == 2
+    assert all(Path(path).is_file() for path in overview["written"])
+
+
+def test_progress_write_overview_error_preserves_projects(tmp_project, tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        _task(ledger, tmp_project, "work", "Healthy checkout")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("could not publish overview")
+
+    monkeypatch.setattr(progress_write, "write_progress_overview", fail)
+    args = ["progress", "--write", "--data-dir", str(data_dir)]
+    result = runner.invoke(app, [*args, "--json"])
+    assert result.exit_code == 1, result.output
+    healthy, overview = json.loads(result.stdout)
+    assert healthy["project"] == str(tmp_project) and healthy["error"] is None
+    assert len(healthy["written"]) == 2
+    assert all(Path(path).is_file() for path in healthy["written"])
+    assert overview == {
+        "project": None,
+        "written": [],
+        "skipped": [],
+        "error": "could not publish overview",
+    }
+
+    text = runner.invoke(app, args)
+    assert text.exit_code == 1, text.output
+    assert text.stdout.splitlines() == [
+        f"{tmp_project}:",
+        *(f"  Skipped: {path}" for path in healthy["written"]),
+        "Overview:",
+        "  Error: could not publish overview",
+    ]
 
 
 def test_progress_write_open_and_discovery_errors(tmp_path, monkeypatch) -> None:

@@ -17,7 +17,9 @@ from helmraiser.cli import commands
 def progress(
     repo: Path | None = typer.Argument(None, help="Path to the project repository"),
     since: str | None = typer.Option(None, "--since", help="Window: 24h (default), 7d or 30d"),
-    write: bool = typer.Option(False, "--write", help="Write daily and weekly local reports"),
+    write: bool = typer.Option(
+        False, "--write", help="Write daily and weekly local reports, plus an overview without REPO"
+    ),
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     as_html: bool = typer.Option(False, "--html", help="Self-contained HTML output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
@@ -61,7 +63,7 @@ def progress(
 def _write_progress(repo: Path | None, data_dir: Path | None, *, as_json: bool) -> None:
     from helmraiser.ledger.db import ProjectScope
     from helmraiser.loop.preflight import interrupt_on_sigterm
-    from helmraiser.loop.progress_write import write_progress_reports
+    from helmraiser.loop.progress_write import write_progress_overview, write_progress_reports
 
     try:
         directory = commands._data_dir(data_dir)
@@ -76,7 +78,20 @@ def _write_progress(repo: Path | None, data_dir: Path | None, *, as_json: bool) 
                     .fetchone()
                 )
                 scope = ProjectScope.of([path if registered else Path(path).resolve()]).matches
-            results = write_progress_reports(ledger, directory, scope=scope)
+            now = time.time()
+            results = write_progress_reports(ledger, directory, now=now, scope=scope)
+            if repo is None:
+                try:
+                    results.append(write_progress_overview(ledger, directory, now=now))
+                except Exception as exc:
+                    results.append(
+                        {
+                            "project": None,
+                            "written": [],
+                            "skipped": [],
+                            "error": str(exc) or type(exc).__name__,
+                        }
+                    )
     except KeyboardInterrupt:
         commands._fail("interrupted", as_json=as_json, code=130)
     except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
@@ -88,7 +103,8 @@ def _write_progress(repo: Path | None, data_dir: Path | None, *, as_json: bool) 
         typer.echo("No active projects.")
     else:
         for entry in results:
-            typer.echo(f"{entry['project']}:")
+            label = "Overview" if entry["project"] is None else entry["project"]
+            typer.echo(f"{label}:")
             for path in entry["written"]:
                 typer.echo(f"  Written: {path}")
             for path in entry["skipped"]:

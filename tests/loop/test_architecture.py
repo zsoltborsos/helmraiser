@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from itertools import pairwise
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 import pytest
 
@@ -13,6 +15,7 @@ from helmraiser.loop.architecture import (
     read_architecture,
     with_architecture_activity,
 )
+from helmraiser.loop.architecture_html import render_architecture_html
 from helmraiser.loop.progress import ProgressProjectError, _iso
 from tests.loop.test_progress import (
     NOW,
@@ -383,3 +386,116 @@ files = ["src/pkg/extra.py", "src/pkg/sub/nested/**"]
     }
     assert data["activity"] is None
     assert all(part["busy"] == 0 for part in data["parts"].values())
+
+
+def _svg(html: str) -> ET.Element:
+    return ET.fromstring(
+        html[html.index('<svg class="architecture-map"') : html.index("</svg>") + 6]
+    )
+
+
+def test_architecture_html_escapes_values(tmp_project: Path) -> None:
+    mapping = (
+        PART.replace('"First"', "'<script>&\"'").replace("First part", "Uses `a<b` & Python")
+        + SECOND
+        + FLOW.replace('"runs"', "'<use href=\"https://example.test\">'")
+    )
+    _commit_map(
+        tmp_project,
+        mapping,
+        {"src/pkg/a.py": "from .sub import worker\n", "src/pkg/<bad>&.py": "def (\n"},
+    )
+    data = read_architecture(tmp_project)
+    data["parts"]["second"]["busy"] = 3
+    data["activity"] = {
+        "from": _iso(NOW - 7 * 86400),
+        "to": _iso(NOW),
+        "landed_runs": 5,
+        "unavailable_runs": 2,
+    }
+    project = '<img src="https://example.test">&'
+    html = render_architecture_html(data, project=project)
+    svg = _svg(html)
+    assert svg.get("aria-label") == f"Architecture map of {project}"
+    assert svg.findtext(".//g/title") == '<script>&" — Uses `a<b` & Python'
+    assert (
+        svg.findtext('.//text[@class="architecture-label"]') == '<use href="https://example.test">'
+    )
+    assert "&lt;img src=&quot;https://example.test&quot;&gt;&amp; architecture</title>" in html
+    assert "&lt;script&gt;&amp;&quot;" in html
+    assert "Uses <code>a&lt;b</code> &amp; Python" in html
+    assert "<code>src/pkg/&lt;bad&gt;&amp;.py</code>" in html
+    assert all(title in html for title in ("Unplaced files", "Stale patterns", "Could not parse"))
+    assert "Git ranges were unavailable for 2" in html
+    assert "Imported by:" in html and "Imports:" in html
+    assert html.index("<strong>Second</strong>") < html.index("<strong>&lt;script&gt;")
+    assert html.count('<details class="architecture-part">') == 2
+    assert "<details open" not in html
+    assert 'tabindex="0"' in html and "min-width: 900px" in html
+    for forbidden in ("<script", "<img", "<use", "<link", "Structure change", "Worth a look"):
+        assert forbidden not in html
+
+
+def test_architecture_svg_routes_around_boxes(tmp_project: Path) -> None:
+    parts = [
+        ("a", (0, 0, 1), False),
+        ("b", (1, 0, 2), False),
+        ("c", (2, 1, 2), False),
+        ("d", (0, 6, 1), False),
+        ("e", (3, 6, 1), False),
+        ("shared", (0, 1, 2), True),
+    ]
+    flows = [
+        ("a", "b"),
+        ("b", "c"),
+        ("c", "b"),
+        ("a", "d"),
+        ("e", "b"),
+        ("d", "d"),
+        ("a", "shared"),
+        ("shared", "e"),
+    ]
+    mapping = "".join(
+        f'[parts.{key}]\nname = "{key}"\nsummary = "{"long summary " * 11}"\n'
+        f'at = {list(at)}\nshared = {str(shared).lower()}\nfiles = ["src/{key}.py"]\n'
+        for key, at, shared in parts
+    ) + "".join(
+        f'[[flows]]\nfrom = "{source}"\nto = "{target}"\nlabel = "{"x" * (64 - i)}"\n'
+        for i, (source, target) in enumerate(flows)
+    )
+    _commit_map(tmp_project, mapping, {f"src/{key}.py": "pass\n" for key, _, _ in parts})
+    data = read_architecture(tmp_project)
+    html = render_architecture_html(data, project="Project")
+    svg = _svg(html)
+    arrows = svg.findall('.//path[@class="architecture-arrow"]')
+    rects = [
+        tuple(int(rect.attrib[key]) for key in ("x", "y", "width", "height"))
+        for rect in svg.findall(".//rect")
+    ]
+    assert len(rects) == 6 and len(arrows) == 6
+    assert rects[-1][1] > max(y + h for _, y, _, h in rects[:-1])
+    width, height = (int(value) for value in svg.attrib["viewBox"].split()[2:])
+    incoming, leaving = set(), set()
+    for arrow in arrows:
+        points = [
+            tuple(map(int, point.strip().split())) for point in arrow.attrib["d"][1:].split("L")
+        ]
+        leaving.add(points[0])
+        incoming.add(points[-1])
+        assert all(0 <= x <= width and 0 <= y <= height for x, y in points)
+        for (x1, y1), (x2, y2) in pairwise(points):
+            assert x1 == x2 or y1 == y2
+            for x, y, w, h in rects:
+                if x1 == x2:
+                    assert not (x < x1 < x + w and max(y1, y2) > y and min(y1, y2) < y + h)
+                else:
+                    assert not (y < y1 < y + h and max(x1, x2) > x and min(x1, x2) < x + w)
+    assert len(leaving) == len(incoming) == 6
+    labels = svg.findall('.//text[@class="architecture-label"]')
+    assert len(labels) == 7 and labels[-1].text == "Shared parts · connections listed below"
+    for label in labels:
+        x, y = int(label.attrib["x"]), int(label.attrib["y"])
+        half = int(label.get("textLength", "0")) / 2
+        assert 0 < x - half <= x + half < width
+        assert all(y <= top or y - 17 >= top + h for _, top, _, h in rects)
+    assert "Activity unavailable" in html

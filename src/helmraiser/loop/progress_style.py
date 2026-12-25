@@ -107,7 +107,28 @@ _STYLE = """
   .trend table { border-collapse: collapse; min-width: 46rem; font-size: 0.9rem; }
   .trend th, .trend td { padding: 0.4rem; border-bottom: 1px solid var(--rule); text-align: right; }
   .trend th:first-child, .trend td:first-child { text-align: left; white-space: nowrap; }
+  .architecture-scroll { overflow-x: auto; margin-bottom: 12px; }
+  .architecture-map { display: block; width: 100%; min-width: 900px; height: auto; }
+  .architecture-map text { fill: var(--ink); font: 13px system-ui, sans-serif; }
+  .architecture-map .architecture-name { font-size: 17px; font-weight: 700; }
+  .architecture-map .architecture-summary { font-size: 14px; }
+  .architecture-box rect {
+    fill: var(--bg); fill: color-mix(in srgb, var(--scout) var(--heat), var(--bg));
+    stroke: var(--rule); stroke-width: 1.5;
+  }
+  .architecture-arrow { fill: none; stroke: var(--mute); stroke-width: 1.6; }
+  #architecture-head { fill: var(--mute); }
+  .architecture-map .architecture-label {
+    text-anchor: middle; paint-order: stroke; stroke: var(--bg); stroke-width: 4px;
+    stroke-linejoin: round;
+  }
+  .architecture-part { border-top: 1px solid var(--rule); }
+  .architecture-part summary { padding: 11px 0; }
+  .architecture-part summary em { font-style: normal; color: var(--mute); float: right; }
+  .architecture-part summary .mute { margin-inline: 8px; }
+  .architecture-part div { padding: 0 0 12px 20px; font-size: 15px; }
   @media (max-width: 760px) {
+    .architecture-part summary em { display: block; float: none; }
     .hero, .two { grid-template-columns: minmax(0, 1fr); }
     .proj { grid-template-columns: minmax(0, 1fr) 90px; gap: 4px 16px; }
     .proj > :nth-child(3), .proj .error { grid-column: 1; grid-row: 2; }

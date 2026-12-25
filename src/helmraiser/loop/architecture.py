@@ -312,27 +312,34 @@ def _import_targets(
     if ("src",) not in package_dirs:
         roots.insert(1 if path.startswith("src/") else 2, ("src",))
 
-    def absolute(name: tuple[str, ...]) -> tuple[str, ...] | None:
-        # A regular module or package on any root wins over a namespace candidate.
+    def absolute(name: tuple[str, ...], *, require_file: bool = False) -> tuple[str, ...] | None:
+        # A regular module or package on any root wins over all namespace candidates.
         candidates = [(*root, name[0]) for root in roots]
-        base = next((base for base in candidates if base in index or base in package_dirs), None)
-        if base is None:
-            base = next((base for base in candidates if base in module_names), None)
-        if base is None:
-            return None
-        # Look up descendants only within the chosen root, never through a module.
-        for component in name[1:]:
-            if base in index and base not in package_dirs:
-                return None
-            base = (*base, component)
-        return base
+        regular = next((base for base in candidates if base in index or base in package_dirs), None)
+        if regular is not None:
+            candidates = [regular]
+        else:
+            candidates = [base for base in candidates if base in module_names]
+            # Plain imports can find a dotted target in a later namespace directory.
+            # From imports keep a single base for all aliases.
+            if not require_file:
+                candidates = candidates[:1]
+        for base in candidates:
+            for component in name[1:]:
+                if base in index and base not in package_dirs:
+                    break  # Cannot descend through a module.
+                base = (*base, component)
+            else:
+                if not require_file or base in index:
+                    return base
+        return None
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                qualified = absolute(tuple(alias.name.split(".")))
-                if qualified is not None and (target := index.get(qualified)):
-                    yield target
+                qualified = absolute(tuple(alias.name.split(".")), require_file=True)
+                if qualified is not None:
+                    yield index[qualified]
         elif isinstance(node, ast.ImportFrom):
             base = tuple(node.module.split(".")) if node.module else ()
             if node.level:

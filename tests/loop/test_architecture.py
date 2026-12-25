@@ -472,6 +472,29 @@ def test_architecture_prefers_regular_import_base_over_namespace(
     assert read_architecture(tmp_project)["imports"] == expected
 
 
+@pytest.mark.parametrize("earlier_file", ["placeholder.py", "__init__.py"])
+def test_architecture_dotted_import_checks_later_namespace_root(
+    tmp_project: Path, earlier_file: str
+) -> None:
+    callers = PART.replace('"src/pkg/a.py"', '"tests/conftest.py", "tests/app/**"')
+    workers = SECOND.replace("src/pkg/sub/**", "src/app/**")
+    _commit_map(
+        tmp_project,
+        callers + workers,
+        {
+            "tests/conftest.py": "import app.worker\n",
+            f"tests/app/{earlier_file}": "pass\n",
+            "src/app/worker.py": "pass\n",
+        },
+    )
+    # An initialized package prevents fallback even when it lacks the requested child.
+    links = read_architecture(tmp_project)["imports"]
+    if earlier_file == "__init__.py":
+        assert links == []
+    else:
+        assert links == [{"from": "first", "to": "second", "count": 1}]
+
+
 def test_architecture_resolves_relative_imports_and_reexports_at_repo_root(
     tmp_project: Path,
 ) -> None:

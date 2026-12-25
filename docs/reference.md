@@ -3294,9 +3294,11 @@ committed Python files, not installed packages. A relative import starts in the 
 directory and goes up one level per extra dot, stopping at the repository root. An absolute import
 tries the first ancestor without a committed `__init__.py`, then the repository root or conventional
 `src/` layout, looking for a module or initialized package across those roots before falling back
-to a plain directory. Without `src/__init__.py`, both `from src import worker` and `import worker` can
-link to `src/worker.py`. With that initializer, `src` is a package, not a source root. An explicit
-package re-export counts as a link to its `__init__.py`, even if a submodule has the same name.
+to plain directories. A dotted `import` can then look for its target in more than one such
+directory, while a `from` import keeps the first matching base. Without `src/__init__.py`, both
+`from src import worker` and `import worker` can link to `src/worker.py`. With that initializer,
+`src` is a package, not a source root. An explicit package re-export counts as a link to its
+`__init__.py`, even if a submodule has the same name.
 Each directed file pair counts once, grouped by the two parts involved. The activity count is the
 number of runs that landed in the seven days through the report time and touched the part in their
 own Git range.

@@ -3088,6 +3088,13 @@ Issues show the first word of each status without Markdown marks, with the full 
 when there is more. HTML omits a reported or dropped draft if its task ID already appears in a
 landing in that window. The text report, JSON lists and headline decision counts are not filtered.
 
+Below a landed run, text and HTML list new connections, removed connections, new dependencies,
+new files and removed files, omitting empty categories. In HTML the note stays visible when the
+run's details are closed. A new connection that makes the imports go both ways says
+“these two now depend on each other”. Each file shows its part name in brackets (or `[unplaced]`),
+with up to five files per list followed by `and N more` if needed. If the comparison is unavailable,
+the report shows one `Structure unavailable: <reason>` line, muted in HTML. A null result has no note.
+
 A run is labelled `scout` if its task snapshot's `source` starts with `scout`; scout tasks
 are all queued by hand today. Other runs are labelled `manual`.
 
@@ -3104,7 +3111,7 @@ The live JSON object has these fields:
   it is unfinished. It excludes batch and triage spend. Triage sessions and their
   recorded cost are counted separately by session start time.
 - `landed`: newest landing first, with `{run_id, task_id, title, source, why, cost_usd,
-  review_rounds, pr_url, files_changed, insertions, deletions, landed_at}`. `landed_at` is the
+  review_rounds, pr_url, files_changed, insertions, deletions, landed_at, structure}`. `landed_at` is the
   landing time in UTC ISO 8601. A locally merged run uses its end time. A PR landing needs
   a current `landed` run and a successful latest `land`
   attempt not superseded by rework; it uses the merge event time, not delivery time.
@@ -3116,6 +3123,22 @@ The live JSON object has these fields:
   iteration commit is recorded or Git cannot find the merge base, the report falls back to
   `base_commit..head_commit`. All three counts are `null` when Git cannot calculate them,
   and zero for an empty diff.
+
+  `structure` compares the same committed endpoints with `docs/architecture/map.toml` from the
+  run's last commit applied to both. It is `null` if there is no map at that commit or no
+  structure change, and `{"unavailable": "<reason>"}` if the range or relevant committed
+  data cannot be read. Otherwise it has all five lists:
+
+  - `files_added` and `files_removed`: full lists of `{path, part}` sorted by repo-relative path,
+    where `part` is `{id, name}` or `null` for an unplaced file. Only regular `.py` files under
+    the map's source directories count. A rename is a removal and an addition.
+  - `links_added` and `links_removed`: `{from, to}` pairs sorted by part IDs, with `{id, name}`
+    at each end. These are static Python imports between parts; a change in the count alone
+    does not count. Added pairs also have `mutual`, a Boolean that is true if the reverse
+    import exists after the change.
+  - `dependencies_added`: sorted distribution names newly listed in `[project].dependencies`
+    or `[project.optional-dependencies]` in the root `pyproject.toml`. Names are lowercased and
+    runs of `-`, `_`, and `.` become `-`; version-only changes do not count.
 - `in_flight`: `{run_id, title, source, status, pending}` for current nonterminal runs,
   regardless of age. `pending` is the pending approval kind or `null`. An open PR whose
   run is already terminal is not in flight or counted as landed just for being open.
@@ -3201,8 +3224,9 @@ even if the window would now be quiet.
 After the project pages, `progress --write` without `<repo>` also publishes
 `<data-dir>/reports/overview-<YYYY-MM-DD>.html` for the previous UTC day. A repository-scoped
 command writes no overview. If another overview write is in progress, the attempt reports an
-error without waiting. Existing dated pages are kept without rebuilding them.
-`<data-dir>/reports/index.html` is a copy of the newest overview by report date, even if
+error without waiting. Daily, weekly and overview pages show the same structure note below each
+landed run and reuse the comparison within one publication pass. Existing dated pages are kept
+without rebuilding them. `<data-dir>/reports/index.html` is a copy of the newest overview by report date, even if
 writes finish out of order across UTC midnight. A missing or older index is repaired from
 that newest page.
 

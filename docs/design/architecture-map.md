@@ -35,8 +35,9 @@ file:
 3. a new direct dependency in the project's manifest;
 4. a new ledger schema version, or the project's equivalent when its map file names one.
 
-Kinds 1 and 2 come first. An import that makes two parts depend on each other for the first time is
-marked, because that is easy to miss in review.
+Progress reports show facts for kinds 1–3. Ledger schema versions (kind 4) are not covered yet.
+An import that makes two parts depend on each other for the first time is marked, because that
+is easy to miss in review.
 
 ## Who writes the words
 

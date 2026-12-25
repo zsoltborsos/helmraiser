@@ -3175,10 +3175,11 @@ reported.
 
 After the project pages, `progress --write` without `<repo>` also publishes
 `<data-dir>/reports/overview-<YYYY-MM-DD>.html` for the previous UTC day. A repository-scoped
-command writes no overview. Manual and worker overview writes are serialized and keep saved
-dated pages without rebuilding them. `<data-dir>/reports/index.html` is a copy of the newest
-overview by report date, even if writes finish out of order across UTC midnight. A missing
-or older index is repaired from that newest page.
+command writes no overview. If another overview write is in progress, the attempt reports an
+error without waiting. Existing dated pages are kept without rebuilding them.
+`<data-dir>/reports/index.html` is a copy of the newest overview by report date, even if
+writes finish out of order across UTC midnight. A missing or older index is repaired from
+that newest page.
 
 The overview is self-contained and records the UTC snapshot date and time. It shows a
 seven-day chart of scout and manual landings, counts of changes and of landed runs that
@@ -3189,11 +3190,14 @@ landed runs are grouped by project with details folded. Every selected project i
 including quiet ones. Links are relative and point only to existing daily pages for that
 date. A project whose data cannot be read is named with its diagnostic and excluded from totals.
 
-**Needs you** combines the completed day's activity with current ledger state at the snapshot:
+**Needs you** combines the completed day's activity with current ledger state at the snapshot.
+It still shows available ledger alerts for projects with unreadable Git data and names any
+projects it could not fully check:
 
 - Any run with a pending approval, regardless of when it started, with the approval kind
   and how long it has been pending.
-- A run that failed during the day, unless its task is currently queued or has a later run.
+- A run that failed during the day, unless its task is currently queued, has landed, or
+  has a later run.
   Failure reasons for unpicked experiment pairs hide model names and worker skill paths.
 - Scout drafts still in `draft` more than 48 hours after creation, grouped by project with
   the count and age of the oldest.

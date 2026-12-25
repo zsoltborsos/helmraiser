@@ -90,7 +90,9 @@ _STYLE = """
   .tag { font-size: 13px; font-weight: 600; padding: 1px 0; text-align: center; }
   .tag.m { background: var(--soft); }
   .stack { display: flex; flex-wrap: wrap; gap: 2px; margin: 0 0 10px; }
-  .stack div { padding: 10px 12px; background: var(--bg); font-size: 14px; min-width: 84px; }
+  .stack div {
+    padding: 10px 12px; background: var(--bg); font-size: 14px; min-width: min(100%, 6.5rem);
+  }
   .stack b { display: block; font-size: 22px; }
   .stack div:nth-child(1) { background: var(--scout); color: #04252c; }
   .stack div:nth-child(2) { background: var(--navy); color: var(--top-ink); }

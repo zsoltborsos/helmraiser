@@ -162,7 +162,10 @@ def _overview_lock(reports: Path) -> Iterator[None]:
     # file needs to be created or removed. Closing the fd releases the lock.
     fd = os.open(reports, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise OSError("another overview write is in progress") from exc
         yield
     finally:
         os.close(fd)

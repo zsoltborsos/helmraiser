@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import stat
 import subprocess
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,7 @@ class UnavailableProject:
     project: str
     error: str
     daily_href: str | None = None
+    needs_you: list[NeedsYou] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -118,7 +120,7 @@ def _collect_ledger_items(
                 run["status"] == "failed"
                 and ended is not None
                 and start <= ended < end
-                and task.get("status") != "queued"
+                and task.get("status") not in {"queued", "landed"}
                 and latest_start[task_id] == run["started_at"]
             ):
                 reason = blinding.failure_reason(ledger, run)
@@ -170,23 +172,34 @@ def _landed_day(day: date, landed: list[dict[str, Any]]) -> LandedDay:
 
 def _project_overview(
     ledger: Ledger, project: str, end: datetime, now: float, daily_href: str | None
-) -> ProjectOverview:
+) -> ProjectOverview | UnavailableProject:
     start = end - timedelta(days=1)
     day = start.date()
-    daily = build_progress(
-        ledger, project, since="24h", now=end.timestamp(), live=False, include_waiting_tasks=True
-    )
-    days = []
-    for offset in range(6, 0, -1):
-        trend_end = end - timedelta(days=offset)
-        trend = build_progress(
-            ledger, project, since="24h", now=trend_end.timestamp(), live=False, trend_only=True
+    needs_you: list[NeedsYou] = []
+    try:
+        # Release the ledger snapshot before reading Git. Ledger alerts still
+        # stand if the checkout or committed plan cannot be read.
+        needs_you, scout_spend, failed_scouts = _collect_ledger_items(
+            ledger, project, start=start.timestamp(), end=end.timestamp(), now=now
         )
-        days.append(_landed_day(day - timedelta(days=offset), trend["landed"]))
-    days.append(_landed_day(day, daily["landed"]))
-    needs_you, scout_spend, failed_scouts = _collect_ledger_items(
-        ledger, project, start=start.timestamp(), end=end.timestamp(), now=now
-    )
+        daily = build_progress(
+            ledger,
+            project,
+            since="24h",
+            now=end.timestamp(),
+            live=False,
+            include_waiting_tasks=True,
+        )
+        days = []
+        for offset in range(6, 0, -1):
+            trend_end = end - timedelta(days=offset)
+            trend = build_progress(
+                ledger, project, since="24h", now=trend_end.timestamp(), live=False, trend_only=True
+            )
+            days.append(_landed_day(day - timedelta(days=offset), trend["landed"]))
+        days.append(_landed_day(day, daily["landed"]))
+    except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
+        return UnavailableProject(project, str(exc) or type(exc).__name__, daily_href, needs_you)
     for task in daily["waiting_tasks"]:
         detail = task["id"] + (f" · {task['summary']}" if task.get("summary") else "")
         needs_you.append(NeedsYou(f"Task now waits: {task['title']}", detail))
@@ -223,15 +236,12 @@ def build_progress_overview(
     snapshot = datetime.fromtimestamp(now, UTC)
     end = snapshot.replace(hour=0, minute=0, second=0, microsecond=0)
     day = (end - timedelta(days=1)).date()
-    rows: list[ProjectOverview | UnavailableProject] = []
     if projects is None:
         projects = progress_projects(ledger, now=now, scope=scope)
-    for project in projects:
-        daily_href = _daily_href(reports, project, day)
-        try:
-            rows.append(_project_overview(ledger, project, end, now, daily_href))
-        except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
-            rows.append(UnavailableProject(project, str(exc) or type(exc).__name__, daily_href))
+    rows = [
+        _project_overview(ledger, project, end, now, _daily_href(reports, project, day))
+        for project in projects
+    ]
     return ProgressOverview(day, snapshot, rows)
 
 
@@ -269,13 +279,19 @@ def _headline(
 <i class="m" aria-hidden="true"></i>Manual</p></div></div></header>"""
 
 
-def _needs_you(items: list[tuple[str, NeedsYou]]) -> str:
+def _needs_you(items: list[tuple[str, NeedsYou]], unchecked: list[UnavailableProject]) -> str:
     rows = "".join(
         f'<li><b title="{_text(project)}">{_project_name(project)}: {_text(item.title)}</b>'
         f"{_text(item.detail)}</li>"
         for project, item in items
     )
-    return f"<ul>{rows}</ul>" if rows else "<p>Nothing needs your attention.</p>"
+    if not rows and not unchecked:
+        return "<p>Nothing needs your attention.</p>"
+    notice = ""
+    if unchecked:
+        names = ", ".join(_project_name(project.project) for project in unchecked)
+        notice = f"<p>Could not be fully checked: {names}.</p>"
+    return (f"<ul>{rows}</ul>" if rows else "") + notice
 
 
 def _by_project(projects: list[ProjectOverview | UnavailableProject]) -> str:
@@ -332,13 +348,36 @@ def _scout_failures(projects: list[ProjectOverview]) -> str:
     return f'<ul class="list">{"".join(rows)}</ul>' if rows else ""
 
 
+def _breakdown(segments: Sequence[tuple[str, int | float]], *, money: bool = False) -> str:
+    weights = [max(value, 0) if math.isfinite(value) else 0 for _, value in segments]
+    peak = max(weights)
+    cells = []
+    for (label, value), weight in zip(segments, weights, strict=True):
+        # Preserve the ratios even for sub-dollar totals. For all zeroes, use equal widths.
+        grow = weight / peak if peak else 1
+        figure = f"${value:.2f}" if money else str(value)
+        cells.append(f'<div style="flex: {grow:g} 1 0"><b>{_text(figure)}</b>{_text(label)}</div>')
+    return f'<div class="stack">{"".join(cells)}</div>'
+
+
 def render_progress_overview(data: ProgressOverview) -> str:
     """Render the collected overview without reading the ledger or filesystem."""
     projects = [row for row in data.projects if isinstance(row, ProjectOverview)]
-    items = [(project.project, item) for project in projects for item in project.needs_you]
+    unchecked = [row for row in data.projects if isinstance(row, UnavailableProject)]
+    items = [(row.project, item) for row in data.projects for item in row.needs_you]
     runs = sum(project.run_spend for project in projects)
     scouts = sum(project.scout_spend for project in projects)
     triage = sum(project.triage_spend for project in projects)
+    spend = _breakdown(
+        [("Run spend", runs), ("Scouts", scouts), ("Draft triage", triage)], money=True
+    )
+    drafts = _breakdown(
+        [
+            ("Queued", sum(project.queued for project in projects)),
+            ("Reported", sum(project.reported for project in projects)),
+            ("Dropped", sum(project.dropped for project in projects)),
+        ]
+    )
     failed = _scout_failures(projects)
     failure_section = (
         f'<section class="band soft"><div class="in"><h2>What went wrong</h2>{failed}</div></section>'
@@ -349,16 +388,11 @@ def render_progress_overview(data: ProgressOverview) -> str:
         f"Helmraiser daily overview — {full_date(data.day)}",
         f"""<main>
 {_headline(data.day, projects, len(items), runs + scouts + triage)}
-<section class="band call"><div class="in"><h2>Needs you</h2>{_needs_you(items)}</div></section>
+<section class="band call"><div class="in"><h2>Needs you</h2>{_needs_you(items, unchecked)}</div></section>
 <section class="band"><div class="in"><h2>By project</h2>{_by_project(data.projects)}</div></section>
 <div class="band soft"><div class="in two">
-<section><h2>Where the money went</h2><div class="stack">
-<div><b>${runs:.2f}</b>Run spend</div><div><b>${scouts:.2f}</b>Scouts</div>
-<div><b>${triage:.2f}</b>Draft triage</div></div></section>
-<section><h2>What happened to the drafts</h2><div class="stack">
-<div><b>{sum(project.queued for project in projects)}</b>Queued</div>
-<div><b>{sum(project.reported for project in projects)}</b>Reported</div>
-<div><b>{sum(project.dropped for project in projects)}</b>Dropped</div></div></section>
+<section><h2>Where the money went</h2>{spend}</section>
+<section><h2>What happened to the drafts</h2>{drafts}</section>
 </div></div>
 <section class="band"><div class="in"><h2>What landed</h2>{_landed(projects)}</div></section>
 {failure_section}

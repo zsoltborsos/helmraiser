@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from html import escape
 from pathlib import Path
@@ -13,6 +14,7 @@ from helmraiser.loop.progress import daily_progress_path
 from helmraiser.loop.progress_overview import (
     FailedScout,
     NeedsYou,
+    ProgressOverview,
     ProjectOverview,
     UnavailableProject,
     build_progress_overview,
@@ -147,6 +149,33 @@ def test_overview_hides_unpicked_pair_failure_reason(ledger: Ledger, tmp_project
 
     assert ledger.set_pair_pick(pair, "Y", decided_by="judged")
     assert f"Run run-x · {reason}" in render()
+
+
+def test_needs_you_ignores_later_failure_when_task_landed(
+    ledger: Ledger, tmp_project: Path, tmp_path: Path
+) -> None:
+    task = _task(ledger, tmp_project, "Land the winner", status="landed")
+    winner = _seed_run(ledger, tmp_project, "winner", task, started_at=START, ended_at=START + 3)
+    loser = _seed_run(
+        ledger,
+        tmp_project,
+        "loser",
+        task,
+        started_at=START + 1,
+        ended_at=START + 2,
+        status="failed",
+        failure_reason="Losing arm failed",
+    )
+    experiment = ledger.start_experiment("trial", {"A": {}, "B": {}}, quota_brake=0.85)
+    pair = ledger.create_pair(experiment, task, "A", "B")
+    with ledger._write() as conn:
+        conn.execute("UPDATE pairs SET run_x = ?, run_y = ? WHERE id = ?", (winner, loser, pair))
+    assert ledger.set_pair_pick(pair, "X", decided_by="judged")
+
+    row = _project_row(ledger, tmp_path)
+
+    assert [run["run_id"] for run in row.landed] == [winner]
+    assert row.needs_you == []
 
 
 def test_needs_you_old_scout_drafts(ledger: Ledger, tmp_project: Path, tmp_path: Path) -> None:
@@ -301,6 +330,60 @@ def test_overview_links_unavailable_project_to_existing_daily_page(
     assert _Page(html).links == [("a", quote(daily.relative_to(reports).as_posix()))]
 
 
+def test_overview_keeps_ledger_alerts_without_git(ledger: Ledger, tmp_path: Path) -> None:
+    project = tmp_path / "missing-checkout"
+    waiting = _task(ledger, project, "Review the change", status="awaiting_approval")
+    pending_run = _seed_run(
+        ledger,
+        project,
+        "wait-for-merge",
+        waiting,
+        status="awaiting_approval",
+        started_at=START,
+        ended_at=None,
+    )
+    approval = ledger.record_approval(pending_run, "merge", "pending")
+    with ledger._write() as conn:
+        conn.execute("UPDATE approvals SET decided_at = ? WHERE id = ?", (NOW - 3600, approval))
+    failed = _task(ledger, project, "Repair the build", status="failed")
+    _seed_run(
+        ledger,
+        project,
+        "failed-build",
+        failed,
+        status="failed",
+        started_at=START,
+        ended_at=START + 1,
+        failure_reason="Tests failed",
+    )
+    _task(ledger, project, "Older idea", source="scout-code", created_at=NOW - 49 * 3600)
+
+    html = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
+    needs_you = html.split("<h2>Needs you</h2>")[1].split("</section>")[0]
+
+    assert "3 items need you." in html
+    assert "Run waits for approval: Review the change</b>merge · 1 hour" in needs_you
+    assert "Run failed: Repair the build</b>Run failed-build · Tests failed" in needs_you
+    assert "1 unreviewed scout draft</b>Oldest: 2 days" in needs_you
+    assert "Could not be fully checked: missing-checkout." in needs_you
+    assert "Nothing needs your attention." not in needs_you
+
+
+def test_overview_reports_incomplete_check_instead_of_all_clear(
+    ledger: Ledger, tmp_project: Path, tmp_path: Path
+) -> None:
+    _task(ledger, tmp_project, "No actions")
+    (tmp_project / "TASKS.md").write_bytes(b"\xff")
+    _commit_at(tmp_project, "Unreadable tasks", START, amend=True)
+
+    html = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
+    needs_you = html.split("<h2>Needs you</h2>")[1].split("</section>")[0]
+
+    assert f"Could not be fully checked: {tmp_project.name}." in needs_you
+    assert "Nothing needs your attention." not in needs_you
+    assert "Data unavailable: cannot read committed TASKS.md" in html
+
+
 def test_overview_renders_sections_and_totals(
     ledger: Ledger, tmp_project: Path, tmp_path: Path, git_init: Callable[[Path], None]
 ) -> None:
@@ -429,6 +512,30 @@ def test_overview_escapes_values_and_only_links_existing_daily_pages(
     assert "0 changes landed" in html
 
 
+def _segment_styles(html: str) -> list[str]:
+    return [
+        attrs["style"] or "" for tag, attrs in _Page(html).tags if tag == "div" and "style" in attrs
+    ]
+
+
+def test_overview_breakdowns_use_value_weights(ledger: Ledger, tmp_project: Path, tmp_path: Path):
+    _task(ledger, tmp_project, "Recent work")
+    row = replace(
+        _project_row(ledger, tmp_path),
+        run_spend=0.125,
+        scout_spend=0.25,
+        triage_spend=0,
+        queued=0,
+        reported=1,
+        dropped=4,
+    )
+
+    html = render_progress_overview(ProgressOverview(DAY, SNAPSHOT, [row]))
+
+    assert _segment_styles(html) == [f"flex: {weight} 1 0" for weight in (0.5, 1, 0, 0, 0.25, 1)]
+    assert "min-width: min(100%, 6.5rem)" in html
+
+
 def test_overview_renders_empty_day(ledger: Ledger, tmp_path: Path) -> None:
     html = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
     assert "0 changes landed in 0 projects." in html
@@ -437,5 +544,6 @@ def test_overview_renders_empty_day(ledger: Ledger, tmp_path: Path) -> None:
     assert "No changes landed on this date." in html
     assert "What went wrong" not in html
     assert html.count('<rect class="z"') == 7
+    assert _segment_styles(html) == ["flex: 1 1 0"] * 6
     assert "Friday 18 December 2026: 0 scout, 0 manual" in html
     assert "Thursday 24 December 2026: 0 scout, 0 manual" in html

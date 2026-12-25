@@ -576,6 +576,32 @@ def test_overview_serializes_collection_and_both_publications(
     assert stages == ["collect", dated.name, index.name]
 
 
+def test_overview_reports_busy_lock_without_waiting(
+    ledger: Ledger, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reports = data_dir / "reports"
+    reports.mkdir(mode=0o700)
+    real_flock = fcntl.flock
+    fd = os.open(reports, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        real_flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def no_block(fd: int, operation: int) -> None:
+            assert operation == fcntl.LOCK_EX | fcntl.LOCK_NB
+            real_flock(fd, operation)
+
+        monkeypatch.setattr(fcntl, "flock", no_block)
+        assert write_progress_overview(ledger, data_dir, now=NOW) == {
+            "project": None,
+            "written": [],
+            "skipped": [],
+            "error": "another overview write is in progress",
+        }
+        assert not list(reports.iterdir())
+    finally:
+        os.close(fd)
+
+
 def test_overview_index_failure_preserves_dated_page(
     ledger: Ledger, data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

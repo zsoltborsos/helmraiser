@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import time
+import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from string import Template
-from typing import TYPE_CHECKING, TypedDict, cast
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 from unicodedata import category
 
 if TYPE_CHECKING:
     from helmraiser.ledger.db import Ledger
-    from helmraiser.loop.structure_change import StructureChange
+    from helmraiser.loop.structure_change import StructureChange, StructureUnavailable
+    from helmraiser.pi.protocol import PiAdapter, PiEvent, PiSessionResult
+    from helmraiser.task.model import ModelSpec
 
 
 class StructureNoteError(ValueError):
@@ -183,8 +190,14 @@ class _EligibleChange:
     task_snapshot: str
 
 
-def _eligible_change(ledger: Ledger, run_id: str) -> _EligibleChange | None:
+def _require_unblinded(ledger: Ledger, run_id: str) -> None:
     from helmraiser.loop.blinding import blinded
+
+    if blinded(ledger, run_id):
+        raise StructureNoteError("cannot write a structure note for an unpicked pair")
+
+
+def _eligible_change(ledger: Ledger, run_id: str) -> _EligibleChange | None:
     from helmraiser.loop.progress import _own_commit_range, _primary_checkout, _recorded_run_commits
     from helmraiser.loop.structure_change import compare_structure
 
@@ -192,8 +205,7 @@ def _eligible_change(ledger: Ledger, run_id: str) -> _EligibleChange | None:
         run = ledger.get_run(run_id)
         if run is None:
             raise StructureNoteError("unknown run ID")
-        if blinded(ledger, run_id):
-            raise StructureNoteError("cannot write a structure note for an unpicked pair")
+        _require_unblinded(ledger, run_id)
         if run["status"] != "landed":
             raise StructureNoteError("structure notes require a landed run")
         task = ledger.get_task(run["task_id"])
@@ -211,7 +223,8 @@ def _eligible_change(ledger: Ledger, run_id: str) -> _EligibleChange | None:
     if structure is None:
         return None
     if "unavailable" in structure:
-        raise StructureNoteError(f"structure unavailable: {structure['unavailable']}")
+        reason = cast("StructureUnavailable", structure)["unavailable"]
+        raise StructureNoteError(f"structure unavailable: {reason}")
     if not (
         structure["links_added"] or structure["links_removed"] or structure["dependencies_added"]
     ):
@@ -264,3 +277,208 @@ def _build_prompt(eligible: _EligibleChange) -> str:
             "diff_truncated": "Diff cut at 60,000 characters." if len(diff) > _DIFF_LIMIT else None,
         }
     )
+
+
+class _AttemptUsage(TypedDict):
+    model: str
+    cost_usd: float
+    tokens_in: int
+    tokens_out: int
+
+
+class _Succeeded(_AttemptUsage):
+    outcome: Literal["succeeded"]
+    note: StructureNote
+
+
+class _Failed(_AttemptUsage):
+    outcome: Literal["failed"]
+    error: str
+
+
+class _Skipped(TypedDict):
+    outcome: Literal["skipped"]
+    reason: str
+
+
+def generate_structure_note(
+    ledger: Ledger,
+    run_id: str,
+    *,
+    config: dict[str, Any] | None = None,
+    adapter: PiAdapter | None = None,
+) -> _Succeeded | _Failed | _Skipped:
+    """Make at most one guarded Pi attempt and save its outcome on the landed run."""
+    eligible = _eligible_change(ledger, run_id)
+    if eligible is None:
+        return {
+            "outcome": "skipped",
+            "reason": "no added or removed connections or new dependencies",
+        }
+
+    from helmraiser.config import load_config, models_not_configured_message
+    from helmraiser.loop import spend
+    from helmraiser.task.loader import profile_models
+
+    config = load_config() if config is None else config
+    model = profile_models(eligible.checkout, config).get("review")
+    if model is None:
+        raise StructureNoteError(models_not_configured_message(("review",)))
+    provider = spend.provider(model.render())
+    now = time.time()
+    if provider in ledger.provider_holds(now, prune_expired=False):
+        return _provider_held(provider)
+    usage = spend.usage(ledger, config, now, live=spend.live_for(ledger, config, now))
+    if block := spend.batch_stop_block(usage, config, provider):
+        window = block["reason"].rsplit(":", 1)[1]
+        return {
+            "outcome": "skipped",
+            "reason": f"review provider {provider} is at or above stop_at ({window})",
+        }
+    prompt = _build_prompt(eligible)
+    if adapter is None:
+        from helmraiser.loop.intake import intake_wrapper
+        from helmraiser.pi.adapter import PiJsonAdapter
+
+        adapter = PiJsonAdapter(
+            pi_bin=str(config.get("pi_bin", "pi")), argv_wrapper=intake_wrapper(config)
+        )
+    return _run_note_session(ledger, run_id, model, provider, prompt, adapter)
+
+
+def _provider_held(provider: str) -> _Skipped:
+    return {"outcome": "skipped", "reason": f"review provider {provider} is held"}
+
+
+def _session_error(result: PiSessionResult) -> str:
+    # Provider and protocol diagnostics can contain model output. Do not copy
+    # them into note events (or print them via the command's error response).
+    if result.timed_out:
+        return "pi structure note timed out"
+    return {
+        "aborted": "interrupted",
+        "contract": "pi_contract: pi returned unreadable assistant usage",
+        "protocol": "pi structure note protocol error",
+        "quota": "pi structure note provider quota reached",
+        "sandbox": "pi structure note sandbox failed",
+        "timeout": "pi structure note timed out",
+    }.get(result.error_kind or "", "pi structure note session failed")
+
+
+def _run_note_session(
+    ledger: Ledger, run_id: str, model: ModelSpec, provider: str, prompt: str, adapter: PiAdapter
+) -> _Succeeded | _Failed | _Skipped:
+    from helmraiser.loop.budget import PAUSE_SECONDS
+    from helmraiser.loop.preflight import interrupt_on_sigterm
+    from helmraiser.pi.directives import STRUCTURE_NOTE_DIRECTIVE
+    from helmraiser.pi.events import is_assistant_message_end, usage_of, usage_readable
+    from helmraiser.pi.protocol import PiRequest, Usage
+
+    attempt_id = str(uuid.uuid4())
+    usage = Usage()
+    attempted = False
+    result: PiSessionResult | None = None
+    checked: StructureNote | None = None
+    error = "pi structure note session failed"
+
+    async def on_event(event: PiEvent) -> None:
+        nonlocal usage
+        if is_assistant_message_end(event):
+            raw = event.raw["message"].get("usage")
+            if usage_readable(raw):
+                part = usage_of(raw)
+                usage = Usage(
+                    usage.tokens_in + part.tokens_in,
+                    usage.tokens_out + part.tokens_out,
+                    usage.cost_usd + part.cost_usd,
+                )
+
+    async def call(request: PiRequest) -> PiSessionResult:
+        nonlocal attempted
+        attempted = True
+        return await adapter.run(request, on_event, attempt_id)
+
+    with interrupt_on_sigterm():
+        try:
+            with TemporaryDirectory(prefix="helmraiser-structure-note-") as temporary:
+                root = Path(temporary)
+                cwd, sessions = root / "cwd", root / "run" / "sessions"
+                cwd.mkdir()
+                sessions.mkdir(parents=True)
+                directive = sessions.parent / "system.md"
+                directive.write_text(STRUCTURE_NOTE_DIRECTIVE, encoding="utf-8")
+                request = PiRequest(
+                    prompt=prompt,
+                    session_id=attempt_id,
+                    model=model,
+                    cwd=cwd,
+                    session_dir=sessions,
+                    system_prompt_replace=directive,
+                    tools=(),
+                    no_session=True,
+                    context_files=False,
+                    extra_args=("--no-skills",),
+                    timeout_s=300,
+                    stage="structure_note",
+                )
+                _require_unblinded(ledger, run_id)
+                if provider in ledger.provider_holds(time.time(), prune_expired=False):
+                    return _provider_held(provider)
+                result = asyncio.run(call(request))
+                usage = result.usage
+            if result.ok:
+                try:
+                    checked = parse_structure_note(result.final_text)
+                except StructureNoteError as exc:
+                    error = str(exc)
+            else:
+                error = _session_error(result)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            if not attempted:
+                raise StructureNoteError("interrupted before writing a structure note") from None
+            error = "interrupted"
+        except Exception:
+            if not attempted:
+                raise
+            # A raised adapter error may include prompt or reply text.
+
+        totals: _AttemptUsage = {
+            "model": model.render(),
+            "cost_usd": usage.cost_usd,
+            "tokens_in": usage.tokens_in,
+            "tokens_out": usage.tokens_out,
+        }
+        payload: _Succeeded | _Failed
+        if checked is None:
+            payload = {**totals, "outcome": "failed", "error": error}
+        else:
+            payload = {**totals, "outcome": "succeeded", "note": checked}
+        try:
+            if result is not None and not result.ok:
+                if result.error_kind == "quota":
+                    ledger.hold_provider(
+                        provider, time.time() + PAUSE_SECONDS, result.error_message
+                    )
+                elif result.error_kind == "contract":
+                    ledger.pause_queue(
+                        "pi broke the JSON usage contract (structure note); "
+                        "fix Helmraiser, then run helmraiser queue resume"
+                    )
+        finally:
+            ledger.append_event(run_id, "helmraiser", "structure_note", dict(payload))
+    return payload
+
+
+def latest_structure_note(events: Sequence[dict[str, Any]]) -> StructureNote | None:
+    """Return the latest checked success from events in ledger (ascending ID) order."""
+    for event in reversed(events):
+        if event.get("type") != "structure_note":
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict) or payload.get("outcome") != "succeeded":
+            continue
+        try:
+            return validate_structure_note(payload.get("note"))
+        except StructureNoteError:
+            continue
+    return None

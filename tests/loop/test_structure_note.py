@@ -1,21 +1,29 @@
 from __future__ import annotations
 
 import json
+import signal
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop import progress, structure_change, structure_note
+from helmraiser.loop import progress, spend, structure_change, structure_note
 from helmraiser.loop.architecture import MAP_PATH
+from helmraiser.loop.budget import PAUSE_SECONDS
 from helmraiser.loop.structure_note import (
     StructureNoteError,
     _build_prompt,
     _eligible_change,
+    generate_structure_note,
+    latest_structure_note,
     parse_structure_note,
     validate_structure_note,
 )
+from helmraiser.pi.directives import STRUCTURE_NOTE_DIRECTIVE
+from helmraiser.pi.protocol import PiEvent, Usage
 from tests.loop.test_architecture import PART, SECOND, _commit_map, _put
 from tests.loop.test_progress import (
     NOW,
@@ -26,6 +34,7 @@ from tests.loop.test_progress import (
     _seed_task,
 )
 from tests.loop.test_structure_change import EMPTY, FIRST, SECOND_REF
+from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 SAMPLE = json.loads("""
 {"title":"The worker now clears stuck scout records","text":"If a scout stopped without reporting a result, it stayed marked as running, misleading the status page and blocking automatic scouting for that project. Now the worker checks at startup and hourly for locks released when scouts exit. It marks those scouts as failed only if they’re still listed as running, keeps their drafts, and refreshes the status page. Older records without a lock get a 24-hour grace period.","before":{"boxes":[{"id":"scout","name":"Scout","detail":"Records its own result","at":[0,0],"new":false},{"id":"ledger","name":"Scout ledger","detail":"Keeps scout outcomes","at":[1,0],"new":false},{"id":"status","name":"Status page","detail":"Shows recorded outcomes","at":[2,0],"new":false},{"id":"worker","name":"Worker","detail":"Schedules idle scouting","at":[2,1],"new":false}],"arrows":[{"from":"scout","to":"ledger","label":"Start and result","new":false},{"from":"ledger","to":"status","label":"Scout outcomes","new":false},{"from":"ledger","to":"worker","label":"Projects to skip","new":false}]},"after":{"boxes":[{"id":"scout","name":"Scout","detail":"Records its own result","at":[0,0],"new":false},{"id":"ledger","name":"Scout ledger","detail":"Keeps scout outcomes","at":[1,0],"new":false},{"id":"status","name":"Status page","detail":"Shows recorded outcomes","at":[2,0],"new":false},{"id":"worker","name":"Worker","detail":"Schedules idle scouting","at":[2,1],"new":false},{"id":"lock","name":"Scout lock","detail":"Released when scout exits","at":[0,1],"new":true},{"id":"recovery","name":"Scout recovery","detail":"Leaves live scouts alone","at":[1,1],"new":true}],"arrows":[{"from":"scout","to":"ledger","label":"Start and result","new":false},{"from":"ledger","to":"status","label":"Scout outcomes","new":false},{"from":"ledger","to":"worker","label":"Projects to skip","new":false},{"from":"scout","to":"lock","label":"Holds while active","new":true},{"from":"worker","to":"recovery","label":"Startup and hourly","new":true},{"from":"recovery","to":"lock","label":"Checks if released","new":true},{"from":"recovery","to":"ledger","label":"Marks failed","new":true}]}}
@@ -316,3 +325,253 @@ def test_redacts_before_cutting_decoded_patch(ledger, tmp_project, monkeypatch, 
     assert prompt["task_body"] == prefix.rstrip()
     assert prompt["diff"] == (prefix + tail)[:60000]
     assert prompt["diff_truncated"] == ("Diff cut at 60,000 characters." if extra else None)
+
+
+_PROVIDER = "sample"
+_MODEL = "sample/configured:high"
+_NOTE_CONFIG = {"profiles": {"review": _MODEL}, "subscriptions": {_PROVIDER: {"stop_at": 0.8}}}
+_USAGE_EVENT = PiEvent(
+    "message_end",
+    {
+        "message": {
+            "role": "assistant",
+            "usage": {
+                "input": 7,
+                "cacheRead": 3,
+                "output": 8,
+                "cost": {"total": 0.08},
+            },
+        }
+    },
+)
+
+
+@pytest.fixture
+def note_usage(monkeypatch):
+    monkeypatch.setattr(spend, "live_for", lambda *_: {})
+    monkeypatch.setattr(spend, "usage", lambda *_, **__: {})
+
+
+def _note_events(ledger, run_id):
+    events = ledger.events(run_id, types=("structure_note",))
+    assert all(event["source"] == "helmraiser" for event in events)
+    return events
+
+
+@pytest.mark.parametrize("change", ["removed-link", "dependency"])
+def test_eligible_run_attempts_one_private_session(ledger, tmp_project, note_usage, change):
+    run = _note_run(ledger, tmp_project, change, models={"review": "task/override"})
+
+    class InspectSession(ScriptedPiAdapter):
+        async def run(self, req, on_event, run_id):
+            assert req.cwd != tmp_project and list(req.cwd.iterdir()) == []
+            assert req.cwd.parent.stat().st_mode & 0o777 == 0o700
+            assert req.session_dir == req.cwd.parent / "run" / "sessions"
+            assert req.session_dir.is_dir()
+            assert req.system_prompt_replace.read_text() == STRUCTURE_NOTE_DIRECTIVE
+            assert req.system_prompt_path is None
+            assert req.env == {}
+            assert req.model.render() == _MODEL
+            assert req.stage == "structure_note" and req.timeout_s == 300 and not req.rpc
+            assert req.tools == () and req.no_session and not req.context_files
+            assert req.extra_args == ("--no-skills",)
+            assert run_id != run and UUID(run_id).version == 4
+            assert req.session_id != run
+            return await super().run(req, on_event, run_id)
+
+    adapter = InspectSession(
+        {
+            "structure_note": PiScript(
+                final_text=json.dumps(SAMPLE), usage=Usage(20, 10, 0.02), events=[_USAGE_EVENT]
+            )
+        }
+    )
+    result = generate_structure_note(ledger, run, config=_NOTE_CONFIG, adapter=adapter)
+    assert result == {
+        "outcome": "succeeded",
+        "model": _MODEL,
+        "cost_usd": 0.02,
+        "tokens_in": 20,
+        "tokens_out": 10,
+        "note": SAMPLE,
+    }
+    assert len(adapter.calls) == 1 and not adapter.calls[0].cwd.parent.exists()
+    assert [event["payload"] for event in _note_events(ledger, run)] == [result]
+
+
+@pytest.mark.parametrize(
+    "gate", ["file", "held", "stop_at", "new_hold", "unpicked", "new_pair", "no_model"]
+)
+def test_refusals_do_not_attempt(ledger, tmp_project, monkeypatch, note_usage, gate):
+    run = _note_run(ledger, tmp_project, "file" if gate == "file" else "dependency")
+    adapter = ScriptedPiAdapter()
+    config = _NOTE_CONFIG
+    if gate == "unpicked":
+        _unpicked_pair(ledger, run)
+    if gate == "no_model":
+        config = {"profiles": {"review": ""}}
+    if gate in ("file", "held", "unpicked", "no_model"):
+        monkeypatch.setattr(spend, "live_for", lambda *_: pytest.fail("unexpected usage lookup"))
+    if gate == "file":
+        from helmraiser import config as config_module
+
+        monkeypatch.setattr(
+            config_module, "load_config", lambda: pytest.fail("unexpected config load")
+        )
+        config = None
+    if gate == "held":
+        ledger.hold_provider(_PROVIDER, structure_note.time.time() + 300, "held")
+    if gate == "stop_at":
+        monkeypatch.setattr(
+            spend, "usage", lambda *_, **__: {_PROVIDER: {"week": {"fraction": 0.8}}}
+        )
+    if gate in ("new_hold", "new_pair"):
+
+        def live_usage(*_):
+            if gate == "new_hold":
+                ledger.hold_provider(_PROVIDER, structure_note.time.time() + 300, "held")
+            else:
+                _unpicked_pair(ledger, run)
+            return {}
+
+        monkeypatch.setattr(spend, "live_for", live_usage)
+    if gate in ("unpicked", "new_pair", "no_model"):
+        with pytest.raises(
+            StructureNoteError,
+            match="models not configured" if gate == "no_model" else "unpicked pair",
+        ):
+            generate_structure_note(ledger, run, config=config, adapter=adapter)
+    else:
+        result = generate_structure_note(ledger, run, config=config, adapter=adapter)
+        reasons = {
+            "file": "no added or removed",
+            "held": "is held",
+            "stop_at": "at or above stop_at (week)",
+            "new_hold": "is held",
+        }
+        assert result["outcome"] == "skipped" and reasons[gate] in result["reason"]
+    assert adapter.calls == [] and _note_events(ledger, run) == []
+
+
+def test_quota_hold_expires_and_contract_failure_pauses_dispatch(
+    ledger, tmp_project, monkeypatch, note_usage
+):
+    run = _note_run(ledger, tmp_project, "dependency")
+    clock = SimpleNamespace(now=NOW)
+    monkeypatch.setattr(structure_note, "time", SimpleNamespace(time=lambda: clock.now))
+    adapter = ScriptedPiAdapter(
+        {
+            "structure_note": [
+                PiScript(
+                    ok=False,
+                    error_kind="quota",
+                    error_message="quota hit",
+                    final_text="unrecorded reply",
+                ),
+                PiScript(
+                    ok=False,
+                    error_kind="contract",
+                    error_message="unreadable usage",
+                    final_text="unrecorded reply",
+                ),
+            ]
+        }
+    )
+    before = ledger.get_run(run)
+    quota = generate_structure_note(ledger, run, config=_NOTE_CONFIG, adapter=adapter)
+    assert quota["outcome"] == "failed" and "quota" in quota["error"]
+    assert ledger.provider_holds(NOW, prune_expired=False)[_PROVIDER] == {
+        "until": NOW + PAUSE_SECONDS,
+        "detail": "quota hit",
+        "manual": False,
+    }
+    skipped = generate_structure_note(ledger, run, config=_NOTE_CONFIG, adapter=adapter)
+    assert skipped["outcome"] == "skipped"
+    clock.now += PAUSE_SECONDS
+    contract = generate_structure_note(ledger, run, config=_NOTE_CONFIG, adapter=adapter)
+    assert contract["outcome"] == "failed" and contract["error"].startswith("pi_contract:")
+    assert "JSON usage contract" in ledger.is_paused()["reason"]
+    assert [event["payload"] for event in _note_events(ledger, run)] == [quota, contract]
+    assert len(adapter.calls) == 2 and ledger.get_run(run) == before
+    assert all(not call.cwd.parent.exists() for call in adapter.calls)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "raised", "term"])
+def test_failure_cleans_private_files_and_records_usage(ledger, tmp_project, note_usage, failure):
+    run = _note_run(ledger, tmp_project, "removed-link")
+    previous_handler = signal.getsignal(signal.SIGTERM)
+
+    def fail(_):
+        if failure == "raised":
+            raise RuntimeError("private reply")
+        if failure == "term":
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+    adapter = ScriptedPiAdapter(
+        {
+            "structure_note": PiScript(
+                ok=False,
+                error_kind="timeout",
+                error_message="private reply",
+                usage=Usage(5, 6, 0.04),
+                events=[_USAGE_EVENT],
+                action=fail,
+                files=[("spill", "private")],
+            )
+        }
+    )
+    result = generate_structure_note(ledger, run, config=_NOTE_CONFIG, adapter=adapter)
+    assert result["outcome"] == "failed"
+    assert (
+        result["error"]
+        == {
+            "timeout": "pi structure note timed out",
+            "raised": "pi structure note session failed",
+            "term": "interrupted",
+        }[failure]
+    )
+    assert (result["tokens_in"], result["tokens_out"], result["cost_usd"]) == (
+        (5, 6, 0.04) if failure == "timeout" else (10, 8, 0.08)
+    )
+    assert signal.getsignal(signal.SIGTERM) is previous_handler
+    assert len(adapter.calls) == 1 and not adapter.calls[0].cwd.parent.exists()
+    assert [event["payload"] for event in _note_events(ledger, run)] == [result]
+
+
+def test_latest_checked_success_and_unchanged_run(ledger, tmp_project, note_usage):
+    run = _note_run(ledger, tmp_project, "dependency")
+    ledger.append_event(run, "helmraiser", "review_verdict", {"verdict": "accept"})
+    ledger.record_approval(run, "merge", "approved")
+    before = ledger.get_run(run), ledger.events(run), ledger.approvals(run)
+    second = {**SAMPLE, "title": "A clearer explanation"}
+    adapter = ScriptedPiAdapter(
+        {
+            "structure_note": [
+                PiScript(final_text=json.dumps(SAMPLE)),
+                PiScript(final_text="private reply"),
+                PiScript(final_text=json.dumps(second)),
+            ]
+        }
+    )
+    assert latest_structure_note([]) is None
+    for expected in [SAMPLE, SAMPLE, second]:
+        result = generate_structure_note(ledger, run, config=_NOTE_CONFIG, adapter=adapter)
+        assert _note_events(ledger, run)[-1]["payload"] == result
+        assert latest_structure_note(ledger.events(run)) == expected
+    assert len(set(adapter.run_ids)) == len(adapter.calls) == 3
+    events = _note_events(ledger, run)
+    assert [event["payload"]["outcome"] for event in events] == ["succeeded", "failed", "succeeded"]
+    assert (
+        events[1]["payload"]["error"] == "reply: invalid JSON"
+        and "note" not in events[1]["payload"]
+    )
+    ledger.append_event(
+        run, "helmraiser", "structure_note", {"outcome": "succeeded", "note": {"title": "invalid"}}
+    )
+    ledger.append_event(run, "helmraiser", "structure_note", None)
+    assert latest_structure_note(ledger.events(run)) == second
+    assert (
+        ledger.get_run(run),
+        ledger.events(run, types=("review_verdict",)),
+        ledger.approvals(run),
+    ) == before

@@ -18,7 +18,7 @@ def test_root_help_lists_base_commands(monkeypatch):
     commands_panel = output.split("╭─ Commands ", 1)[1].split("╰", 1)[0]
     commands = set(re.findall(r"^│ (\S+)", commands_panel, re.MULTILINE))
     assert commands == set("""
-        abort add approve attach batch caps clean compare diff doctor drafts eval
+        abort add approve architecture attach batch caps clean compare diff doctor drafts eval
         experiment host host-exec intake land ledger log pick pick-packet preflight progress queue record-landed
         reject report retry rework scout show stats status version wait work worker
         """.split())
@@ -46,6 +46,8 @@ def test_light_commands_do_not_load_heavy_modules(tmp_path, tmp_project):
                 "helmraiser.cli.supervisor",
                 "helmraiser.loop.scout",
                 "helmraiser.loop.scout_triage",
+                "helmraiser.loop.architecture",
+                "helmraiser.loop.architecture_html",
                 "helmraiser.loop.progress",
                 "helmraiser.loop.progress_html",
                 "helmraiser.loop.progress_overview",
@@ -120,6 +122,10 @@ def test_light_commands_do_not_load_heavy_modules(tmp_path, tmp_project):
         help_result = runner.invoke(app, ["progress", "--help"], catch_exceptions=False)
         assert help_result.exit_code == 0, help_result.output
         assert_light("progress --help")
+
+        help_result = runner.invoke(app, ["architecture", "--help"], catch_exceptions=False)
+        assert help_result.exit_code == 0, help_result.output
+        assert_light("architecture --help")
 
         for flags in ([], ["--json"]):
             result = runner.invoke(

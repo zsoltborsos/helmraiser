@@ -312,16 +312,26 @@ def _import_targets(
     if ("src",) not in package_dirs:
         roots.insert(1 if path.startswith("src/") else 2, ("src",))
 
-    def absolute(name: tuple[str, ...]) -> str | None:
-        for root in roots:
-            if target := index.get(root + name):
-                return target
-        return None
+    def absolute(name: tuple[str, ...]) -> tuple[str, ...] | None:
+        # A regular module or package on any root wins over a namespace candidate.
+        candidates = [(*root, name[0]) for root in roots]
+        base = next((base for base in candidates if base in index or base in package_dirs), None)
+        if base is None:
+            base = next((base for base in candidates if base in module_names), None)
+        if base is None:
+            return None
+        # Look up descendants only within the chosen root, never through a module.
+        for component in name[1:]:
+            if base in index and base not in package_dirs:
+                return None
+            base = (*base, component)
+        return base
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if target := absolute(tuple(alias.name.split("."))):
+                qualified = absolute(tuple(alias.name.split(".")))
+                if qualified is not None and (target := index.get(qualified)):
                     yield target
         elif isinstance(node, ast.ImportFrom):
             base = tuple(node.module.split(".")) if node.module else ()
@@ -331,11 +341,7 @@ def _import_targets(
                     continue
                 base = package[: len(package) - up] + base
             else:
-                # Choose the base (including a namespace package) before looking for its children.
-                # A child found elsewhere must not replace a module chosen from an earlier root.
-                qualified = next(
-                    (name for root in roots if (name := root + base) in module_names), None
-                )
+                qualified = absolute(base)
                 if qualified is None:
                     continue
                 base = qualified

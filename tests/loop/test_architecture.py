@@ -419,6 +419,59 @@ files = ["config/__init__.py", "config/settings.py", "config/options.py"]
     ]
 
 
+@pytest.mark.parametrize("statement", ["from app import worker", "import app.worker"])
+@pytest.mark.parametrize(
+    ("app_files", "from_target", "dotted_target"),
+    [
+        pytest.param(
+            ("tests/app/placeholder.py", "src/app/__init__.py", "src/app/worker.py"),
+            "source",
+            "source",
+            id="namespace-without-child",
+        ),
+        pytest.param(
+            ("tests/app/worker.py", "src/app/__init__.py", "src/app/worker.py"),
+            "source",
+            "source",
+            id="namespace-with-decoy-child",
+        ),
+        pytest.param(("tests/app/worker.py",), "namespace", "namespace", id="namespace-only"),
+        pytest.param(
+            ("tests/app.py", "tests/app/worker.py", "src/app/__init__.py", "src/app/worker.py"),
+            "module",
+            None,
+            id="earlier-module",
+        ),
+    ],
+)
+def test_architecture_prefers_regular_import_base_over_namespace(
+    tmp_project: Path,
+    statement: str,
+    app_files: tuple[str, ...],
+    from_target: str,
+    dotted_target: str | None,
+) -> None:
+    parts = {
+        "callers": "tests/conftest.py",
+        "namespace": "tests/app/**",
+        "source": "src/app/**",
+        "module": "tests/app.py",
+    }
+    mapping = "".join(
+        f'[parts.{part}]\nname = "{part}"\nsummary = "Part {part}"\n'
+        f'at = [{i}, 0, 1]\nfiles = ["{pattern}"]\n'
+        for i, (part, pattern) in enumerate(parts.items())
+    )
+    _commit_map(
+        tmp_project,
+        mapping,
+        {"tests/conftest.py": f"{statement}\n", **dict.fromkeys(app_files, "pass\n")},
+    )
+    target = from_target if statement.startswith("from ") else dotted_target
+    expected = [{"from": "callers", "to": target, "count": 1}] if target else []
+    assert read_architecture(tmp_project)["imports"] == expected
+
+
 def test_architecture_resolves_relative_imports_and_reexports_at_repo_root(
     tmp_project: Path,
 ) -> None:

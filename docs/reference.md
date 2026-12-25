@@ -3293,7 +3293,8 @@ Import counts come from Python syntax, including imports inside functions, and r
 committed Python files, not installed packages. A relative import starts in the importing file's
 directory and goes up one level per extra dot, stopping at the repository root. An absolute import
 tries the first ancestor without a committed `__init__.py`, then the repository root or conventional
-`src/` layout. Without `src/__init__.py`, both `from src import worker` and `import worker` can
+`src/` layout, looking for a module or initialized package across those roots before falling back
+to a plain directory. Without `src/__init__.py`, both `from src import worker` and `import worker` can
 link to `src/worker.py`. With that initializer, `src` is a package, not a source root. An explicit
 package re-export counts as a link to its `__init__.py`, even if a submodule has the same name.
 Each directed file pair counts once, grouped by the two parts involved. The activity count is the

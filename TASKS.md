@@ -179,24 +179,13 @@ package-health check outside the scout.
 
 ## Progress pages
 
-### T-62 Write one daily overview page for all projects (`progress-overview-page`)
-- Status: doing
-- Updated: 2026-12-25
-- Summary: One page a day shows what landed in every project, what it cost and what needs the owner.
-
-**Evidence:** each project has its own page and nothing says what needs a decision; the owner
-agreed the new look from a mock-up on 2026-12-25 ([design](docs/design/progress-pages.md)).
-
-**Acceptance:** the worker's daily pass writes the overview, and the "Needs you" items follow
-the design's rules.
-
 ### T-63 Make the project progress pages easy to scan (`progress-project-pages-visual`)
-- Status: next
+- Status: doing
 - Updated: 2026-12-25
 - Summary: Project pages get a chart, one line per change and folded detail; quiet days get no page.
 
-**Evidence:** a weekly page lists dozens of runs in full before its trend table. Follows T-62,
-whose styles it reuses.
+**Evidence:** a weekly page lists dozens of runs in full before its trend table. It reuses the
+overview page's styles.
 
 **Acceptance:** daily and weekly pages match the design, and nothing they show today is lost.
 

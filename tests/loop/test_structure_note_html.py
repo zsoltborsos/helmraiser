@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+import json
 from itertools import combinations, product
+from xml.etree import ElementTree as ET
 
 import pytest
 
-from helmraiser.loop.structure_note import validate_structure_note
-from helmraiser.loop.structure_note_html import _label_bounds, _layout_pictures
+from helmraiser.loop.progress_style import _STYLE
+from helmraiser.loop.structure_note import parse_structure_note, validate_structure_note
+from helmraiser.loop.structure_note_html import (
+    _label_bounds,
+    _layout_pictures,
+    render_structure_pictures,
+)
+from tests.loop.test_structure_note import SAMPLE
 
 _GRID = tuple(product(range(3), repeat=2))
 
@@ -180,3 +188,140 @@ def test_crowding_falls_back_in_input_order():
     assert [route.arrow["label"] for route in layout.overflow] == ["漢" * 18, "界" * 18]
     assert [item.text for item in layout.labels] == ["first", "second", "down", "up", "across"]
     _assert_label_clearance(layout)
+
+
+_SVG = "{http://www.w3.org/2000/svg}"
+
+
+def _svg_nodes(page):
+    return page.findall(f'.//{_SVG}svg[@class="structure-picture"]')
+
+
+def test_render_trial_picture():
+    note = parse_structure_note(json.dumps(SAMPLE))
+    html = render_structure_pictures(note)
+    page = ET.fromstring(html)
+    assert page.attrib == {"class": "structure-pictures"}
+    assert [h.text for h in page.findall(".//h4")] == ["Before", "After"]
+    assert len(page.findall('.//div[@class="structure-picture-scroll"]')) == 2
+    before, after = _svg_nodes(page)
+    for svg, picture in [(before, note["before"]), (after, note["after"])]:
+        width, height = svg.attrib["viewBox"].split()[2:]
+        assert (svg.attrib["width"], svg.attrib["height"]) == (width, height)
+        assert svg.attrib["role"] == "img"
+        boxes = {box["id"]: box["name"] for box in picture["boxes"]}
+        alt = svg.attrib["aria-label"]
+        for arrow in picture["arrows"]:
+            assert (
+                boxes[arrow["from"]] in alt and boxes[arrow["to"]] in alt and arrow["label"] in alt
+            )
+        assert alt.count("→") == len(picture["arrows"])
+        assert len(svg.findall(f".//{_SVG}line")) == len(picture["arrows"])
+        assert len(svg.findall(f".//{_SVG}polygon")) == len(picture["arrows"])
+    assert "Scout → Scout ledger: Start and result" in before.attrib["aria-label"]
+    assert "Scout → Scout lock (new): Holds while active (new)" in after.attrib["aria-label"]
+    assert html.count('class="structure-box structure-box-new"') == 2
+    assert html.count('class="structure-arrow structure-arrow-new"') == 4
+    assert "Holds while active (new)</text>" in html
+    assert "new</text>" in html and "Released when" in html
+    assert [item.text for item in page.findall('.//ol[@class="structure-label-list"]/li')] == [
+        "Worker → Scout recovery (new): Startup and hourly (new)",
+        "Scout recovery (new) → Scout lock (new): Checks if released (new)",
+    ]
+    assert "textLength" not in html and "transform=" not in html
+
+
+def test_side_by_side_rule_and_mobile_override():
+    stacked = _note([(0, 0), (1, 0)], [])
+    short = render_structure_pictures(stacked)
+    assert 'class="structure-pictures structure-pictures-side-by-side"' in short
+    assert [svg.attrib["aria-label"] for svg in _svg_nodes(ET.fromstring(short))] == [
+        "Before: No arrows.",
+        "After: No arrows.",
+    ]
+    stacked["after"] = {
+        **stacked["after"],
+        "boxes": [
+            *stacked["after"]["boxes"],
+            {"id": "extra", "name": "Third", "detail": "", "at": [2, 1], "new": True},
+        ],
+    }
+    assert 'class="structure-pictures"' in render_structure_pictures(
+        validate_structure_note(stacked)
+    )
+    assert ".structure-pictures-side-by-side { grid-template-columns: repeat(2," in _STYLE
+    assert (
+        ".structure-pictures-side-by-side { grid-template-columns: minmax(0, 1fr); }"
+        in _STYLE.split("@media (max-width: 760px)")[1]
+    )
+    assert ".structure-picture-scroll { overflow-x: auto; }" in _STYLE
+    assert ".structure-box-new { stroke: var(--link); stroke-width: 3; }" in _STYLE
+    assert ".structure-arrow-new line { stroke: var(--link); stroke-width: 3; }" in _STYLE
+
+
+def test_model_strings_are_only_text_and_alt_text():
+    picture = {
+        "boxes": [
+            {
+                "id": '"DOM_ONLY<svg id="',
+                "name": '<img onerror="x">',
+                "detail": "</text><a href='bad'>",
+                "at": [0, 0],
+                "new": False,
+            },
+            {
+                "id": "javascript:DOM_ONLY'",
+                "name": "<&'\">",
+                "detail": '<script>"y"</script>',
+                "at": [1, 0],
+                "new": False,
+            },
+        ],
+        "arrows": [
+            {
+                "from": '"DOM_ONLY<svg id="',
+                "to": "javascript:DOM_ONLY'",
+                "label": '<svg onload="x">',
+                "new": False,
+            },
+            {
+                "to": '"DOM_ONLY<svg id="',
+                "from": "javascript:DOM_ONLY'",
+                "label": "<&'\">",
+                "new": False,
+            },
+        ],
+    }
+    note = validate_structure_note(
+        {
+            "title": '<img onerror="x">',
+            "text": '<script>"x"</script>',
+            "before": picture,
+            "after": picture,
+        }
+    )
+    html = render_structure_pictures(note)
+    assert "DOM_ONLY" not in html
+    assert "&lt;img onerror=&quot;x&quot;&gt;" in html
+    assert "&lt;svg onload=&quot;x&quot;&gt;" in html
+    assert "&lt;&amp;&#x27;&quot;&gt;" in html
+    page = ET.fromstring(html)
+    assert set(node.tag.split("}")[-1] for node in page.iter()) <= {
+        "div",
+        "h4",
+        "svg",
+        "g",
+        "line",
+        "polygon",
+        "rect",
+        "text",
+        "ol",
+        "li",
+    }
+    for node in page.iter():
+        assert (
+            not {"id", "style", "href", "src", "onload", "onerror", "textLength"}
+            & node.attrib.keys()
+        )
+    for svg in _svg_nodes(page):
+        assert '<img onerror="x"> → <&\'">: <svg onload="x">' in svg.attrib["aria-label"]

@@ -130,8 +130,26 @@ _STYLE = """
   .architecture-part summary em { font-style: normal; color: var(--mute); float: right; }
   .architecture-part summary .mute { margin-inline: 8px; }
   .architecture-part div { padding: 0 0 12px 20px; font-size: 15px; }
+  .structure-note { margin: 0 0 12px; }
+  .structure-note-title { font-weight: 700; }
+  .structure-note-text { max-width: 80ch; }
+  .structure-pictures { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px 24px; }
+  .structure-pictures-side-by-side { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .structure-pictures h4 { margin: 8px 0 4px; }
+  .structure-picture-scroll { overflow-x: auto; }
+  .structure-picture { display: block; background: var(--bg); }
+  .structure-picture text { fill: var(--ink); }
+  .structure-picture .structure-name, .structure-picture .structure-new-word { font-weight: 700; }
+  .structure-picture .structure-box { fill: var(--soft); stroke: var(--mute); stroke-width: 1.5; }
+  .structure-picture .structure-box-new { stroke: var(--link); stroke-width: 3; }
+  .structure-picture .structure-arrow line { stroke: var(--mute); stroke-width: 1.5; }
+  .structure-picture .structure-arrow polygon { fill: var(--mute); }
+  .structure-picture .structure-arrow-new line { stroke: var(--link); stroke-width: 3; }
+  .structure-picture .structure-arrow-new polygon { fill: var(--link); }
+  .structure-label-list { margin: 4px 0 0; padding-inline-start: 1.75em; font-size: 0.9rem; }
   @media (max-width: 760px) {
     .architecture-part summary em { display: block; float: none; }
+    .structure-pictures-side-by-side { grid-template-columns: minmax(0, 1fr); }
     .hero, .two { grid-template-columns: minmax(0, 1fr); }
     .proj { grid-template-columns: minmax(0, 1fr) 90px; gap: 4px 16px; }
     .proj > :nth-child(3), .proj .error { grid-column: 1; grid-row: 2; }

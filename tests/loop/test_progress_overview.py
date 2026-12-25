@@ -500,6 +500,65 @@ def test_overview_renders_sections_and_totals(
     assert "passed first time" not in page.lower()
 
 
+def test_overview_excludes_landed_drafts_only_from_project_counts(
+    ledger: Ledger, tmp_project: Path, tmp_path: Path
+) -> None:
+    transition = datetime.fromtimestamp(START, UTC).isoformat()
+    landed_report = _task(
+        ledger,
+        tmp_project,
+        "later-landed",
+        title="Same title",
+        source="scout",
+        reported_at=transition,
+        queued_at=START + 1,
+        status="landed",
+    )
+    landed_drop = _task(
+        ledger,
+        tmp_project,
+        "dropped-landed",
+        source="scout",
+        dropped_at=transition,
+        status="landed",
+    )
+    _seed_run(ledger, tmp_project, "reported-run", landed_report, ended_at=START + 2)
+    _seed_run(ledger, tmp_project, "dropped-run", landed_drop, ended_at=START + 3)
+    _task(
+        ledger,
+        tmp_project,
+        "still-reported",
+        title="Same title",
+        source="scout",
+        reported_at=transition,
+        status="reported",
+    )
+    _task(
+        ledger,
+        tmp_project,
+        "still-dropped",
+        source="scout",
+        dropped_at=transition,
+        status="dropped",
+    )
+    _task(
+        ledger,
+        tmp_project,
+        "auto-closed",
+        source="scout",
+        dropped_at=transition,
+        closed_by="helmraiser",
+        status="dropped",
+    )
+
+    page = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
+
+    assert '<span class="mute">1 reported, 1 dropped</span>' in page
+    assert "<b>1</b>Queued" in page
+    assert "<b>2</b>Reported" in page
+    assert "<b>2</b>Dropped" in page
+
+
 def test_overview_escapes_values_and_only_links_existing_daily_pages(
     ledger: Ledger, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

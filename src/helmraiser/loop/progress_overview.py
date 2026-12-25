@@ -17,7 +17,13 @@ from urllib.parse import quote
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import blinding
-from helmraiser.loop.progress import _source, build_progress, daily_progress_path, progress_projects
+from helmraiser.loop.progress import (
+    _source,
+    build_progress,
+    daily_progress_path,
+    drafts_without_landings,
+    progress_projects,
+)
 from helmraiser.loop.progress_style import (
     LandedDay,
     _text,
@@ -56,6 +62,8 @@ class ProjectOverview:
     dropped: int
     needs_you: list[NeedsYou]
     failed_scouts: list[FailedScout]
+    reported_also_landed: int = 0
+    dropped_also_landed: int = 0
 
 
 @dataclass(frozen=True)
@@ -212,6 +220,7 @@ def _project_overview(
         detail = task["id"] + (f" · {task['summary']}" if task.get("summary") else "")
         needs_you.append(NeedsYou(f"Task now waits: {task['title']}", detail))
     headline = daily["headline"]
+    drafts = drafts_without_landings(daily)
     return ProjectOverview(
         project=project,
         daily_href=daily_href,
@@ -225,6 +234,9 @@ def _project_overview(
         dropped=headline["drafts_dropped"],
         needs_you=needs_you,
         failed_scouts=failed_scouts,
+        reported_also_landed=headline["drafts_reported"] - len(drafts["reported"]),
+        dropped_also_landed=headline["drafts_dropped"]
+        - sum(not draft["auto_closed"] for draft in drafts["dropped"]),
     )
 
 
@@ -316,10 +328,12 @@ def _by_project(projects: list[ProjectOverview | UnavailableProject]) -> str:
         if isinstance(project, UnavailableProject):
             content = f'{name}<span class="error">Data unavailable: {_text(project.error)}</span>'
         else:
+            reported = project.reported - project.reported_also_landed
+            dropped = project.dropped - project.dropped_also_landed
             content = (
                 f"{name}<span>{day_bars(project.days, compact=True)}</span>"
                 f"<span><b>{_count(len(project.landed), 'change')} landed</b><br>"
-                f'<span class="mute">{project.reported} reported, {project.dropped} dropped</span></span>'
+                f'<span class="mute">{reported} reported, {dropped} dropped</span></span>'
                 f'<span aria-label="Run spend: ${project.run_spend:.2f}">${project.run_spend:.2f}</span>'
             )
         if project.daily_href is None:

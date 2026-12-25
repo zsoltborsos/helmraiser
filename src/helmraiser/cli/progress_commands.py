@@ -116,6 +116,8 @@ def _write_progress(repo: Path | None, data_dir: Path | None, *, as_json: bool) 
                 typer.echo(f"  Written: {path}")
             for path in entry["skipped"]:
                 typer.echo(f"  Skipped: {path}")
+            for path in entry.get("quiet", ()):
+                typer.echo(f"  Nothing moved: {path}")
             if entry["error"] is not None:
                 typer.echo(f"  Error: {entry['error']}")
     if any(entry["error"] is not None for entry in results):

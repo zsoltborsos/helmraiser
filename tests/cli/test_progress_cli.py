@@ -6,7 +6,7 @@ import signal
 import sqlite3
 import subprocess
 import time
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 from helmraiser.cli.app import app
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import progress_write
+from helmraiser.loop.progress import daily_progress_path
 from helmraiser.task.loader import parse_task
 from helmraiser.utils.markdown import serialize_frontmatter
 from tests.ledger.test_db import run_row
@@ -492,6 +493,41 @@ def test_progress_write_prefers_registered_symlink(tmp_project, tmp_path, monkey
     assert len(entry["written"]) == 2
     assert set((data_dir / "reports").glob("*/*.html")) == set(map(Path, entry["written"]))
     assert not list((data_dir / "reports").glob("*.html"))
+
+
+def test_progress_write_reports_quiet_window(
+    tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = int(datetime(2026, 12, 28, 12, tzinfo=UTC).timestamp())
+    monkeypatch.setattr(time, "time", lambda: now)
+    _commit(tmp_project, "Work on Saturday", now - 2 * 86400, amend=True)
+    data_dir = tmp_path / "data"
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        _task(ledger, tmp_project, "work", "Recent task")
+    daily = daily_progress_path(data_dir / "reports", str(tmp_project), date(2026, 12, 27))
+    weekly = daily.with_name("weekly-2026-W52.html")
+    args = ["progress", "--write", str(tmp_project), "--data-dir", str(data_dir)]
+
+    result = runner.invoke(app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == [
+        {
+            "project": str(tmp_project),
+            "written": [str(weekly)],
+            "skipped": [],
+            "quiet": [str(daily)],
+            "error": None,
+        }
+    ]
+    assert weekly.is_file() and not daily.exists()
+
+    text = runner.invoke(app, args)
+    assert text.exit_code == 0, text.output
+    assert text.stdout.splitlines() == [
+        f"{tmp_project}:",
+        f"  Skipped: {weekly}",
+        f"  Nothing moved: {daily}",
+    ]
 
 
 @pytest.mark.parametrize("registered", [False, True])

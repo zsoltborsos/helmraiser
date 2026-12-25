@@ -10,7 +10,8 @@ import subprocess
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from hashlib import sha256
 from itertools import batched
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -44,7 +45,27 @@ class _RunCommits(NamedTuple):
 
 
 class ProgressProjectError(ValueError):
-    """The supplied path has no usable primary checkout."""
+    """The project's committed progress data cannot be read."""
+
+
+def progress_projects(
+    ledger: Ledger, *, now: float, scope: Callable[[str], bool] | None = None
+) -> list[str]:
+    """Select recent projects by their stored keys, which may be symlinks."""
+    projects = (
+        ledger._get_conn()
+        .execute(
+            "SELECT DISTINCT project FROM tasks WHERE updated_at BETWEEN ? AND ? ORDER BY project",
+            (now - 30 * 86400, now),
+        )
+        .fetchall()
+    )
+    return [project for (project,) in projects if scope is None or scope(project)]
+
+
+def daily_progress_path(reports: Path, project: str, day: date) -> Path:
+    suffix = sha256(project.encode("utf-8")).hexdigest()[:8]
+    return reports / f"{Path(project).name}-{suffix}" / f"daily-{day.isoformat()}.html"
 
 
 def _run_git(project: Path, *args: str, input_data: bytes | None = None) -> bytes:

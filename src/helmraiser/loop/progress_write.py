@@ -8,13 +8,12 @@ import subprocess
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop.progress import build_progress
+from helmraiser.loop.progress import build_progress, daily_progress_path, progress_projects
 from helmraiser.loop.progress_html import ProgressTrendDay, render_progress_html
 
 
@@ -31,9 +30,10 @@ def _private_dir(path: Path, *, create: bool = False) -> None:
         raise OSError(f"report directory must be a private directory (mode 0700): {path}")
 
 
-def _write_page(path: Path, html: str) -> None:
-    _private_dir(path.parent.parent, create=True)
-    _private_dir(path.parent, create=True)
+def _write_page(reports: Path, path: Path, html: str) -> None:
+    _private_dir(reports, create=True)
+    if path.parent != reports:
+        _private_dir(path.parent, create=True)
     # The context removes this temporary path on exit, even if publication is interrupted.
     with NamedTemporaryFile(
         mode="w", encoding="utf-8", prefix=".progress-", dir=path.parent, delete_on_close=False
@@ -81,14 +81,7 @@ def write_progress_reports(
 ) -> list[dict[str, Any]]:
     """Write missing progress pages for projects with recent task updates."""
     now = time.time() if now is None else now
-    projects = (
-        ledger._get_conn()
-        .execute(
-            "SELECT DISTINCT project FROM tasks WHERE updated_at BETWEEN ? AND ? ORDER BY project",
-            (now - 30 * 86400, now),
-        )
-        .fetchall()
-    )
+    projects = progress_projects(ledger, now=now, scope=scope)
     midnight = datetime.fromtimestamp(now, UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     yesterday = (midnight - timedelta(days=1)).date()
     this_monday = midnight - timedelta(days=midnight.weekday())
@@ -96,18 +89,14 @@ def write_progress_reports(
     year, week, _ = previous_monday.isocalendar()
     reports = data_dir / "reports"
     results: list[dict[str, Any]] = []
-    for (project,) in projects:
-        if scope is not None and not scope(project):
-            continue
+    for project in projects:
         result: dict[str, Any] = {"project": project, "written": [], "skipped": [], "error": None}
         results.append(result)
         try:
-            suffix = sha256(project.encode("utf-8")).hexdigest()[:8]
-            directory = reports / f"{Path(project).name}-{suffix}"
+            daily = daily_progress_path(reports, project, yesterday)
             _private_dir(reports)
-            _private_dir(directory)
-            daily = directory / f"daily-{yesterday.isoformat()}.html"
-            weekly = directory / f"weekly-{year}-W{week:02d}.html"
+            _private_dir(daily.parent)
+            weekly = daily.with_name(f"weekly-{year}-W{week:02d}.html")
             daily_exists, weekly_exists = daily.exists(), weekly.exists()
             result["skipped"] = [
                 str(path)
@@ -118,14 +107,14 @@ def write_progress_reports(
                 data = build_progress(
                     ledger, project, since="24h", now=midnight.timestamp(), live=False
                 )
-                _write_page(daily, render_progress_html(data))
+                _write_page(reports, daily, render_progress_html(data))
                 result["written"].append(str(daily))
             if not weekly_exists:
                 data = build_progress(
                     ledger, project, since="7d", now=this_monday.timestamp(), live=False
                 )
                 trend = _weekly_trend(ledger, project, previous_monday)
-                _write_page(weekly, render_progress_html(data, trend=trend))
+                _write_page(reports, weekly, render_progress_html(data, trend=trend))
                 result["written"].append(str(weekly))
         except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
             result["error"] = str(exc) or type(exc).__name__

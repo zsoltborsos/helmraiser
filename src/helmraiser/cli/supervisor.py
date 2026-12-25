@@ -94,6 +94,7 @@ from helmraiser.task.project import effective_run_limit, worktree_manager
 
 if TYPE_CHECKING:
     from helmraiser.loop.admission import Decision
+    from helmraiser.loop.structure_change import StructureCache
 
 # A child that ends without a run (an error, or another worker got there first)
 # keeps its project out of the next checks for this long.
@@ -892,10 +893,15 @@ class Supervisor:
                 )
 
                 scope = self.scope.matches
+                structure_cache: StructureCache = {}
                 projects: list[str] | None = None
                 try:
                     entries = write_progress_reports(
-                        self.ledger, self.data_dir, now=now, scope=scope
+                        self.ledger,
+                        self.data_dir,
+                        now=now,
+                        scope=scope,
+                        structure_cache=structure_cache,
                     )
                 except WorkerTerminated:
                     raise
@@ -910,7 +916,12 @@ class Supervisor:
                 try:
                     entries.append(
                         write_progress_overview(
-                            self.ledger, self.data_dir, now=now, scope=scope, projects=projects
+                            self.ledger,
+                            self.data_dir,
+                            now=now,
+                            scope=scope,
+                            projects=projects,
+                            structure_cache=structure_cache,
                         )
                     )
                 except WorkerTerminated:

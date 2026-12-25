@@ -1258,14 +1258,17 @@ class TestProgressReportSweep:
         wall = 10 * 86400 + 12 * 3600
         calls = []
         call_order = []
+        caches = []
         written = [str(data_dir / "reports" / "daily.html")]
         overview_paths = [
             str(data_dir / "reports" / name) for name in ("overview.html", "index.html")
         ]
 
-        def write(db, directory, *, now, scope):
+        def write(db, directory, *, now, scope, structure_cache):
             assert db is ledger and directory == data_dir
             assert scope(project) and not scope(excluded)
+            assert structure_cache == {}
+            caches.append(structure_cache)
             calls.append(now)
             call_order.append(("project", now, scope))
             if len(calls) == 1:
@@ -1279,10 +1282,11 @@ class TestProgressReportSweep:
                 ]
             return [{"project": project, "written": [], "skipped": written, "error": None}]
 
-        def write_overview(db, directory, *, now, scope, projects):
+        def write_overview(db, directory, *, now, scope, projects, structure_cache):
             assert db is ledger and directory == data_dir
             assert scope(project) and not scope(excluded)
             assert projects == [project]
+            assert structure_cache is caches[-1]
             assert call_order[-1] == ("project", now, scope)
             call_order.append(("overview", now, scope))
             if len(calls) == 1:
@@ -1315,6 +1319,7 @@ class TestProgressReportSweep:
         harness.now = 7200
         worker._sweep_worktrees()
         assert calls == [yesterday, wall]
+        assert len(caches) == 2 and caches[0] is not caches[1]
         assert [(kind, now) for kind, now, _ in call_order] == [
             ("project", yesterday),
             ("overview", yesterday),
@@ -1354,17 +1359,20 @@ class TestProgressReportSweep:
             lambda db, **kwargs: cleaned.append(kwargs["project"]) or [],
         )
 
-        def write(*args, now, **kwargs):
-            calls.append(now)
+        def write(*args, now, structure_cache, **kwargs):
+            calls.append((now, structure_cache))
             raise sqlite3.OperationalError("project discovery failed")
 
         overview_calls = []
         real_overview = progress_write.write_progress_overview
 
-        def write_overview(*args, now, projects, **kwargs):
+        def write_overview(*args, now, projects, structure_cache, **kwargs):
             assert projects is None  # No project result list to reuse after the exception.
+            assert structure_cache is calls[-1][1]
             overview_calls.append(now)
-            return real_overview(*args, now=now, projects=projects, **kwargs)
+            return real_overview(
+                *args, now=now, projects=projects, structure_cache=structure_cache, **kwargs
+            )
 
         monkeypatch.setattr(progress_write, "write_progress_reports", write)
         monkeypatch.setattr(progress_write, "write_progress_overview", write_overview)
@@ -1373,7 +1381,8 @@ class TestProgressReportSweep:
         harness.now += 3600
         worker._sweep_worktrees()
 
-        assert calls == overview_calls == [0.0]
+        assert calls == [(0.0, {})]
+        assert overview_calls == [0.0]
         assert cleaned == [project, project]
         dated = data_dir / "reports/overview-1969-12-31.html"
         index = data_dir / "reports/index.html"

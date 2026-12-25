@@ -155,10 +155,28 @@ def test_writer_replaces_architecture_and_links_new_progress_pages(
     }
 
     _git(tmp_project, "rm", "docs/architecture/map.toml")
-    _git(tmp_project, "commit", "-qm", "Remove the map")
+    next_monday = MONDAY + timedelta(days=7)
+    _commit_at(tmp_project, "Remove the map", next_monday.timestamp() - 30)
     [removed] = write_progress_reports(ledger, data_dir, now=NOW)
     assert removed == {**second, "written": []}
     assert page.read_text(encoding="utf-8") == current
+
+    new_daily = daily.with_name("daily-2021-01-10.html")
+    new_weekly = daily.with_name("weekly-2021-W01.html")
+    [following] = write_progress_reports(ledger, data_dir, now=NOW + 7 * 86400)
+    assert following == {
+        "project": str(registered),
+        "written": [str(new_daily), str(new_weekly)],
+        "skipped": [],
+        "quiet": [],
+        "error": None,
+    }
+    assert all(link not in path.read_text(encoding="utf-8") for path in (new_daily, new_weekly))
+    assert page.read_text(encoding="utf-8") == current
+    assert f"<title>{tmp_project.name} architecture</title>" in first_html
+    assert original_pages == {
+        path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (daily, weekly)
+    }
 
 
 def test_writer_publishes_architecture_on_a_quiet_day(
@@ -230,7 +248,8 @@ def test_architecture_error_does_not_stop_progress_pages(
         assert first["error"] == expected
         weekly = daily.with_name("weekly-2020-W53.html")
         assert first["written"] == [str(daily), str(weekly)]
-        assert 'href="architecture.html"' in daily.read_text(encoding="utf-8")
+        for path in (daily, weekly):
+            assert 'href="architecture.html"' in path.read_text(encoding="utf-8")
     assert page.read_text(encoding="utf-8") == "previous map"
     assert list(page.parent.glob(".progress-*")) == []
     assert following["project"] == str(later) and following["error"] is None
@@ -242,18 +261,30 @@ def test_architecture_error_does_not_stop_progress_pages(
 
 
 def test_writer_does_not_link_a_symlink_as_architecture(
-    ledger: Ledger, data_dir: Path, tmp_project: Path
+    ledger: Ledger, data_dir: Path, tmp_project: Path, monkeypatch
 ) -> None:
     _seed_project(ledger, tmp_project, "work")
+    _commit_map(tmp_project, PART, {"src/pkg/a.py": "pass\n"})
     _commit_at(tmp_project, "Work in both windows", MONDAY.timestamp() - 60, amend=True)
     daily = _daily(data_dir, tmp_project)
     page = daily.with_name("architecture.html")
     page.parent.parent.mkdir(mode=0o700)
     page.parent.mkdir(mode=0o700)
     page.symlink_to(tmp_project / "README.md")
+    replace = Path.replace
+
+    def fail_replacement(src: Path, dest: Path) -> Path:
+        if dest == page:
+            raise OSError("cannot replace map")
+        return replace(src, dest)
+
+    monkeypatch.setattr(Path, "replace", fail_replacement)
     [entry] = write_progress_reports(ledger, data_dir, now=NOW)
-    assert entry["error"] is None and len(entry["written"]) == 2
-    assert 'href="architecture.html"' not in daily.read_text(encoding="utf-8")
+    assert entry["error"] == "architecture.html: cannot replace map"
+    weekly = daily.with_name("weekly-2020-W53.html")
+    assert entry["written"] == [str(daily), str(weekly)]
+    for path in (daily, weekly):
+        assert 'href="architecture.html"' not in path.read_text(encoding="utf-8")
     assert page.is_symlink()
 
 

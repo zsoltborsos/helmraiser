@@ -3177,10 +3177,11 @@ digits of SHA-256 of the project path as stored in the ledger:
   00:00 UTC. The filename uses the ISO week-year and week of the completed week.
 - `architecture.html`: the current map from the primary checkout's `HEAD`, with activity
   measured through the time of the pass. It is refreshed before the dated pages, even when
-  both dated windows are quiet or their pages already exist. Newly written project pages
-  link to an existing regular `architecture.html` file; dated pages already on disk are
-  unchanged. A missing map skips publication, and a failure is reported separately in the
-  project's `error` without stopping its dated pages. Neither case deletes a previous map.
+  both dated windows are quiet or their pages already exist. Dated pages already on disk are
+  unchanged. If the committed map is absent, new dated pages do not link to an old
+  `architecture.html`. If the refresh fails, new pages still link to any existing regular
+  `architecture.html`, and the project's `error` records the failure without stopping its
+  dated pages. Neither case deletes the old file.
 
 Written daily and weekly windows include the start and exclude the end. They omit in-flight runs, which
 only describe the present. Both pages chart scout and manual landings over the seven UTC days
@@ -3261,10 +3262,11 @@ helmraiser architecture <repo> --check
 The command reads the map and Python files from `HEAD` in the named checkout, including a linked
 worktree or a subdirectory. Uncommitted and staged edits do not appear. Text is the default;
 `--json` returns data and `--html` writes a self-contained SVG map with foldable part details.
-These modes open the ledger read-only and use the canonical primary checkout path for its project
-key. Choose the ledger with `--data-dir PATH` (otherwise `$HELMRAISER_DATA_DIR` or
-`~/.helmraiser`). A missing ledger or a default ledger hidden by the sandbox leaves activity
-unavailable; it does not prevent reading the map. No ledger is created.
+The HTML title uses the primary checkout's folder name. These modes open the ledger read-only and
+use the canonical primary checkout path for its project key. Choose the ledger with
+`--data-dir PATH` (otherwise `$HELMRAISER_DATA_DIR` or `~/.helmraiser`). A missing ledger or a
+default ledger hidden by the sandbox leaves activity unavailable; it does not prevent reading the
+map. No ledger is created.
 
 `--check` does not open the ledger. It exits 0 for a valid map with no unplaced files or stale
 patterns, or 1 with the placement diagnostics or a keyed error. A file that fails to parse is
@@ -3287,12 +3289,13 @@ Define parts and arrows in the committed UTF-8 `docs/architecture/map.toml`. See
   (including the parent directories of exact paths) are checked for placement. Unclaimed files
   are unplaced; patterns matching no such file are stale. A shadowed match is not stale.
 
-Import counts come from Python syntax, including imports inside functions. Relative imports and
-`from package import module` resolve against committed Python files, not installed packages.
-A root `__init__.py` makes the repository itself a package for relative imports. Without
-`src/__init__.py`, both `from src import worker` and `import worker` can link to `src/worker.py`.
-With that initializer, `src` is a package, not a source root. An explicit package re-export
-counts as a link to its `__init__.py`, even if a submodule has the same name.
+Import counts come from Python syntax, including imports inside functions, and resolve against
+committed Python files, not installed packages. A relative import starts in the importing file's
+directory and goes up one level per extra dot, stopping at the repository root. An absolute import
+tries the first ancestor without a committed `__init__.py`, then the repository root or conventional
+`src/` layout. Without `src/__init__.py`, both `from src import worker` and `import worker` can
+link to `src/worker.py`. With that initializer, `src` is a package, not a source root. An explicit
+package re-export counts as a link to its `__init__.py`, even if a submodule has the same name.
 Each directed file pair counts once, grouped by the two parts involved. The activity count is the
 number of runs that landed in the seven days through the report time and touched the part in their
 own Git range.

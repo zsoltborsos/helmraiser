@@ -147,6 +147,17 @@ def test_architecture_uses_checkout_head_and_primary_ledger_key(
     assert data["activity"]["landed_runs"] == 1
     assert flags == [(directory, True)]
 
+    result = runner.invoke(
+        app,
+        ["architecture", str(checkout / "src"), "--html", "--data-dir", str(tmp_path / "absent")],
+    )
+    assert result.exit_code == 0, result.output
+    assert f"<title>{repo.name} architecture</title>" in result.stdout
+    assert f"How {repo.name} fits together" in result.stdout
+    assert f'<code title="{tip}">{tip[:12]}</code>' in result.stdout
+    assert "Checkout part" in result.stdout
+    assert flags == [(directory, True)]
+
 
 def test_architecture_inaccessible_default_ledger(
     tmp_project: Path, tmp_path: Path, monkeypatch

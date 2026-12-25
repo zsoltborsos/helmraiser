@@ -59,8 +59,15 @@ def architecture(
         from helmraiser.loop.architecture_html import render_architecture_html
         from helmraiser.loop.progress import _git
 
-        root = _git(repo.expanduser(), "rev-parse", "--show-toplevel")
-        project = Path(os.fsdecode(root.removesuffix(b"\n"))) if root else repo.expanduser()
+        # Git lists the primary checkout first, even if its directory is not accessible here.
+        checkout = repo.expanduser()
+        entries = _git(checkout, "worktree", "list", "--porcelain", "-z") or b""
+        first = entries.split(b"\0", 1)[0]
+        if first.startswith(b"worktree "):
+            project = Path(os.fsdecode(first.removeprefix(b"worktree ")))
+        else:
+            root = _git(checkout, "rev-parse", "--show-toplevel")
+            project = Path(os.fsdecode(root.removesuffix(b"\n"))) if root else checkout
         typer.echo(render_architecture_html(data, project=project.name or str(project)))
     else:
         typer.echo(_render_text(data))

@@ -103,7 +103,7 @@ def _write_architecture_page(
     from helmraiser.loop.architecture_html import render_architecture_html
 
     data = with_architecture_activity(data, ledger, repo, project_key=project, now=now)
-    _write_page(reports, page, render_architecture_html(data, project=Path(project).name))
+    _write_page(reports, page, render_architecture_html(data, project=repo.name))
     return True
 
 
@@ -153,19 +153,23 @@ def write_progress_reports(
             primary = _primary_checkout(Path(project))
             architecture = daily.with_name("architecture.html")
             try:
-                if _write_architecture_page(
+                map_present = _write_architecture_page(
                     ledger, reports, architecture, primary, project=project, now=now
-                ):
-                    result["written"].append(str(architecture))
+                )
             except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
                 _page_error(result, exc, prefix="architecture.html: ")
+                map_present = True  # A failed refresh can still link to the previous page.
+            else:
+                if map_present:
+                    result["written"].append(str(architecture))
             has_architecture = False
-            try:
-                has_architecture = stat.S_ISREG(architecture.lstat().st_mode)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                _page_error(result, exc, prefix="architecture.html: ")
+            if map_present:
+                try:
+                    has_architecture = stat.S_ISREG(architecture.lstat().st_mode)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    _page_error(result, exc, prefix="architecture.html: ")
             trends: dict[datetime, list[ProgressTrendDay]] = {}
             for path, exists, since, end in (
                 (daily, daily_exists, "24h", midnight),

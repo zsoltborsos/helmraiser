@@ -15,7 +15,7 @@ from helmraiser.cli.commands import WorkerTerminated
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import progress, progress_overview, progress_write
 from helmraiser.loop.progress_write import write_progress_overview, write_progress_reports
-from tests.loop.test_progress import _append_event_at, _commit_at, _seed_run, _seed_task
+from tests.loop.test_progress import _append_event_at, _commit_at, _git, _seed_run, _seed_task
 
 MONDAY = datetime(2021, 1, 4, tzinfo=UTC)
 NOW = (MONDAY + timedelta(hours=12)).timestamp()
@@ -371,7 +371,7 @@ def test_previous_iso_week_with_daily_trend(
                 "landed_at": start.isoformat(),
                 "why": "",
                 "pr_url": None,
-                "cost_usd": 1.0 if source == "scout" else 2.5,
+                "cost_usd": 99.0,  # Whole-run cost, not the spend in the headline window.
                 "review_rounds": 0,
                 "files_changed": None,
             }
@@ -425,6 +425,7 @@ def test_previous_iso_week_with_daily_trend(
     html = weekly.read_text(encoding="utf-8")
     assert "<svg" in html and "<details><summary>Weekly trend</summary>" in html
     assert "7d: 2020-12-28 00:00 to 2021-01-04 00:00 (UTC)" in html
+    assert "Monday 28 December 2020: 2 landed, $198.00" in html
     rows = html.split("<tbody>\n")[1].split("\n</tbody>")[0].splitlines()
     assert [row.split("</td>")[0] for row in rows] == [
         f"<tr><td>{(previous_monday + timedelta(days=offset)).date()}" for offset in range(7)
@@ -584,6 +585,49 @@ def test_only_busy_window_is_written(
     }
     assert "window-landing" in busy.read_text(encoding="utf-8")
     assert not quiet.exists()
+
+
+@pytest.mark.parametrize("activity", ["reported draft", "plan change"])
+def test_draft_or_plan_change_alone_is_enough_to_publish(
+    ledger: Ledger, data_dir: Path, tmp_project: Path, activity: str
+) -> None:
+    _commit_at(tmp_project, "Old baseline", (MONDAY - timedelta(days=8)).timestamp(), amend=True)
+    _seed_project(ledger, tmp_project, "recent-task")
+    saturday = MONDAY - timedelta(days=2)
+    if activity == "reported draft":
+        _seed_task(
+            ledger,
+            tmp_project,
+            "later",
+            source="scout",
+            status="reported",
+            reported_at=saturday.isoformat(),
+            report_reason="Keep this for later",
+        )
+        expected = "<strong>later</strong> — Keep this for later"
+    else:
+        (tmp_project / "TASKS.md").write_text("## T-1 Add to the plan\n")
+        head = _commit_at(tmp_project, "Update the plan", saturday.timestamp())
+        # A detached HEAD still supplies the plan revisions, but no other branch commits.
+        _git(tmp_project, "checkout", "--detach", head)
+        expected = "<strong>Task added</strong> · Add to the plan"
+
+    daily = _daily(data_dir, tmp_project)
+    weekly = daily.with_name("weekly-2020-W53.html")
+    [result] = write_progress_reports(ledger, data_dir, now=NOW)
+
+    assert result == {
+        "project": str(tmp_project),
+        "written": [str(weekly)],
+        "skipped": [],
+        "quiet": [str(daily)],
+        "error": None,
+    }
+    html = weekly.read_text(encoding="utf-8")
+    assert expected in html
+    assert "<summary>Other commits</summary>" not in html
+    assert "<h2>What landed</h2>" not in html
+    assert not daily.exists()
 
 
 def test_write_overview_and_repair_index(

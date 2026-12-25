@@ -349,6 +349,40 @@ def test_progress_html_folds_long_issue_statuses(report: dict[str, Any]) -> None
 
 
 @pytest.mark.parametrize(
+    ("old", "new"), [("Open — needs a test", "**Open** — needs review"), ("open", "**Open**")]
+)
+def test_progress_html_shows_unchanged_issue_label_once(
+    report: dict[str, Any], old: str, new: str
+) -> None:
+    report["plan"]["known_issues"]["status_changed"][0].update(old_status=old, new_status=new)
+
+    html = render_progress_html(report)
+
+    assert (
+        '<strong>Open</strong> · Missing total <span class="mute">(KI-1, updated)</span>'
+        "<details><summary>Full status</summary>\n"
+        f"<p>Previous: {escape(old)}</p><p>Current: {escape(new)}</p></details>"
+    ) in html
+
+
+def test_progress_html_renders_inline_code_in_plan_titles(report: dict[str, Any]) -> None:
+    plan = report["plan"]
+    rows = (
+        plan["known_issues"]["opened"][0],
+        plan["known_issues"]["status_changed"][0],
+        plan["tasks"]["added"][0],
+        plan["tasks"]["removed"][0],
+    )
+    for row in rows:
+        row["title"] = 'Check `<script>` & "quotes"'
+
+    html = render_progress_html(report)
+
+    assert html.count("Check <code>&lt;script&gt;</code> &amp; &quot;quotes&quot;") == len(rows)
+    assert "<script>" not in html
+
+
+@pytest.mark.parametrize(
     "url",
     [
         "javascript:void(0)",

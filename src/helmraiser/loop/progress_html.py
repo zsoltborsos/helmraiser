@@ -19,6 +19,7 @@ from helmraiser.loop.progress_style import (
     document,
     full_date,
     landed_item,
+    text_with_inline_code,
 )
 
 
@@ -149,30 +150,31 @@ def _plan_items(plan: dict[str, Any]) -> Iterator[str]:
         label, longer = _status_label(issue["status"])
         details = _fold("Full status", f"<p>{_text(issue['status'])}</p>") if longer else ""
         yield (
-            f"<strong>{_text(label)}</strong> · {_text(issue['title'])} "
+            f"<strong>{_text(label)}</strong> · {text_with_inline_code(issue['title'])} "
             f'<span class="mute">({_text(issue["id"])}, new)</span>{details}'
         )
     for issue in issues.get("status_changed", []):
         old, old_longer = _status_label(issue["old_status"])
         new, new_longer = _status_label(issue["new_status"])
+        label = new if old == new else f"{old} → {new}"
         details = (
             _fold(
                 "Full status",
                 f"<p>Previous: {_text(issue['old_status'])}</p>"
                 f"<p>Current: {_text(issue['new_status'])}</p>",
             )
-            if old_longer or new_longer
+            if old_longer or new_longer or old == new
             else ""
         )
         yield (
-            f"<strong>{_text(old)} → {_text(new)}</strong> · {_text(issue['title'])} "
+            f"<strong>{_text(label)}</strong> · {text_with_inline_code(issue['title'])} "
             f'<span class="mute">({_text(issue["id"])}, updated)</span>{details}'
         )
     tasks = plan.get("tasks", {})
     for change in ("added", "removed"):
         for task in tasks.get(change, []):
             yield (
-                f"<strong>Task {change}</strong> · {_text(task['title'])} "
+                f"<strong>Task {change}</strong> · {text_with_inline_code(task['title'])} "
                 f'<span class="mute">({_text(task["id"])})</span>'
             )
 

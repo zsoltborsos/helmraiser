@@ -133,6 +133,11 @@ def _text(value: object) -> str:
     return escape(str(value), quote=True)
 
 
+def text_with_inline_code(value: object) -> str:
+    """Escape text before rendering matched single-backtick spans as code."""
+    return re.sub(r"(?<!`)`([^`]+)`(?!`)", r"<code>\1</code>", _text(value))
+
+
 def _pr_link(url: str) -> str:
     if not any(ch.isspace() or ord(ch) < 32 or ch in "\x7f\\" for ch in url):
         try:
@@ -219,7 +224,7 @@ def landed_item(run: dict[str, Any]) -> str:
         else "diff unavailable"
     )
     details = _text(f"${run['cost_usd']:.4f} · Review rounds: {run['review_rounds']} · {diff}")
-    reason = re.sub(r"(?<!`)`([^`]+)`(?!`)", r"<code>\1</code>", _text(run["why"]))
+    reason = text_with_inline_code(run["why"])
     why = f"<p>Why: {reason}</p>" if reason else ""
     pr = f" · PR: {_pr_link(run['pr_url'])}" if run["pr_url"] else ""
     return (

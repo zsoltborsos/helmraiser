@@ -3355,7 +3355,9 @@ or checkout edits. It contains part names and summaries from the run's last comm
 structure facts, the ledger task snapshot's body, and the patch for changed regular Python files
 under the map's source directories and the root `pyproject.toml`. The task body and patch are
 redacted using known values from the task's declared environment. The patch is cut at 60,000
-characters after redaction, and the prompt says when that happened.
+characters after redaction, and the prompt says when that happened. Patch generation requires a
+Git version with `--attr-source` support so it can use committed attributes; older versions are
+asked to upgrade rather than falling back to checkout attributes.
 
 There is one Pi attempt using the project's configured `review` profile, not the run's recorded
 model or the task's override. The command skips a held provider or one at or above `stop_at`.

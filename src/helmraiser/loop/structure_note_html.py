@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from math import ceil, hypot
 from typing import TYPE_CHECKING
@@ -95,6 +96,22 @@ class _Route:
             base.along(self.normal, -_HEAD_HALF_WIDTH),
         )
 
+    def crosses(self, rect: _Rect) -> bool:
+        # Separate the segment and rectangle on x, y or the segment's normal.
+        if (
+            max(self.start.x, self.tip.x) < rect.left
+            or min(self.start.x, self.tip.x) > rect.right
+            or max(self.start.y, self.tip.y) < rect.top
+            or min(self.start.y, self.tip.y) > rect.bottom
+        ):
+            return False
+        center = rect.center
+        distance = (center.x - self.start.x) * self.normal.x + (
+            center.y - self.start.y
+        ) * self.normal.y
+        half_span = (abs(self.normal.x) * rect.width + abs(self.normal.y) * rect.height) / 2
+        return abs(distance) <= half_span
+
 
 @dataclass(frozen=True)
 class _LabelPlacement:
@@ -159,7 +176,8 @@ def _place_labels(
         if not text:
             continue
         width = _text_width(text, _LABEL_SIZE) + 10
-        bounds = _label_bounds(route, width, viewport, blocked)
+        other_tracks = [other for other in routes if other is not route]
+        bounds = _label_bounds(route, width, viewport, blocked, other_tracks)
         if bounds is None:
             overflow.append(route)
         else:
@@ -168,7 +186,20 @@ def _place_labels(
     return placed, overflow
 
 
-def _label_bounds(route: _Route, width: int, viewport: _Rect, blocked: list[_Rect]) -> _Rect | None:
+def _label_bounds(
+    route: _Route,
+    width: int,
+    viewport: _Rect,
+    blocked: list[_Rect],
+    other_tracks: Sequence[_Route] = (),
+) -> _Rect | None:
+    reciprocal = any(
+        route.arrow["from"] == other.arrow["to"] and route.arrow["to"] == other.arrow["from"]
+        for other in other_tracks
+    )
+    # The directed normal points outward on each reciprocal track. An inside
+    # label could be mistaken for the reverse arrow even if it missed the line.
+    sides = (1,) if reciprocal else (1, -1)
     half_width, half_height = width / 2, _LABEL_HEIGHT / 2
     # Project the half-extents onto the normal, then leave room for the line/head.
     offset = abs(route.normal.x) * half_width + abs(route.normal.y) * half_height + 7
@@ -176,10 +207,13 @@ def _label_bounds(route: _Route, width: int, viewport: _Rect, blocked: list[_Rec
     for step in range(int(middle - _HEAD_LENGTH) + 1):
         for distance in (middle - step, middle + step) if step else (middle,):
             axis = route.start.along(route.direction, distance)
-            for side in (1, -1):
+            for side in sides:
                 point = axis.along(route.normal, side * offset)
                 rect = _Rect(point.x - half_width, point.y - half_height, width, _LABEL_HEIGHT)
-                if viewport.contains(rect) and not any(rect.intersects(b) for b in blocked):
+                if not viewport.contains(rect) or any(rect.intersects(b) for b in blocked):
+                    continue
+                clearance = rect.padded(_HEAD_HALF_WIDTH)
+                if not any(other.crosses(clearance) for other in other_tracks):
                     return rect
     return None
 

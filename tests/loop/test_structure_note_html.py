@@ -174,6 +174,30 @@ def test_labels_in_shortest_gaps_and_along_a_blocked_midpoint():
     assert not moved.intersects(first) and not moved.intersects(other)
 
 
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_unequal_reciprocal_labels_stay_on_their_own_side(reverse_order):
+    arrows = [(0, 1, "Sends data"), (1, 0, "Replies")]
+    if reverse_order:
+        arrows.reverse()
+    note = _note([(0, 0), (0, 1)], arrows)
+    layout, _ = _layout_pictures(note)
+    sends = next(route for route in layout.routes if route.arrow["from"] == "0")
+    replies = next(route for route in layout.routes if route.arrow["from"] == "1")
+    assert layout.overflow == [sends]
+    assert len(layout.labels) == 1
+    [label] = layout.labels
+    assert label.text == "Replies" and label.route == replies
+    assert label.bounds.left > replies.start.x > sends.start.x
+    assert "<li>Box 0 → Box 1: Sends data</li>" in render_structure_pictures(note)
+
+
+def test_label_does_not_cross_an_unlabelled_track():
+    layout, _ = _layout_pictures(_note([(0, 0), (1, 0), (2, 1)], [(1, 2, "Label"), (0, 2, "")]))
+    [label] = layout.labels
+    assert label.route is layout.routes[0]
+    assert not _crosses_rect(layout.routes[1].start, layout.routes[1].tip, label.bounds.padded(4))
+
+
 def test_crowding_falls_back_in_input_order():
     arrows = [
         (0, 1, "漢" * 18),

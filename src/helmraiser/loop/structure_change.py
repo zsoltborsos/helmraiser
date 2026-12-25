@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 from typing import TypedDict
@@ -22,7 +23,7 @@ from helmraiser.loop.architecture import (
     _read_source_blobs,
     _read_tree,
 )
-from helmraiser.loop.progress import ProgressProjectError, _git
+from helmraiser.loop.progress import ProgressProjectError, _git, _run_git
 
 _MANIFEST_PATH = "pyproject.toml"
 _METADATA_PATHS = (MAP_PATH.encode(), _MANIFEST_PATH.encode())
@@ -236,25 +237,33 @@ def structure_note_material(
     pathspecs = [_exact_pathspec(path) for raw in changed if (path := os.fsdecode(raw)) in scope]
     patches = []
     for i in range(0, len(pathspecs), 16):
-        patch = _git(
-            repo,
-            f"--attr-source={after}",
-            "diff",
-            "--patch",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-relative",
-            "--submodule=short",
-            "--ignore-submodules=none",
-            before,
-            after,
-            "--",
-            *pathspecs[i : i + 16],
-        )
-        if patch is None:
-            raise ProgressProjectError("cannot read run patch")
+        try:
+            patch = _run_git(
+                repo,
+                f"--attr-source={after}",
+                "diff",
+                "--patch",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-relative",
+                "--submodule=short",
+                "--ignore-submodules=none",
+                before,
+                after,
+                "--",
+                *pathspecs[i : i + 16],
+            )
+        except subprocess.CalledProcessError as exc:
+            if (exc.stderr or b"").startswith(b"unknown option: --attr-source="):
+                raise ProgressProjectError(
+                    "cannot read run patch: upgrade Git to a version that supports --attr-source "
+                    "so the patch uses committed attributes"
+                ) from None
+            raise ProgressProjectError("cannot read run patch") from None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise ProgressProjectError("cannot read run patch") from None
         patches.append(patch)
     summaries = [
         _PartSummary(id=key, name=part["name"], summary=part["summary"])

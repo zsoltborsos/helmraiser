@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
+import subprocess
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +15,7 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.loop import progress, spend, structure_change, structure_note
 from helmraiser.loop.architecture import MAP_PATH
 from helmraiser.loop.budget import PAUSE_SECONDS
+from helmraiser.loop.progress import ProgressProjectError
 from helmraiser.loop.structure_note import (
     StructureNoteError,
     _build_prompt,
@@ -227,7 +230,16 @@ def test_unpicked_pair_refused_before_any_git(ledger, tmp_project, monkeypatch):
         _eligible_change(ledger, run)
 
 
-def test_prompt_uses_the_reviewed_range_and_task_snapshot(ledger, tmp_project):
+def test_prompt_uses_the_reviewed_range_and_task_snapshot(ledger, tmp_path, git_init, monkeypatch):
+    # The exact patch below assumes Git's default diff prefixes and blob abbreviations.
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    tmp_project = tmp_path / "isolated-project"
+    tmp_project.mkdir()
+    git_init(tmp_project)
+    _git(tmp_project, "config", "core.abbrev", "7")
     run = _note_run(ledger, tmp_project, "removed-link", body="A goal from the ledger.")
     row = ledger.get_run(run)
     _seed_iteration_commits(ledger, run, row["head_commit"])
@@ -255,6 +267,32 @@ def test_prompt_uses_the_reviewed_range_and_task_snapshot(ledger, tmp_project):
         "--- a/src/pkg/a.py\n+++ b/src/pkg/a.py\n@@ -1 +1 @@\n-import src.pkg.sub.b\n+pass\n",
         "diff_truncated": None,
     }
+
+
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_note_patch_git_failure_diagnostic(ledger, tmp_project, monkeypatch, unsupported):
+    run = _note_run(ledger, tmp_project, "removed-link")
+    eligible = _eligible_change(ledger, run)
+    assert eligible is not None
+
+    def fail_patch(repo, *args):
+        option = f"--attr-source={eligible.endpoints[1]}"
+        assert repo == tmp_project and args[:2] == (option, "diff")
+        stderr = (
+            f"unknown option: {option}\n".encode() if unsupported else b"fatal: invalid object\n"
+        )
+        raise subprocess.CalledProcessError(
+            129 if unsupported else 128, ["git", *args], stderr=stderr
+        )
+
+    monkeypatch.setattr(structure_change, "_run_git", fail_patch)
+    message = (
+        r"upgrade Git to a version that supports --attr-source"
+        if unsupported
+        else r"^cannot read run patch$"
+    )
+    with pytest.raises(ProgressProjectError, match=message):
+        _build_prompt(eligible)
 
 
 def test_scope_uses_regular_python_and_manifest_at_exact_paths(tmp_project):

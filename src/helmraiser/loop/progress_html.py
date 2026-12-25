@@ -6,9 +6,9 @@ import re
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from html import escape
 from typing import Any
-from urllib.parse import urlsplit
+
+from helmraiser.loop.progress_style import _pr_link, _text
 
 _STYLE = """
   :root {
@@ -59,24 +59,8 @@ _STYLE = """
 """
 
 
-def _text(value: object) -> str:
-    return escape(str(value), quote=True)
-
-
 def _minute(timestamp: str) -> str:
     return datetime.fromisoformat(timestamp).astimezone(UTC).strftime("%Y-%m-%d %H:%M")
-
-
-def _pr_link(url: str) -> str:
-    if not any(ch.isspace() or ord(ch) < 32 or ch in "\x7f\\" for ch in url):
-        try:
-            parsed = urlsplit(url)
-            _ = parsed.port  # urlsplit defers port validation to attribute access.
-            if parsed.scheme in {"http", "https"} and parsed.hostname:
-                return f'<a href="{_text(url)}">{_text(url)}</a>'
-        except ValueError:
-            pass
-    return _text(url)
 
 
 def _headline(data: dict[str, Any]) -> str:

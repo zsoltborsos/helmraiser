@@ -1,6 +1,6 @@
 from copy import deepcopy
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from html import escape
 from html.parser import HTMLParser
 from typing import Any
@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from helmraiser.loop.progress_html import ProgressTrendDay, render_progress_html
+from helmraiser.loop.progress_style import LandedDay, day_bars, landed_item
 
 PR_URL = "https://example.test/project/pull/12"
 
@@ -322,3 +323,44 @@ def test_progress_html_historical_trend(report: dict[str, Any]) -> None:
     assert "<td>2026-12-14</td><td>2</td><td>$0.6000</td>" in html
     assert "<td>1</td><td></td></tr>" in html
     assert "<td>1</td><td>0.0%</td></tr>" in html
+
+
+def test_shared_day_bars() -> None:
+    days = [LandedDay(date(2026, 12, 18) + timedelta(days=i), 0, 0) for i in range(7)]
+    assert day_bars(days).count('<rect class="z"') == 7
+    days[6] = replace(days[6], scout=3, manual=1)
+    days[5] = replace(days[5], manual=2)
+
+    for compact, max_height in ((False, 188), (True, 34)):
+        page = _Page(day_bars(days, compact=compact))
+        svg = next(attrs for tag, attrs in page.tags if tag == "svg")
+        assert svg["role"] == "img"
+        alternative = svg["aria-label"]
+        assert alternative is not None
+        assert alternative.count(" scout,") == 7
+        assert "Friday 18 December 2026: 0 scout, 0 manual" in alternative
+        assert "Thursday 24 December 2026: 3 scout, 1 manual" in alternative
+        bars = [attrs for tag, attrs in page.tags if tag == "rect"]
+        assert [bar["class"] for bar in bars] == ["z"] * 5 + ["m", "m", "s"]
+        assert [float(bar["height"] or 0) for bar in bars[-3:]] == [
+            max_height / 2,
+            max_height / 4,
+            max_height * 3 / 4,
+        ]
+        assert float(bars[-1]["y"] or 0) < float(bars[-2]["y"] or 0)
+        assert sum(tag == "text" for tag, _ in page.tags) == (0 if compact else 14)
+        assert ("Thu 24" in page.text) is not compact
+
+
+def test_shared_landed_item(report: dict[str, Any]) -> None:
+    run = report["landed"][0]
+    run.update(title="Fix <title>", why="Check <reason>", run_id="full<id>", pr_url="file:///pr")
+    html = landed_item(run)
+    page = _Page(html)
+    assert page.tags[0] == ("details", {"class": "run"})
+    assert "<span>Fix &lt;title&gt;</span><em>$0.20</em></summary>" in html
+    assert "<p>Check &lt;reason&gt;</p>" in html
+    assert "Review rounds: 2 · 3 files, +8 −4" in html
+    assert "<code>full&lt;id&gt;</code> · PR: file:///pr" in html
+    assert not page.links
+    assert "diff unavailable" in landed_item(report["landed"][1])

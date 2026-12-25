@@ -20,7 +20,7 @@ def test_root_help_lists_base_commands(monkeypatch):
     assert commands == set("""
         abort add approve architecture attach batch caps clean compare diff doctor drafts eval
         experiment host host-exec intake land ledger log pick pick-packet preflight progress queue record-landed
-        reject report retry rework scout show stats status version wait work worker
+        reject report retry rework scout show stats status structure-note version wait work worker
         """.split())
 
 
@@ -53,6 +53,8 @@ def test_light_commands_do_not_load_heavy_modules(tmp_path, tmp_project):
                 "helmraiser.loop.progress_overview",
                 "helmraiser.loop.progress_style",
                 "helmraiser.loop.progress_write",
+                "helmraiser.loop.structure_note",
+                "helmraiser.loop.structure_note_html",
                 "helmraiser.loop.eval_review",
                 "helmraiser.loop.experiments",
             )
@@ -127,6 +129,10 @@ def test_light_commands_do_not_load_heavy_modules(tmp_path, tmp_project):
         assert help_result.exit_code == 0, help_result.output
         assert_light("architecture --help")
 
+        help_result = runner.invoke(app, ["structure-note", "--help"], catch_exceptions=False)
+        assert help_result.exit_code == 0, help_result.output
+        assert_light("structure-note --help")
+
         for flags in ([], ["--json"]):
             result = runner.invoke(
                 app, ["progress", str(queued_project), "--data-dir", str(data), *flags],
@@ -137,6 +143,7 @@ def test_light_commands_do_not_load_heavy_modules(tmp_path, tmp_project):
             assert "helmraiser.loop.progress_overview" not in sys.modules, flags
             assert "helmraiser.loop.progress_style" not in sys.modules, flags
             assert "helmraiser.loop.progress_write" not in sys.modules, flags
+            assert "helmraiser.loop.structure_note_html" not in sys.modules, flags
         """)
     result = subprocess.run(
         [sys.executable, "-c", script, str(tmp_project.resolve())],

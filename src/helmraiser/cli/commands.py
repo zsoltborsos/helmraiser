@@ -3245,7 +3245,7 @@ def record_landed(
 
 
 def register_commands(app: typer.Typer) -> None:
-    from helmraiser.cli.architecture_commands import architecture
+    from helmraiser.cli.architecture_commands import architecture, structure_note
     from helmraiser.cli.batch_commands import batch_app
     from helmraiser.cli.caps_commands import caps_app
     from helmraiser.cli.clean_commands import clean
@@ -3264,6 +3264,7 @@ def register_commands(app: typer.Typer) -> None:
     register_monitor_commands(app)
     app.command("progress")(progress)
     app.command("architecture")(architecture)
+    app.command("structure-note")(structure_note)
     app.command("preflight")(preflight)
     app.command("compare")(compare)
     app.add_typer(eval_app, name="eval")

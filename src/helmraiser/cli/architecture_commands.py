@@ -1,4 +1,4 @@
-"""Show or check a committed Python architecture map."""
+"""Show a committed architecture map or explain a landed structure change."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sqlite3
 import stat
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 import typer
 
@@ -71,6 +71,41 @@ def architecture(
         typer.echo(render_architecture_html(data, project=project.name or str(project)))
     else:
         typer.echo(_render_text(data))
+
+
+def _structure_note_failure(message: str, *, as_json: bool, code: int) -> NoReturn:
+    typer.echo(json.dumps({"error": message}) if as_json else f"Error: {message}")
+    raise typer.Exit(code) from None
+
+
+def structure_note(
+    run: str = typer.Argument(..., metavar="RUN", help="Landed run ID or unique prefix"),
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+    data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
+) -> None:
+    """Write a short note and before/after pictures for a landed structure change."""
+    from helmraiser.loop.structure_note import generate_structure_note
+
+    try:
+        with commands._ledger(data_dir) as ledger:
+            row = commands._find_run(ledger, run, as_json=as_json, failure=_structure_note_failure)
+            run_id = str(row["run_id"])
+            result = generate_structure_note(ledger, run_id)
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        _structure_note_failure(str(exc), as_json=as_json, code=commands.EXIT_ERROR)
+    except KeyboardInterrupt:
+        _structure_note_failure("interrupted", as_json=as_json, code=130)
+
+    if as_json:
+        typer.echo(json.dumps({"run_id": run_id, **result}))
+    elif result["outcome"] == "succeeded":
+        typer.echo(f'{result["note"]["title"]}\n{result["note"]["text"]}')
+    elif result["outcome"] == "skipped":
+        typer.echo(f'Skipped: {result["reason"]}.')
+    else:
+        typer.echo(f'Error: {result["error"]}')
+    if result["outcome"] == "failed":
+        raise typer.Exit(commands.EXIT_ERROR)
 
 
 def _add_activity_if_available(

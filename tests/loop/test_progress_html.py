@@ -106,6 +106,7 @@ def report() -> dict[str, Any]:
         "drafts": {
             "reported": [
                 {
+                    "task_id": "project/follow-up",
                     "title": "Write a follow-up",
                     "reason": "Wait for owner input",
                     "promote_command": "helmraiser drafts promote project/follow-up",
@@ -113,12 +114,14 @@ def report() -> dict[str, Any]:
             ],
             "dropped": [
                 {
+                    "task_id": "project/duplicate",
                     "title": "Duplicate idea",
                     "class": "duplicate",
                     "reason": "Already done",
                     "auto_closed": False,
                 },
                 {
+                    "task_id": "project/unwanted",
                     "title": "Unwanted idea",
                     "class": "unwanted",
                     "reason": "Past the limit",
@@ -191,10 +194,10 @@ def test_progress_html_sections_and_content(report: dict[str, Any]) -> None:
         "<span>Document progress</span>",
         "<h2>In flight</h2>",
         "<h2>Issues and tasks that changed</h2>",
-        "added: T-2 Schedule the report",
-        "removed: T-1 Ship the report",
-        "opened: KI-2 Wrong total (open)",
-        "KI-1 Missing total: open -&gt; fixed",
+        '<strong>Open</strong> · Wrong total <span class="mute">(KI-2, new)</span>',
+        '<strong>Open → Fixed</strong> · Missing total <span class="mute">(KI-1, updated)</span>',
+        '<strong>Task added</strong> · Schedule the report <span class="mute">(T-2)</span>',
+        '<strong>Task removed</strong> · Ship the report <span class="mute">(T-1)</span>',
         "<strong>Write a follow-up</strong> — Wait for owner input",
         "<strong>Duplicate idea</strong> (duplicate) — Already done",
         "<strong>Unwanted idea</strong> (unwanted) (closed automatically) — Past the limit",
@@ -246,13 +249,27 @@ def test_progress_html_escapes_values_and_limits_links(report: dict[str, Any]) -
     subject = f"Commit {special}"
     url = PR_URL + "?sort=\"a\"&q='b'"
     report["project"] = f"/work/{special}"
-    report["landed"][0].update(title=title, why=why, pr_url=url)
-    report["drafts"]["reported"][0]["reason"] = reason
+    run_id = f"Run {special}"
+    command = f"helmraiser drafts promote {special}"
+    report["landed"][0].update(title=title, why=why, pr_url=url, run_id=run_id)
+    report["in_flight"][0]["run_id"] = f"Pending {special}"
+    report["drafts"]["reported"][0].update(reason=reason, promote_command=command)
     report["other_commits"][0]["subject"] = subject
     report["plan"]["tasks"]["added"][0]["title"] = f"Plan {special}"
     html = render_progress_html(report)
     page = _Page(html)
-    for value in (report["project"], title, why, reason, subject, f"Plan {special}", url):
+    for value in (
+        report["project"],
+        title,
+        why,
+        reason,
+        subject,
+        f"Plan {special}",
+        url,
+        run_id,
+        f"Pending {special}",
+        command,
+    ):
         assert escape(value, quote=True) in html
         assert value in "".join(page.text)
     assert page.links == [("a", url)]
@@ -265,6 +282,67 @@ def test_progress_html_escapes_values_and_limits_links(report: dict[str, Any]) -
     assert {tag for tag, _ in page.tags}.isdisjoint({"script", "link", "img", "iframe", "object"})
     assert all("src" not in attrs for _, attrs in page.tags)
     assert "url(" not in html
+
+
+def test_progress_html_lists_drafts_by_task_not_title(report: dict[str, Any]) -> None:
+    report["landed"][0]["title"] = "Write a follow-up"
+    reported = report["drafts"]["reported"]
+    reported.append(
+        dict(reported[0], task_id="scout-task", reason="Already landed", promote_command="Hide me")
+    )
+    for dropped in report["drafts"]["dropped"]:
+        dropped["task_id"] = "manual-task"
+    report["headline"]["drafts_reported"] = 2
+    original = deepcopy(report)
+
+    html = render_progress_html(report)
+
+    assert report == original
+    assert "<h2>Kept for later</h2>" in html
+    assert html.count("Write a follow-up") == 2  # A landed run and a different draft.
+    assert "Wait for owner input" in html
+    assert "helmraiser drafts promote project/follow-up" in html
+    assert "2 reported, 1 dropped, 1 closed automatically" in " ".join(html.split())
+    for hidden in (
+        "Already landed",
+        "Hide me",
+        "Duplicate idea",
+        "Unwanted idea",
+        "<h2>Dropped</h2>",
+    ):
+        assert hidden not in html
+
+    reported.pop(0)
+    assert "<h2>Kept for later</h2>" not in render_progress_html(report)
+
+
+def test_progress_html_folds_long_issue_statuses(report: dict[str, Any]) -> None:
+    long_open = '**Open**: Needs a <script> & "quoted" update.\nMore context.'
+    long_fixed = "`Fixed` — Now safe after <script>."
+    issues = report["plan"]["known_issues"]
+    issues["opened"][0]["status"] = long_open
+    issues["opened"].append({"id": "KI-3", "title": "Another issue", "status": "~~accepted~~."})
+    issues["status_changed"][0].update(old_status="_Deferred_", new_status=long_fixed)
+    before = deepcopy(issues)
+
+    html = render_progress_html(report)
+
+    assert issues == before
+    assert (
+        '<strong>Open</strong> · Wrong total <span class="mute">(KI-2, new)</span>'
+        f"<details><summary>Full status</summary>\n<p>{escape(long_open)}</p></details>"
+    ) in html
+    assert (
+        '<strong>Deferred → Fixed</strong> · Missing total <span class="mute">(KI-1, updated)</span>'
+        "<details><summary>Full status</summary>\n<p>Previous: _Deferred_</p>"
+        f"<p>Current: {escape(long_fixed)}</p></details>"
+    ) in html
+    assert (
+        '<strong>Accepted</strong> · Another issue <span class="mute">(KI-3, new)</span></li>'
+        in html
+    )
+    assert html.count("<summary>Full status</summary>") == 2
+    assert "<script>" not in html
 
 
 @pytest.mark.parametrize(

@@ -233,6 +233,15 @@ def _draft_summary(
     return counts, drafts
 
 
+def drafts_without_landings(data: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Display draft decisions only when the task did not land in this window."""
+    landed_ids = {run["task_id"] for run in data["landed"]}
+    return {
+        kind: [draft for draft in data["drafts"][kind] if draft["task_id"] not in landed_ids]
+        for kind in ("reported", "dropped")
+    }
+
+
 def _triage_totals(
     ledger: Ledger, project: str, cutoff: float, now: float
 ) -> dict[str, int | float]:

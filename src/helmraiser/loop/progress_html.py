@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from string import punctuation, whitespace
 from typing import Any
 
+from helmraiser.loop.progress import drafts_without_landings
 from helmraiser.loop.progress_style import _text, document, landed_item
 
 
@@ -80,18 +83,56 @@ def _dropped(draft: dict[str, Any]) -> str:
     return f"<strong>{_text(draft['title'])}</strong>{label} — {_text(draft['reason'])}"
 
 
+def _draft_sections(data: dict[str, Any]) -> str:
+    drafts = drafts_without_landings(data)
+    reported = _section("Kept for later", _list(map(_reported, drafts["reported"])))
+    dropped = _section("Dropped", _list(map(_dropped, drafts["dropped"])))
+    if reported and dropped:
+        return f'<div class="band"><div class="in two">{reported}{dropped}</div></div>'
+    return _band(reported or dropped)
+
+
+def _status_label(status: str) -> tuple[str, bool]:
+    """Return the leading word and whether the full status needs its own fold."""
+    plain = status.strip(whitespace + punctuation + "—–“”‘’")
+    word = re.match(r"[^\W_]+(?:[-'][^\W_]+)*", plain)
+    if word is None:
+        return "Status", bool(status.strip())
+    return word[0].capitalize(), word.end() != len(plain)
+
+
 def _plan_items(plan: dict[str, Any]) -> Iterator[str]:
+    issues = plan.get("known_issues", {})
+    for issue in issues.get("opened", []):
+        label, longer = _status_label(issue["status"])
+        details = _fold("Full status", f"<p>{_text(issue['status'])}</p>") if longer else ""
+        yield (
+            f"<strong>{_text(label)}</strong> · {_text(issue['title'])} "
+            f'<span class="mute">({_text(issue["id"])}, new)</span>{details}'
+        )
+    for issue in issues.get("status_changed", []):
+        old, old_longer = _status_label(issue["old_status"])
+        new, new_longer = _status_label(issue["new_status"])
+        details = (
+            _fold(
+                "Full status",
+                f"<p>Previous: {_text(issue['old_status'])}</p>"
+                f"<p>Current: {_text(issue['new_status'])}</p>",
+            )
+            if old_longer or new_longer
+            else ""
+        )
+        yield (
+            f"<strong>{_text(old)} → {_text(new)}</strong> · {_text(issue['title'])} "
+            f'<span class="mute">({_text(issue["id"])}, updated)</span>{details}'
+        )
     tasks = plan.get("tasks", {})
     for change in ("added", "removed"):
         for task in tasks.get(change, []):
-            yield _text(f"{change}: {task['id']} {task['title']}")
-    issues = plan.get("known_issues", {})
-    for issue in issues.get("opened", []):
-        yield _text(f"opened: {issue['id']} {issue['title']} ({issue['status']})")
-    for issue in issues.get("status_changed", []):
-        yield _text(
-            f"{issue['id']} {issue['title']}: {issue['old_status']} -> {issue['new_status']}"
-        )
+            yield (
+                f"<strong>Task {change}</strong> · {_text(task['title'])} "
+                f'<span class="mute">({_text(task["id"])})</span>'
+            )
 
 
 def _triage(triage: dict[str, Any] | None) -> str:
@@ -174,10 +215,7 @@ def render_progress_html(
                     _section("Issues and tasks that changed", _list(_plan_items(data["plan"]))),
                     soft=True,
                 ),
-                _band(
-                    _section("Kept for later", _list(map(_reported, data["drafts"]["reported"])))
-                ),
-                _band(_section("Dropped", _list(map(_dropped, data["drafts"]["dropped"])))),
+                _draft_sections(data),
                 _band(
                     _fold(
                         "Other commits",

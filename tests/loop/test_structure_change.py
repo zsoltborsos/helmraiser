@@ -1,0 +1,240 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from helmraiser.loop import structure_change
+from helmraiser.loop.architecture import MAP_PATH
+from helmraiser.loop.progress import ProgressProjectError
+from helmraiser.loop.structure_change import compare_structure
+from tests.loop.test_architecture import PART, SECOND, _commit_map, _put
+from tests.loop.test_progress import NOW, _commit_at
+
+EMPTY = {
+    "files_added": [],
+    "files_removed": [],
+    "links_added": [],
+    "links_removed": [],
+    "dependencies_added": [],
+}
+FIRST = {"id": "first", "name": "First"}
+SECOND_REF = {"id": "second", "name": "Second"}
+INVALID_MANIFEST = {"unavailable": "invalid committed pyproject.toml"}
+INVALID_MAP = {"unavailable": "invalid committed architecture map"}
+
+
+def test_link_changes(tmp_project: Path) -> None:
+    mapping = "\n".join(
+        f'[parts.{part}]\nname = "Part {part}"\nsummary = "Fixture"\nat = [{i}, 0, 1]\n'
+        f'files = ["src/{part}/**"]\n'
+        for i, part in enumerate("abcd")
+    )
+    before = _commit_map(
+        tmp_project,
+        mapping,
+        {
+            "src/a/main.py": "import src.b.main\nimport src.c.main\n",
+            "src/a/extra.py": "pass\n",
+            "src/b/main.py": "import src.c.main\n",
+            "src/c/main.py": "import src.b.main\n",
+            "src/d/main.py": "pass\n",
+        },
+    )
+    _put(tmp_project, "src/a/main.py", "import src.b.main\n")
+    _put(tmp_project, "src/a/extra.py", "import src.b.main\n")
+    _put(tmp_project, "src/b/main.py", "import src.a.main\nimport src.c.main\n")
+    _put(tmp_project, "src/d/main.py", "import src.a.main\n")
+    after = _commit_at(tmp_project, "Change imports", NOW)
+    a, b, c, d = ({"id": part, "name": f"Part {part}"} for part in "abcd")
+    assert compare_structure(tmp_project, before, after) == {
+        **EMPTY,
+        "links_added": [
+            {"from": b, "to": a, "mutual": True},
+            {"from": d, "to": a, "mutual": False},
+        ],
+        "links_removed": [{"from": a, "to": c}],
+    }
+
+
+def test_file_changes_use_the_last_map(tmp_project: Path) -> None:
+    before = _commit_map(
+        tmp_project,
+        PART.replace('"src/pkg/a.py"', '"src/pkg/a.py", "src/pkg/gone.py"') + SECOND,
+        {
+            "src/pkg/a.py": "import src.pkg.sub.stable\n",
+            "src/pkg/gone.py": "pass\n",
+            "src/pkg/sub/old.py": "pass\n",
+            "src/pkg/sub/stable.py": "pass\n",
+        },
+    )
+    _put(tmp_project, "tests/test_new.py", "pass\n")
+    test_only = _commit_at(tmp_project, "Add a test outside the source roots", NOW - 1)
+    assert compare_structure(tmp_project, before, test_only) is None
+
+    (tmp_project / "src/pkg/gone.py").unlink()
+    (tmp_project / "src/pkg/sub/old.py").rename(tmp_project / "src/pkg/sub/renamed.py")
+    after = _commit_map(
+        tmp_project,
+        PART.replace("parts.first", "parts.renamed")
+        .replace('"First"', '"Renamed"')
+        .replace('"src/pkg/a.py"', '"src/pkg/a.py", "src/pkg/new.py"')
+        + SECOND.replace('"Second"', '"Other"'),
+        {"src/pkg/new.py": "pass\n", "src/pkg/unclaimed.py": "pass\n"},
+    )
+    other = {"id": "second", "name": "Other"}
+    assert compare_structure(tmp_project, before, after) == {
+        **EMPTY,
+        "files_added": [
+            {"path": "src/pkg/new.py", "part": {"id": "renamed", "name": "Renamed"}},
+            {"path": "src/pkg/sub/renamed.py", "part": other},
+            {"path": "src/pkg/unclaimed.py", "part": None},
+        ],
+        "files_removed": [
+            {"path": "src/pkg/gone.py", "part": None},
+            {"path": "src/pkg/sub/old.py", "part": other},
+        ],
+    }
+
+
+def test_first_map_and_missing_map(tmp_project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _put(tmp_project, "src/pkg/a.py", "import src.pkg.sub.b\n")
+    _put(tmp_project, "src/pkg/sub/b.py", "pass\n")
+    before = _commit_at(tmp_project, "Establish baseline source", NOW - 2)
+    first_map = _commit_map(tmp_project, PART + SECOND, {"src/pkg/sub/new.py": "pass\n"})
+    assert compare_structure(tmp_project, before, first_map) == {
+        **EMPTY,
+        "files_added": [{"path": "src/pkg/sub/new.py", "part": SECOND_REF}],
+    }
+
+    (tmp_project / MAP_PATH).unlink()
+    _put(tmp_project, "src/pkg/sub/new.py", "import src.pkg.a\n")
+    _put(tmp_project, "pyproject.toml", "not valid TOML")
+    after = _commit_at(tmp_project, "Remove map and edit source", NOW - 1)
+    _put(tmp_project, MAP_PATH, PART + SECOND)
+    real_read = structure_change._read_tree
+    reads = []
+
+    def read_newer(repo: Path, commit: str) -> dict[str, tuple[bytes, str]]:
+        reads.append(commit)
+        return real_read(repo, commit)
+
+    monkeypatch.setattr(structure_change, "_read_tree", read_newer)
+    assert compare_structure(tmp_project, first_map, after) is None
+    assert reads == [after]
+
+
+def test_dependency_names(tmp_project: Path) -> None:
+    before = _commit_map(
+        tmp_project,
+        PART,
+        {"pyproject.toml": '[project]\ndependencies = ["same__name>=1", "Moving"]\n'},
+    )
+    _put(
+        tmp_project,
+        "pyproject.toml",
+        '[project]\ndependencies = ["Same.Name>=2", "Some..._API[cli] @ https://example.test/a"]\n'
+        '[project.optional-dependencies]\ncheck = ["New_Opt (>=1); python_version > \'3.0\'", "moving"]\n',
+    )
+    after = _commit_at(tmp_project, "Add dependencies", NOW - 1)
+    assert compare_structure(tmp_project, before, after) == {
+        **EMPTY,
+        "dependencies_added": ["new-opt", "some-api"],
+    }
+    manifest = tmp_project / "pyproject.toml"
+    manifest.write_text(manifest.read_text().replace("Name>=2", "Name>=3"))
+    version_only = _commit_at(tmp_project, "Update dependency version", NOW)
+    assert compare_structure(tmp_project, after, version_only) is None
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        b"\xff",
+        "[project",
+        "project = []",
+        '[project]\ndependencies = "abc"',
+        '[project]\ndependencies = ["abc", 1]',
+        '[project]\ndependencies = ["abc-", "def"]',
+        '[project]\ndependencies = ["éxample"]',
+        '[project]\ndependencies = ["abc/def"]',
+        '[project]\noptional-dependencies = ["abc"]',
+        '[project.optional-dependencies]\ntest = "abc"',
+    ],
+)
+def test_unavailable_manifest(tmp_project: Path, invalid: str | bytes) -> None:
+    before = _commit_map(tmp_project, PART)
+    _put(tmp_project, "pyproject.toml", invalid)
+    bad = _commit_at(tmp_project, "Invalid manifest", NOW - 1)
+    _put(tmp_project, "pyproject.toml", '[project]\ndependencies = ["valid"]')
+    fixed = _commit_at(tmp_project, "Repair manifest", NOW)
+    assert compare_structure(tmp_project, before, bad) == INVALID_MANIFEST
+    assert compare_structure(tmp_project, bad, fixed) == INVALID_MANIFEST
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"), [(MAP_PATH, INVALID_MAP), ("pyproject.toml", INVALID_MANIFEST)]
+)
+def test_metadata_directory_is_relevant(tmp_project: Path, path: str, expected: dict) -> None:
+    before = _commit_map(tmp_project, PART)
+    (tmp_project / path).unlink(missing_ok=True)
+    _put(tmp_project, f"{path}/non-source.txt", "pass\n")
+    after = _commit_at(tmp_project, "Replace metadata with a directory", NOW)
+    assert compare_structure(tmp_project, before, after) == expected
+
+
+def test_unavailable_structure(tmp_project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = _commit_map(tmp_project, PART)
+    bad = _commit_map(tmp_project, "not valid TOML")
+    assert compare_structure(tmp_project, "1" * 40, bad) == {
+        "unavailable": "cannot read run commit range"
+    }
+    assert compare_structure(tmp_project, before, bad) == INVALID_MAP
+    # The older map is never parsed, even if it is invalid.
+    fixed = _commit_map(tmp_project, PART, {"src/pkg/a.py": "pass\n"})
+    assert compare_structure(tmp_project, bad, fixed) == {
+        **EMPTY,
+        "files_added": [{"path": "src/pkg/a.py", "part": FIRST}],
+    }
+
+    def fail_read(*args: object) -> None:
+        raise ProgressProjectError("fixture read failure")
+
+    monkeypatch.setattr(structure_change, "_read_source_blobs", fail_read)
+    assert compare_structure(tmp_project, bad, fixed) == {
+        "unavailable": "cannot read committed trees or files"
+    }
+
+
+def test_docs_only_skips_comparison(tmp_project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = _commit_map(tmp_project, PART, {"src/pkg/a.py": "pass\n"})
+    _put(tmp_project, "src/pkg/a.py", "# comment\npass\n")
+    source_only = _commit_at(tmp_project, "Edit Python comment", NOW - 1)
+    assert compare_structure(tmp_project, before, source_only) is None
+    _put(tmp_project, "README.md", "Updated docs\n")
+    docs_only = _commit_at(tmp_project, "Edit docs", NOW)
+    real_git = structure_change._git
+    calls = []
+
+    def spy(repo: Path, *args: str) -> bytes | None:
+        calls.append((repo, *args))
+        return real_git(repo, *args)
+
+    monkeypatch.setattr(structure_change, "_git", spy)
+    monkeypatch.setattr(structure_change, "_compare_relevant", lambda *a: pytest.fail("compared"))
+    assert compare_structure(tmp_project, source_only, docs_only) is None
+    assert calls == [
+        (
+            tmp_project,
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            f"{source_only}^{{commit}}",
+            f"{docs_only}^{{commit}}",
+            "--",
+        )
+    ]

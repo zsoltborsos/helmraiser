@@ -1,0 +1,197 @@
+"""Compare a landed run's committed structure using its last map at both endpoints."""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from pathlib import Path
+from typing import TypedDict
+
+from helmraiser.loop.architecture import (
+    _REGULAR,
+    MAP_PATH,
+    Architecture,
+    ArchitectureMapError,
+    ArchitectureMapMissing,
+    _architecture_from_tree,
+    _map_blob_oid,
+    _read_source_blobs,
+    _read_tree,
+)
+from helmraiser.loop.progress import ProgressProjectError, _git
+
+_MANIFEST_PATH = "pyproject.toml"
+_METADATA_PATHS = (MAP_PATH.encode(), _MANIFEST_PATH.encode())
+_REQUIREMENT_NAME = re.compile(
+    r"\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?=\Z|[\[(@;<>]|~=|!=|==)"
+)
+_NAME_SEPARATORS = re.compile(r"[-_.]+")
+
+
+class _PartRef(TypedDict):
+    id: str
+    name: str
+
+
+class _FileChange(TypedDict):
+    path: str
+    part: _PartRef | None
+
+
+_LinkChange = TypedDict("_LinkChange", {"from": _PartRef, "to": _PartRef})
+
+
+class _AddedLink(_LinkChange):
+    mutual: bool
+
+
+class StructureChange(TypedDict):
+    files_added: list[_FileChange]
+    files_removed: list[_FileChange]
+    links_added: list[_AddedLink]
+    links_removed: list[_LinkChange]
+    dependencies_added: list[str]
+
+
+class StructureUnavailable(TypedDict):
+    unavailable: str
+
+
+StructureResult = StructureChange | StructureUnavailable | None
+StructureCache = dict[tuple[Path, str, str], StructureResult]
+
+
+def _file_changes(
+    before: Architecture, after: Architecture
+) -> tuple[list[_FileChange], list[_FileChange]]:
+    def source_files(arch: Architecture) -> dict[str, _PartRef | None]:
+        # _assign_files splits the map's source files into claimed and unplaced paths.
+        files: dict[str, _PartRef | None] = dict.fromkeys(arch["unplaced"])
+        for part_id, part in arch["parts"].items():
+            ref = _PartRef(id=part_id, name=part["name"])
+            files.update((path, ref) for path in part["files"])
+        return files
+
+    older, newer = source_files(before), source_files(after)
+    return (
+        [_FileChange(path=path, part=newer[path]) for path in sorted(newer.keys() - older.keys())],
+        [_FileChange(path=path, part=older[path]) for path in sorted(older.keys() - newer.keys())],
+    )
+
+
+def _link_changes(
+    before: Architecture, after: Architecture
+) -> tuple[list[_AddedLink], list[_LinkChange]]:
+    refs = {key: _PartRef(id=key, name=part["name"]) for key, part in after["parts"].items()}
+    older = {(link["from"], link["to"]) for link in before["imports"]}
+    newer = {(link["from"], link["to"]) for link in after["imports"]}
+    return (
+        [
+            {"from": refs[a], "to": refs[b], "mutual": (b, a) in newer}
+            for a, b in sorted(newer - older)
+        ],
+        [{"from": refs[a], "to": refs[b]} for a, b in sorted(older - newer)],
+    )
+
+
+class _ManifestError(ValueError):
+    """The committed manifest cannot supply dependency names."""
+
+
+def _manifest_oid(tree: dict[str, tuple[bytes, str]]) -> str | None:
+    entry = tree.get(_MANIFEST_PATH)
+    if entry is None:
+        return None
+    mode, oid = entry
+    if mode not in _REGULAR:
+        raise _ManifestError
+    return oid
+
+
+def _dependency_names(raw: bytes) -> set[str]:
+    try:
+        manifest = tomllib.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise _ManifestError from exc
+    project = manifest.get("project", {})
+    if not isinstance(project, dict):
+        raise _ManifestError
+    optional = project.get("optional-dependencies", {})
+    if not isinstance(optional, dict):
+        raise _ManifestError
+    names = set()
+    for group in (project.get("dependencies", []), *optional.values()):
+        if not isinstance(group, list):
+            raise _ManifestError
+        for requirement in group:
+            match = _REQUIREMENT_NAME.match(requirement) if isinstance(requirement, str) else None
+            if match is None:
+                raise _ManifestError
+            names.add(_NAME_SEPARATORS.sub("-", match[1].lower()))
+    return names
+
+
+def _compare_relevant(repo: Path, before: str, after: str) -> StructureResult:
+    after_tree = _read_tree(repo, after)
+    try:
+        map_oid = _map_blob_oid(repo, after, after_tree)
+    except ArchitectureMapMissing:
+        return None
+
+    before_tree = _read_tree(repo, before)
+    before_manifest = _manifest_oid(before_tree)
+    after_manifest = _manifest_oid(after_tree)
+    before_blobs = _read_source_blobs(
+        repo, before_tree, *([before_manifest] if before_manifest else [])
+    )
+    after_blobs = _read_source_blobs(
+        repo, after_tree, map_oid, *([after_manifest] if after_manifest else [])
+    )
+    map_blob = after_blobs[map_oid]
+    before_arch = _architecture_from_tree(before, before_tree, before_blobs, map_blob)
+    after_arch = _architecture_from_tree(after, after_tree, after_blobs, map_blob)
+    files_added, files_removed = _file_changes(before_arch, after_arch)
+    links_added, links_removed = _link_changes(before_arch, after_arch)
+    before_names = _dependency_names(before_blobs[before_manifest]) if before_manifest else set()
+    after_names = _dependency_names(after_blobs[after_manifest]) if after_manifest else set()
+    change = StructureChange(
+        files_added=files_added,
+        files_removed=files_removed,
+        links_added=links_added,
+        links_removed=links_removed,
+        dependencies_added=sorted(after_names - before_names),
+    )
+    return change if any(change.values()) else None
+
+
+def compare_structure(repo: Path, before: str, after: str) -> StructureResult:
+    """Return structure facts, no change, or a reason the range could not be compared."""
+    raw = _git(
+        repo,
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        f"{before}^{{commit}}",
+        f"{after}^{{commit}}",
+        "--",
+    )
+    if raw is None:
+        return {"unavailable": "cannot read run commit range"}
+    if not any(
+        path.endswith(b".py")
+        or any(path == metadata or path.startswith(metadata + b"/") for metadata in _METADATA_PATHS)
+        for path in raw.split(b"\0")
+    ):
+        return None
+    try:
+        return _compare_relevant(repo, before, after)
+    except ArchitectureMapError:
+        return {"unavailable": "invalid committed architecture map"}
+    except ProgressProjectError:
+        return {"unavailable": "cannot read committed trees or files"}
+    except _ManifestError:
+        return {"unavailable": "invalid committed pyproject.toml"}

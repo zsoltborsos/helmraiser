@@ -204,3 +204,70 @@ def test_root_file_pattern_names_repository_root(tmp_project: Path) -> None:
         {"root.py": "pass\n", "nested/extra.py": "pass\n"},
     )
     assert read_architecture(tmp_project)["unplaced"] == ["nested/extra.py"]
+
+
+def test_architecture_counts_directed_file_links(tmp_project: Path) -> None:
+    package = PART.replace("src/pkg/a.py", "src/pkg/__init__.py").replace(".first]", ".package]")
+    modules = SECOND.replace("src/pkg/sub/**", "src/pkg/modules/**").replace(
+        ".second]", ".modules]"
+    )
+    callers = """[parts.callers]
+name = "Callers"
+summary = "Call into modules"
+at = [3, 0, 1]
+files = ["src/pkg/a.py", "src/pkg/nested/**", "pkg/**"]
+"""
+    _commit_map(
+        tmp_project,
+        package + modules + callers,
+        {
+            "src/pkg/__init__.py": "from .modules.one import ExportedName\n",
+            "src/pkg/a.py": (
+                "def load():\n"
+                "    import pkg.modules.one\n"
+                "    from pkg.modules import one, two\n"
+                "    from pkg import ExportedName\n"
+                "    from pkg import *\n"
+                "    from ..pkg.modules import one\n"
+                "    import external.modules\n"
+                "    import pkg.nested.call\n"
+                "    import pkg.unplaced\n"
+            ),
+            "src/pkg/modules/one.py": "class ExportedName: pass\n",
+            "src/pkg/modules/two.py": "from .. import ExportedName\n",
+            "src/pkg/nested/call.py": "from ..modules import two\nfrom ...pkg.modules import one\n",
+            "src/pkg/unplaced.py": "import pkg.a\n",
+            "pkg/__init__.py": "pass\n",
+            "pkg/nested/call.py": "import pkg\n",
+        },
+    )
+    data = read_architecture(tmp_project)
+    assert data["imports"] == [
+        {"from": "callers", "to": "modules", "count": 3},
+        {"from": "callers", "to": "package", "count": 1},
+        {"from": "modules", "to": "package", "count": 1},
+        {"from": "package", "to": "modules", "count": 1},
+    ]
+    assert data["unplaced"] == ["src/pkg/unplaced.py"]
+    assert data["unparsed"] == []
+
+
+def test_architecture_lists_unparsed_files(tmp_project: Path) -> None:
+    _commit_map(
+        tmp_project,
+        PART + SECOND,
+        {
+            "src/pkg/a.py": b"# coding: latin-1\n# Caf\xe9\nfrom .sub import valid\n",
+            "src/pkg/sub/bad.py": "def broken(:\n",
+            "src/pkg/sub/encoding.py": b"# coding: not-an-encoding\n",
+            "src/pkg/sub/valid.py": "pass\n",
+            "src/pkg/unplaced.py": b"\xff",
+        },
+    )
+    data = read_architecture(tmp_project)
+    assert data["unparsed"] == [
+        "src/pkg/sub/bad.py",
+        "src/pkg/sub/encoding.py",
+        "src/pkg/unplaced.py",
+    ]
+    assert data["imports"] == [{"from": "first", "to": "second", "count": 1}]

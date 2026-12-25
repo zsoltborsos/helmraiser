@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import tomllib
+from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -239,6 +242,76 @@ def _assign_files(
     return sources, unplaced, sorted(patterns - matched)
 
 
+def _module_location(path: str) -> tuple[str, str, str]:
+    root = "src/" if path.startswith("src/") else ""
+    pieces = path.removeprefix(root).removesuffix(".py").split("/")
+    package = ".".join(pieces[:-1])
+    module = package if pieces[-1] == "__init__" else ".".join(pieces)
+    return root, package, module
+
+
+def _module_index(sources: dict[str, str]) -> dict[tuple[str, str], str]:
+    index = {}
+    for path in sources:
+        root, _, module = _module_location(path)
+        key = (root, module)
+        if module and (key not in index or path.endswith("/__init__.py")):
+            index[key] = path
+    return index
+
+
+def _import_targets(tree: ast.AST, path: str, index: dict[tuple[str, str], str]) -> Iterator[str]:
+    root, package, _ = _module_location(path)
+    other = "" if root else "src/"
+
+    def resolve(name: str) -> str | None:
+        return index.get((root, name)) or index.get((other, name))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if target := resolve(alias.name):
+                    yield target
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                parents = package.split(".") if package else []
+                if node.level > len(parents):
+                    continue
+                prefix = ".".join(parents[: len(parents) - node.level + 1])
+                base = f"{prefix}.{base}" if base else prefix
+            for alias in node.names:
+                module = None if alias.name == "*" else resolve(f"{base}.{alias.name}")
+                if target := module or resolve(base):
+                    yield target
+
+
+def _count_imports(
+    sources: dict[str, str], blobs: dict[str, bytes], parts: dict[str, Part]
+) -> tuple[list[ImportCount], list[str]]:
+    index = _module_index(sources)
+    owners = {path: part_id for part_id, part in parts.items() for path in part["files"]}
+    counts: Counter[tuple[str, str]] = Counter()
+    unparsed = []
+    for path, oid in sources.items():
+        try:
+            tree = ast.parse(blobs[oid], filename=path)
+        except (ValueError, SyntaxError, UnicodeError, RecursionError):
+            unparsed.append(path)
+            continue
+        if path not in owners:
+            continue
+        source = owners[path]
+        for target in set(_import_targets(tree, path, index)):
+            if target in owners and owners[target] != source:
+                counts[source, owners[target]] += 1
+    links: list[ImportCount] = [
+        {"from": source, "to": target, "count": count}
+        for (source, target), count in sorted(counts.items())
+    ]
+    return links, unparsed
+
+
 def read_architecture(repo: Path, *, revision: str = "HEAD") -> Architecture:
     """Read a map and the Python files at the same committed revision, not the index."""
     repo = repo.expanduser()
@@ -266,14 +339,15 @@ def read_architecture(repo: Path, *, revision: str = "HEAD") -> Architecture:
     )
     blobs = _read_blobs(repo, oids)
     parts, flows = _parse_map(blobs[map_oid])
-    _, unplaced, stale = _assign_files(tree, parts)
+    sources, unplaced, stale = _assign_files(tree, parts)
+    imports, unparsed = _count_imports(sources, blobs, parts)
     return Architecture(
         revision=commit,
         parts=parts,
         flows=flows,
-        imports=[],
+        imports=imports,
         activity=None,
         unplaced=unplaced,
         stale=stale,
-        unparsed=[],
+        unparsed=unparsed,
     )

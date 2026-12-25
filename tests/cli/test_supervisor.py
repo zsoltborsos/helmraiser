@@ -51,6 +51,7 @@ from helmraiser.utils.process import process_start_token
 from tests.cli.test_held_base_sync import seed_pr_dependency_chain, stub_sync
 from tests.conftest import FakePi, configured_test_config
 from tests.ledger.test_db import busy_error, make_spec, run_row
+from tests.loop.test_progress import _commit_at
 from tests.loop.test_reconcile import FakeController
 from tests.loop.test_scout_recovery import make_scout_lock, seed_scout
 from tests.loop.test_scout_triage import seed_draft
@@ -1389,8 +1390,11 @@ class TestProgressReportSweep:
     def test_sweep_publishes_files_and_keeps_project_results_on_overview_error(
         self, ledger, data_dir, harness, tmp_project, monkeypatch, capsys, fail_overview
     ):
-        queue(ledger, tmp_project, "work")
-        now = time.time()
+        task = queue(ledger, tmp_project, "work")
+        now = datetime(2026, 12, 28, 12, tzinfo=UTC).timestamp()  # Monday
+        with ledger._write() as conn:
+            conn.execute("UPDATE tasks SET updated_at = ? WHERE task_id = ?", (now, task))
+        _commit_at(tmp_project, "Work in both completed windows", now - 86400, amend=True)
         worker, _ = make_supervisor(ledger, data_dir, harness, watch=True, wall_clock=lambda: now)
 
         def fail(*args, **kwargs):

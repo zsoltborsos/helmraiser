@@ -4,19 +4,23 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from itertools import pairwise
-from textwrap import wrap
+from math import ceil
 from typing import Literal
+from unicodedata import category
 
 from helmraiser.loop.architecture import Architecture, Flow, Part
-from helmraiser.loop.progress_style import _text, document, text_with_inline_code
+from helmraiser.loop.progress_style import _text, document, full_date, text_with_inline_code
 
 _BOX = 246
-_GUTTER = 28
+_GUTTER = 56
 _MARGIN = 8
 _GRID_RIGHT = _MARGIN + 4 * _BOX + 3 * _GUTTER
 _TRACK = 28
 _RAIL = 14
+_NAME_SIZE, _SUMMARY_SIZE, _LABEL_SIZE = 17, 14, 13
+_LABEL_GAP = 8
 
 
 @dataclass(frozen=True)
@@ -32,10 +36,79 @@ class _Box:
 @dataclass(frozen=True)
 class _Route:
     flow: Flow
-    # Each endpoint has a band (the space below that row) and a track within it.
-    source: tuple[int, int]
-    target: tuple[int, int]
-    rail: int | None
+    # Each endpoint has a band below a row and a track within it. No bands means
+    # a straight arrow through a gutter, offset from the middle for a return flow.
+    bands: tuple[tuple[int, int], tuple[int, int]] | None
+    rail: int | None = None
+    offset: int = 0
+
+
+def _glyph_width(char: str) -> float:
+    if char in " ilIj!.,:;|`'":
+        return 0.30
+    if char in 'frt()[]{}"':
+        return 0.37
+    if char in "cksuvxyz":
+        return 0.52
+    if char == "w":
+        return 0.80
+    if char == "m":
+        return 0.87
+    if char in "MW@%":
+        return 1.0
+    if char.isascii():
+        return 0.73 if char.isupper() else 0.55
+    return 0.0 if category(char) in {"Mn", "Me", "Cf"} else 1.25
+
+
+def _text_width(value: str, size: int) -> int:
+    # Approximate system-ui advances in em, with room for wide fallback glyphs.
+    return ceil(sum(map(_glyph_width, value)) * size)
+
+
+def _wrap_text(value: str, width: int, size: int) -> list[str]:
+    lines = []
+    remaining = " ".join(value.split())
+    while remaining:
+        advance = 0.0
+        end = 0
+        for char in remaining:
+            advance += _glyph_width(char) * size
+            if advance > width:
+                break
+            end += 1
+        if end < len(remaining):
+            # Prefer a word boundary, but also wrap a long unbroken name or summary.
+            space = remaining.rfind(" ", 0, end + 1)
+            end = space if space > 0 else max(1, end)
+        lines.append(remaining[:end])
+        remaining = remaining[end:].lstrip()
+    return lines
+
+
+def _gutter_offsets(data: Architecture, rows: dict[str, int]) -> dict[int, int]:
+    parts = data["parts"]
+    gaps: dict[frozenset[str], int] = {}
+    for row in set(rows.values()):
+        columns = sorted(
+            (parts[key]["at"][0], parts[key]["at"][2], key)
+            for key, r in rows.items()
+            if r == row and not parts[key]["shared"]
+        )
+        for (col, span, left), (next_col, _, right) in pairwise(columns):
+            gaps[frozenset((left, right))] = _GUTTER + (next_col - col - span) * (_BOX + _GUTTER)
+
+    groups: dict[frozenset[str], list[int]] = defaultdict(list)
+    for i, flow in enumerate(data["flows"]):
+        pair = frozenset((flow["from"], flow["to"]))
+        if pair in gaps and _text_width(flow["label"], _LABEL_SIZE) + 4 <= gaps[pair]:
+            if len(groups[pair]) < 2:  # Further parallel arrows use the band below.
+                groups[pair].append(i)
+    return {
+        index: (2 * slot - len(group) + 1) * (_TRACK // 2)
+        for group in groups.values()
+        for slot, index in enumerate(group)
+    }
 
 
 def _route_flows(data: Architecture, rows: dict[str, int]) -> tuple[list[_Route], dict[int, int]]:
@@ -48,18 +121,22 @@ def _route_flows(data: Architecture, rows: dict[str, int]) -> tuple[list[_Route]
         tracks[band] += 1
         return band, slot
 
-    for flow in data["flows"]:
+    offsets = _gutter_offsets(data, rows)
+    for i, flow in enumerate(data["flows"]):
         start, end = flow["from"], flow["to"]
         if data["parts"][start]["shared"] or data["parts"][end]["shared"]:
+            continue
+        if i in offsets:
+            routes.append(_Route(flow, None, offset=offsets[i]))
             continue
         s, t = rows[start], rows[end]
         source = reserve(s - int(t < s))
         if abs(s - t) <= 1:
-            routes.append(_Route(flow, source, source, None))
+            routes.append(_Route(flow, (source, source)))
         else:
             target = reserve(t - int(s < t))
             rails += 1
-            routes.append(_Route(flow, source, target, _GRID_RIGHT + rails * _RAIL))
+            routes.append(_Route(flow, (source, target), _GRID_RIGHT + rails * _RAIL))
     return routes, tracks
 
 
@@ -81,8 +158,8 @@ def _layout(
             part = data["parts"][part_id]
             col, _, span = part["at"]
             width = span * _BOX + (span - 1) * _GUTTER
-            name = wrap(part["name"], (width - 28) // 10)
-            summary = wrap(part["summary"], (width - 28) // 8)
+            name = _wrap_text(part["name"], width - 28, _NAME_SIZE)
+            summary = _wrap_text(part["summary"], width - 28, _SUMMARY_SIZE)
             height = max(height, 40 + 21 * len(name) + 17 * len(summary))
             row_boxes.append((part_id, _MARGIN + col * (_BOX + _GUTTER), width, name, summary))
         for part_id, x, width, name, summary in row_boxes:
@@ -92,14 +169,27 @@ def _layout(
     return boxes, bottoms, shared_y, y
 
 
-def _svg_text(css: str, x: int, y: int, value: str, width: int, *, font: int) -> str:
-    # Normal labels keep their natural size. Set a maximum length for unusual, wide text.
-    fit = (
-        f' textLength="{width}" lengthAdjust="spacingAndGlyphs"'
-        if len(value) * font > width
-        else ""
+def _label(
+    index: int,
+    value: str,
+    x: int,
+    y: int,
+    left: int,
+    right: int,
+    *,
+    anchor: Literal["middle", "start", "end"] = "middle",
+) -> tuple[str, str]:
+    # An explicit slot keeps even fallback font glyphs out of boxes and other slots.
+    key = f"architecture-label-{index}"
+    clip = (
+        f'<clipPath id="{key}"><rect x="{left}" y="{y - 17}" '
+        f'width="{right - left}" height="22"/></clipPath>'
     )
-    return f'<text class="{css}" x="{x}" y="{y}"{fit}>{_text(value)}</text>'
+    text = (
+        f'<text class="architecture-label" x="{x}" y="{y}" text-anchor="{anchor}" '
+        f'clip-path="url(#{key})">{_text(value)}</text>'
+    )
+    return clip, text
 
 
 def _busy(part: Part, available: bool) -> str:
@@ -123,10 +213,10 @@ def _render_box(box: _Box, part: Part, *, peak: int, available: bool) -> str:
     ]
     x, y = box.x + 14, box.y + 24
     for line in box.name:
-        pieces.append(_svg_text("architecture-name", x, y, line, box.width - 28, font=15))
+        pieces.append(f'<text class="architecture-name" x="{x}" y="{y}">{_text(line)}</text>')
         y += 21
     for line in box.summary:
-        pieces.append(_svg_text("architecture-summary", x, y, line, box.width - 28, font=12))
+        pieces.append(f'<text class="architecture-summary" x="{x}" y="{y}">{_text(line)}</text>')
         y += 17
     count = f"{_file_count(part)} · {_busy(part, available)}"
     pieces.append(f'<text x="{x}" y="{box.y + box.height - 13}">{_text(count)}</text></g>')
@@ -138,6 +228,90 @@ def _describe_flow(flow: Flow, parts: dict[str, Part]) -> str:
     return f'{pair}: {flow["label"]}' if flow["label"] else pair
 
 
+def _draw_routes(
+    routes: list[_Route],
+    parts: dict[str, Part],
+    boxes: dict[str, _Box],
+    rows: dict[str, int],
+    bottoms: dict[int, int],
+    width: int,
+) -> tuple[str, str, str]:
+    # Both edges of a band share vertical tracks; split the widest free interval.
+    used: dict[int, list[int]] = defaultdict(list)
+
+    def free_x(band: int, left: int, right: int) -> int:
+        inside = sorted(x for x in used[band] if left < x < right)
+        a, b = max(pairwise([left, *inside, right]), key=lambda gap: gap[1] - gap[0])
+        return (a + b) // 2
+
+    def port(
+        part_id: str, band: int, *, incoming: bool = False, align: int | None = None
+    ) -> tuple[int, int]:
+        bottom = band == rows[part_id]
+        box = boxes[part_id]
+        x = align if align is not None else free_x(band, box.x + 14, box.x + box.width - 14)
+        if align is None:
+            used[band].append(x)
+        y = box.y + box.height if bottom else box.y
+        return x, y + ((4 if bottom else -4) if incoming else 0)
+
+    paths, labels, clips = [], [], []
+    for i, route in enumerate(routes):
+        start, end = route.flow["from"], route.flow["to"]
+        a, b = boxes[start], boxes[end]
+        label = route.flow["label"]
+        label_width = _text_width(label, _LABEL_SIZE)
+        anchor: Literal["middle", "start", "end"] = "middle"
+        left, right = _MARGIN, width - _MARGIN
+        if route.bands is None:
+            y = a.y + a.height // 2 + route.offset
+            if a.x < b.x:
+                sx, tx = a.x + a.width, b.x - 4
+                left, right = sx + 2, b.x - 2
+            else:
+                sx, tx = a.x, b.x + b.width + 4
+                left, right = b.x + b.width + 2, sx - 2
+            points = [(sx, y), (tx, y)]
+            label_x, label_y = (left + right) // 2, y - 7
+        else:
+            (source, slot), (target, target_slot) = route.bands
+            align = None
+            overlap_left = max(a.x, b.x) + 14
+            overlap_right = min(a.x + a.width, b.x + b.width) - 14
+            if abs(rows[start] - rows[end]) == 1 and overlap_left < overlap_right:
+                x = free_x(source, overlap_left, overlap_right)
+                if x + _LABEL_GAP + label_width <= right:
+                    align, anchor, label_x, left = x, "start", x + _LABEL_GAP, x + 2
+                elif x - _LABEL_GAP - label_width >= left:
+                    align, anchor, label_x, right = x, "end", x - _LABEL_GAP, x - 2
+                if align is not None:
+                    used[source].append(align)
+            sx, sy = port(start, source, align=align)
+            tx, ty = port(end, target, incoming=True, align=align)
+            y1 = bottoms[source] + _TRACK * (slot + 1)
+            label_y = y1 - 7
+            if align is not None:
+                points = [(sx, sy), (tx, ty)]
+            else:
+                y2 = bottoms[target] + _TRACK * (target_slot + 1)
+                points = [(sx, sy), (sx, y1)]
+                if route.rail is not None:
+                    points.extend([(route.rail, y1), (route.rail, y2)])
+                points.extend([(tx, y2), (tx, ty)])
+                other_x = route.rail if route.rail is not None else tx
+                half = (label_width + 1) // 2
+                label_x = max(left + half, min(right - half, (sx + other_x) // 2))
+        d = "M" + " L".join(f"{x} {y}" for x, y in points)
+        paths.append(
+            f'<path class="architecture-arrow" d="{d}" marker-end="url(#architecture-head)"><title>{_text(_describe_flow(route.flow, parts))}</title></path>'
+        )
+        if label:
+            clip, text = _label(i, label, label_x, label_y, left, right, anchor=anchor)
+            clips.append(clip)
+            labels.append(text)
+    return "".join(paths), "".join(labels), "".join(clips)
+
+
 def _render_map(data: Architecture, project: str) -> str:
     parts = data["parts"]
     ordered_rows = sorted({(part["shared"], part["at"][1]) for part in parts.values()})
@@ -145,65 +319,19 @@ def _render_map(data: Architecture, project: str) -> str:
     routes, tracks = _route_flows(data, rows)
     boxes, bottoms, shared_y, height = _layout(data, rows, tracks)
     width = max((route.rail or _GRID_RIGHT for route in routes), default=_GRID_RIGHT) + _MARGIN
-
-    # Both edges of a band share vertical tracks. Split the widest free interval
-    # on the box edge, but let a single flow go straight between adjacent rows.
-    used: dict[int, list[int]] = defaultdict(list)
-
-    def port(
-        part_id: str, band: int, *, incoming: bool = False, align: int | None = None
-    ) -> tuple[int, int]:
-        bottom = band == rows[part_id]
-        box = boxes[part_id]
-        left, right = box.x + 14, box.x + box.width - 14
-        if align is not None and left <= align <= right:
-            x = align
-        else:
-            inside = sorted(x for x in used[band] if left < x < right)
-            a, b = max(pairwise([left, *inside, right]), key=lambda gap: gap[1] - gap[0])
-            x = (a + b) // 2
-            used[band].append(x)
-        y = box.y + box.height if bottom else box.y
-        return x, y + ((4 if bottom else -4) if incoming else 0)
-
-    paths, labels = [], []
-    for route in routes:
-        source, slot = route.source
-        target, target_slot = route.target
-        start, end = route.flow["from"], route.flow["to"]
-        sx, sy = port(start, source)
-        align = sx if abs(rows[start] - rows[end]) == 1 else None
-        tx, ty = port(end, target, incoming=True, align=align)
-        y1 = bottoms[source] + _TRACK * (slot + 1)
-        y2 = bottoms[target] + _TRACK * (target_slot + 1)
-        points = [(sx, sy), (sx, y1)]
-        if route.rail is not None:
-            points.extend([(route.rail, y1), (route.rail, y2)])
-        points.extend([(tx, y2), (tx, ty)])
-        d = "M" + " L".join(f"{x} {y}" for x, y in points)
-        paths.append(
-            f'<path class="architecture-arrow" d="{d}" marker-end="url(#architecture-head)"><title>{_text(_describe_flow(route.flow, parts))}</title></path>'
-        )
-        if label := route.flow["label"]:
-            other_x = route.rail if route.rail is not None else tx
-            label_width = min(320, max(180, abs(sx - other_x) - 12))
-            center = (sx + other_x) // 2
-            if abs(sx - other_x) < 30:
-                center += label_width // 2 + 8
-            center = max(
-                label_width // 2 + _MARGIN, min(width - label_width // 2 - _MARGIN, center)
-            )
-            labels.append(
-                _svg_text("architecture-label", center, y1 - 7, label, label_width, font=14)
-            )
-
+    paths, labels, clips = _draw_routes(routes, parts, boxes, rows, bottoms, width)
     description = "; ".join(_describe_flow(route.flow, parts) for route in routes)
-    shared = (
-        f'<text class="architecture-label" x="{_GRID_RIGHT // 2}" y="{shared_y}">Shared parts · '
-        "connections listed below</text>"
-        if shared_y is not None
-        else ""
-    )
+    if shared_y is not None:
+        clip, text = _label(
+            len(routes),
+            "Shared parts · connections listed below",
+            _GRID_RIGHT // 2,
+            shared_y,
+            _MARGIN,
+            width - _MARGIN,
+        )
+        clips += clip
+        labels += text
     peak = max((part["busy"] for part in parts.values()), default=0) or 1
     shapes = "".join(
         _render_box(box, parts[key], peak=peak, available=data["activity"] is not None)
@@ -214,8 +342,8 @@ def _render_map(data: Architecture, project: str) -> str:
  aria-label="Architecture map of {_text(project)}" aria-describedby="architecture-flows">
 <desc id="architecture-flows">{_text(description or 'No flows drawn.')}</desc>
 <defs><marker id="architecture-head" viewBox="0 0 10 10" refX="9" refY="5"
- markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z"/></marker></defs>
-{"".join(paths)}{shapes}{"".join(labels)}{shared}</svg></div>"""
+ markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z"/></marker>{clips}</defs>
+{paths}{shapes}{labels}</svg></div>"""
 
 
 def _display_path(path: str) -> str:
@@ -261,16 +389,19 @@ def render_architecture_html(data: Architecture, *, project: str) -> str:
     if activity is None:
         note = "Landed-run activity is unavailable."
     else:
+        end = datetime.fromisoformat(activity["to"]).astimezone(UTC)
+        end_label = f"{full_date(end.date())} at {end:%H:%M} UTC"
         note = (
-            f'Stronger colour means more of the {activity["landed_runs"]} runs landed in the seven days '
-            f'ending {_text(activity["to"])} touched that part.'
+            f'Stronger colour means more of the {activity["landed_runs"]} runs that landed in the seven days '
+            f"ending {_text(end_label)} touched that part."
         )
         if unavailable := activity["unavailable_runs"]:
             note += f" Git ranges were unavailable for {unavailable} of those runs."
+    revision = data["revision"]
     return document(
         f"{project} architecture",
         f"""<header class="band top"><div class="in">
-<p class="date">Committed code · <code>{_text(data["revision"])}</code></p>
+<p class="date">Committed code · <code title="{_text(revision)}">{_text(revision[:12])}</code></p>
 <h1>How {_text(project)} fits together</h1></div></header>
 <main><section class="band"><div class="in"><h2>Architecture map</h2>
 {_render_map(data, project)}<p class="note">{note}</p></div></section>

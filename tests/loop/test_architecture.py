@@ -588,7 +588,7 @@ def test_architecture_html_escapes_values(tmp_project: Path) -> None:
     data["parts"]["second"]["busy"] = 3
     data["activity"] = {
         "from": _iso(NOW - 7 * 86400),
-        "to": _iso(NOW),
+        "to": _iso(NOW + 0.123456),
         "landed_runs": 5,
         "unavailable_runs": 2,
     }
@@ -605,6 +605,10 @@ def test_architecture_html_escapes_values(tmp_project: Path) -> None:
     assert "Uses <code>a&lt;b</code> &amp; Python" in html
     assert "<code>src/pkg/&lt;bad&gt;&amp;.py</code>" in html
     assert all(title in html for title in ("Unplaced files", "Stale patterns", "Could not parse"))
+    assert "ending Sunday 15 June 2025 at 15:06 UTC touched that part." in html
+    assert "15:06:40" not in html
+    revision = data["revision"]
+    assert f'<code title="{revision}">{revision[:12]}</code>' in html
     assert "Git ranges were unavailable for 2" in html
     assert "Imported by:" in html and "Imports:" in html
     assert html.index("<strong>Second</strong>") < html.index("<strong>&lt;script&gt;")
@@ -635,6 +639,15 @@ def test_architecture_svg_crossing_flows_have_distinct_vertical_tracks(tmp_proje
     assert tracks[0].isdisjoint(tracks[1])
 
 
+def _rect(node: ET.Element) -> tuple[int, int, int, int]:
+    return (
+        int(node.attrib["x"]),
+        int(node.attrib["y"]),
+        int(node.attrib["width"]),
+        int(node.attrib["height"]),
+    )
+
+
 def test_architecture_svg_routes_around_boxes(tmp_project: Path) -> None:
     parts = [
         ("a", (0, 0, 1), False),
@@ -642,40 +655,62 @@ def test_architecture_svg_routes_around_boxes(tmp_project: Path) -> None:
         ("c", (2, 1, 2), False),
         ("d", (0, 6, 1), False),
         ("e", (3, 6, 1), False),
+        ("f", (1, 6, 1), False),
         ("shared", (0, 1, 2), True),
     ]
     flows = [
-        ("a", "b"),
-        ("b", "c"),
-        ("c", "b"),
-        ("a", "d"),
-        ("e", "b"),
-        ("d", "d"),
-        ("a", "shared"),
-        ("shared", "e"),
+        ("a", "b", "drafts"),
+        ("b", "a", "tasks"),
+        ("a", "b", "W" * 64),  # Too wide for the gutter.
+        ("b", "c", "starts"),
+        ("c", "b", "returns"),
+        ("c", "e", "A long vertical label to the left of the line"),
+        ("a", "d", "distant"),
+        ("e", "b", "distant reverse"),
+        ("d", "f", "change"),
+        ("d", "e", "past F"),  # Another box is in the way.
+        ("d", "d", "self"),
+        ("f", "d", "a label that is too wide for its free gutter"),
+        ("a", "shared", "hidden"),
+        ("shared", "e", "also hidden"),
     ]
     mapping = "".join(
-        f'[parts.{key}]\nname = "{key}"\nsummary = "{"long summary " * 11}"\n'
+        f'[parts.{key}]\nname = "{key if key != "a" else "W" * 64}"\nsummary = "{"long summary " * 11}"\n'
         f'at = {list(at)}\nshared = {str(shared).lower()}\nfiles = ["src/{key}.py"]\n'
         for key, at, shared in parts
     ) + "".join(
-        f'[[flows]]\nfrom = "{source}"\nto = "{target}"\nlabel = "{"x" * (64 - i)}"\n'
-        for i, (source, target) in enumerate(flows)
+        f'[[flows]]\nfrom = "{source}"\nto = "{target}"\nlabel = "{label}"\n'
+        for source, target, label in flows
     )
     _commit_map(tmp_project, mapping, {f"src/{key}.py": "pass\n" for key, _, _ in parts})
     data = read_architecture(tmp_project)
     html = render_architecture_html(data, project="Project")
     svg = _svg(html)
     arrows = svg.findall('.//path[@class="architecture-arrow"]')
-    rects = [
-        tuple(int(rect.attrib[key]) for key in ("x", "y", "width", "height"))
-        for rect in svg.findall(".//rect")
-    ]
-    assert len(rects) == 6 and len(arrows) == 6
+    rects = [_rect(rect) for rect in svg.findall('./g[@class="architecture-box"]/rect')]
+    assert len(rects) == 7 and len(arrows) == 12
     assert rects[-1][1] > max(y + h for _, y, _, h in rects[:-1])
     width, height = (int(value) for value in svg.attrib["viewBox"].split()[2:])
+    labels = svg.findall('./text[@class="architecture-label"]')
+    assert [label.text for label in labels] == [flow[2] for flow in flows[:-2]] + [
+        "Shared parts · connections listed below"
+    ]
+    assert all(
+        "textLength" not in node.attrib and "lengthAdjust" not in node.attrib
+        for node in svg.iter("text")
+    )
+    box = svg.find('./g[@class="architecture-box"]')
+    assert box is not None
+    name = box.findall('./text[@class="architecture-name"]')
+    summary = box.findall('./text[@class="architecture-summary"]')
+    assert len(name) > 1 and "".join(node.text or "" for node in name) == "W" * 64
+    assert (
+        len(summary) > 1
+        and " ".join(node.text or "" for node in summary) == ("long summary " * 11).strip()
+    )
+
     incoming, leaving = set(), set()
-    for arrow in arrows:
+    for i, arrow in enumerate(arrows):
         points = [
             tuple(map(int, point.strip().split())) for point in arrow.attrib["d"][1:].split("L")
         ]
@@ -689,12 +724,42 @@ def test_architecture_svg_routes_around_boxes(tmp_project: Path) -> None:
                     assert not (x < x1 < x + w and max(y1, y2) > y and min(y1, y2) < y + h)
                 else:
                     assert not (y < y1 < y + h and max(x1, x2) > x and min(x1, x2) < x + w)
-    assert len(leaving) == len(incoming) == 6
-    labels = svg.findall('.//text[@class="architecture-label"]')
-    assert len(labels) == 7 and labels[-1].text == "Shared parts · connections listed below"
+        start_x, start_y = points[0]
+        end_x, end_y = points[-1]
+        label = labels[i]
+        label_x, label_y = int(label.attrib["x"]), int(label.attrib["y"])
+        if i in (0, 1, 8):  # Across a gutter, both directions, including a wide part.
+            assert len(points) == 2 and start_y == end_y
+            assert 40 <= abs(start_x - end_x) <= 56
+            assert (end_x < start_x) == (i == 1)
+            assert abs(label_x - (start_x + end_x) / 2) <= 2 and label_y < start_y
+            if i == 8:
+                _, top, _, h = rects[3]
+                assert start_y == top + h // 2
+        elif i in (3, 4, 5):
+            assert len(points) == 2 and start_x == end_x
+            assert (end_y < start_y) == (i == 4)
+            assert min(start_y, end_y) < label_y < max(start_y, end_y)
+            if i == 5:
+                assert label.attrib["text-anchor"] == "end" and label_x == start_x - 8
+            else:
+                assert label.attrib["text-anchor"] == "start" and label_x == start_x + 8
+        else:
+            assert len(points) in (4, 6)
+            if i in (2, 9, 11):
+                assert points[1][1] > max(start_y, end_y)  # Below the row.
+    assert len(leaving) == len(incoming) == len(arrows)
+
+    occupied = rects.copy()
     for label in labels:
-        x, y = int(label.attrib["x"]), int(label.attrib["y"])
-        half = int(label.get("textLength", "0")) / 2
-        assert 0 < x - half <= x + half < width
-        assert all(y <= top or y - 17 >= top + h for _, top, _, h in rects)
+        clip_id = label.attrib["clip-path"].removeprefix("url(#").removesuffix(")")
+        slot = svg.find(f'./defs/clipPath[@id="{clip_id}"]/rect')
+        assert slot is not None
+        x, y, w, h = _rect(slot)
+        assert 0 < x < x + w < width and 0 < y < y + h < height
+        assert x <= int(label.attrib["x"]) <= x + w and y < int(label.attrib["y"]) < y + h
+        assert all(
+            x + w <= a or b + bh <= y or a + aw <= x or y + h <= b for a, b, aw, bh in occupied
+        )
+        occupied.append((x, y, w, h))
     assert "Activity unavailable" in html

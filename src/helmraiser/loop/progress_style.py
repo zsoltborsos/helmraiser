@@ -120,7 +120,7 @@ _STYLE = """
   .architecture-arrow { fill: none; stroke: var(--mute); stroke-width: 1.6; }
   #architecture-head { fill: var(--mute); }
   .architecture-map .architecture-label {
-    text-anchor: middle; paint-order: stroke; stroke: var(--bg); stroke-width: 4px;
+    paint-order: stroke; stroke: var(--bg); stroke-width: 4px;
     stroke-linejoin: round;
   }
   .architecture-part { border-top: 1px solid var(--rule); }

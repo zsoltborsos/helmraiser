@@ -51,6 +51,7 @@ files = [
   "src/helmraiser/loop/stats.py",
   "src/helmraiser/loop/status.py",
   "src/helmraiser/loop/structure_change.py",
+  "src/helmraiser/loop/structure_note.py",
 ]
 
 [parts.scouts]

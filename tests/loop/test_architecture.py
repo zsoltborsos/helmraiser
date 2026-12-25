@@ -266,6 +266,61 @@ files = ["src/pkg/a.py", "src/pkg/nested/**", "pkg/**"]
     assert data["unparsed"] == []
 
 
+@pytest.mark.parametrize(
+    "reexport",
+    ["from .run import run", "from .run import entry as run", "from . import run"],
+)
+def test_architecture_prefers_explicit_package_reexports_over_submodules(
+    tmp_project: Path, reexport: str
+) -> None:
+    package = PART.replace("src/pkg/a.py", "pkg/__init__.py").replace(".first]", ".package]")
+    modules = SECOND.replace('"src/pkg/sub/**"', '"pkg/run.py", "pkg/tools.py"').replace(
+        ".second]", ".modules]"
+    )
+    callers = """[parts.callers]
+name = "Callers"
+summary = "Call into the package"
+at = [3, 0, 1]
+files = ["caller.py", "direct.py"]
+"""
+    _commit_map(
+        tmp_project,
+        package + modules + callers,
+        {
+            "pkg/__init__.py": f"{reexport}\n\ndef local():\n    from . import tools\n",
+            "pkg/run.py": "def run(): pass\nentry = run\n",
+            "pkg/tools.py": "pass\n",
+            "caller.py": "from pkg import run, tools\n",
+            "direct.py": "import pkg.run\n",
+        },
+    )
+    assert read_architecture(tmp_project)["imports"] == [
+        {"from": "callers", "to": "modules", "count": 2},  # tools and the direct import of run
+        {"from": "callers", "to": "package", "count": 1},  # from pkg import run
+        {"from": "package", "to": "modules", "count": 2},  # exports run and uses tools locally
+    ]
+
+
+def test_architecture_resolves_relative_and_absolute_imports_in_src_package(
+    tmp_project: Path,
+) -> None:
+    callers = PART.replace('"src/pkg/a.py"', '"src/cli.py", "src/absolute.py", "src/__init__.py"')
+    workers = SECOND.replace("src/pkg/sub/**", "src/worker.py")
+    _commit_map(
+        tmp_project,
+        callers + workers,
+        {
+            "src/__init__.py": "pass\n",
+            "src/cli.py": "from . import worker\n",
+            "src/absolute.py": "import src.worker\n",
+            "src/worker.py": "pass\n",
+        },
+    )
+    assert read_architecture(tmp_project)["imports"] == [
+        {"from": "first", "to": "second", "count": 2},
+    ]
+
+
 @pytest.mark.filterwarnings("error::SyntaxWarning")
 def test_architecture_lists_unparsed_files(tmp_project: Path) -> None:
     _commit_map(

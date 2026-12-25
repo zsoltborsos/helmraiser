@@ -255,26 +255,59 @@ def _assign_files(
     return sources, unplaced, sorted(patterns - matched)
 
 
-def _module_location(path: str) -> tuple[str, str, str]:
-    root = "src/" if path.startswith("src/") else ""
+def _module_location(path: str, *, src_layout: bool) -> tuple[str, str, str]:
+    root = "src/" if src_layout and path.startswith("src/") else ""
     pieces = path.removeprefix(root).removesuffix(".py").split("/")
     package = ".".join(pieces[:-1])
     module = package if pieces[-1] == "__init__" else ".".join(pieces)
     return root, package, module
 
 
-def _module_index(sources: dict[str, str]) -> dict[tuple[str, str], str]:
+def _module_index(sources: dict[str, str], *, src_layout: bool) -> dict[tuple[str, str], str]:
     index = {}
     for path in sources:
-        root, _, module = _module_location(path)
+        root, _, module = _module_location(path, src_layout=src_layout)
         key = (root, module)
         if module and (key not in index or path.endswith("/__init__.py")):
             index[key] = path
     return index
 
 
-def _import_targets(tree: ast.AST, path: str, index: dict[tuple[str, str], str]) -> Iterator[str]:
-    root, package, _ = _module_location(path)
+def _parse_source(content: bytes, path: str) -> ast.Module | None:
+    try:
+        # Parser warnings are not parse failures and should not escape into report output.
+        with warnings.catch_warnings(action="ignore", category=SyntaxWarning):
+            return ast.parse(content, filename=path)
+    except (ValueError, SyntaxError, RecursionError):
+        return None
+
+
+def _package_exports(tree: ast.Module) -> set[str]:
+    """Find explicit import bindings in package scope, not local names or wildcards."""
+    exports: set[str] = set()
+    pending: list[ast.AST] = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            exports.update(
+                alias.asname or alias.name.partition(".")[0]
+                for alias in node.names
+                if alias.name != "*"
+            )
+        elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            pending.extend(ast.iter_child_nodes(node))
+    return exports
+
+
+def _import_targets(
+    tree: ast.AST,
+    path: str,
+    index: dict[tuple[str, str], str],
+    exports: dict[str, set[str]],
+    *,
+    src_layout: bool,
+) -> Iterator[str]:
+    root, package, _ = _module_location(path, src_layout=src_layout)
     other = "" if root else "src/"
 
     def resolve(name: str) -> str | None:
@@ -293,31 +326,49 @@ def _import_targets(tree: ast.AST, path: str, index: dict[tuple[str, str], str])
                     continue
                 prefix = ".".join(parents[: len(parents) - node.level + 1])
                 base = f"{prefix}.{base}" if base else prefix
+            base_path = resolve(base)
+            # Within the initializer itself, `from . import child` still links to the child
+            # that supplies the export; only consumers see the initializer as the target.
+            explicit = (
+                exports.get(base_path) if base_path is not None and base_path != path else None
+            )
             for alias in node.names:
-                module = None if alias.name == "*" else resolve(f"{base}.{alias.name}")
-                if target := module or resolve(base):
+                if alias.name == "*" or (explicit is not None and alias.name in explicit):
+                    target = base_path
+                else:
+                    target = resolve(f"{base}.{alias.name}") or base_path
+                if target is not None:
                     yield target
 
 
 def _count_imports(
-    sources: dict[str, str], blobs: dict[str, bytes], parts: dict[str, Part]
+    sources: dict[str, str],
+    blobs: dict[str, bytes],
+    parts: dict[str, Part],
+    *,
+    src_layout: bool,
 ) -> tuple[list[ImportCount], list[str]]:
-    index = _module_index(sources)
+    index = _module_index(sources, src_layout=src_layout)
+    initializers = {
+        path: _parse_source(blobs[oid], path)
+        for path, oid in sources.items()
+        if path.endswith("/__init__.py")
+    }
+    exports = {
+        path: _package_exports(tree) for path, tree in initializers.items() if tree is not None
+    }
     owners = {path: part_id for part_id, part in parts.items() for path in part["files"]}
     counts: Counter[tuple[str, str]] = Counter()
     unparsed = []
     for path, oid in sources.items():
-        try:
-            # Parser warnings are not parse failures and should not escape into report output.
-            with warnings.catch_warnings(action="ignore", category=SyntaxWarning):
-                tree = ast.parse(blobs[oid], filename=path)
-        except (ValueError, SyntaxError, RecursionError):
+        tree = initializers.pop(path) if path in initializers else _parse_source(blobs[oid], path)
+        if tree is None:
             unparsed.append(path)
             continue
         if path not in owners:
             continue
         source = owners[path]
-        for target in set(_import_targets(tree, path, index)):
+        for target in set(_import_targets(tree, path, index, exports, src_layout=src_layout)):
             if target in owners and owners[target] != source:
                 counts[source, owners[target]] += 1
     links: list[ImportCount] = [
@@ -355,7 +406,10 @@ def read_architecture(repo: Path, *, revision: str = "HEAD") -> Architecture:
     blobs = _read_blobs(repo, oids)
     parts, flows = _parse_map(blobs[map_oid])
     sources, unplaced, stale = _assign_files(tree, parts)
-    imports, unparsed = _count_imports(sources, blobs, parts)
+    # Use the committed tree, even when the map's patterns do not cover the initializer.
+    src_init = tree.get("src/__init__.py")
+    src_layout = src_init is None or src_init[0] not in _REGULAR
+    imports, unparsed = _count_imports(sources, blobs, parts, src_layout=src_layout)
     return Architecture(
         revision=commit,
         parts=parts,

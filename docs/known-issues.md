@@ -435,3 +435,25 @@ estimated at 50 units and is 54.1. This repository's own labels fit. Fixed 2026-
 it is a folder without `__init__.py`. With `tests/conftest.py` importing `from app import worker`,
 a plain `tests/app/` and the package `src/app/`, Python loads `src/app/worker.py` and the map
 records nothing. This repository's counts are not affected. Fixed 2026-12-25 (880c056).
+
+## KI-32 — Some arrow labels in structure pictures drop into the list below
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-25
+- **Updated:** 2026-12-25
+- **Summary:** in the before-and-after pictures, a label too wide for the gap between two boxes is listed under the picture instead of beside its arrow.
+
+The gap between columns (`_COLUMN_PITCH` in `loop/structure_note_html.py`) is 136 px, and " (new)"
+widens every new label, so common ones such as "Startup and hourly (new)" do not fit. Two sample notes
+kept every label beside its arrow at a pitch of 340 instead of 280; 4,000 random pictures at that pitch
+had no overlaps. The width at which the two pictures stack must grow with it.
+
+## KI-33 — `structure-note` hides a sandbox error and can fail on malformed settings
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-25
+- **Updated:** 2026-12-25
+- **Summary:** when the sandbox cannot start, the command says only that the session failed; some malformed settings end it without a JSON error.
+
+From the review of T-66, not reproduced: `_run_note_session` replaces an `IntakeSandboxError` with a general message, and `subscriptions` or
+`isolation` settings that are not mappings can raise `AttributeError` outside the handled errors.

@@ -179,26 +179,16 @@ package-health check outside the scout.
 
 ## Progress pages
 
-### T-66 Explain a structure change with a short note and a before-and-after picture (`structure-note-with-pictures`)
-- Status: doing
-- Updated: 2026-12-25
-- Summary: When a change alters how parts connect, a short illustrated note explains it.
-
-**Evidence:** the owner wants changes explained, not only listed; imports cannot show ideas such as
-a lock or an hourly check. A trial on one landed run gave an accurate, drawable note in 22 seconds
-for about $0.02.
-
-**Acceptance:** `helmraiser structure-note <run>` makes one separate `pi` call, only when a connection
-or a dependency changed, and the pages draw the note; a bad answer leaves only the facts.
-
 ### T-68 Write structure notes automatically after a landing
 - Status: next
 - Updated: 2026-12-25
 - Summary: The worker writes the illustrated note itself, in time for the next daily pages.
 
 **Evidence:** dated pages are never rebuilt, so a note has to exist before the daily pass writes them.
-The pass runs inside the worker's loop, where a model call would delay starting other work. Follows
-T-66.
+The pass runs inside the worker's loop, where a model call would delay starting other work. The manual
+command works: one real note took 38 seconds and $0.10. With today's map applied to two weeks of
+landed runs, 7 of 84 added or removed a connection and 13 only added source files; the owner decides
+whether the second kind gets a note too. Fix KI-32 and KI-33 in the same task.
 
 **Acceptance:** a landed run that changes the structure has its note on that day's pages without
 anyone starting it, a failed attempt is retried at most once, and the worker keeps starting other work

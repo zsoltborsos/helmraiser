@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-68
+Next free ID: T-69
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -179,24 +179,27 @@ package-health check outside the scout.
 
 ## Progress pages
 
-### T-65 Show on the progress pages when a landed run changed the structure (`structure-changes-on-progress-pages`)
+### T-66 Explain a structure change with a short note and a before-and-after picture (`structure-note-with-pictures`)
 - Status: doing
-- Updated: 2026-12-25
-- Summary: Pages name new files, new dependencies and new connections between parts; no model is involved.
-
-**Evidence:** of the last 80 landed runs here, 8 changed which parts import each other and 9 only
-added or removed a file; review does not call this out.
-
-**Acceptance:** a run that adds a connection between two parts shows it on that day's pages, and a
-run that changes no structure adds nothing.
-
-### T-66 Explain a structure change with a short note and a before-and-after picture
-- Status: next
 - Updated: 2026-12-25
 - Summary: When a change alters how parts connect, a short illustrated note explains it.
 
 **Evidence:** the owner wants changes explained, not only listed; imports cannot show ideas such as
-a lock or an hourly check. Follows T-65.
+a lock or an hourly check. A trial on one landed run gave an accurate, drawable note in 22 seconds
+for about $0.02.
 
-**Acceptance:** one separate `pi` session writes the note after landing, only when the structure
-changed; a bad answer leaves the facts from T-65 in place.
+**Acceptance:** `helmraiser structure-note <run>` makes one separate `pi` call, only when a connection
+or a dependency changed, and the pages draw the note; a bad answer leaves only the facts.
+
+### T-68 Write structure notes automatically after a landing
+- Status: next
+- Updated: 2026-12-25
+- Summary: The worker writes the illustrated note itself, in time for the next daily pages.
+
+**Evidence:** dated pages are never rebuilt, so a note has to exist before the daily pass writes them.
+The pass runs inside the worker's loop, where a model call would delay starting other work. Follows
+T-66.
+
+**Acceptance:** a landed run that changes the structure has its note on that day's pages without
+anyone starting it, a failed attempt is retried at most once, and the worker keeps starting other work
+meanwhile.

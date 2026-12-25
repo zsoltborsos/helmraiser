@@ -118,6 +118,7 @@ def write_progress_reports(
                 for path, exists in ((daily, daily_exists), (weekly, weekly_exists))
                 if exists
             ]
+            trends: dict[datetime, list[ProgressTrendDay]] = {}
             for path, exists, since, end in (
                 (daily, daily_exists, "24h", midnight),
                 (weekly, weekly_exists, "7d", this_monday),
@@ -137,8 +138,9 @@ def write_progress_reports(
                 ):
                     result["quiet"].append(str(path))
                     continue
-                trend = _seven_day_trend(ledger, project, end - timedelta(days=7))
-                _write_page(reports, path, render_progress_html(data, trend=trend))
+                if end not in trends:
+                    trends[end] = _seven_day_trend(ledger, project, end - timedelta(days=7))
+                _write_page(reports, path, render_progress_html(data, trend=trends[end]))
                 result["written"].append(str(path))
         except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
             result["error"] = str(exc) or type(exc).__name__

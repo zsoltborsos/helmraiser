@@ -443,6 +443,29 @@ def test_progress_html_historical_trend(report: dict[str, Any]) -> None:
     assert table.index("2026-12-14") < table.index("2026-12-15")
 
 
+def test_progress_html_weekly_header_has_one_spend_total(report: dict[str, Any]) -> None:
+    _historical(report, weekly=True)
+    # The window rounds after summing, while each trend day rounds independently.
+    raw_costs = [0.20104] * 4 + [0.20094, 0.0, 0.0]
+    report["headline"]["cost_by_source_usd"] = {"scout": round(sum(raw_costs), 4)}
+    trend = [
+        ProgressTrendDay(
+            date(2026, 12, 14) + timedelta(days=i), 0, round(cost, 4), 0, 0, 0, 0, 0, None
+        )
+        for i, cost in enumerate(raw_costs)
+    ]
+
+    html = render_progress_html(report, trend=trend)
+    header, _, activity = html.partition("</header>")
+
+    assert "<dt>Run spend in the window</dt><dd>$1.01</dd>" in header
+    assert "<dt>Run spend in 7 days</dt>" not in header
+    assert "<dt>Landed in 7 days</dt>" not in header
+    assert "<svg" in header
+    assert "<details><summary>Weekly trend</summary>" in activity
+    assert "<td>$0.2010</td>" in activity and "<td>$0.2009</td>" in activity
+
+
 def test_progress_html_daily_chart_without_table(report: dict[str, Any]) -> None:
     _historical(report)
     day = ProgressTrendDay(date(2026, 12, 14), 0, 0.0, 0, 0, 0, 0, 0, None)

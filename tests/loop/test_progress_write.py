@@ -416,7 +416,8 @@ def test_previous_iso_week_with_daily_trend(
     assert result["written"] == [str(daily), str(weekly)]
     assert result["error"] is None
     endpoints = [("24h", previous_monday + timedelta(days=offset), True) for offset in range(1, 8)]
-    assert calls == [("24h", MONDAY, False), *endpoints, ("7d", MONDAY, False), *endpoints]
+    # Monday's daily and weekly windows end together and share one set of trend reads.
+    assert calls == [("24h", MONDAY, False), *endpoints, ("7d", MONDAY, False)]
     daily_html = daily.read_text(encoding="utf-8")
     assert "<svg" in daily_html
     assert "Monday 28 December 2020: 1 scout, 1 manual" in daily_html
@@ -453,6 +454,21 @@ def test_previous_iso_week_with_daily_trend(
     assert result["written"] == [str(weekly)]
     assert result["skipped"] == [str(daily.with_name("daily-2021-01-04.html"))]
     assert calls == [("7d", MONDAY, False), *endpoints]
+
+    # Midweek, two missing pages need distinct trends because their end dates differ.
+    tuesday_daily = daily.with_name("daily-2021-01-04.html")
+    tuesday_daily.unlink()
+    weekly.unlink()
+    calls.clear()
+    [result] = write_progress_reports(ledger, data_dir, now=NOW + 86400)
+    assert result["written"] == [str(tuesday_daily), str(weekly)]
+    assert calls == [
+        ("24h", tuesday, False),
+        *endpoints[1:],
+        ("24h", tuesday, True),
+        ("7d", MONDAY, False),
+        *endpoints,
+    ]
 
 
 def test_weekly_error_preserves_daily_page(

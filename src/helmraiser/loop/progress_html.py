@@ -26,7 +26,7 @@ def _minute(timestamp: str) -> str:
     return datetime.fromisoformat(timestamp).astimezone(UTC).strftime("%Y-%m-%d %H:%M")
 
 
-def _headline(data: dict[str, Any], trend: Sequence[ProgressTrendDay]) -> str:
+def _headline(data: dict[str, Any], trend: Sequence[ProgressTrendDay], *, weekly: bool) -> str:
     h = data["headline"]
     window = data["window"]
     project = data["project"]
@@ -44,10 +44,11 @@ def _headline(data: dict[str, Any], trend: Sequence[ProgressTrendDay]) -> str:
             LandedDay(row.day, row.scout_runs_landed, row.runs_landed - row.scout_runs_landed)
             for row in trend
         ]
-        figures += (
-            f"<div><dt>Landed in 7 days</dt><dd>{sum(row.runs_landed for row in trend)}</dd></div>"
-            f"<div><dt>Run spend in 7 days</dt><dd>${sum(row.run_cost_usd for row in trend):.2f}</dd></div>"
-        )
+        if not weekly:
+            figures += (
+                f"<div><dt>Landed in 7 days</dt><dd>{sum(row.runs_landed for row in trend)}</dd></div>"
+                f"<div><dt>Run spend in 7 days</dt><dd>${sum(row.run_cost_usd for row in trend):.2f}</dd></div>"
+            )
         chart = f"""<div>{day_bars(days)}<p class="key"><i class="s" aria-hidden="true"></i>Scout
 <i class="m" aria-hidden="true"></i>Manual</p></div>"""
     layout = "in hero" if chart else "in"
@@ -284,5 +285,5 @@ def render_progress_html(
     )
     return document(
         f"Project progress — {data['project']}",
-        f"<main>\n{_headline(data, trend or ())}\n{content}\n</main>",
+        f"<main>\n{_headline(data, trend or (), weekly=weekly)}\n{content}\n</main>",
     )

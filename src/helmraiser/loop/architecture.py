@@ -415,23 +415,22 @@ def _count_imports(
     return links, unparsed
 
 
-def read_architecture(repo: Path, *, revision: str = "HEAD") -> Architecture:
-    """Read a map and the Python files at the same committed revision, not the index."""
-    repo = repo.expanduser()
-    raw = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
-    commit = _oid(raw.decode("ascii", errors="replace").strip()) if raw is not None else None
-    if commit is None:
-        raise ProgressProjectError(f"cannot resolve Git revision {revision!r} for {repo}")
-    tree = _read_tree(repo, commit)
+def _map_blob_oid(repo: Path, commit: str, tree: dict[str, tuple[bytes, str]]) -> str:
     if MAP_PATH not in tree:
         raise ArchitectureMapMissing(f"No committed {MAP_PATH} in {repo} at {commit[:12]}.")
     mode, map_oid = tree[MAP_PATH]
     if mode not in _REGULAR:
         raise _error("", "expected a regular file")
+    return map_oid
+
+
+def _read_source_blobs(
+    repo: Path, tree: dict[str, tuple[bytes, str]], *extra_oids: str
+) -> dict[str, bytes]:
     oids = list(
         dict.fromkeys(
             [
-                map_oid,
+                *extra_oids,
                 *(
                     oid
                     for path, (mode, oid) in tree.items()
@@ -440,8 +439,13 @@ def read_architecture(repo: Path, *, revision: str = "HEAD") -> Architecture:
             ]
         )
     )
-    blobs = _read_blobs(repo, oids)
-    parts, flows = _parse_map(blobs[map_oid])
+    return _read_blobs(repo, oids) if oids else {}
+
+
+def _architecture_from_tree(
+    commit: str, tree: dict[str, tuple[bytes, str]], blobs: dict[str, bytes], map_blob: bytes
+) -> Architecture:
+    parts, flows = _parse_map(map_blob)
     sources, unplaced, stale = _assign_files(tree, parts)
     imports, unparsed = _count_imports(sources, blobs, parts, tree)
     return Architecture(
@@ -454,6 +458,19 @@ def read_architecture(repo: Path, *, revision: str = "HEAD") -> Architecture:
         stale=stale,
         unparsed=unparsed,
     )
+
+
+def read_architecture(repo: Path, *, revision: str = "HEAD") -> Architecture:
+    """Read a map and the Python files at the same committed revision, not the index."""
+    repo = repo.expanduser()
+    raw = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
+    commit = _oid(raw.decode("ascii", errors="replace").strip()) if raw is not None else None
+    if commit is None:
+        raise ProgressProjectError(f"cannot resolve Git revision {revision!r} for {repo}")
+    tree = _read_tree(repo, commit)
+    map_oid = _map_blob_oid(repo, commit, tree)
+    blobs = _read_source_blobs(repo, tree, map_oid)
+    return _architecture_from_tree(commit, tree, blobs, blobs[map_oid])
 
 
 def _changed_python_paths(repo: Path, commits: _RunCommits) -> list[str] | None:

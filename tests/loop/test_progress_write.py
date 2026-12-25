@@ -13,9 +13,9 @@ import pytest
 
 from helmraiser.cli.commands import WorkerTerminated
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop import progress, progress_overview, progress_write
+from helmraiser.loop import progress, progress_overview, progress_write, structure_change
 from helmraiser.loop.progress_write import write_progress_overview, write_progress_reports
-from tests.loop.test_architecture import PART, _commit_map
+from tests.loop.test_architecture import PART, _commit_map, _put
 from tests.loop.test_progress import _append_event_at, _commit_at, _git, _seed_run, _seed_task
 
 MONDAY = datetime(2021, 1, 4, tzinfo=UTC)
@@ -527,6 +527,7 @@ def test_previous_iso_week_with_daily_trend(
 ) -> None:
     _seed_project(ledger, tmp_project, "work")
     calls: list[tuple[str, datetime, bool]] = []
+    full_caches: list[structure_change.StructureCache] = []
     previous_monday = MONDAY - timedelta(days=7)
 
     def build(
@@ -537,8 +538,14 @@ def test_previous_iso_week_with_daily_trend(
         now: float,
         live: bool,
         trend_only: bool = False,
+        structure_cache: structure_change.StructureCache | None = None,
     ) -> dict[str, Any]:
         assert passed_ledger is ledger and project == str(tmp_project) and live is False
+        if trend_only:
+            assert structure_cache is None
+        else:
+            assert structure_cache is not None
+            full_caches.append(structure_cache)
         end = datetime.fromtimestamp(now, UTC)
         calls.append((since, end, trend_only))
         start = end - timedelta(days=7 if since == "7d" else 1)
@@ -600,6 +607,7 @@ def test_previous_iso_week_with_daily_trend(
     endpoints = [("24h", previous_monday + timedelta(days=offset), True) for offset in range(1, 8)]
     # Monday's daily and weekly windows end together and share one set of trend reads.
     assert calls == [("24h", MONDAY, False), *endpoints, ("7d", MONDAY, False)]
+    assert len(full_caches) == 2 and full_caches[0] is full_caches[1]
     daily_html = daily.read_text(encoding="utf-8")
     assert "<svg" in daily_html
     assert "Monday 28 December 2020: 1 scout, 1 manual" in daily_html
@@ -652,6 +660,36 @@ def test_previous_iso_week_with_daily_trend(
         ("7d", MONDAY, False),
         *endpoints,
     ]
+
+
+def test_daily_and_weekly_share_one_structure_comparison(
+    ledger: Ledger, data_dir: Path, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sunday = MONDAY.timestamp() - 60
+    _put(tmp_project, "docs/architecture/map.toml", PART)
+    before = _commit_at(tmp_project, "Establish map", sunday - 1)
+    _put(tmp_project, "src/pkg/a.py", "pass\n")
+    after = _commit_at(tmp_project, "Add source", sunday)
+    task = _seed_project(ledger, tmp_project, "work")
+    _seed_run(
+        ledger, tmp_project, "run", task, base_commit=before, head_commit=after, ended_at=sunday
+    )
+    calls = []
+    real_compare = structure_change.compare_structure
+
+    def compare(repo: Path, base: str, tip: str) -> structure_change.StructureResult:
+        calls.append((repo, base, tip))
+        return real_compare(repo, base, tip)
+
+    monkeypatch.setattr(structure_change, "compare_structure", compare)
+    [result] = write_progress_reports(ledger, data_dir, now=NOW)
+    assert result["error"] is None
+    daily = _daily(data_dir, tmp_project)
+    weekly = daily.with_name("weekly-2020-W53.html")
+    assert result["written"] == [str(daily.with_name("architecture.html")), str(daily), str(weekly)]
+    for path in (daily, weekly):
+        assert "<p>New files: src/pkg/a.py [First]</p>" in path.read_text(encoding="utf-8")
+    assert calls == [(tmp_project, before, after)]
 
 
 def test_weekly_error_preserves_daily_page(

@@ -14,7 +14,7 @@ from datetime import UTC, date, datetime, timedelta
 from os import stat_result
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop.progress import (
@@ -24,6 +24,9 @@ from helmraiser.loop.progress import (
     progress_projects,
 )
 from helmraiser.loop.progress_html import ProgressTrendDay, render_progress_html
+
+if TYPE_CHECKING:
+    from helmraiser.loop.structure_change import StructureCache
 
 
 def _private_dir(path: Path, *, create: bool = False) -> None:
@@ -119,8 +122,10 @@ def write_progress_reports(
     *,
     now: float | None = None,
     scope: Callable[[str], bool] | None = None,
+    structure_cache: StructureCache | None = None,
 ) -> list[dict[str, Any]]:
     """Publish current architecture and missing progress pages with visible activity."""
+    cache = {} if structure_cache is None else structure_cache
     now = time.time() if now is None else now
     projects = progress_projects(ledger, now=now, scope=scope)
     midnight = datetime.fromtimestamp(now, UTC).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -177,7 +182,14 @@ def write_progress_reports(
             ):
                 if exists:
                     continue
-                data = build_progress(ledger, project, since=since, now=end.timestamp(), live=False)
+                data = build_progress(
+                    ledger,
+                    project,
+                    since=since,
+                    now=end.timestamp(),
+                    live=False,
+                    structure_cache=cache,
+                )
                 drafts = data["drafts"]
                 if not any(
                     (

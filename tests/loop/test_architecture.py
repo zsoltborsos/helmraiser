@@ -16,7 +16,7 @@ from helmraiser.loop.architecture import (
     read_architecture,
     with_architecture_activity,
 )
-from helmraiser.loop.architecture_html import render_architecture_html
+from helmraiser.loop.architecture_html import _text_width, render_architecture_html
 from helmraiser.loop.progress import ProgressProjectError, _iso
 from tests.loop.test_progress import (
     NOW,
@@ -654,6 +654,43 @@ def _svg(html: str) -> ET.Element:
     return ET.fromstring(
         html[html.index('<svg class="architecture-map"') : html.index("</svg>") + 6]
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "measured_width"),
+    [
+        # Whole-string measurements at 13 px: Chromium for Liberation and Noto,
+        # and the regular font file for DejaVu (rounded down to a tenth).
+        pytest.param("enqueue", 50.6, id="Liberation Sans enqueue"),
+        pytest.param("enqueue", 54.1, id="Noto Sans enqueue"),
+        pytest.param("runs commands in", 113.8, id="Noto Sans runs commands in"),
+        pytest.param("change", 44.9, id="Noto Sans change"),
+        pytest.param("enqueue", 56.9, id="DejaVu Sans enqueue"),
+        pytest.param("runs commands in", 120.3, id="DejaVu Sans runs commands in"),
+    ],
+)
+def test_architecture_regular_text_covers_measured_advances(
+    text: str, measured_width: float
+) -> None:
+    assert _text_width(text, 13) >= measured_width
+
+
+def test_helmraiser_own_committed_map_keeps_labelled_gutter_arrows() -> None:
+    data = read_architecture(Path(__file__).resolve().parents[2])
+    svg = _svg(render_architecture_html(data, project="Helmraiser"))
+    arrows = svg.findall('.//path[@class="architecture-arrow"]')
+    for title in (
+        "Scouts → Intake and checks: drafts",
+        "Intake and checks → Runs: tasks",
+        "Runs → Landing: change",
+        "Experiments → Models: tests",
+    ):
+        matches = [arrow for arrow in arrows if arrow.findtext("title") == title]
+        assert len(matches) == 1, title
+        points = re.fullmatch(r"M(\d+) (\d+) L(\d+) (\d+)", matches[0].attrib["d"])
+        assert points is not None, title
+        x1, y1, x2, y2 = points.groups()
+        assert y1 == y2 and x1 != x2, title
 
 
 def test_architecture_html_escapes_values(tmp_project: Path) -> None:

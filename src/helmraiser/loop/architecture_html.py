@@ -22,6 +22,47 @@ _RAIL = 14
 _NAME_SIZE, _SUMMARY_SIZE, _LABEL_SIZE = 17, 14, 13
 _LABEL_GAP = 8
 
+# Largest regular advance across Noto Sans, DejaVu Sans and Liberation Sans,
+# in hundredths of an em rounded up. Group printable ASCII glyphs by advance.
+_REGULAR_GLYPH_WIDTHS = {
+    char: width / 100
+    for width, glyphs in {
+        28: "'ijl",
+        32: " ,.",
+        34: ":;I",
+        36: "f",
+        37: "-",
+        38: "/\\",
+        40: "()[]t",
+        41: "!",
+        42: "r",
+        46: '"',
+        50: "J`",
+        53: "sz",
+        55: "c",
+        56: "*?L_|",
+        58: "k",
+        60: "vxy",
+        62: "FTaeo",
+        64: "$0123456789bdghnpqu{}",
+        67: "EKPSY",
+        69: "ABVXZ",
+        73: "CR",
+        74: "U",
+        76: "HN",
+        78: "&DG",
+        79: "OQ",
+        82: "w",
+        84: "#+<=>^~",
+        91: "M",
+        96: "%",
+        98: "m",
+        99: "W",
+        102: "@",
+    }.items()
+    for char in glyphs
+}
+
 
 @dataclass(frozen=True)
 class _Box:
@@ -43,7 +84,7 @@ class _Route:
     offset: int = 0
 
 
-def _glyph_width(char: str) -> float:
+def _base_glyph_width(char: str) -> float:
     if char in " ilIj!.,:;|`'":
         return 0.30
     if char in 'frt()[]{}"':
@@ -61,6 +102,11 @@ def _glyph_width(char: str) -> float:
     return 0.0 if category(char) in {"Mn", "Me", "Cf"} else 1.25
 
 
+def _glyph_width(char: str, *, bold: bool = False) -> float:
+    base = _base_glyph_width(char)
+    return base if bold else max(base, _REGULAR_GLYPH_WIDTHS.get(char, 0.0))
+
+
 def _text_width(value: str, size: int) -> int:
     # Approximate system-ui advances in em, with room for wide fallback glyphs.
     return ceil(sum(map(_glyph_width, value)) * size)
@@ -73,7 +119,7 @@ def _wrap_text(value: str, width: int, size: int, *, bold: bool = False) -> list
         advance = 0.0
         end = 0
         for char in remaining:
-            em = _glyph_width(char)
+            em = _glyph_width(char, bold=bold)
             if bold and em:
                 # Box names use weight 700. Even narrow glyphs such as ! need more room.
                 em = max(0.47, 1.32 * em)

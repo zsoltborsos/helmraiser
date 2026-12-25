@@ -145,7 +145,15 @@ def test_scout_idle_worker_spawn_failure_releases_mark(tmp_path, harness, heads,
     worker = idle_worker(harness, idle_config(repo), spawn_scout=spawn)
     assert worker._fill() == 0
     assert harness.ledger.idle_scout_marks() == []
+    reports = harness.ledger.db_path.parent / "reports"
     assert events(capsys.readouterr().out) == [
+        {
+            "project": None,
+            "progress_written": [
+                str(reports / "overview-1970-01-01.html"),
+                str(reports / "index.html"),
+            ],
+        },
         {
             "project_error": {
                 "project": project,
@@ -154,7 +162,7 @@ def test_scout_idle_worker_spawn_failure_releases_mark(tmp_path, harness, heads,
                 "since": 100000.0,
                 "retry_at": 100300.0,
             }
-        }
+        },
     ]
 
 

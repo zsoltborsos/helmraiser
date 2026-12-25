@@ -196,12 +196,24 @@ def test_sweep_scope_and_busy_projects(
     maintenance.assert_called_once_with(tmp_project)
 
 
+def _overview_event(ledger):
+    reports = ledger.db_path.parent / "reports"
+    return {
+        "project": None,
+        "progress_written": [
+            str(reports / "overview-1970-01-20.html"),
+            str(reports / "index.html"),
+        ],
+    }
+
+
 def test_sweep_removes_real_tree_and_reports(worker, ledger, tmp_project, capsys):
     row = seed_run(ledger, tmp_project)
     instance, _ = worker
     instance._fill()
-    payloads = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert payloads[0]["cleaned"][0]["run_id"] == row["run_id"]
+    overview, cleanup = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert overview == _overview_event(ledger)
+    assert cleanup["cleaned"][0]["run_id"] == row["run_id"]
     assert not Path(row["worktree_path"]).exists()
     assert ledger.events(row["run_id"])[0]["type"] == "worktree_cleaned"
 
@@ -265,7 +277,9 @@ def test_sweep_maintenance_runs_after_cleanup(
     instance, _ = worker
     instance._sweep_worktrees()
     assert calls == ["clean", "maintenance"]
-    assert capsys.readouterr().out == ""
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [
+        _overview_event(ledger)
+    ]
 
 
 def test_sweep_maintenance_error_is_logged_and_isolated(
@@ -303,7 +317,9 @@ def test_sweep_maintenance_skips_deleted_project(
     instance, _ = worker
     instance._sweep_worktrees()
     maintenance.assert_called_once_with(tmp_project)
-    assert capsys.readouterr().out == ""
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [
+        _overview_event(ledger)
+    ]
 
 
 def test_sweep_discovery_error_swallowed(worker, monkeypatch, capsys):

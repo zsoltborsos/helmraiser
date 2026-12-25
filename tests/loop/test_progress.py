@@ -1024,3 +1024,59 @@ def test_progress_plan_without_earlier_commit(ledger: Ledger, tmp_project: Path)
     assert data["plan"] == {
         "tasks": {"added": [{"id": "T-1", "title": "First task"}], "removed": []}
     }
+
+
+def test_historical_progress_optionally_reports_new_waiting_tasks(
+    ledger: Ledger, tmp_project: Path
+) -> None:
+    tasks = tmp_project / "TASKS.md"
+    tasks.write_text(
+        "## T-2 — Change status\n- Status: doing\n" "### T-3 Already waiting\n- Status: waiting\n"
+    )
+    _commit_at(tmp_project, "Baseline", OLD, amend=True)
+    tasks.write_text(
+        "### T-10: New task\n- Status: waiting \n- Summary:  New <summary> \n"
+        "## T-2 — Change status\n- **Status:**  waiting \n- **Summary:**  A <summary> \n"
+        "- Status: done\n- Summary: Ignore duplicates\n"
+        "### T-3 Already waiting\n- Status: waiting\n"
+        "#### T-4 No fields\n##### T-5 Invalid heading\n- Status: waiting\n"
+        "### T-6 No summary\n- Status: waiting\n# Notes\n- Summary: Not part of T-6\n"
+    )
+    _commit_at(tmp_project, "Window end state", NOW - 1)
+    tasks.write_text("### T-7 Excluded end\n- Status: waiting\n")
+    _commit_at(tmp_project, "At the excluded end", NOW)
+    tasks.write_text("### T-8 Dirty list\n- Status: waiting\n")
+
+    default = build_progress(ledger, tmp_project, now=NOW, live=False)
+    data = build_progress(ledger, tmp_project, now=NOW, live=False, include_waiting_tasks=True)
+    assert "waiting_tasks" not in default
+    assert data["plan"] == default["plan"]
+    assert data["waiting_tasks"] == [
+        {"id": "T-2", "title": "Change status", "summary": "A <summary>"},
+        {"id": "T-6", "title": "No summary"},
+        {"id": "T-10", "title": "New task", "summary": "New <summary>"},
+    ]
+    for options in ({"live": True}, {"live": False, "trend_only": True}):
+        with pytest.raises(ValueError, match="waiting tasks require a full historical report"):
+            build_progress(ledger, tmp_project, now=NOW, include_waiting_tasks=True, **options)
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_waiting_tasks_baseline_absent_or_unreadable(
+    ledger: Ledger, tmp_project: Path, unreadable: bool
+) -> None:
+    tasks = tmp_project / "TASKS.md"
+    if unreadable:
+        tasks.write_bytes(b"\xff")
+    _commit_at(tmp_project, "Baseline", OLD, amend=True)
+    tasks.write_text("### T-1 Wait for the owner\n- Status: waiting\n")
+    _commit_at(tmp_project, "Start waiting", CUTOFF)
+
+    if unreadable:
+        with pytest.raises(
+            ProgressProjectError, match=f"cannot read committed TASKS.md for {tmp_project}"
+        ):
+            build_progress(ledger, tmp_project, now=NOW, live=False, include_waiting_tasks=True)
+    else:
+        data = build_progress(ledger, tmp_project, now=NOW, live=False, include_waiting_tasks=True)
+        assert data["waiting_tasks"] == [{"id": "T-1", "title": "Wait for the owner"}]

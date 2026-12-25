@@ -25,6 +25,7 @@ _SHORTSTAT = re.compile(
     rb"(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?"
 )
 _TASK_HEADING = re.compile(r"^#{2,4}[ \t]+(T-[0-9]+)(?=[ \t:])(.+)$")
+_TASK_FIELD = re.compile(r"(?m)^-[ \t]+(?:(Status|Summary):|\*\*(Status|Summary):\*\*)([^\n]*)$")
 _ISSUE_HEADING = re.compile(r"^#{2,4}[ \t]+(KI-[0-9]+)(?=[ \t:]|$)(.*)$")
 _ISSUE_STATUS = re.compile(r"(?m)^-[ \t]+(?:Status:|\*\*Status:\*\*)[ \t]*(\S[^\n]*)$")
 
@@ -410,14 +411,34 @@ def _heading_title(tail: str) -> str:
     return title
 
 
+def _task_heading(line: str) -> tuple[str, str] | None:
+    if match := _TASK_HEADING.fullmatch(line.rstrip()):
+        task_id, tail = match.groups()
+        if title := _heading_title(tail):
+            return task_id, title
+    return None
+
+
 def _parse_tasks(text: str) -> dict[str, dict[str, str]] | None:
     tasks = {}
     for line in text.splitlines():
-        if match := _TASK_HEADING.fullmatch(line.rstrip()):
-            task_id, tail = match.groups()
-            if title := _heading_title(tail):
-                tasks[task_id] = {"id": task_id, "title": title}
+        if heading := _task_heading(line):
+            task_id, title = heading
+            tasks[task_id] = {"id": task_id, "title": title}
     return tasks or None
+
+
+def _parse_task_states(text: str) -> dict[str, dict[str, str]]:
+    tasks = {}
+    for section in re.split(r"(?m)(?=^ {0,3}#{1,6}(?:[ \t]|$))", text):
+        heading, _, body = section.partition("\n")
+        if parsed := _task_heading(heading):
+            task_id, title = parsed
+            task = {"id": task_id, "title": title}
+            for field in _TASK_FIELD.finditer(body):
+                task.setdefault((field[1] or field[2]).lower(), field[3].strip())
+            tasks[task_id] = task
+    return tasks
 
 
 def _parse_issues(text: str) -> dict[str, dict[str, str]] | None:
@@ -448,7 +469,7 @@ def _read_plan_file(
         return {}  # No baseline commit.
     contents = _git(project, "show", f"{revision}:{path}")
     if contents is None:
-        # Only a file absent from the baseline is treated as empty, not an unreadable file.
+        # Only a genuinely absent file is treated as empty, not an unreadable file.
         if missing_as_empty and _git(project, "ls-tree", revision, "--", path) == b"":
             return {}
         return None
@@ -458,28 +479,51 @@ def _read_plan_file(
         return None
 
 
-def _plan_changes(
-    project: Path, history: list[_Commit], cutoff: float, now: float
-) -> dict[str, dict[str, list[dict[str, str]]]]:
+def _plan_revisions(
+    history: list[_Commit], cutoff: float, through: float
+) -> tuple[str | None, str | None]:
     end = max(
-        (commit for commit in history if commit.timestamp <= now),
+        (commit for commit in history if commit.timestamp <= through),
         key=lambda commit: commit.timestamp,
         default=None,
     )
-    if end is None:
-        return {}
     baseline = max(
         (commit for commit in history if commit.timestamp < cutoff),
         key=lambda commit: commit.timestamp,
         default=None,
     )
-    previous = baseline.sha if baseline else None
+    return baseline.sha if baseline else None, end.sha if end else None
+
+
+def _newly_waiting_tasks(
+    project: Path, revisions: tuple[str | None, str | None]
+) -> list[dict[str, str]]:
+    before, after = (
+        _read_plan_file(project, sha, "TASKS.md", _parse_task_states, missing_as_empty=True)
+        for sha in revisions
+    )
+    if before is None or after is None:
+        raise ProgressProjectError(f"cannot read committed TASKS.md for {project}")
+    return [
+        {key: after[task_id][key] for key in ("id", "title", "summary") if after[task_id].get(key)}
+        for task_id in sorted(after, key=lambda key: (int(key.split("-")[1]), key))
+        if after[task_id].get("status") == "waiting"
+        and before.get(task_id, {}).get("status") != "waiting"
+    ]
+
+
+def _plan_changes(
+    project: Path, revisions: tuple[str | None, str | None]
+) -> dict[str, dict[str, list[dict[str, str]]]]:
+    previous, end = revisions
+    if end is None:
+        return {}
     plan = {}
     for category, path, parse in (
         ("tasks", "TASKS.md", _parse_tasks),
         ("known_issues", "docs/known-issues.md", _parse_issues),
     ):
-        after = _read_plan_file(project, end.sha, path, parse)
+        after = _read_plan_file(project, end, path, parse)
         if after is None:
             continue
         before = _read_plan_file(project, previous, path, parse, missing_as_empty=True)
@@ -517,16 +561,20 @@ def build_progress(
     now: float | None = None,
     live: bool = True,
     trend_only: bool = False,
+    include_waiting_tasks: bool = False,
 ) -> dict[str, Any]:
     """Summarize a UTC window; historical windows exclude the end and current in-flight runs.
 
     For a historical trend row, return only the ledger headline and landings, without
-    triage or Git details. This subset is not a renderable report.
+    triage or Git details. This subset is not a renderable report. Only a full historical
+    report can opt in to newly waiting tasks from the committed plan.
     """
     from helmraiser.loop.stats import _triage_summary
 
     if trend_only and live:
         raise ValueError("trend rows require a historical window")
+    if include_waiting_tasks and (live or trend_only):
+        raise ValueError("waiting tasks require a full historical report")
     now = time.time() if now is None else now
     cutoff = now - parse_since(since)
     through = now if live else math.nextafter(now, -math.inf)
@@ -624,6 +672,7 @@ def build_progress(
         {commits for commits in own_ranges.values() if commits is not None},
         {commits.head for commits in run_commits.values() if commits.head is not None},
     )
+    revisions = _plan_revisions(history, cutoff, through)
     return {
         "project": project_key,
         "window": window,
@@ -632,7 +681,12 @@ def build_progress(
         **({"in_flight": in_flight} if live else {}),
         "drafts": drafts,
         "other_commits": other_commits,
-        "plan": _plan_changes(primary, history, cutoff, through),
+        "plan": _plan_changes(primary, revisions),
+        **(
+            {"waiting_tasks": _newly_waiting_tasks(primary, revisions)}
+            if include_waiting_tasks
+            else {}
+        ),
         # Keep shadow verdicts blind: expose only aggregate numbers.
         "triage": (
             {

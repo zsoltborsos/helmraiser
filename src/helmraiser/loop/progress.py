@@ -658,7 +658,11 @@ def build_progress(
                 "source": _source(parsed["frontmatter"]),
                 "why": "" if trend_only else _goal(parsed["body"]),
             }
-        event_types = _LANDING_EVENTS if trend_only else (*_LANDING_EVENTS, "review_feedback")
+        event_types = (
+            _LANDING_EVENTS
+            if trend_only
+            else (*_LANDING_EVENTS, "review_feedback", "structure_note")
+        )
         runs = ledger.list_runs(project=project_key)
         sources: dict[str, str] = {}
         for run in sorted(runs, key=lambda r: (-r["started_at"], r["run_id"])):
@@ -681,6 +685,8 @@ def build_progress(
                 if not cutoff <= timestamp <= through:
                     continue
                 if not trend_only:
+                    from helmraiser.loop.structure_note import latest_structure_note
+
                     entry.update(
                         task_id=task_id,
                         landed_at=_iso(timestamp),
@@ -688,6 +694,7 @@ def build_progress(
                         cost_usd=round(float(run["cost_usd"] or 0.0), 4),
                         review_rounds=sum(e["type"] == "review_feedback" for e in events),
                         pr_url=run["pr_url"],
+                        structure_note=latest_structure_note(events),
                     )
                 landed.append((timestamp, entry))
         draft_counts, drafts = _draft_summary(tasks.values(), cutoff, through)
@@ -767,7 +774,7 @@ def build_progress(
 
 
 def structure_lines(run: dict[str, Any]) -> list[str]:
-    """Format the same plain structure note for the text and HTML reports."""
+    """Format the same plain structure facts for the text and HTML reports."""
     change: StructureResult = run.get("structure")
     if change is None:
         return []
@@ -833,6 +840,8 @@ def render_progress(data: dict[str, Any]) -> str:
                 lines.append(f"  Why: {run['why']}")
             if run["pr_url"]:
                 lines.append(f"  PR: {run['pr_url']}")
+            if note := run.get("structure_note"):
+                lines.extend((f"  {note['title']}", f"  {note['text']}"))
             lines.extend(f"  {line}" for line in structure_lines(run))
     if data["in_flight"]:
         lines += ["", "In flight"]

@@ -136,6 +136,7 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
         "insertions": None,
         "deletions": None,
         "structure": {"unavailable": "run commit range is missing"},
+        "structure_note": None,
     }
     assert data["landed"][1]["landed_at"] == datetime.fromtimestamp(NOW - 1, UTC).isoformat()
     assert data["landed"][-1]["landed_at"] == datetime.fromtimestamp(CUTOFF, UTC).isoformat()
@@ -160,9 +161,70 @@ def test_progress_trend_has_no_structure(
     monkeypatch.setattr(
         progress, "_structure_for_range", lambda *a: pytest.fail("compared a trend row")
     )
+    real_events = ledger.events
+    queries = []
+
+    def events(run_id, *, types):
+        queries.append(types)
+        return real_events(run_id, types=types)
+
+    monkeypatch.setattr(ledger, "events", events)
     trend = build_progress(ledger, tmp_project, now=NOW, live=False, trend_only=True)
     assert set(trend) == {"headline", "landed"}
     assert trend["landed"] == [{"run_id": "local", "title": "work", "source": "manual"}]
+    assert queries == [("land", "rework_requested", "landed_outside")]
+
+
+def test_progress_uses_latest_successful_structure_note(ledger, tmp_project):
+    from tests.loop.test_architecture import PART, _commit_map, _put
+
+    base = _commit_map(tmp_project, PART, {"src/pkg/a.py": "pass\n"})
+    _put(tmp_project, "pyproject.toml", '[project]\ndependencies = ["tiny-dep"]\n')
+    head = _commit_at(tmp_project, "Add a dependency", NOW - 10)
+    task = _seed_task(ledger, tmp_project, "work")
+    for run_id, landed_at in [("noted", NOW - 1), ("same-range", NOW - 2)]:
+        _seed_run(
+            ledger,
+            tmp_project,
+            run_id,
+            task,
+            base_commit=base,
+            head_commit=head,
+            ended_at=landed_at,
+        )
+    picture = {
+        "boxes": [
+            {
+                "id": "1",
+                "name": "Writer",
+                "detail": "Gets instructions",
+                "at": [0, 0],
+                "new": False,
+            },
+            {"id": "2", "name": "Page", "detail": "Published", "at": [1, 0], "new": False},
+        ],
+        "arrows": [],
+    }
+    note = {
+        "title": "Pages use a helper now",
+        "text": "The writer did it alone. Now it has a helper.",
+        "before": picture,
+        "after": picture,
+    }
+    _append_event_at(ledger, "noted", NOW + 100, "structure_note", outcome="succeeded", note=note)
+    _append_event_at(
+        ledger, "noted", NOW + 200, "structure_note", outcome="failed", error="Not saved"
+    )
+    rows = build_progress(ledger, tmp_project, now=NOW, live=False)["landed"]
+    assert [(row["run_id"], row["structure_note"]) for row in rows] == [
+        ("noted", note),
+        ("same-range", None),
+    ]
+    assert rows[0]["structure"] == rows[1]["structure"]
+    text = render_progress(build_progress(ledger, tmp_project, now=NOW))
+    assert f"  {note['title']}\n  {note['text']}\n  New dependency: tiny-dep" in text
+    assert text.count("New dependency: tiny-dep") == 2
+    assert "<svg" not in text and "Gets instructions" not in text and "Not saved" not in text
 
 
 def test_historical_progress_partitions_midnight(

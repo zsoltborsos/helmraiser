@@ -21,8 +21,10 @@ from helmraiser.loop.progress_overview import (
     render_progress_overview,
 )
 from helmraiser.loop.progress_style import LandedDay
+from tests.loop.test_architecture import PART, _commit_map, _put
 from tests.loop.test_progress import _append_event_at, _commit_at, _seed_run, _seed_task
 from tests.loop.test_progress_html import _Page
+from tests.loop.test_structure_note import SAMPLE
 
 SNAPSHOT = datetime(2026, 12, 25, 12, 32, tzinfo=UTC)
 NOW = SNAPSHOT.timestamp()
@@ -512,6 +514,50 @@ def test_overview_renders_sections_and_totals(
     assert page.count('<details class="run">') == 2
     assert "yesterday" not in page.lower()
     assert "passed first time" not in page.lower()
+
+
+def test_overview_shows_note_without_drawing_pictures(ledger, tmp_project, tmp_path, monkeypatch):
+    from helmraiser.loop import structure_note_html
+
+    base = _commit_map(tmp_project, PART, {"src/pkg/a.py": "pass\n"})
+    _put(tmp_project, "pyproject.toml", '[project]\ndependencies = ["tiny-dep"]\n')
+    tip = _commit_at(tmp_project, "Add a dependency", START + 10)
+    _seed_run(
+        ledger,
+        tmp_project,
+        "noted",
+        _task(ledger, tmp_project, "Noted landing"),
+        base_commit=base,
+        head_commit=tip,
+        ended_at=START + 11,
+    )
+    _seed_run(
+        ledger,
+        tmp_project,
+        "plain",
+        _task(ledger, tmp_project, "Plain landing"),
+        base_commit=base,
+        head_commit=tip,
+        ended_at=START + 10,
+    )
+    _append_event_at(ledger, "noted", NOW, "structure_note", outcome="succeeded", note=SAMPLE)
+    monkeypatch.setattr(
+        structure_note_html,
+        "render_structure_pictures",
+        lambda *_: pytest.fail("the overview must not render pictures"),
+    )
+    page = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
+    rows = page.split("<h2>What landed</h2>", 1)[1]
+    noted, plain = rows.split("<span>Plain landing</span>", 1)
+    assert f'<p class="structure-note-title">{SAMPLE["title"]}</p>' in noted
+    assert f'<p class="structure-note-text">{escape(SAMPLE["text"])}</p>' in noted
+    assert 'class="structure-note"' not in plain
+    assert "New dependency: tiny-dep" in noted and "New dependency: tiny-dep" in plain
+    assert not any(
+        token in page
+        for token in ('class="structure-picture"', "<h4>Before</h4>", "<h4>After</h4>")
+    )
+    assert '<svg class="bars"' in page
 
 
 def test_overview_excludes_landed_drafts_only_from_project_counts(

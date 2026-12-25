@@ -360,7 +360,7 @@ def _by_project(projects: list[ProjectOverview | UnavailableProject]) -> str:
 def _landed(projects: list[ProjectOverview]) -> str:
     groups = [
         f'<h3 title="{_text(project.project)}">{_project_name(project.project)}</h3>'
-        + "\n".join(map(landed_item, project.landed))
+        + "\n".join(landed_item(run, pictures=False) for run in project.landed)
         for project in projects
         if project.landed
     ]

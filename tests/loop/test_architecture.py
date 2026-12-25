@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from helmraiser.loop import architecture
+from helmraiser.loop.architecture import (
+    MAP_PATH,
+    ArchitectureMapError,
+    ArchitectureMapMissing,
+    read_architecture,
+)
+from helmraiser.loop.progress import ProgressProjectError
+from tests.loop.test_progress import _git
+
+PART = """[parts.first]
+name = "First"
+summary = "First part"
+at = [0, 0, 2]
+files = ["src/pkg/a.py"]
+"""
+SECOND = """[parts.second]
+name = "Second"
+summary = "Second part"
+at = [2, 0, 1]
+files = ["src/pkg/sub/**"]
+"""
+FLOW = """[[flows]]
+from = "first"
+to = "second"
+label = "runs"
+"""
+
+
+def _put(repo: Path, path: str, text: str | bytes) -> None:
+    dest = repo / path
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(text.encode() if isinstance(text, str) else text)
+
+
+def _commit_map(
+    repo: Path, mapping: str | bytes, files: dict[str, str | bytes] | None = None
+) -> str:
+    _put(repo, MAP_PATH, mapping)
+    for path, text in (files or {}).items():
+        _put(repo, path, text)
+    _git(repo, "add", "--all")
+    _git(repo, "commit", "-qm", "Architecture fixture")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize(
+    ("mapping", "key"),
+    [
+        (b"\xff", None),
+        ("[parts", None),
+        ("bogus = 1\n" + PART, "bogus"),
+        ("flows = []", "parts"),
+        ("parts = []", "parts"),
+        ("[parts]", "parts"),
+        ("\n".join(PART.replace(".first]", f".p{i}]") for i in range(17)), "parts"),
+        ("[parts]\nfirst = 1", "parts.first"),
+        (PART.replace(".first]", '."invalid id"]'), "parts.invalid id"),
+        (PART.replace(".first]", "." + "x" * 49 + "]"), "parts." + "x" * 49),
+        (PART + "extra = true", "parts.first.extra"),
+        (PART.replace('name = "First"\n', ""), "parts.first.name"),
+        (PART.replace('summary = "First part"\n', ""), "parts.first.summary"),
+        (PART.replace("at = [0, 0, 2]\n", ""), "parts.first.at"),
+        (PART.replace('files = ["src/pkg/a.py"]\n', ""), "parts.first.files"),
+        (PART.replace('"First"', "true"), "parts.first.name"),
+        (PART.replace('"First"', '"   "'), "parts.first.name"),
+        (PART.replace('"First"', '"a\\nb"'), "parts.first.name"),
+        (PART.replace('First"', "x" * 65 + '"'), "parts.first.name"),
+        (PART.replace("First part", "x" * 161), "parts.first.summary"),
+        (PART + "shared = 1", "parts.first.shared"),
+        (PART.replace("[0, 0, 2]", "[true, 0, 2]"), "parts.first.at"),
+        (PART.replace("[0, 0, 2]", "[0, 2]"), "parts.first.at"),
+        (PART.replace("[0, 0, 2]", "[-1, 0, 2]"), "parts.first.at"),
+        (PART.replace("[0, 0, 2]", "[0, -1, 2]"), "parts.first.at"),
+        (PART.replace("[0, 0, 2]", "[0, 0, 0]"), "parts.first.at"),
+        (PART.replace("[0, 0, 2]", "[3, 0, 2]"), "parts.first.at"),
+        (PART + SECOND.replace("[2, 0, 1]", "[1, 0, 1]"), "parts.second.at"),
+        (PART.replace('["src/pkg/a.py"]', '"src/pkg/a.py"'), "parts.first.files"),
+        (PART.replace('["src/pkg/a.py"]', "[]"), "parts.first.files"),
+        (PART.replace('"src/pkg/a.py"', "37"), "parts.first.files[0]"),
+        *[
+            (PART.replace("src/pkg/a.py", path), "parts.first.files[0]")
+            for path in (
+                "/a.py",
+                "src//a.py",
+                "./a.py",
+                "src/../a.py",
+                r"src\\a.py",
+                "src/*.py",
+                "src/a?.py",
+                "src/[ab].py",
+                "src/**/*.py",
+                "/**",
+                "src/a.txt",
+                "x" * 510 + ".py",
+            )
+        ],
+        ("flows = 1\n" + PART, "flows"),
+        (PART + SECOND + FLOW * 25, "flows"),
+        ("flows = [3]\n" + PART, "flows[0]"),
+        (PART + SECOND + FLOW + "odd = 1", "flows[0].odd"),
+        (PART + SECOND + FLOW.replace('from = "first"\n', ""), "flows[0].from"),
+        (PART + SECOND + FLOW.replace('to = "second"\n', ""), "flows[0].to"),
+        (PART + SECOND + FLOW.replace('"first"', '"unknown"'), "flows[0].from"),
+        (PART + SECOND + FLOW.replace('"second"', "[]"), "flows[0].to"),
+        (PART + FLOW, "flows[0].to"),
+        (PART + SECOND + FLOW.replace('"runs"', '"\\u007F"'), "flows[0].label"),
+        (PART + SECOND + FLOW.replace("runs", "x" * 65), "flows[0].label"),
+        (PART + SECOND.replace("src/pkg/sub/**", "src/pkg/a.py"), "parts.second.files"),
+        (PART.replace("src/pkg/a.py", "src/**") + SECOND, "parts.second.files"),
+    ],
+)
+def test_map_validation(tmp_project: Path, mapping: str | bytes, key: str | None) -> None:
+    _commit_map(tmp_project, mapping, {"src/pkg/a.py": "pass\n", "src/pkg/sub/b.py": "pass\n"})
+    with pytest.raises(ArchitectureMapError) as err:
+        read_architecture(tmp_project)
+    assert str(err.value).startswith(
+        f"{MAP_PATH}: " + (f"{key}: " if key else "expected UTF-8 TOML")
+    )
+
+
+@pytest.mark.parametrize("kind", ["directory", "symlink"])
+def test_non_regular_map_is_invalid(tmp_project: Path, kind: str) -> None:
+    path = tmp_project / MAP_PATH
+    path.parent.mkdir(parents=True)
+    if kind == "directory":
+        _put(tmp_project, f"{MAP_PATH}/file", PART)
+    else:
+        path.symlink_to("target.toml")
+    _git(tmp_project, "add", "--all")
+    _git(tmp_project, "commit", "-qm", "Non-regular map")
+    with pytest.raises(ArchitectureMapError, match="expected a regular file"):
+        read_architecture(tmp_project)
+
+
+def test_read_errors_distinguish_missing_map_and_revision(tmp_project: Path) -> None:
+    with pytest.raises(ArchitectureMapMissing, match="No committed docs/architecture/map.toml"):
+        read_architecture(tmp_project)
+    with pytest.raises(ProgressProjectError, match="cannot resolve Git revision"):
+        read_architecture(tmp_project, revision="--help")
+
+
+def test_architecture_reads_only_the_requested_commit(tmp_project: Path, monkeypatch) -> None:
+    old = _commit_map(tmp_project, PART, {"src/pkg/a.py": "value = 1\n"})
+    new = _commit_map(tmp_project, PART.replace("First", "New"), {"src/pkg/b.py": "value = 1\n"})
+    _put(tmp_project, MAP_PATH, "staged map")
+    (tmp_project / "src/pkg/a.py").unlink()
+    _git(tmp_project, "add", "--all")
+    _put(tmp_project, MAP_PATH, "unstaged map")
+    _put(tmp_project, "src/pkg/c.py", "untracked source")
+    batch_requests = []
+    real_git = architecture._git
+
+    def spy(repo, *args, input_data=None):
+        if args[:2] == ("cat-file", "--batch"):
+            batch_requests.append(input_data.splitlines())
+        return real_git(repo, *args, input_data=input_data)
+
+    monkeypatch.setattr(architecture, "_git", spy)
+    current = read_architecture(tmp_project / "src")
+    assert current["revision"] == new
+    assert current["parts"]["first"]["name"] == "New"
+    assert current["parts"]["first"]["files"] == ["src/pkg/a.py"]
+    assert current["unplaced"] == ["src/pkg/b.py"]
+    previous = read_architecture(tmp_project, revision="HEAD~1")
+    assert previous["revision"] == old
+    assert previous["parts"]["first"]["name"] == "First"
+    assert previous["unplaced"] == []
+    # The map and two file paths share a single batch, with identical blob IDs sent once.
+    assert len(batch_requests) == 2
+    for request in batch_requests:
+        assert len(request) == len(set(request)) == 2
+
+
+def test_architecture_places_files_and_reports_gaps(tmp_project: Path) -> None:
+    _commit_map(
+        tmp_project,
+        PART.replace('"src/pkg/a.py"', '"src/pkg/sub/a spaced.py", "src/pkg/lost.py", "gone/**"')
+        + SECOND,
+        {
+            "src/pkg/sub/a spaced.py": "pass\n",
+            "src/pkg/sub_extra/outside.py": "pass\n",
+            "src/pkg/unplaced.py": "pass\n",
+            "src/outside.py": "pass\n",
+        },
+    )
+    data = read_architecture(tmp_project)
+    assert data["parts"]["first"]["files"] == ["src/pkg/sub/a spaced.py"]
+    assert data["parts"]["second"]["files"] == []  # Shadowed, but not stale.
+    assert data["stale"] == ["gone/**", "src/pkg/lost.py"]
+    assert data["unplaced"] == ["src/pkg/sub_extra/outside.py", "src/pkg/unplaced.py"]
+
+
+def test_root_file_pattern_names_repository_root(tmp_project: Path) -> None:
+    _commit_map(
+        tmp_project,
+        PART.replace("src/pkg/a.py", "root.py"),
+        {"root.py": "pass\n", "nested/extra.py": "pass\n"},
+    )
+    assert read_architecture(tmp_project)["unplaced"] == ["nested/extra.py"]

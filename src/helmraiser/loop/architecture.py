@@ -1,0 +1,279 @@
+"""Read a project's declared architecture and Python source from one commit."""
+
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from pathlib import Path
+from typing import Any, TypedDict
+
+from helmraiser.loop.progress import ProgressProjectError, _git, _oid
+
+MAP_PATH = "docs/architecture/map.toml"
+_PART_ID = re.compile(r"[A-Za-z0-9_-]{1,48}")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_REGULAR = (b"100644", b"100755")
+
+
+class ArchitectureMapMissing(ValueError):
+    """The selected commit does not contain a map."""
+
+
+class ArchitectureMapError(ValueError):
+    """The committed map does not follow the map format."""
+
+
+class Part(TypedDict):
+    name: str
+    summary: str
+    at: tuple[int, int, int]
+    shared: bool
+    patterns: list[str]
+    files: list[str]
+    busy: int
+
+
+Flow = TypedDict("Flow", {"from": str, "to": str, "label": str})
+ImportCount = TypedDict("ImportCount", {"from": str, "to": str, "count": int})
+Activity = TypedDict(
+    "Activity", {"from": str, "to": str, "landed_runs": int, "unavailable_runs": int}
+)
+
+
+class Architecture(TypedDict):
+    revision: str
+    parts: dict[str, Part]
+    flows: list[Flow]
+    imports: list[ImportCount]
+    activity: Activity | None
+    unplaced: list[str]
+    stale: list[str]
+    unparsed: list[str]
+
+
+def _read_tree(repo: Path, commit: str) -> dict[str, tuple[bytes, str]]:
+    raw = _git(repo, "ls-tree", "-r", "-t", "--full-tree", "-z", commit)
+    if raw is not None:
+        try:
+            entries = {}
+            for record in raw.removesuffix(b"\0").split(b"\0") if raw else ():
+                header, path = record.split(b"\t", 1)
+                mode, _, oid = header.split(b" ")
+                if not path or _oid(oid.decode("ascii")) is None:
+                    break
+                entries[os.fsdecode(path)] = (mode, oid.decode("ascii"))
+            else:
+                return entries
+        except ValueError:
+            pass
+    raise ProgressProjectError(f"cannot read Git tree for {repo} at {commit}")
+
+
+def _read_blobs(repo: Path, oids: list[str]) -> dict[str, bytes]:
+    raw = _git(repo, "cat-file", "--batch", input_data=("\n".join(oids) + "\n").encode("ascii"))
+    if raw is not None:
+        result = {}
+        cursor = 0
+        for oid in oids:
+            end = raw.find(b"\n", cursor)
+            if end < 0:
+                break
+            header = raw[cursor:end].split(b" ")
+            if len(header) != 3 or header[:2] != [oid.encode("ascii"), b"blob"]:
+                break
+            start = end + 1
+            try:
+                size = int(header[2])
+            except ValueError:
+                break
+            cursor = start + size
+            if size < 0 or raw[cursor : cursor + 1] != b"\n":
+                break
+            result[oid] = raw[start:cursor]
+            cursor += 1
+        else:
+            if cursor == len(raw):
+                return result
+    raise ProgressProjectError(f"cannot read committed architecture files for {repo}")
+
+
+def _error(key: str, message: str) -> ArchitectureMapError:
+    where = f"{MAP_PATH}: {key}" if key else MAP_PATH
+    return ArchitectureMapError(f"{where}: {message}")
+
+
+def _table(value: Any, key: str, required: tuple[str, ...], optional: tuple[str, ...]) -> None:
+    if not isinstance(value, dict):
+        raise _error(key, "expected a table")
+    prefix = f"{key}." if key else ""
+    for field in value:
+        if field not in required + optional:
+            raise _error(prefix + field, "unknown key")
+    for field in required:
+        if field not in value:
+            raise _error(prefix + field, "required key")
+
+
+def _display(value: Any, key: str, limit: int, *, required: bool = True) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) > limit
+        or _CONTROL.search(value)
+        or (required and not value.strip())
+    ):
+        raise _error(key, f"expected text of at most {limit} characters without control characters")
+    return value
+
+
+def _pattern(value: Any, key: str) -> str:
+    pattern = _display(value, key, 512)
+    path = pattern.removesuffix("/**")
+    if (
+        any(piece in ("", ".", "..") for piece in path.split("/"))
+        or any(char in path for char in "\\*?[]")
+        or (path == pattern and not path.endswith(".py"))
+    ):
+        raise _error(key, "expected a repo-relative .py path or a directory ending in /**")
+    return pattern
+
+
+def _parse_map(raw: bytes) -> tuple[dict[str, Part], list[Flow]]:
+    try:
+        mapping = tomllib.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise _error("", "expected UTF-8 TOML") from None
+    _table(mapping, "", ("parts",), ("flows",))
+    if not isinstance(mapping["parts"], dict) or not 1 <= len(mapping["parts"]) <= 16:
+        raise _error("parts", "expected between 1 and 16 parts")
+    parts: dict[str, Part] = {}
+    occupied: set[tuple[int, int]] = set()
+    for part_id, fields in mapping["parts"].items():
+        key = f"parts.{part_id}"
+        if not _PART_ID.fullmatch(part_id):
+            raise _error(
+                key, "expected an ID of 1–48 ASCII letters, digits, underscores or hyphens"
+            )
+        _table(fields, key, ("name", "summary", "at", "files"), ("shared",))
+        name = _display(fields["name"], f"{key}.name", 64)
+        summary = _display(fields["summary"], f"{key}.summary", 160)
+        at = fields["at"]
+        if not isinstance(at, list) or len(at) != 3 or any(type(n) is not int for n in at):
+            raise _error(f"{key}.at", "expected [column, row, width] in the four-column grid")
+        col, row, width = at
+        if col < 0 or row < 0 or width <= 0 or col + width > 4:
+            raise _error(f"{key}.at", "position is outside the four-column grid")
+        cells = {(c, row) for c in range(col, col + width)}
+        if occupied & cells:
+            raise _error(f"{key}.at", "overlaps another part")
+        occupied.update(cells)
+        files = fields["files"]
+        if not isinstance(files, list) or not files:
+            raise _error(f"{key}.files", "expected a nonempty array of file patterns")
+        shared = fields.get("shared", False)
+        if type(shared) is not bool:
+            raise _error(f"{key}.shared", "expected a boolean")
+        parts[part_id] = Part(
+            name=name,
+            summary=summary,
+            at=(col, row, width),
+            shared=shared,
+            patterns=[_pattern(value, f"{key}.files[{i}]") for i, value in enumerate(files)],
+            files=[],
+            busy=0,
+        )
+    flows: list[Flow] = []
+    values = mapping.get("flows", [])
+    if not isinstance(values, list) or len(values) > 24:
+        raise _error("flows", "expected an array of at most 24 flows")
+    for i, fields in enumerate(values):
+        key = f"flows[{i}]"
+        _table(fields, key, ("from", "to"), ("label",))
+        for field in ("from", "to"):
+            if not isinstance(fields[field], str) or fields[field] not in parts:
+                raise _error(f"{key}.{field}", "expected an existing part ID")
+        label = _display(fields.get("label", ""), f"{key}.label", 64, required=False)
+        flows.append({"from": fields["from"], "to": fields["to"], "label": label})
+    return parts, flows
+
+
+def _match_file(path: str, parts: dict[str, Part], matched: set[str] | None = None) -> str | None:
+    claims: dict[bool, str] = {}  # True is an exact path, False is a directory.
+    for part_id, part in parts.items():
+        for pattern in part["patterns"]:
+            exact = not pattern.endswith("/**")
+            if not (path == pattern if exact else path.startswith(pattern[:-2])):
+                continue
+            if matched is not None:
+                matched.add(pattern)
+            if exact in claims and claims[exact] != part_id:
+                raise _error(
+                    f"parts.{part_id}.files",
+                    f"{path!r} is also claimed by parts.{claims[exact]}.files",
+                )
+            claims[exact] = part_id
+    return claims.get(True, claims.get(False))
+
+
+def _assign_files(
+    tree: dict[str, tuple[bytes, str]], parts: dict[str, Part]
+) -> tuple[dict[str, str], list[str], list[str]]:
+    patterns = {pattern for part in parts.values() for pattern in part["patterns"]}
+    roots = {
+        pattern[:-2] if pattern.endswith("/**") else pattern.rpartition("/")[0] + "/"
+        for pattern in patterns
+    }
+    prefixes = ("",) if "/" in roots else tuple(roots)
+    sources: dict[str, str] = {}
+    unplaced = []
+    matched: set[str] = set()
+    for path, (mode, oid) in sorted(tree.items()):
+        if mode not in _REGULAR or not path.endswith(".py") or not path.startswith(prefixes):
+            continue
+        sources[path] = oid
+        part_id = _match_file(path, parts, matched)
+        if part_id is None:
+            unplaced.append(path)
+        else:
+            parts[part_id]["files"].append(path)
+    return sources, unplaced, sorted(patterns - matched)
+
+
+def read_architecture(repo: Path, *, revision: str = "HEAD") -> Architecture:
+    """Read a map and the Python files at the same committed revision, not the index."""
+    repo = repo.expanduser()
+    raw = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
+    commit = _oid(raw.decode("ascii", errors="replace").strip()) if raw is not None else None
+    if commit is None:
+        raise ProgressProjectError(f"cannot resolve Git revision {revision!r} for {repo}")
+    tree = _read_tree(repo, commit)
+    if MAP_PATH not in tree:
+        raise ArchitectureMapMissing(f"No committed {MAP_PATH} in {repo} at {commit[:12]}.")
+    mode, map_oid = tree[MAP_PATH]
+    if mode not in _REGULAR:
+        raise _error("", "expected a regular file")
+    oids = list(
+        dict.fromkeys(
+            [
+                map_oid,
+                *(
+                    oid
+                    for path, (mode, oid) in tree.items()
+                    if mode in _REGULAR and path.endswith(".py")
+                ),
+            ]
+        )
+    )
+    blobs = _read_blobs(repo, oids)
+    parts, flows = _parse_map(blobs[map_oid])
+    _, unplaced, stale = _assign_files(tree, parts)
+    return Architecture(
+        revision=commit,
+        parts=parts,
+        flows=flows,
+        imports=[],
+        activity=None,
+        unplaced=unplaced,
+        stale=stale,
+        unparsed=[],
+    )

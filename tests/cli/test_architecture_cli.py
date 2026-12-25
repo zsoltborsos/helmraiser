@@ -190,3 +190,9 @@ def test_architecture_help(monkeypatch) -> None:
     output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
     for value in ("REPO", "--json", "--html", "--check", "--data-dir"):
         assert value in output
+
+
+def test_helmraiser_own_committed_map_passes_check() -> None:
+    root = Path(__file__).resolve().parents[2]
+    result = runner.invoke(app, ["architecture", str(root), "--check"])
+    assert result.exit_code == 0, result.output

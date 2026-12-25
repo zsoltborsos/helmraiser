@@ -112,7 +112,9 @@ def test_every_cell_pair_and_both_directions(first, second):
             assert _normal_distance(back.tip, out.start, out.normal) == pytest.approx(-10)
 
     for third in _GRID:
-        if third in (first, second) or all(2 * c == a + b for c, a, b in zip(third, first, second)):
+        if third in (first, second) or all(
+            2 * c == a + b for c, a, b in zip(third, first, second, strict=True)
+        ):
             continue
         for wide in (False, True):
             picture, _ = _layout_pictures(_note([first, second, third], [one, two], wide=wide))
@@ -306,7 +308,7 @@ def test_model_strings_are_only_text_and_alt_text():
     assert "&lt;svg onload=&quot;x&quot;&gt;" in html
     assert "&lt;&amp;&#x27;&quot;&gt;" in html
     page = ET.fromstring(html)
-    assert set(node.tag.split("}")[-1] for node in page.iter()) <= {
+    assert {node.tag.split("}")[-1] for node in page.iter()} <= {
         "div",
         "h4",
         "svg",

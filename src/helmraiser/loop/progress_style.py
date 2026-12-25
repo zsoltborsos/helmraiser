@@ -107,6 +107,7 @@ _STYLE = """
   .trend table { border-collapse: collapse; min-width: 46rem; font-size: 0.9rem; }
   .trend th, .trend td { padding: 0.4rem; border-bottom: 1px solid var(--rule); text-align: right; }
   .trend th:first-child, .trend td:first-child { text-align: left; white-space: nowrap; }
+  .architecture-link a { color: inherit; }
   .architecture-scroll { overflow-x: auto; margin-bottom: 12px; }
   .architecture-map { display: block; width: 100%; min-width: 900px; height: auto; }
   .architecture-map text { fill: var(--ink); font: 13px system-ui, sans-serif; }

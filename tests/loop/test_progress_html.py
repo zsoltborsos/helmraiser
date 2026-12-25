@@ -244,6 +244,20 @@ def test_progress_html_sections_and_content(report: dict[str, Any]) -> None:
     assert "<svg" not in html and "<table" not in html and '<p class="key">' not in html
 
 
+@pytest.mark.parametrize("weekly", [False, True])
+def test_progress_html_links_to_architecture_only_when_requested(
+    report: dict[str, Any], weekly: bool
+) -> None:
+    del report["in_flight"]  # Both the daily and weekly pages are historical.
+    if weekly:
+        report["window"]["since"] = "7d"
+    link = '<a href="architecture.html">Architecture map</a>'
+    assert link not in render_progress_html(report)
+    html = render_progress_html(report, has_architecture=True)
+    assert html.count(link) == 1
+    assert link in html.split("</header>", 1)[0]
+
+
 def test_progress_html_escapes_values_and_limits_links(report: dict[str, Any]) -> None:
     special = "<script> & \"double\" and 'single'"
     title = f"Task {special}"

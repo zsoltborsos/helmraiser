@@ -27,7 +27,9 @@ def _minute(timestamp: str) -> str:
     return datetime.fromisoformat(timestamp).astimezone(UTC).strftime("%Y-%m-%d %H:%M")
 
 
-def _headline(data: dict[str, Any], trend: Sequence[ProgressTrendDay], *, weekly: bool) -> str:
+def _headline(
+    data: dict[str, Any], trend: Sequence[ProgressTrendDay], *, weekly: bool, has_architecture: bool
+) -> str:
     h = data["headline"]
     window = data["window"]
     project = data["project"]
@@ -53,10 +55,15 @@ def _headline(data: dict[str, Any], trend: Sequence[ProgressTrendDay], *, weekly
         chart = f"""<div>{day_bars(days)}<p class="key"><i class="s" aria-hidden="true"></i>Scout
 <i class="m" aria-hidden="true"></i>Manual</p></div>"""
     layout = "in hero" if chart else "in"
+    architecture_link = (
+        '\n<p class="architecture-link"><a href="architecture.html">Architecture map</a></p>'
+        if has_architecture
+        else ""
+    )
     return f"""<header class="band top"><div class="{layout}"><div>
 <p class="date">{_text(window['since'])}: {_minute(window['from'])} to {_minute(window['to'])} (UTC)</p>
 <p class="note">{_text(project)}</p>
-<h1>{_text(Path(project).name or project)}: {_text(h['runs_landed'])} landed</h1>
+<h1>{_text(Path(project).name or project)}: {_text(h['runs_landed'])} landed</h1>{architecture_link}
 <dl class="nums">{figures}</dl>
 <p class="note">Run spend: {_text(spend)}</p>
 <p class="note">Drafts: {_text(h['drafts_proposed'])} proposed, {_text(h['drafts_queued_by_hand'])} queued by hand,
@@ -246,7 +253,10 @@ def _trend_table(trend: Sequence[ProgressTrendDay]) -> str:
 
 
 def render_progress_html(
-    data: dict[str, Any], *, trend: Sequence[ProgressTrendDay] | None = None
+    data: dict[str, Any],
+    *,
+    trend: Sequence[ProgressTrendDay] | None = None,
+    has_architecture: bool = False,
 ) -> str:
     """Render the data returned by build_progress, without reading or writing files."""
     weekly = "in_flight" not in data and data["window"]["since"] == "7d"
@@ -287,5 +297,6 @@ def render_progress_html(
     )
     return document(
         f"Project progress — {data['project']}",
-        f"<main>\n{_headline(data, trend or (), weekly=weekly)}\n{content}\n</main>",
+        f"<main>\n{_headline(data, trend or (), weekly=weekly, has_architecture=has_architecture)}"
+        f"\n{content}\n</main>",
     )

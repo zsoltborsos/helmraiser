@@ -3075,8 +3075,17 @@ mode a subdirectory or linked worktree resolves to the primary checkout. The def
 is `24h`; it accepts `<n>h` and `<n>d` like `report`. Live bounds are inclusive. Plain text is
 the default; `--json` and `--html` are mutually exclusive. Both human formats show a headline
 and omit empty sections. `--html` prints a self-contained page to stdout, with light, dark and
-print styles, minute-precision UTC times, and inline code in “Why” text. In the live example,
-the shell redirection, not Helmraiser, writes the file.
+print styles, minute-precision UTC times, and no chart in live mode. In the live example, the
+shell redirection, not Helmraiser, writes the file.
+
+The HTML header shows the project name, full path, window dates and key figures. Below it are
+landed runs, live in-flight runs if any, issues and tasks that changed, drafts kept for later
+and dropped (with reasons), then folded sections for other commits and triage agreement.
+Open a landed line for the run ID, exact spend, review rounds, diff size, reason (with inline
+code) and pull request. Open a reported draft's “Promote this draft” fold for its command.
+Issues show the first word of each status without Markdown marks, with the full text folded
+when there is more. HTML omits a reported or dropped draft if its task ID already appears in a
+landing in that window. The text report, JSON lists and headline decision counts are not filtered.
 
 A run is labelled `scout` if its task snapshot's `source` starts with `scout`; scout tasks
 are all queued by hand today. Other runs are labelled `manual`.
@@ -3094,8 +3103,9 @@ The live JSON object has these fields:
   it is unfinished. It excludes batch and triage spend. Triage sessions and their
   recorded cost are counted separately by session start time.
 - `landed`: newest landing first, with `{run_id, task_id, title, source, why, cost_usd,
-  review_rounds, pr_url, files_changed, insertions, deletions}`. A locally merged run uses
-  its end time. A PR landing needs a current `landed` run and a successful latest `land`
+  review_rounds, pr_url, files_changed, insertions, deletions, landed_at}`. `landed_at` is the
+  landing time in UTC ISO 8601. A locally merged run uses its end time. A PR landing needs
+  a current `landed` run and a successful latest `land`
   attempt not superseded by rework; it uses the merge event time, not delivery time.
   `record-landed` uses its `landed_outside` event time. `why` is the first paragraph of
   the task snapshot's `## Goal`. Longer paragraphs are cut at a word boundary at or
@@ -3108,8 +3118,8 @@ The live JSON object has these fields:
 - `in_flight`: `{run_id, title, source, status, pending}` for current nonterminal runs,
   regardless of age. `pending` is the pending approval kind or `null`. An open PR whose
   run is already terminal is not in flight or counted as landed just for being open.
-- `drafts`: `reported` rows `{title, reason, promote_command}` and `dropped` rows
-  `{title, class, reason, auto_closed}` (`class` can be `null`). `auto_closed` is `true`
+- `drafts`: `reported` rows `{task_id, title, reason, promote_command}` and `dropped` rows
+  `{task_id, title, class, reason, auto_closed}` (`class` can be `null`). `auto_closed` is `true`
   for automatic closures and `false` for other drops. The text and HTML reports label
   automatic closures “closed automatically”. Each list uses the latest recorded
   transition of its kind, even if the draft has since moved on. The promote command
@@ -3166,12 +3176,19 @@ digits of SHA-256 of the project path as stored in the ledger:
   00:00 UTC. The filename uses the ISO week-year and week of the completed week.
 
 Written windows include the start and exclude the end. They omit in-flight runs, which
-only describe the present. The weekly page adds a trend table with one row per day: runs
-landed, windowed run spend, scout-sourced runs landed, and scout drafts queued by hand,
-reported, dropped by the owner or closed automatically. The share worth queueing is queued
-by hand divided by the sum of queued by hand, reported and owner-dropped. It is blank when
-that sum is zero. Automatic closures are excluded because they were already counted when
-reported.
+only describe the present. Both pages chart scout and manual landings over the seven UTC days
+ending at the window's exclusive end. The weekly page groups landings by UTC date, newest
+first, with each day folded under its date, count and whole-run cost. Its folded “Weekly trend”
+table has one row per UTC date: runs landed, windowed run spend, scout-sourced runs landed,
+and scout drafts queued by hand, reported, dropped by the owner or closed automatically.
+The share worth queueing is queued by hand divided by the sum of queued by hand, reported and
+owner-dropped. It is blank when that sum is zero. Automatic closures are excluded because they
+were already counted when reported.
+
+A missing project page is written only if the window contains a landing, a reported or dropped
+draft to show, a committed issue or task change, or another commit. Triage agreement, spend and
+earlier chart activity do not make a window active. Existing pages are skipped, never deleted,
+even if the window would now be quiet.
 
 After the project pages, `progress --write` without `<repo>` also publishes
 `<data-dir>/reports/overview-<YYYY-MM-DD>.html` for the previous UTC day. A repository-scoped
@@ -3187,8 +3204,10 @@ needed no review fix (zero review rounds), spend on runs, scouts and draft triag
 counts for queued, reported and dropped. Scout spend is recorded cost for scouts started in
 the day, excluding those still running. Failed scouts are listed by when they ended, and
 landed runs are grouped by project with details folded. Every selected project is listed,
-including quiet ones. Links are relative and point only to existing daily pages for that
-date. A project whose data cannot be read is named with its diagnostic and excluded from totals.
+including quiet ones. The per-project rows omit reported and owner-dropped drafts whose tasks
+landed that day, by task ID. The overall draft breakdown keeps the raw decision counts.
+Links are relative and point only to existing daily pages for that date. A project whose data
+cannot be read is named with its diagnostic and excluded from totals.
 
 **Needs you** combines the completed day's activity with current ledger state at the snapshot.
 It still shows available ledger alerts for projects with unreadable Git data and names any
@@ -3210,11 +3229,13 @@ pass per UTC day per worker process for projects in scope. The overview reuses t
 selection from the same publication pass. If project discovery fails, the worker still
 attempts the overview, and it logs written paths and errors separately.
 Manual publication prints results by project, with `Overview` last when written unscoped.
-`--json` returns `{project, written, skipped, error}` entries, with `project: null` for
-that final overview entry. `written` and `skipped` are lists of paths; `error` is a string
-or `null`. A project's failure does not stop the remaining projects, and an overview
-failure does not suppress project results. The command exits 1 on error, after printing
-the full list if project processing completed.
+`--json` returns project entries `{project, written, skipped, quiet, error}`. `written`,
+`skipped` and `quiet` are lists of paths; `error` is a string or `null`. Each `quiet` path is
+where a page would have been written had something moved. Text output says `Nothing moved`
+for each such path. The final overview entry has `project: null` and no `quiet` field.
+A project's failure does not stop the remaining projects, and an overview failure does not
+suppress project results. The command exits 1 on error, after printing the full list if
+project processing completed.
 
 Reports are private local files in mode `0700` directories, written atomically and never
 committed by Helmraiser. Existing project pages are skipped before building their reports.

@@ -271,8 +271,13 @@ def test_overview_collection_scope_and_windows(
         return real_build(ledger, project, **kwargs)
 
     monkeypatch.setattr(progress_overview, "build_progress", record_build)
+    structure_cache = {}
     data = build_progress_overview(
-        ledger, tmp_path / "reports", now=NOW, scope=lambda project: project != str(excluded)
+        ledger,
+        tmp_path / "reports",
+        now=NOW,
+        scope=lambda project: project != str(excluded),
+        structure_cache=structure_cache,
     )
     assert data.day == DAY
     assert data.snapshot == SNAPSHOT
@@ -284,10 +289,19 @@ def test_overview_collection_scope_and_windows(
         str(missing), f"cannot use the primary Git checkout for {missing}"
     )
     assert set(calls) == set(rows)
-    assert len(calls[str(missing)]) == 1
+    full_call = {
+        "since": "24h",
+        "now": END,
+        "live": False,
+        "include_waiting_tasks": True,
+        "structure_cache": structure_cache,
+    }
+    assert calls[str(missing)] == [full_call]
+    for project_calls in calls.values():
+        assert project_calls[0]["structure_cache"] is structure_cache
     for project in (sibling, tmp_project):
         assert calls[str(project)] == [
-            {"since": "24h", "now": END, "live": False, "include_waiting_tasks": True},
+            full_call,
             *[
                 {"since": "24h", "now": END - offset * 86400, "live": False, "trend_only": True}
                 for offset in range(6, 0, -1)

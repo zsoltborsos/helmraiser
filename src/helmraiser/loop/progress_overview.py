@@ -12,7 +12,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from helmraiser.ledger.db import Ledger
@@ -33,6 +33,9 @@ from helmraiser.loop.progress_style import (
     landed_item,
 )
 from helmraiser.utils.markdown import parse_frontmatter
+
+if TYPE_CHECKING:
+    from helmraiser.loop.structure_change import StructureCache
 
 
 @dataclass(frozen=True)
@@ -180,7 +183,13 @@ def _landed_day(day: date, landed: list[dict[str, Any]]) -> LandedDay:
 
 
 def _project_overview(
-    ledger: Ledger, project: str, end: datetime, now: float, daily_href: str | None
+    ledger: Ledger,
+    project: str,
+    end: datetime,
+    now: float,
+    daily_href: str | None,
+    *,
+    structure_cache: StructureCache,
 ) -> ProjectOverview | UnavailableProject:
     start = end - timedelta(days=1)
     day = start.date()
@@ -199,6 +208,7 @@ def _project_overview(
             now=end.timestamp(),
             live=False,
             include_waiting_tasks=True,
+            structure_cache=structure_cache,
         )
         days = []
         for offset in range(6, 0, -1):
@@ -247,6 +257,7 @@ def build_progress_overview(
     now: float | None = None,
     scope: Callable[[str], bool] | None = None,
     projects: Sequence[str] | None = None,
+    structure_cache: StructureCache | None = None,
 ) -> ProgressOverview:
     """Collect the prior UTC day's activity and current items needing the owner.
 
@@ -258,8 +269,11 @@ def build_progress_overview(
     day = (end - timedelta(days=1)).date()
     if projects is None:
         projects = progress_projects(ledger, now=now, scope=scope)
+    cache = {} if structure_cache is None else structure_cache
     rows = [
-        _project_overview(ledger, project, end, now, _daily_href(reports, project, day))
+        _project_overview(
+            ledger, project, end, now, _daily_href(reports, project, day), structure_cache=cache
+        )
         for project in projects
     ]
     return ProgressOverview(day, snapshot, rows)

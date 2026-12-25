@@ -29,8 +29,10 @@ the `Next free ID` and raise that line. An issue has `Status`, `Severity`, `Disc
 | `cli/app.py` | Root Typer app, plus `abort` and `version` |
 | `cli/commands.py` | `add`, `intake`, `queue`, `work`, `approve`, `reject`, `retry`, `record-landed`, `rework`; shared merge approval |
 | `cli/monitor.py` | `doctor`, `status`, `wait`, `report`, `log`, `show`, `attach` |
-| `cli/architecture_commands.py`, `loop/architecture.py`, `loop/architecture_html.py` | `architecture`: check committed part placement, count Python imports and landed-run activity, and render the SVG map |
+| `cli/architecture_commands.py` | `architecture` and manual `structure-note` commands |
+| `loop/architecture.py`, `loop/architecture_html.py` | Committed part placement, Python imports, landed-run activity and the SVG map |
 | `loop/structure_change.py` | Landed-run structure facts from committed Python, architecture maps and dependency manifests |
+| `loop/structure_note.py`, `loop/structure_note_html.py` | Generate and check structure notes, and draw their before-and-after pictures |
 | `cli/clean_commands.py` | Manual `clean` command: dry-run, project filtering and JSON results |
 | `cli/land_commands.py`, `loop/landing.py` | `land`: Leeboard holds, shared PR approval, integration of a moved base (`integrate`: disjoint-path, clean merge commit pushed to the PR branch), CI, non-force base push, best-effort local fast-forward and merge confirmation |
 | `cli/compare_commands.py` | Blind comparison CLI and one-shot judge session |

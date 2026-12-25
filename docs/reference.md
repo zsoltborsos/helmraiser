@@ -3028,6 +3028,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser progress <repo> [--since 24h\|7d\|30d] [--json\|--html] [--data-dir PATH]` | What moved one project: runs and spend by source, scout drafts and triage, other commits, and changes to the committed plan |
 | `helmraiser progress --write [<repo>] [--json] [--data-dir PATH]` | Writes project progress pages, refreshes architecture maps and, without `<repo>`, writes a daily overview |
 | `helmraiser architecture <repo> [--json\|--html\|--check] [--data-dir PATH]` | Shows the project's [architecture map](#project-architecture) from committed Python or checks its file placement |
+| `helmraiser structure-note <run> [--json] [--data-dir PATH]` | Writes a [structure note](#structure-notes) and before-and-after pictures for a qualifying landed run |
 | `helmraiser preflight <repo> [--no-wait] [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
 | `helmraiser ledger compact [--no-vacuum] [--no-run-files] [--json] [--data-dir PATH]` | Manually slims stored pi tool results and vacuums the ledger with the worker stopped (see [Compacting the ledger](#compacting-the-ledger)) |
@@ -3088,12 +3089,14 @@ Issues show the first word of each status without Markdown marks, with the full 
 when there is more. HTML omits a reported or dropped draft if its task ID already appears in a
 landing in that window. The text report, JSON lists and headline decision counts are not filtered.
 
-Below a landed run, text and HTML list new connections, removed connections, new dependencies,
-new files and removed files, omitting empty categories. In HTML the note stays visible when the
-run's details are closed. A new connection that makes the imports go both ways says
-“these two now depend on each other”. Each file shows its part name in brackets (or `[unplaced]`),
-with up to five files per list followed by `and N more` if needed. If the comparison is unavailable,
-the report shows one `Structure unavailable: <reason>` line, muted in HTML. A null result has no note.
+Below a landed run, text and HTML show the saved structure note's title and explanation when
+available. Project HTML also draws its before-and-after pictures. The structure facts follow:
+new connections, removed connections, new dependencies, new files and removed files, omitting empty
+categories. Notes and facts stay visible when the run's details are closed. A new connection that
+makes the imports go both ways says “these two now depend on each other”. Each file shows its part
+name in brackets (or `[unplaced]`), with up to five files per list followed by `and N more` if needed.
+If the comparison is unavailable, the report shows one `Structure unavailable: <reason>` line,
+muted in HTML. A null comparison adds no facts.
 
 A run is labelled `scout` if its task snapshot's `source` starts with `scout`; scout tasks
 are all queued by hand today. Other runs are labelled `manual`.
@@ -3108,10 +3111,11 @@ The live JSON object has these fields:
   `drafts_auto_closed`, not `drafts_dropped`. Run spend includes failed and ongoing work
   and counts plan cost at run start, iteration cost at iteration end (or start), and
   remaining run cost at run end (or start), or at the start of the latest iteration if
-  it is unfinished. It excludes batch and triage spend. Triage sessions and their
+  it is unfinished. It excludes batch, triage and structure note spend. Triage sessions and their
   recorded cost are counted separately by session start time.
 - `landed`: newest landing first, with `{run_id, task_id, title, source, why, cost_usd,
-  review_rounds, pr_url, files_changed, insertions, deletions, landed_at, structure}`. `landed_at` is the
+  review_rounds, pr_url, files_changed, insertions, deletions, landed_at, structure, structure_note}`.
+  `landed_at` is the
   landing time in UTC ISO 8601. A locally merged run uses its end time. A PR landing needs
   a current `landed` run and a successful latest `land`
   attempt not superseded by rework; it uses the merge event time, not delivery time.
@@ -3139,6 +3143,12 @@ The live JSON object has these fields:
   - `dependencies_added`: sorted distribution names newly listed in `[project].dependencies`
     or `[project.optional-dependencies]` in the root `pyproject.toml`. Names are lowercased and
     runs of `-`, `_`, and `.` become `-`; version-only changes do not count.
+
+  `structure_note` is the latest checked successful note for this run, or `null` if there is none.
+  It is `{title, text, before, after}`. Each picture has `boxes` (`{id, name, detail, at, new}`,
+  with `at` a zero-based `[column, row]`) and `arrows` (`{from, to, label, new}`, using box IDs).
+  A failed attempt does not hide an earlier success. A note saved after the reporting window still
+  describes a landing inside it. The internal weekly trend rows do not include notes.
 - `in_flight`: `{run_id, title, source, status, pending}` for current nonterminal runs,
   regardless of age. `pending` is the pending approval kind or `null`. An open PR whose
   run is already terminal is not in flight or counted as landed just for being open.
@@ -3224,9 +3234,10 @@ even if the window would now be quiet.
 After the project pages, `progress --write` without `<repo>` also publishes
 `<data-dir>/reports/overview-<YYYY-MM-DD>.html` for the previous UTC day. A repository-scoped
 command writes no overview. If another overview write is in progress, the attempt reports an
-error without waiting. Daily, weekly and overview pages show the same structure note below each
-landed run and reuse the comparison within one publication pass. Existing dated pages are kept
-without rebuilding them. `<data-dir>/reports/index.html` is a copy of the newest overview by report date, even if
+error without waiting. Daily, weekly and overview pages show the same explanation and facts below
+landed runs and reuse structure comparisons within one publication pass. Only the daily and weekly
+project pages draw the pictures. Existing dated pages are kept without rebuilding them.
+`<data-dir>/reports/index.html` is a copy of the newest overview by report date, even if
 writes finish out of order across UTC midnight. A missing or older index is repaired from
 that newest page.
 
@@ -3327,6 +3338,40 @@ Each directed file pair counts once, grouped by the two parts involved. The acti
 number of runs that landed in the seven days through the report time and touched the part in their
 own Git range.
 Each run counts once per part; ranges that could not be read are reported separately.
+
+### Structure notes
+
+```bash
+helmraiser structure-note <run> [--json] [--data-dir PATH]
+```
+
+Run this by hand after landing. It attempts a note only if the run added or removed a connection
+between parts or added a direct dependency. File additions or removals alone, and changes with no
+committed map, are skips. An unknown run, a run that has not landed, an unpicked experiment pair,
+or unavailable structure data is an error.
+
+The prompt uses the same run-owned Git endpoints as the progress facts, not the current branch tip
+or checkout edits. It contains part names and summaries from the run's last committed map, the
+structure facts, the ledger task snapshot's body, and the patch for changed regular Python files
+under the map's source directories and the root `pyproject.toml`. The task body and patch are
+redacted using known values from the task's declared environment. The patch is cut at 60,000
+characters after redaction, and the prompt says when that happened.
+
+There is one Pi attempt using the project's configured `review` profile, not the run's recorded
+model or the task's override. The command skips a held provider or one at or above `stop_at`.
+The session runs for at most five minutes in a private temporary directory with the intake sandbox
+policy, no tools, skills, saved session or context files. A quota error holds the provider as in
+scout triage. A Pi usage contract error pauses queue dispatch, without changing the landed run.
+
+Every attempt appends one `structure_note` run event from `helmraiser` with `outcome` (`succeeded`
+or `failed`), `model`, `cost_usd`, `tokens_in`, `tokens_out`, and either a checked `note` or an
+`error`. An invalid reply is a failed attempt; the raw reply is not saved. Note spend stays in that
+event and is not run spend. The run's status, verdict and cost are unchanged. A skip or refusal
+before the attempt records no event.
+
+Exit 0 means success or a reported skip; a refusal or failed attempt exits nonzero. Text output
+prints the title and explanation, or the skip/error reason. `--json` returns one object: `run_id`
+plus the attempt payload (or `outcome: "skipped"` and `reason`), or an `error` on refusal.
 
 ### Compacting the ledger
 

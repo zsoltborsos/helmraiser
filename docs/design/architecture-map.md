@@ -7,8 +7,9 @@ this repository. Follows [Progress pages](progress-pages.md) and uses the same l
 
 - **A map per project:** the main parts, one line on what each does, how work flows between them,
   and which parts the week's landed changes touched.
-- **A change note**, only when a landed run changed the structure: what changed, in two or three
-  sentences, with a small before-and-after picture.
+- **A structure note**, for a qualifying landed run: what changed, in two to four sentences, with
+  small before-and-after pictures on project progress pages. The overview keeps the explanation
+  without the pictures.
 
 ## Parts are named, not guessed
 
@@ -42,10 +43,11 @@ is easy to miss in review.
 ## Who writes the words
 
 The facts and the map need no model. The sentences and the before-and-after picture do: the
-picture shows ideas, such as a lock or an hourly check, that imports do not. One short, separate `pi`
-session writes both after the run has landed, and only when rule 1, 3 or 4 fires. It is separate from
-the reviewer so that it cannot affect a verdict. It returns boxes and arrows as data, Helmraiser
-checks them against limits and draws them, and an invalid answer leaves the note with facts only.
+picture shows ideas, such as a lock or an hourly check, that imports do not. Run
+[`helmraiser structure-note <run>`](../reference.md#structure-notes) by hand after landing. It starts
+one short, separate Pi session only when rule 1 or 3 applies. This session cannot affect the
+reviewer's verdict. It returns boxes and arrows as data; Helmraiser checks them and draws them.
+An invalid answer leaves the earlier successful note visible, or only the facts if there is none.
 
 ## Order
 

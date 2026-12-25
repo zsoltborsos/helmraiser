@@ -262,6 +262,7 @@ def write_progress_overview(
     now: float | None = None,
     scope: Callable[[str], bool] | None = None,
     projects: Sequence[str] | None = None,
+    structure_cache: StructureCache | None = None,
 ) -> dict[str, Any]:
     """Publish the previous UTC day's overview and index the newest dated page."""
     now = time.time() if now is None else now
@@ -281,7 +282,12 @@ def write_progress_overview(
 
                 html = render_progress_overview(
                     build_progress_overview(
-                        ledger, reports, now=now, scope=scope, projects=projects
+                        ledger,
+                        reports,
+                        now=now,
+                        scope=scope,
+                        projects=projects,
+                        structure_cache=structure_cache,
                     )
                 )
                 _write_page(reports, dated, html)

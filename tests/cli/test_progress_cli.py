@@ -15,13 +15,13 @@ from typer.testing import CliRunner
 
 from helmraiser.cli.app import app
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop import progress_write
+from helmraiser.loop import progress_write, structure_change
 from helmraiser.loop.progress import daily_progress_path
 from helmraiser.task.loader import parse_task
 from helmraiser.utils.markdown import serialize_frontmatter
 from tests.ledger.test_db import run_row
-from tests.loop.test_architecture import PART, _put
-from tests.loop.test_progress import _seed_run
+from tests.loop.test_architecture import PART, SECOND, _put
+from tests.loop.test_progress import _append_event_at, _seed_run
 
 runner = CliRunner()
 SECTIONS = ["Landed", "In flight", "Reported", "Dropped", "Other commits", "Plan"]
@@ -460,6 +460,53 @@ def _monday_with_sunday_commits(monkeypatch: pytest.MonkeyPatch, *projects: Path
     monkeypatch.setattr(time, "time", lambda: now)
     for project in projects:
         _commit(project, "Work in both windows", now - 86400, amend=True)
+
+
+def test_progress_write_compares_once_for_daily_weekly_and_overview(
+    tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_project
+    data_dir = tmp_path / "data"
+    _monday_with_sunday_commits(monkeypatch, repo)
+    sunday = int(time.time()) - 86400
+    _put(repo, "docs/architecture/map.toml", PART + SECOND)
+    _put(repo, "src/pkg/a.py", "pass\n")
+    _put(repo, "src/pkg/sub/b.py", "pass\n")
+    before = _commit(repo, "Establish parts", sunday + 1)
+    _put(repo, "src/pkg/a.py", "import src.pkg.sub.b\n")
+    after = _commit(repo, "Connect the parts", sunday + 2)
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        task = _task(ledger, repo, "connect", "Connect the parts")
+        _seed_run(
+            ledger, repo, "sunday-run", task, base_commit=before, head_commit=after, delivery="pr"
+        )
+        _append_event_at(ledger, "sunday-run", sunday + 3, "land", result="merged")
+
+    calls = []
+    real_compare = structure_change.compare_structure
+
+    def compare(repo: Path, base: str, tip: str) -> structure_change.StructureResult:
+        calls.append((repo, base, tip))
+        return real_compare(repo, base, tip)
+
+    monkeypatch.setattr(structure_change, "compare_structure", compare)
+    result = runner.invoke(app, ["progress", "--write", "--data-dir", str(data_dir), "--json"])
+    assert result.exit_code == 0, result.output
+    project, overview = json.loads(result.stdout)
+    assert project["project"] == str(repo) and project["error"] is None
+    assert overview["project"] is None and overview["error"] is None
+    _, daily, weekly = map(Path, project["written"])
+    dated, _ = map(Path, overview["written"])
+    assert (daily.name, weekly.name, dated.name) == (
+        "daily-2026-12-27.html",
+        "weekly-2026-W52.html",
+        "overview-2026-12-27.html",
+    )
+    for path in (daily, weekly, dated):
+        assert (
+            "run <code>sunday-run</code></p></div></details><p>New connection: First → Second</p>"
+        ) in path.read_text(encoding="utf-8")
+    assert calls == [(repo, before, after)]
 
 
 def test_progress_write_selected_data_dir_and_project(

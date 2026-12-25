@@ -8,10 +8,14 @@ import sqlite3
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import typer
 
 from helmraiser.cli import commands
+
+if TYPE_CHECKING:
+    from helmraiser.loop.structure_change import StructureCache
 
 
 def progress(
@@ -79,7 +83,10 @@ def _write_progress(repo: Path | None, data_dir: Path | None, *, as_json: bool) 
                 )
                 scope = ProjectScope.of([path if registered else Path(path).resolve()]).matches
             now = time.time()
-            results = write_progress_reports(ledger, directory, now=now, scope=scope)
+            structure_cache: StructureCache = {}
+            results = write_progress_reports(
+                ledger, directory, now=now, scope=scope, structure_cache=structure_cache
+            )
             if repo is None:
                 try:
                     results.append(
@@ -88,6 +95,7 @@ def _write_progress(repo: Path | None, data_dir: Path | None, *, as_json: bool) 
                             directory,
                             now=now,
                             projects=[entry["project"] for entry in results],
+                            structure_cache=structure_cache,
                         )
                     )
                 except Exception as exc:

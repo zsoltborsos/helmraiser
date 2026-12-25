@@ -179,24 +179,14 @@ package-health check outside the scout.
 
 ## Progress pages
 
-### T-63 Make the project progress pages easy to scan (`progress-project-pages-visual`)
-- Status: doing
-- Updated: 2026-12-25
-- Summary: Project pages get a chart, one line per change and folded detail; quiet days get no page.
-
-**Evidence:** a weekly page lists dozens of runs in full before its trend table. It reuses the
-overview page's styles.
-
-**Acceptance:** daily and weekly pages match the design, and nothing they show today is lost.
-
 ### T-64 Show a map of a project's main parts (`architecture-map-page`)
-- Status: next
+- Status: doing
 - Updated: 2026-12-25
 - Summary: A page per project shows its main parts, how they connect and where the week's changes went.
 
 **Evidence:** agreed by the owner from a mock-up on 2026-12-25
-([design](docs/design/architecture-map.md)). The brief is written; queue it after T-63 lands, whose
-styles and pages it builds on.
+([design](docs/design/architecture-map.md)). It builds on the styles and
+pages of the project progress pages.
 
 **Acceptance:** this repository's page is written daily from its code, and adding a source file
 without placing it on the map fails the suite.

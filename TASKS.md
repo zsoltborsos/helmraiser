@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-62
+Next free ID: T-65
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -176,3 +176,37 @@ practice, architecture and dependency health are not looked at.
 **Acceptance:** lenses `verification` (optional generic web research for current best
 practices) and `architecture` (with an import-graph summary as scout input), and a scheduled
 package-health check outside the scout.
+
+## Progress pages
+
+### T-62 Write one daily overview page for all projects (`progress-overview-page`)
+- Status: doing
+- Updated: 2026-12-25
+- Summary: One page a day shows what landed in every project, what it cost and what needs the owner.
+
+**Evidence:** each project has its own page and nothing says what needs a decision; the owner
+agreed the new look from a mock-up on 2026-12-25 ([design](docs/design/progress-pages.md)).
+
+**Acceptance:** the worker's daily pass writes the overview, and the "Needs you" items follow
+the design's rules.
+
+### T-63 Make the project progress pages easy to scan (`progress-project-pages-visual`)
+- Status: next
+- Updated: 2026-12-25
+- Summary: Project pages get a chart, one line per change and folded detail; quiet days get no page.
+
+**Evidence:** a weekly page lists dozens of runs in full before its trend table. Follows T-62,
+whose styles it reuses.
+
+**Acceptance:** daily and weekly pages match the design, and nothing they show today is lost.
+
+### T-64 Show each project's architecture and explain changes to it
+- Status: next
+- Updated: 2026-12-25
+- Summary: A map of each project's main parts, and a short illustrated note when a change alters them.
+
+**Evidence:** asked for by the owner on 2026-12-25. In a trial, reading the import links took
+under a second per project; of 102 recent landed tasks, 5 added a file and none changed how
+the main parts connect, so a change note must appear only when something changed.
+
+**Acceptance:** the owner agrees a mock-up of the map and of one change note before any build.

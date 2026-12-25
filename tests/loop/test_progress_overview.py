@@ -1,21 +1,26 @@
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from html import escape
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop import progress_overview
+from helmraiser.loop import progress, progress_overview
+from helmraiser.loop.progress import daily_progress_path
 from helmraiser.loop.progress_overview import (
     FailedScout,
     NeedsYou,
     ProjectOverview,
     UnavailableProject,
     build_progress_overview,
+    render_progress_overview,
 )
 from helmraiser.loop.progress_style import LandedDay
 from tests.loop.test_progress import _append_event_at, _commit_at, _seed_run, _seed_task
+from tests.loop.test_progress_html import _Page
 
 SNAPSHOT = datetime(2026, 12, 25, 12, 32, tzinfo=UTC)
 NOW = SNAPSHOT.timestamp()
@@ -226,3 +231,146 @@ def test_overview_collection_scope_and_windows(
     assert scouted.failed_scouts == [
         FailedScout("tests", datetime.fromtimestamp(START, UTC), "Failed at start")
     ]
+    html = render_progress_overview(data)
+    assert "Totals exclude projects with unavailable data." in html
+    assert f"Data unavailable: cannot use the primary Git checkout for {missing}" in html
+
+
+def test_overview_renders_sections_and_totals(
+    ledger: Ledger, tmp_project: Path, tmp_path: Path, git_init: Callable[[Path], None]
+) -> None:
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    git_init(sibling)
+    manual = _task(ledger, tmp_project, "manual")
+    _seed_run(ledger, tmp_project, "manual", manual, ended_at=START, cost_usd=1.125)
+    in_window = datetime.fromtimestamp(START, UTC).isoformat()
+    scout = _task(ledger, sibling, "scouted", source="scout-code", queued_at=START, status="landed")
+    _seed_run(ledger, sibling, "scouted", scout, ended_at=END - 1, cost_usd=2.125)
+    _append_event_at(ledger, "scouted", START, "review_feedback")
+    abandoned = _task(ledger, sibling, "Other work")
+    _seed_run(
+        ledger, sibling, "not-landed", abandoned, status="aborted", ended_at=START, cost_usd=0.625
+    )
+    _task(ledger, sibling, "kept", source="scout", reported_at=in_window, status="reported")
+    _task(ledger, tmp_project, "dropped", source="scout", dropped_at=in_window, status="dropped")
+    _task(
+        ledger,
+        sibling,
+        "closed",
+        source="scout",
+        status="dropped",
+        dropped_at=in_window,
+        closed_by="helmraiser",
+    )
+    for i, (project, outcome, cost, triage) in enumerate(
+        [(sibling, "failed", 0.375, 0.125), (tmp_project, "succeeded", 0.625, 0.25)]
+    ):
+        _scout(
+            ledger,
+            project,
+            f"spent-{i}",
+            lens="tests",
+            started_at=START,
+            ended_at=START + 60,
+            outcome=outcome,
+            cost_usd=cost,
+            error="Cannot open results" if outcome == "failed" else None,
+        )
+        ledger.create_triage_session(
+            {
+                "id": f"triage-{i}",
+                "scout_id": f"spent-{i}",
+                "project": str(project),
+                "model": "test/triage",
+                "started_at": START,
+                "cost_usd": triage,
+            }
+        )
+
+    page = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
+    assert _Page(page).headings == [
+        "2 changes landed in 2 projects.\n0 items need you.",
+        "Needs you",
+        "By project",
+        "Where the money went",
+        "What happened to the drafts",
+        "What landed",
+        "What went wrong",
+    ]
+    for fragment in (
+        "Thursday 24 December 2026",
+        "24 December 2026: 1 scout, 1 manual",
+        "found by scouts</dt><dd>1",
+        "needed no review fix</dt><dd>1 of 2",
+        "total spend</dt><dd>$5.25",
+        "$3.88</b>Run spend",
+        "$1.00</b>Scouts",
+        "$0.38</b>Draft triage",
+        "<b>1</b>Queued",
+        "<b>1</b>Reported",
+        "<b>1</b>Dropped",
+        "sibling: tests scout failed at Thursday 24 December 2026, 00:01 UTC — Cannot open results",
+        "Snapshot taken Friday 25 December 2026,\n12:32 UTC.",
+    ):
+        assert fragment in page
+    assert page.count('<details class="run">') == 2
+    assert "yesterday" not in page.lower()
+    assert "passed first time" not in page.lower()
+
+
+def test_overview_escapes_values_and_only_links_existing_daily_pages(
+    ledger: Ledger, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reports = tmp_path / "reports"
+    reports.mkdir(mode=0o700)
+    project = tmp_path / 'work #<project> "one"'
+    project.symlink_to(tmp_project, target_is_directory=True)
+    title, reason, summary = "Fix <title>", 'Avoid <reason> & "quotes".', "Try <task-summary>."
+    task = _task(ledger, project, "work", title=title, body=f"## Goal\n\n{reason}")
+    _seed_run(ledger, project, "run", task, ended_at=START)
+    (tmp_project / "TASKS.md").write_text(
+        f"## T-2 Try it\n- Status: waiting\n- Summary: {summary}\n"
+    )
+    _commit_at(tmp_project, "Waiting", START, amend=True)
+    daily = daily_progress_path(reports, str(project), DAY)
+    daily.parent.mkdir(mode=0o700)
+    daily.write_text("daily")
+    _task(ledger, tmp_project, "quiet")
+    other = daily_progress_path(reports, str(tmp_project), DAY)
+    other.parent.mkdir(mode=0o700)
+    other.with_name("weekly-2026-W51.html").write_text("weekly")
+    other.symlink_to(daily)
+
+    data = build_progress_overview(ledger, reports, now=NOW)
+
+    def no_reads(*args: object, **kwargs: object) -> Any:
+        pytest.fail("rendering must not read the filesystem, Git or ledger")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "lstat", no_reads)
+        m.setattr(Path, "open", no_reads)
+        m.setattr(progress, "_run_git", no_reads)
+        m.setattr(ledger, "_get_conn", no_reads)
+        html = render_progress_overview(data)
+    for value in (str(project), title, reason, summary):
+        assert escape(value) in html
+    page = _Page(html)
+    assert {tag for tag, _ in page.tags}.isdisjoint(
+        {"project", "reason", "task-summary", "img", "script"}
+    )
+    assert page.links == [("a", quote(daily.relative_to(reports).as_posix()))]
+    assert "%20%23" in (page.links[0][1] or "")
+    assert "0 changes landed" in html
+
+
+def test_overview_renders_empty_day(ledger: Ledger, tmp_path: Path) -> None:
+    html = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
+    assert "0 changes landed in 0 projects." in html
+    assert "Nothing needs your attention." in html
+    assert "No active projects in scope." in html
+    assert "No changes landed on this date." in html
+    assert "What went wrong" not in html
+    assert html.count('<rect class="z"') == 7
+    assert "Friday 18 December 2026: 0 scout, 0 manual" in html
+    assert "Thursday 24 December 2026: 0 scout, 0 manual" in html

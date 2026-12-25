@@ -1,4 +1,4 @@
-"""Collect a daily overview of the projects in scope."""
+"""Collect and render a daily overview of the projects in scope."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import sqlite3
 import stat
 import subprocess
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -15,7 +16,14 @@ from urllib.parse import quote
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop.progress import _source, build_progress, daily_progress_path, progress_projects
-from helmraiser.loop.progress_style import LandedDay
+from helmraiser.loop.progress_style import (
+    LandedDay,
+    _text,
+    day_bars,
+    document,
+    full_date,
+    landed_item,
+)
 from helmraiser.utils.markdown import parse_frontmatter
 
 
@@ -206,3 +214,139 @@ def build_progress_overview(
         except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
             rows.append(UnavailableProject(project, str(exc) or type(exc).__name__))
     return ProgressOverview(day, snapshot, rows)
+
+
+def _project_name(project: str) -> str:
+    return _text(Path(project).name or project)
+
+
+def _count(count: int, singular: str) -> str:
+    return f"{count} {singular}{'' if count == 1 else 's'}"
+
+
+def _headline(
+    day: date, projects: list[ProjectOverview], attention_count: int, total_spend: float
+) -> str:
+    scout: Counter[date] = Counter()
+    manual: Counter[date] = Counter()
+    for project in projects:
+        for row in project.days:
+            scout[row.day] += row.scout
+            manual[row.day] += row.manual
+    dates = [day - timedelta(days=offset) for offset in range(6, -1, -1)]
+    chart = day_bars([LandedDay(date, scout[date], manual[date]) for date in dates])
+    landed = [run for project in projects for run in project.landed]
+    no_fix = sum(run["review_rounds"] == 0 for run in landed)
+    project_count = sum(bool(project.landed) for project in projects)
+    attention = "item needs" if attention_count == 1 else "items need"
+    return f"""<header class="band top"><div class="in hero"><div>
+<p class="date">{_text(full_date(day))}</p>
+<h1>{_count(len(landed), 'change')} landed in {_count(project_count, 'project')}.
+{attention_count} {attention} you.</h1>
+<dl class="nums"><div><dt>found by scouts</dt><dd>{scout[day]}</dd></div>
+<div><dt>needed no review fix</dt><dd>{no_fix} of {len(landed)}</dd></div>
+<div><dt>total spend</dt><dd>${total_spend:.2f}</dd></div></dl></div>
+<div>{chart}<p class="key"><i class="s" aria-hidden="true"></i>Scout
+<i class="m" aria-hidden="true"></i>Manual</p></div></div></header>"""
+
+
+def _needs_you(items: list[tuple[str, NeedsYou]]) -> str:
+    rows = "".join(
+        f'<li><b title="{_text(project)}">{_project_name(project)}: {_text(item.title)}</b>'
+        f"{_text(item.detail)}</li>"
+        for project, item in items
+    )
+    return f"<ul>{rows}</ul>" if rows else "<p>Nothing needs your attention.</p>"
+
+
+def _by_project(projects: list[ProjectOverview | UnavailableProject]) -> str:
+    if not projects:
+        return "<p>No active projects in scope.</p>"
+    rows = [
+        '<div class="proj head" aria-hidden="true"><span>Project</span><span>Last 7 days</span>'
+        "<span>That day</span><span>Run spend</span></div>"
+    ]
+    if any(isinstance(project, UnavailableProject) for project in projects):
+        rows.append('<p class="mute">Totals exclude projects with unavailable data.</p>')
+    for project in projects:
+        name = f'<strong title="{_text(project.project)}">{_project_name(project.project)}</strong>'
+        if isinstance(project, UnavailableProject):
+            rows.append(
+                f'<div class="proj">{name}<span class="error">'
+                f"Data unavailable: {_text(project.error)}</span></div>"
+            )
+            continue
+        content = (
+            f"{name}<span>{day_bars(project.days, compact=True)}</span>"
+            f"<span><b>{_count(len(project.landed), 'change')} landed</b><br>"
+            f'<span class="mute">{project.reported} reported, {project.dropped} dropped</span></span>'
+            f'<span aria-label="Run spend: ${project.run_spend:.2f}">${project.run_spend:.2f}</span>'
+        )
+        if project.daily_href is None:
+            rows.append(f'<div class="proj">{content}</div>')
+        else:
+            rows.append(f'<a class="proj" href="{_text(project.daily_href)}">{content}</a>')
+    return "\n".join(rows)
+
+
+def _landed(projects: list[ProjectOverview]) -> str:
+    groups = [
+        f'<h3 title="{_text(project.project)}">{_project_name(project.project)}</h3>'
+        + "\n".join(map(landed_item, project.landed))
+        for project in projects
+        if project.landed
+    ]
+    if not groups:
+        return "<p>No changes landed on this date.</p>"
+    return '<p class="mute">Open a line for the reason, size and pull request.</p>' + "\n".join(
+        groups
+    )
+
+
+def _scout_failures(projects: list[ProjectOverview]) -> str:
+    rows = []
+    for project in projects:
+        for scout in project.failed_scouts:
+            ended = f"{full_date(scout.ended_at)}, {scout.ended_at:%H:%M} UTC"
+            error = f" — {_text(scout.error)}" if scout.error else ""
+            rows.append(
+                f'<li title="{_text(project.project)}">{_project_name(project.project)}: '
+                f"{_text(scout.lens)} scout failed at {_text(ended)}{error}</li>"
+            )
+    return f'<ul class="list">{"".join(rows)}</ul>' if rows else ""
+
+
+def render_progress_overview(data: ProgressOverview) -> str:
+    """Render the collected overview without reading the ledger or filesystem."""
+    projects = [row for row in data.projects if isinstance(row, ProjectOverview)]
+    items = [(project.project, item) for project in projects for item in project.needs_you]
+    runs = sum(project.run_spend for project in projects)
+    scouts = sum(project.scout_spend for project in projects)
+    triage = sum(project.triage_spend for project in projects)
+    failed = _scout_failures(projects)
+    failure_section = (
+        f'<section class="band soft"><div class="in"><h2>What went wrong</h2>{failed}</div></section>'
+        if failed
+        else ""
+    )
+    return document(
+        f"Helmraiser daily overview — {full_date(data.day)}",
+        f"""<main>
+{_headline(data.day, projects, len(items), runs + scouts + triage)}
+<section class="band call"><div class="in"><h2>Needs you</h2>{_needs_you(items)}</div></section>
+<section class="band"><div class="in"><h2>By project</h2>{_by_project(data.projects)}</div></section>
+<div class="band soft"><div class="in two">
+<section><h2>Where the money went</h2><div class="stack">
+<div><b>${runs:.2f}</b>Run spend</div><div><b>${scouts:.2f}</b>Scouts</div>
+<div><b>${triage:.2f}</b>Draft triage</div></div></section>
+<section><h2>What happened to the drafts</h2><div class="stack">
+<div><b>{sum(project.queued for project in projects)}</b>Queued</div>
+<div><b>{sum(project.reported for project in projects)}</b>Reported</div>
+<div><b>{sum(project.dropped for project in projects)}</b>Dropped</div></div></section>
+</div></div>
+<section class="band"><div class="in"><h2>What landed</h2>{_landed(projects)}</div></section>
+{failure_section}
+</main>
+<footer class="band"><p class="in note">Snapshot taken {_text(full_date(data.snapshot))},
+{data.snapshot:%H:%M} UTC.</p></footer>""",
+    )

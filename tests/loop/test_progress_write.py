@@ -491,6 +491,42 @@ def test_write_overview_and_repair_index(
     assert (dated.read_bytes(), dated.stat().st_mtime_ns) == (archived, mtime)
 
 
+def test_out_of_order_overview_writes_keep_index_on_newest_day(
+    ledger: Ledger, data_dir: Path
+) -> None:
+    reports = data_dir / "reports"
+    older = reports / "overview-2021-01-02.html"
+    newest = reports / "overview-2021-01-03.html"
+    index = reports / "index.html"
+    midnight = MONDAY.timestamp()
+
+    # The pass started after midnight reaches the publication lock first.
+    first = write_progress_overview(ledger, data_dir, now=midnight)
+    assert first["written"] == [str(newest), str(index)] and first["error"] is None
+    snapshot = newest.read_bytes()
+    assert index.read_bytes() == snapshot
+    assert write_progress_overview(ledger, data_dir, now=midnight - 1) == {
+        "project": None,
+        "written": [str(older)],
+        "skipped": [str(index)],
+        "error": None,
+    }
+    assert b"Saturday 2 January 2021" in older.read_bytes()
+    assert index.read_bytes() == newest.read_bytes() == snapshot
+
+    # Repair from the newest dated regular file, not the last write or a lookalike.
+    index.unlink()
+    (reports / "overview-2021-01-04.html").symlink_to(older)
+    (reports / "overview-2021-02-31.html").write_text("not a report")
+    assert write_progress_overview(ledger, data_dir, now=midnight - 1) == {
+        "project": None,
+        "written": [str(index)],
+        "skipped": [str(older)],
+        "error": None,
+    }
+    assert index.read_bytes() == snapshot
+
+
 def test_overview_serializes_collection_and_both_publications(
     ledger: Ledger, data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

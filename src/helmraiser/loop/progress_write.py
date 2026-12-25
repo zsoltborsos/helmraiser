@@ -10,7 +10,7 @@ import subprocess
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from os import stat_result
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -140,6 +140,21 @@ def _page_stat(path: Path) -> stat_result | None:
     return info
 
 
+def _index_source(dated: Path, info: stat_result | None) -> tuple[Path, stat_result | None]:
+    """Choose by report date, not write order. None means use the just-rendered HTML."""
+    for page in dated.parent.iterdir():
+        if page.name <= dated.name or not page.match("overview-????-??-??.html"):
+            continue
+        try:
+            date.fromisoformat(page.stem.removeprefix("overview-"))
+        except ValueError:
+            continue
+        candidate = page.lstat()
+        if stat.S_ISREG(candidate.st_mode):
+            dated, info = page, candidate
+    return dated, info
+
+
 @contextmanager
 def _overview_lock(reports: Path) -> Iterator[None]:
     _private_dir(reports, create=True)
@@ -161,7 +176,7 @@ def write_progress_overview(
     scope: Callable[[str], bool] | None = None,
     projects: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Publish the previous UTC day's overview and keep an index copy of it."""
+    """Publish the previous UTC day's overview and index the newest dated page."""
     now = time.time() if now is None else now
     day = datetime.fromtimestamp(now, UTC).date() - timedelta(days=1)
     reports = data_dir / "reports"
@@ -187,12 +202,14 @@ def write_progress_overview(
             else:
                 result["skipped"].append(str(dated))
 
+            # A pass for the next UTC day may have acquired the lock first.
+            source, source_info = _index_source(dated, dated_info)
             index_info = _page_stat(index)
-            if dated_info is not None:
-                if index_info is not None and index_info.st_mtime_ns >= dated_info.st_mtime_ns:
+            if source_info is not None:
+                if index_info is not None and index_info.st_mtime_ns >= source_info.st_mtime_ns:
                     result["skipped"].append(str(index))
                     return result
-                with dated.open(encoding="utf-8", newline="") as saved:
+                with source.open(encoding="utf-8", newline="") as saved:
                     html = saved.read()
             _write_page(reports, index, html)
             result["written"].append(str(index))

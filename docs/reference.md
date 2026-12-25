@@ -3174,11 +3174,11 @@ that sum is zero. Automatic closures are excluded because they were already coun
 reported.
 
 After the project pages, `progress --write` without `<repo>` also publishes
-`<data-dir>/reports/overview-<YYYY-MM-DD>.html` for the previous UTC day and copies it to
-`<data-dir>/reports/index.html`. A repository-scoped command writes no overview. A saved dated
-overview is kept without rebuilding; if the index is missing or older than the dated page,
-it is repaired from that page. Manual and worker overview writes are serialized so they
-cannot replace each other's dated snapshot.
+`<data-dir>/reports/overview-<YYYY-MM-DD>.html` for the previous UTC day. A repository-scoped
+command writes no overview. Manual and worker overview writes are serialized and keep saved
+dated pages without rebuilding them. `<data-dir>/reports/index.html` is a copy of the newest
+overview by report date, even if writes finish out of order across UTC midnight. A missing
+or older index is repaired from that newest page.
 
 The overview is self-contained and records the UTC snapshot date and time. It shows a
 seven-day chart of scout and manual landings, counts of changes and of landed runs that

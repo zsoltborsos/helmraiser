@@ -118,7 +118,7 @@ def test_writer_uses_stored_symlink_key_for_ledger_activity(
     }
     for path in (daily, weekly):
         page = path.read_text(encoding="utf-8")
-        assert f"<strong>{registered}</strong>" in page
+        assert f'<p class="note">{registered}</p>' in page
         assert "registered-work" in page
         assert "other-project-work" not in page
         assert "Git activity in the primary checkout" in page

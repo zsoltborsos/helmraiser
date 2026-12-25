@@ -1,3 +1,4 @@
+import re
 from copy import deepcopy
 from dataclasses import replace
 from datetime import date, timedelta
@@ -170,49 +171,71 @@ def test_progress_html_sections_and_content(report: dict[str, Any]) -> None:
     assert "@media (prefers-color-scheme: dark)" in html
     assert "@media print" in html
     assert page.headings == [
-        "Project progress",
-        "Landed",
+        "project: 2 landed",
+        "What landed",
         "In flight",
-        "Reported",
+        "Issues and tasks that changed",
+        "Kept for later",
         "Dropped",
-        "Other commits",
-        "Plan",
-        "Triage",
     ]
     assert page.links == [("a", PR_URL)]
-    assert f"<code>{report['drafts']['reported'][0]['promote_command']}</code>" in html
-    # Check that the content stays in report order, including rows within a section.
-    text = " ".join("".join(page.text).split())
     fragments = [
-        "/work/project 24h: 2026-12-20 00:00 to 2026-12-21 00:00 (UTC)",
-        "Drafts: 5 proposed, 2 queued by hand, 1 reported, 1 dropped, 1 closed automatically",
-        "Runs: 2 landed, 1 in flight",
+        "24h: 2026-12-20 00:00 to 2026-12-21 00:00 (UTC)",
+        '<p class="note">/work/project</p>',
         "Run spend: manual $0.1000, scout $0.2000",
+        "Drafts: 5 proposed, 2 queued by hand, 1 reported, 1 dropped, 1 closed automatically",
+        "1 in flight",
         "Triage: 3 sessions, $0.2500",
-        "[scout] Build progress (scout-run) $0.2000, review rounds: 2, files changed: 3, +8/-4",
-        "Why: See what moved.",
-        f"PR: {PR_URL}",
-        "[manual] Document progress (manual-run) $0.1000, review rounds: 1, diff unavailable",
-        "[manual] Review the guide (pending-run) — awaiting_approval; pending merge approval",
-        "Write a follow-up — Wait for owner input",
-        "helmraiser drafts promote project/follow-up",
-        "Duplicate idea (duplicate) — Already done",
-        "Unwanted idea (unwanted) (closed automatically) — Past the limit",
-        "abcdef012345 Update the plan independently — 2026-12-20 18:30 UTC",
+        "<h2>What landed</h2>",
+        "<span>Build progress</span>",
+        "<span>Document progress</span>",
+        "<h2>In flight</h2>",
+        "<h2>Issues and tasks that changed</h2>",
         "added: T-2 Schedule the report",
         "removed: T-1 Ship the report",
         "opened: KI-2 Wrong total (open)",
-        "KI-1 Missing total: open -> fixed",
-        "Triage agreement to date: 3/4 (75.0%); gate held: 2; queue on wrong: 1",
+        "KI-1 Missing total: open -&gt; fixed",
+        "<strong>Write a follow-up</strong> — Wait for owner input",
+        "<strong>Duplicate idea</strong> (duplicate) — Already done",
+        "<strong>Unwanted idea</strong> (unwanted) (closed automatically) — Past the limit",
+        "<summary>Other commits</summary>",
+        "<summary>Triage agreement</summary>",
     ]
+    reading_order = " ".join(html.split())
     cursor = 0
     for fragment in fragments:
-        pos = text.find(fragment, cursor)
+        pos = reading_order.find(fragment, cursor)
         assert pos >= cursor, fragment
         cursor = pos + len(fragment)
-    assert text.count("Why:") == 1
-    assert text.count("PR:") == 1
-    assert "Nothing moved" not in text
+    folds = re.findall(
+        r'<details(?: class="run")?><summary>(.*?)</summary>(.*?)</details>', html, re.S
+    )
+    scout, manual, pending, promote, commits, triage = folds
+    assert scout[0] == '<b class="tag s">scout</b><span>Build progress</span><em>$0.20</em>'
+    assert "Why: See what moved." in scout[1]
+    assert "$0.2000 · Review rounds: 2 · 3 files, +8 −4 · run <code>scout-run</code>" in scout[1]
+    assert f'PR: <a href="{PR_URL}">{PR_URL}</a>' in scout[1]
+    assert manual[0] == '<b class="tag m">manual</b><span>Document progress</span><em>$0.10</em>'
+    assert (
+        "$0.1000 · Review rounds: 1 · diff unavailable · run <code>manual-run</code>" in manual[1]
+    )
+    assert pending[0] == (
+        '<b class="tag m">manual</b>'
+        "<span>Review the guide — awaiting_approval; pending merge approval</span>"
+    )
+    assert "<code>pending-run</code>" in pending[1]
+    assert promote[0] == "Promote this draft"
+    assert f"<code>{report['drafts']['reported'][0]['promote_command']}</code>" in promote[1]
+    assert commits[0] == "Other commits"
+    assert (
+        "<code>abcdef012345</code> Update the plan independently — 2026-12-20 18:30 UTC"
+        in commits[1]
+    )
+    assert triage[0] == "Triage agreement"
+    assert "Triage agreement to date: 3/4 (75.0%); gate held: 2; queue on wrong: 1" in triage[1]
+    assert html.count("Why:") == 1
+    assert html.count("PR:") == 1
+    assert "Nothing moved" not in html
 
 
 def test_progress_html_escapes_values_and_limits_links(report: dict[str, Any]) -> None:
@@ -264,7 +287,7 @@ def test_progress_html_invalid_pr_is_not_a_link(report: dict[str, Any], url: str
     report["landed"][0]["pr_url"] = url
     html = render_progress_html(report)
     page = _Page(html)
-    assert f"<p>PR: {escape(url, quote=True)}</p>" in html
+    assert f" · PR: {escape(url, quote=True)}</p>" in html
     assert not page.links
     assert all(tag != "a" for tag, _ in page.tags)
 
@@ -283,13 +306,13 @@ def test_progress_html_empty_window(report: dict[str, Any], with_triage: bool) -
     )
     html = render_progress_html(report)
     page = _Page(html)
-    assert page.headings == (
-        ["Project progress", "Triage"] if with_triage else ["Project progress"]
-    )
+    assert page.headings == ["project: 0 landed"]
     assert html.count("<p>Nothing moved in the window.</p>") == 1
     assert not page.links
     if with_triage:
-        assert html.index("Nothing moved in the window.") < html.index("<h2>Triage</h2>")
+        assert html.index("Nothing moved in the window.") < html.index(
+            "<summary>Triage agreement</summary>"
+        )
         assert "Triage agreement to date: 0/0 (n/a); gate held: 0; queue on wrong: 0" in html
     else:
         assert "Triage agreement to date" not in html
@@ -305,9 +328,9 @@ def test_progress_html_historical_trend(report: dict[str, Any]) -> None:
     html = render_progress_html(report, trend=[day, tomorrow])
 
     assert report == original
-    assert "Runs: 2 landed</p>" in html
+    assert "<h1>project: 2 landed</h1>" in html
     assert "in flight" not in html.lower()
-    assert _Page(html).headings[-2:] == ["Triage", "Weekly trend"]
+    assert html.index("<summary>Triage agreement</summary>") < html.index("<h2>Weekly trend</h2>")
     for heading in (
         "UTC date",
         "Runs landed",
@@ -359,8 +382,8 @@ def test_shared_landed_item(report: dict[str, Any]) -> None:
     page = _Page(html)
     assert page.tags[0] == ("details", {"class": "run"})
     assert "<span>Fix &lt;title&gt;</span><em>$0.20</em></summary>" in html
-    assert "<p>Check &lt;reason&gt;</p>" in html
-    assert "Review rounds: 2 · 3 files, +8 −4" in html
+    assert "<p>Why: Check &lt;reason&gt;</p>" in html
+    assert "$0.2000 · Review rounds: 2 · 3 files, +8 −4" in html
     assert "<code>full&lt;id&gt;</code> · PR: file:///pr" in html
     assert not page.links
     assert "diff unavailable" in landed_item(report["landed"][1])

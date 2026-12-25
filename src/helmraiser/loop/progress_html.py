@@ -2,61 +2,13 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
 
-from helmraiser.loop.progress_style import _pr_link, _text
-
-_STYLE = """
-  :root {
-    color-scheme: light dark;
-    --paper: #fafafa;
-    --ink: #20252b;
-    --muted: #4d5864;
-    --rule: #cbd2d9;
-    --link: #0759a5;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --paper: #171a1f;
-      --ink: #e7ecf1;
-      --muted: #b8c4d0;
-      --rule: #55616d;
-      --link: #91caff;
-    }
-  }
-  body {
-    max-width: 74ch;
-    margin: 2rem auto;
-    padding: 0 1rem;
-    font: 1rem/1.5 system-ui, sans-serif;
-    background: var(--paper);
-    color: var(--ink);
-    overflow-wrap: anywhere;
-  }
-  header { padding-bottom: 1rem; border-bottom: 1px solid var(--rule); }
-  h1, h2 { line-height: 1.2; }
-  h1 { margin: 0 0 0.5rem; }
-  h2 { margin: 1.5rem 0 0.5rem; }
-  p { margin: 0.35rem 0; }
-  .window, .detail { color: var(--muted); }
-  ul { margin: 0; padding-inline-start: 1.4rem; }
-  li + li { margin-top: 0.65rem; }
-  a { color: var(--link); }
-  .trend { overflow-x: auto; }
-  table { border-collapse: collapse; min-width: 46rem; font-size: 0.9rem; }
-  th, td { padding: 0.4rem; border-bottom: 1px solid var(--rule); text-align: right; }
-  th:first-child, td:first-child { text-align: left; white-space: nowrap; }
-  @media print {
-    :root { color-scheme: light; }
-    body { max-width: none; margin: 0; padding: 0; background: #fff; }
-    body, .window, .detail, a { color: #000; }
-    h1, h2 { break-after: avoid; }
-  }
-"""
+from helmraiser.loop.progress_style import _text, document, landed_item
 
 
 def _minute(timestamp: str) -> str:
@@ -66,61 +18,59 @@ def _minute(timestamp: str) -> str:
 def _headline(data: dict[str, Any]) -> str:
     h = data["headline"]
     window = data["window"]
-    spend = ", ".join(f"{source} ${cost:.4f}" for source, cost in h["cost_by_source_usd"].items())
-    in_flight = f", {_text(h['runs_in_flight'])} in flight" if "runs_in_flight" in h else ""
-    return f"""<header>
-<h1>Project progress</h1>
-<p><strong>{_text(data['project'])}</strong></p>
-<p class="window">{_text(window['since'])}: {_minute(window['from'])} to {_minute(window['to'])} (UTC)</p>
-<p>Drafts: {_text(h['drafts_proposed'])} proposed, {_text(h['drafts_queued_by_hand'])} queued by hand,
+    project = data["project"]
+    by_source = h["cost_by_source_usd"]
+    spend = ", ".join(f"{source} ${cost:.4f}" for source, cost in by_source.items())
+    in_flight = (
+        f'<p class="note">{_text(h["runs_in_flight"])} in flight</p>'
+        if "runs_in_flight" in h
+        else ""
+    )
+    return f"""<header class="band top"><div class="in hero"><div>
+<p class="date">{_text(window['since'])}: {_minute(window['from'])} to {_minute(window['to'])} (UTC)</p>
+<p class="note">{_text(project)}</p>
+<h1>{_text(Path(project).name or project)}: {_text(h['runs_landed'])} landed</h1>
+<dl class="nums"><div><dt>Run spend in the window</dt><dd>${sum(by_source.values()):.2f}</dd></div></dl>
+<p class="note">Run spend: {_text(spend)}</p>
+<p class="note">Drafts: {_text(h['drafts_proposed'])} proposed, {_text(h['drafts_queued_by_hand'])} queued by hand,
 {_text(h['drafts_reported'])} reported, {_text(h['drafts_dropped'])} dropped,
 {_text(h['drafts_auto_closed'])} closed automatically</p>
-<p>Runs: {_text(h['runs_landed'])} landed{in_flight}</p>
-<p>Run spend: {_text(spend)}</p>
-<p>Triage: {_text(h['triage_sessions'])} sessions, ${_text(f"{h['triage_cost_usd']:.4f}")}</p>
-</header>"""
+{in_flight}
+<p class="note">Triage: {_text(h['triage_sessions'])} sessions, ${h['triage_cost_usd']:.4f}</p>
+</div></div></header>"""
 
 
-def _section(title: str, rows: Iterable[str]) -> str:
+def _band(content: str, *, soft: bool = False) -> str:
+    css = "band soft" if soft else "band"
+    return f'<div class="{css}"><div class="in">{content}</div></div>' if content else ""
+
+
+def _section(title: str, content: str) -> str:
+    return f"<section><h2>{_text(title)}</h2>\n{content}</section>" if content else ""
+
+
+def _list(rows: Iterable[str]) -> str:
     items = "\n".join(f"<li>{row}</li>" for row in rows)
-    if not items:
-        return ""
-    return f"<section>\n<h2>{_text(title)}</h2>\n<ul>\n{items}\n</ul>\n</section>"
+    return f'<ul class="list">\n{items}\n</ul>' if items else ""
 
 
-def _run_title(run: dict[str, Any]) -> str:
-    return (
-        f"[{_text(run['source'])}] <strong>{_text(run['title'])}</strong> "
-        f"(<code>{_text(run['run_id'])}</code>)"
-    )
-
-
-def _landed(run: dict[str, Any]) -> str:
-    diff = (
-        f"files changed: {run['files_changed']}, +{run['insertions']}/-{run['deletions']}"
-        if run["files_changed"] is not None
-        else "diff unavailable"
-    )
-    summary = f"${run['cost_usd']:.4f}, review rounds: {run['review_rounds']}, {diff}"
-    row = f'{_run_title(run)}<p class="detail">{_text(summary)}</p>'
-    if run["why"]:
-        why = re.sub(r"(?<!`)`([^`]+)`(?!`)", r"<code>\1</code>", _text(run["why"]))
-        row += f"<p>Why: {why}</p>"
-    if run["pr_url"]:
-        row += f"<p>PR: {_pr_link(run['pr_url'])}</p>"
-    return row
+def _fold(title: str, content: str) -> str:
+    return f"<details><summary>{_text(title)}</summary>\n{content}</details>" if content else ""
 
 
 def _in_flight(run: dict[str, Any]) -> str:
+    css = "s" if run["source"] == "scout" else "m"
     pending = f"; pending {run['pending']} approval" if run["pending"] else ""
-    return f"{_run_title(run)} — {_text(run['status'])}{_text(pending)}"
+    return (
+        f'<details class="run"><summary><b class="tag {css}">{_text(run["source"])}</b>'
+        f"<span>{_text(run['title'])} — {_text(run['status'])}{_text(pending)}</span></summary>"
+        f'<div><p class="mute">run <code>{_text(run["run_id"])}</code></p></div></details>'
+    )
 
 
 def _reported(draft: dict[str, Any]) -> str:
-    return (
-        f"<strong>{_text(draft['title'])}</strong> — {_text(draft['reason'])}"
-        f"<p><code>{_text(draft['promote_command'])}</code></p>"
-    )
+    promote = _fold("Promote this draft", f"<p><code>{_text(draft['promote_command'])}</code></p>")
+    return f"<strong>{_text(draft['title'])}</strong> — {_text(draft['reason'])}{promote}"
 
 
 def _dropped(draft: dict[str, Any]) -> str:
@@ -152,7 +102,7 @@ def _triage(triage: dict[str, Any] | None) -> str:
         f"Triage agreement to date: {triage['agreed']}/{triage['decided']} ({rate}); "
         f"gate held: {triage['gate_held']}; queue on wrong: {triage['queue_on_wrong']}"
     )
-    return f"<section>\n<h2>Triage</h2>\n<p>{_text(summary)}</p>\n</section>"
+    return _fold("Triage agreement", f"<p>{_text(summary)}</p>")
 
 
 @dataclass(frozen=True)
@@ -215,45 +165,43 @@ def render_progress_html(
 ) -> str:
     """Render the data returned by build_progress, without reading or writing files."""
     activity = "\n".join(
-        section
-        for section in (
-            _section("Landed", map(_landed, data["landed"])),
-            _section("In flight", map(_in_flight, data.get("in_flight", []))),
-            _section("Reported", map(_reported, data["drafts"]["reported"])),
-            _section("Dropped", map(_dropped, data["drafts"]["dropped"])),
-            _section(
-                "Other commits",
-                (
-                    f"<code>{_text(commit['sha'][:12])}</code> {_text(commit['subject'])}"
-                    f" — {_minute(commit['committed_at'])} UTC"
-                    for commit in data["other_commits"]
+        filter(
+            None,
+            (
+                _band(_section("What landed", "\n".join(map(landed_item, data["landed"])))),
+                _band(_section("In flight", "\n".join(map(_in_flight, data.get("in_flight", []))))),
+                _band(
+                    _section("Issues and tasks that changed", _list(_plan_items(data["plan"]))),
+                    soft=True,
+                ),
+                _band(
+                    _section("Kept for later", _list(map(_reported, data["drafts"]["reported"])))
+                ),
+                _band(_section("Dropped", _list(map(_dropped, data["drafts"]["dropped"])))),
+                _band(
+                    _fold(
+                        "Other commits",
+                        _list(
+                            f"<code>{_text(commit['sha'][:12])}</code> {_text(commit['subject'])}"
+                            f" — {_minute(commit['committed_at'])} UTC"
+                            for commit in data["other_commits"]
+                        ),
+                    ),
+                    soft=True,
                 ),
             ),
-            _section("Plan", _plan_items(data["plan"])),
         )
-        if section
     )
     content = "\n".join(
-        part
-        for part in (
-            activity or "<p>Nothing moved in the window.</p>",
-            _triage(data["triage"]),
-            _trend_table(trend) if trend is not None else "",
+        filter(
+            None,
+            (
+                activity or _band("<p>Nothing moved in the window.</p>"),
+                _band(_triage(data["triage"])),
+                _band(_trend_table(trend)) if trend is not None else "",
+            ),
         )
-        if part
     )
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Project progress — {_text(data['project'])}</title>
-<style>{_STYLE}</style>
-</head>
-<body>
-<main>
-{_headline(data)}
-{content}
-</main>
-</body>
-</html>"""
+    return document(
+        f"Project progress — {data['project']}", f"<main>\n{_headline(data)}\n{content}\n</main>"
+    )

@@ -255,7 +255,7 @@ def test_progress_json_and_text(
     html = runner.invoke(app, [*args, "--html"])
     assert html.exit_code == 0, html.output
     assert html.stdout.startswith("<!doctype html>")
-    assert "<strong>Build the report</strong>" in html.stdout
+    assert "<span>Build the report</span><em>$0.20</em></summary>" in html.stdout
     assert f'<a href="{url}">{url}</a>' in html.stdout
     assert "(unwanted) (closed automatically) — Closed by triage" in html.stdout
     assert not default_dir.exists()

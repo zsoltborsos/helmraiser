@@ -1,5 +1,6 @@
 """Shared, self-contained HTML elements for written progress pages."""
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -40,7 +41,7 @@ _STYLE = """
   h3 { font-size: 17px; margin: 24px 0 4px; }
   p { margin: 0 0 8px; }
   a { color: var(--link); }
-  .top .date, .top .key, .nums dt { color: var(--top-mute); }
+  .top .date, .top .key, .top .note, .nums dt { color: var(--top-mute); }
   .nums { display: flex; flex-wrap: wrap; gap: 12px 32px; margin: 0; }
   .nums div { display: flex; flex-direction: column-reverse; }
   .nums dt, .key { font-size: 14px; }
@@ -77,6 +78,8 @@ _STYLE = """
   .proj .error { grid-column: 2 / -1; }
   .head { color: var(--mute); font-size: 14px; border: 0; padding: 0 0 8px; }
   .mute, .note { color: var(--mute); font-size: 15px; }
+  details > summary { cursor: pointer; }
+  details > summary:hover { text-decoration: underline; }
   .run { border-top: 1px solid var(--rule); }
   .run summary {
     display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; gap: 12px;
@@ -84,7 +87,6 @@ _STYLE = """
   }
   .run summary span::before { content: '▸ '; }
   .run[open] summary span::before { content: '▾ '; }
-  .run summary:hover span { text-decoration: underline; }
   .run em { font-style: normal; color: var(--mute); font-variant-numeric: tabular-nums; }
   .run div { padding: 0 0 12px 68px; max-width: 80ch; font-size: 15px; }
   .tag { font-size: 13px; font-weight: 600; padding: 1px 0; text-align: center; }
@@ -99,6 +101,10 @@ _STYLE = """
   .soft { background: var(--soft); }
   .list { margin: 0; padding: 0; list-style: none; }
   .list li { border-top: 1px solid var(--rule); padding: 9px 0; }
+  .trend { overflow-x: auto; }
+  .trend table { border-collapse: collapse; min-width: 46rem; font-size: 0.9rem; }
+  .trend th, .trend td { padding: 0.4rem; border-bottom: 1px solid var(--rule); text-align: right; }
+  .trend th:first-child, .trend td:first-child { text-align: left; white-space: nowrap; }
   @media (max-width: 760px) {
     .hero, .two { grid-template-columns: minmax(0, 1fr); }
     .proj { grid-template-columns: minmax(0, 1fr) 90px; gap: 4px 16px; }
@@ -210,8 +216,9 @@ def landed_item(run: dict[str, Any]) -> str:
         if run["files_changed"] is not None
         else "diff unavailable"
     )
-    details = _text(f"Review rounds: {run['review_rounds']} · {diff}")
-    why = f"<p>{_text(run['why'])}</p>" if run["why"] else ""
+    details = _text(f"${run['cost_usd']:.4f} · Review rounds: {run['review_rounds']} · {diff}")
+    reason = re.sub(r"(?<!`)`([^`]+)`(?!`)", r"<code>\1</code>", _text(run["why"]))
+    why = f"<p>Why: {reason}</p>" if reason else ""
     pr = f" · PR: {_pr_link(run['pr_url'])}" if run["pr_url"] else ""
     return (
         f'<details class="run"><summary><b class="tag {css}">{_text(run["source"])}</b>'

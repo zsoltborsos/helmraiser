@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -24,10 +25,12 @@ from helmraiser.loop.architecture import (
     _read_tree,
 )
 from helmraiser.loop.progress import ProgressProjectError, _git, _run_git
-from helmraiser.loop.script_imports import is_script_config, source_kind
+from helmraiser.loop.script_imports import _reject_json_constant, is_script_config, source_kind
 
-_MANIFEST_PATH = "pyproject.toml"
-_METADATA_PATHS = (MAP_PATH.encode(), _MANIFEST_PATH.encode())
+_PYPROJECT = "pyproject.toml"
+_PACKAGE = "package.json"
+_MANIFEST_PATHS = (_PYPROJECT, _PACKAGE)
+_METADATA_PATHS = tuple(path.encode() for path in (MAP_PATH, *_MANIFEST_PATHS))
 _REQUIREMENT_NAME = re.compile(
     r"\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?=\Z|[\[(@;<>]|~=|!=|==)"
 )
@@ -108,13 +111,13 @@ class _ManifestError(ValueError):
     """The committed manifest cannot supply dependency names."""
 
 
-def _manifest_oid(tree: dict[str, tuple[bytes, str]]) -> str | None:
-    entry = tree.get(_MANIFEST_PATH)
+def _manifest_oid(tree: dict[str, tuple[bytes, str]], path: str) -> str | None:
+    entry = tree.get(path)
     if entry is None:
         return None
     mode, oid = entry
     if mode not in _REGULAR:
-        raise _ManifestError
+        raise _ManifestError(f"invalid committed {path}")
     return oid
 
 
@@ -141,6 +144,34 @@ def _dependency_names(raw: bytes) -> set[str]:
     return names
 
 
+def _package_dependency_names(raw: bytes) -> set[str]:
+    try:
+        manifest = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError) as exc:
+        raise _ManifestError from exc
+    if not isinstance(manifest, dict):
+        raise _ManifestError
+    names: set[str] = set()
+    for key in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+        group = manifest.get(key, {})
+        if not isinstance(group, dict):
+            raise _ManifestError
+        names.update(group)
+    return names
+
+
+def _manifest_names(oids: dict[str, str], blobs: dict[str, bytes]) -> dict[str, set[str]]:
+    names: dict[str, set[str]] = {}
+    for path in _MANIFEST_PATHS:
+        oid = oids.get(path)
+        parse = _dependency_names if path == _PYPROJECT else _package_dependency_names
+        try:
+            names[path] = parse(blobs[oid]) if oid else set()
+        except _ManifestError as exc:
+            raise _ManifestError(f"invalid committed {path}") from exc
+    return names
+
+
 def _compare_relevant(repo: Path, before: str, after: str) -> StructureResult:
     after_tree = _read_tree(repo, after)
     try:
@@ -149,27 +180,33 @@ def _compare_relevant(repo: Path, before: str, after: str) -> StructureResult:
         return None
 
     before_tree = _read_tree(repo, before)
-    before_manifest = _manifest_oid(before_tree)
-    after_manifest = _manifest_oid(after_tree)
-    before_blobs = _read_source_blobs(
-        repo, before_tree, *([before_manifest] if before_manifest else [])
-    )
-    after_blobs = _read_source_blobs(
-        repo, after_tree, map_oid, *([after_manifest] if after_manifest else [])
-    )
+    before_manifests = {
+        path: oid
+        for path in _MANIFEST_PATHS
+        if (oid := _manifest_oid(before_tree, path)) is not None
+    }
+    after_manifests = {
+        path: oid
+        for path in _MANIFEST_PATHS
+        if (oid := _manifest_oid(after_tree, path)) is not None
+    }
+    before_blobs = _read_source_blobs(repo, before_tree, *before_manifests.values())
+    after_blobs = _read_source_blobs(repo, after_tree, map_oid, *after_manifests.values())
     map_blob = after_blobs[map_oid]
     before_arch = _architecture_from_tree(before, before_tree, before_blobs, map_blob)
     after_arch = _architecture_from_tree(after, after_tree, after_blobs, map_blob)
     files_added, files_removed = _file_changes(before_arch, after_arch)
     links_added, links_removed = _link_changes(before_arch, after_arch)
-    before_names = _dependency_names(before_blobs[before_manifest]) if before_manifest else set()
-    after_names = _dependency_names(after_blobs[after_manifest]) if after_manifest else set()
+    before_names = _manifest_names(before_manifests, before_blobs)
+    after_names = _manifest_names(after_manifests, after_blobs)
     change = StructureChange(
         files_added=files_added,
         files_removed=files_removed,
         links_added=links_added,
         links_removed=links_removed,
-        dependencies_added=sorted(after_names - before_names),
+        dependencies_added=sorted(
+            {name for path in _MANIFEST_PATHS for name in after_names[path] - before_names[path]}
+        ),
     )
     return change if any(change.values()) else None
 
@@ -209,8 +246,8 @@ def compare_structure(repo: Path, before: str, after: str) -> StructureResult:
         return {"unavailable": "invalid committed architecture map"}
     except ProgressProjectError:
         return {"unavailable": "cannot read committed trees or files"}
-    except _ManifestError:
-        return {"unavailable": "invalid committed pyproject.toml"}
+    except _ManifestError as exc:
+        return {"unavailable": str(exc)}
 
 
 def _exact_pathspec(path: str) -> str:
@@ -232,7 +269,7 @@ def structure_note_material(
     parts, _ = _parse_map(_read_blobs(repo, [map_oid])[map_oid])
     before_files, _, _ = _assign_files(before_tree, parts)
     after_files, _, _ = _assign_files(after_tree, parts)
-    scope = before_files.keys() | after_files.keys() | {_MANIFEST_PATH}
+    scope = before_files.keys() | after_files.keys() | {_PYPROJECT}
     changed = _changed_paths(repo, before, after)
     if changed is None:
         raise ProgressProjectError("cannot read run commit range")

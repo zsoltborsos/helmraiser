@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections import OrderedDict
 from pathlib import Path
 
@@ -22,6 +23,7 @@ EMPTY = {
 FIRST = {"id": "first", "name": "First"}
 SECOND_REF = {"id": "second", "name": "Second"}
 INVALID_MANIFEST = {"unavailable": "invalid committed pyproject.toml"}
+INVALID_PACKAGE = {"unavailable": "invalid committed package.json"}
 INVALID_MAP = {"unavailable": "invalid committed architecture map"}
 
 
@@ -226,6 +228,85 @@ def test_dependency_names(tmp_project: Path) -> None:
     assert compare_structure(tmp_project, after, version_only) is None
 
 
+def test_package_dependency_names(tmp_project: Path) -> None:
+    package = {"dependencies": {"moving": "1", "script-already": "1"}}
+    before = _commit_map(
+        tmp_project,
+        PART,
+        {
+            "package.json": json.dumps(package),
+            "pyproject.toml": '[project]\ndependencies = ["python-already"]',
+        },
+    )
+    package = {
+        "dependencies": {
+            "@scope/Name_With.Dots": "1",
+            "script-already": "1",
+            "python-already": "1",
+        },
+        "devDependencies": {"Tools_Kit": "1", "moving": "2"},
+        "optionalDependencies": {"opt": "1"},
+        "peerDependencies": {"peer": "1"},
+        "bundledDependencies": ["not-counted"],
+    }
+    _put(tmp_project, "package.json", json.dumps(package))
+    _put(
+        tmp_project,
+        "pyproject.toml",
+        '[project]\ndependencies = ["python-already", "Script.Already"]',
+    )
+    after = _commit_at(tmp_project, "Add dependencies in both manifests", NOW - 1)
+    assert compare_structure(tmp_project, before, after) == {
+        **EMPTY,
+        "dependencies_added": [
+            "@scope/Name_With.Dots",
+            "Tools_Kit",
+            "opt",
+            "peer",
+            "python-already",
+            "script-already",
+        ],
+    }
+    package["devDependencies"] = {"Tools_Kit": "2"}
+    package["peerDependencies"] = {"peer": "1", "moving": "3"}
+    _put(tmp_project, "package.json", json.dumps(package))
+    version_only = _commit_at(tmp_project, "Change dependency versions and groups", NOW)
+    assert compare_structure(tmp_project, after, version_only) is None
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        b"\xff",
+        "{",
+        "[]",
+        '{"ignored":NaN}',
+        '{"dependencies":[]}',
+        '{"devDependencies":null}',
+        '{"optionalDependencies":"lib"}',
+        '{"peerDependencies":0}',
+    ],
+)
+def test_unavailable_package_manifest(tmp_project: Path, invalid: str | bytes) -> None:
+    before = _commit_map(tmp_project, PART)
+    _put(tmp_project, "package.json", invalid)
+    bad = _commit_at(tmp_project, "Invalid package manifest", NOW - 1)
+    _put(tmp_project, "package.json", '{"dependencies":{"valid":"1"}}')
+    fixed = _commit_at(tmp_project, "Repair package manifest", NOW)
+    assert compare_structure(tmp_project, before, bad) == INVALID_PACKAGE
+    assert compare_structure(tmp_project, bad, fixed) == INVALID_PACKAGE
+
+
+def test_nested_package_manifest_is_ignored(
+    tmp_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = _commit_map(tmp_project, PART)
+    _put(tmp_project, "src/pkg/package.json", '{"dependencies":{"nested":"1"}}')
+    after = _commit_at(tmp_project, "Add a nested manifest", NOW)
+    monkeypatch.setattr(structure_change, "_compare_relevant", lambda *a: pytest.fail("compared"))
+    assert compare_structure(tmp_project, before, after) is None
+
+
 @pytest.mark.parametrize(
     "invalid",
     [
@@ -252,7 +333,12 @@ def test_unavailable_manifest(tmp_project: Path, invalid: str | bytes) -> None:
 
 
 @pytest.mark.parametrize(
-    ("path", "expected"), [(MAP_PATH, INVALID_MAP), ("pyproject.toml", INVALID_MANIFEST)]
+    ("path", "expected"),
+    [
+        (MAP_PATH, INVALID_MAP),
+        ("pyproject.toml", INVALID_MANIFEST),
+        ("package.json", INVALID_PACKAGE),
+    ],
 )
 def test_metadata_directory_is_relevant(tmp_project: Path, path: str, expected: dict) -> None:
     before = _commit_map(tmp_project, PART)

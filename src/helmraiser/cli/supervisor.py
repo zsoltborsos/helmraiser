@@ -1178,7 +1178,7 @@ class Supervisor:
                     write_progress_reports,
                 )
 
-                scope = self.scope.matches if projects is None else frozenset(projects).__contains__
+                scope = self.scope.matches
                 structure_cache: StructureCache = {}
                 try:
                     entries = write_progress_reports(
@@ -1186,6 +1186,7 @@ class Supervisor:
                         self.data_dir,
                         now=now,
                         scope=scope,
+                        projects=projects,
                         structure_cache=structure_cache,
                     )
                 except WorkerTerminated:

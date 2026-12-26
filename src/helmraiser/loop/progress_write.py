@@ -122,12 +122,17 @@ def write_progress_reports(
     *,
     now: float | None = None,
     scope: Callable[[str], bool] | None = None,
+    projects: Sequence[str] | None = None,
     structure_cache: StructureCache | None = None,
 ) -> list[dict[str, Any]]:
-    """Publish current architecture and missing progress pages with visible activity."""
+    """Publish current architecture and missing progress pages with visible activity.
+
+    Use the already scoped project keys from the publication pass when provided.
+    """
     cache = {} if structure_cache is None else structure_cache
     now = time.time() if now is None else now
-    projects = progress_projects(ledger, now=now, scope=scope)
+    if projects is None:
+        projects = progress_projects(ledger, now=now, scope=scope)
     midnight = datetime.fromtimestamp(now, UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     yesterday = (midnight - timedelta(days=1)).date()
     this_monday = midnight - timedelta(days=midnight.weekday())

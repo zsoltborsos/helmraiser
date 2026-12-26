@@ -41,6 +41,7 @@ from helmraiser.config import save_config
 from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.loop import admission, progress_write, spend
 from helmraiser.loop.batch import snapshot_items
+from helmraiser.loop.progress import daily_progress_path
 from helmraiser.loop.scout import report_draft
 from helmraiser.pi.adapter import PiJsonAdapter
 from helmraiser.storage.state import StateManager
@@ -1307,9 +1308,10 @@ class TestProgressReportSweep:
             str(data_dir / "reports" / name) for name in ("overview.html", "index.html")
         ]
 
-        def write(db, directory, *, now, scope, structure_cache):
+        def write(db, directory, *, now, scope, projects, structure_cache):
             assert db is ledger and directory == data_dir
             assert scope(project) and not scope(excluded)
+            assert projects is None
             assert structure_cache == {}
             caches.append(structure_cache)
             calls.append(now)
@@ -1587,7 +1589,7 @@ def note_events(output):
 
 
 class TestProgressWithStructureNotes:
-    def test_overview_keeps_sweep_projects_when_dispatch_updates_the_only_task(
+    def test_pages_keep_sweep_projects_when_dispatch_updates_the_only_task(
         self, ledger, data_dir, harness, tmp_project, tmp_path, monkeypatch
     ):
         _commit_at(tmp_project, "Yesterday's work", START + 10, amend=True)
@@ -1615,9 +1617,14 @@ class TestProgressWithStructureNotes:
         harness.hooks[2] = lambda: worker.stop_file.touch()
         worker.run()
 
-        overview = (data_dir / "reports/index.html").read_text()
+        reports = data_dir / "reports"
+        overview = (reports / "index.html").read_text()
         assert f'<strong title="{tmp_project}">' in overview
         assert str(excluded) not in overview
+        yesterday = datetime.fromtimestamp(START, UTC).date()
+        daily = daily_progress_path(reports, str(tmp_project), yesterday)
+        assert daily.is_file()
+        assert f'href="{daily.relative_to(reports)}"' in overview
 
     def test_waits_for_note_without_using_slots_or_blocking_projects(
         self, ledger, data_dir, harness, tmp_project, tmp_path, capsys

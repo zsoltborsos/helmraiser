@@ -107,6 +107,39 @@ def test_write_daily_pages(
     } == original_pages
 
 
+def test_writer_uses_explicit_projects_without_discovery(
+    ledger: Ledger,
+    data_dir: Path,
+    tmp_path: Path,
+    tmp_project: Path,
+    git_init: Callable[[Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sibling = tmp_path / "z-project"
+    sibling.mkdir()
+    git_init(sibling)
+    selected = (sibling, tmp_project)
+    for project in selected:
+        _commit_at(project, "Work in both windows", MONDAY.timestamp() - 60, amend=True)
+
+    def no_discovery(*args: object, **kwargs: object) -> None:
+        pytest.fail("explicit projects must bypass discovery")
+
+    monkeypatch.setattr(progress_write, "progress_projects", no_discovery)
+    assert write_progress_reports(ledger, data_dir, now=NOW, projects=[]) == []
+    assert not (data_dir / "reports").exists()
+
+    results = write_progress_reports(
+        ledger, data_dir, now=NOW, projects=tuple(map(str, selected)), scope=lambda _: False
+    )
+    assert [entry["project"] for entry in results] == list(map(str, selected))
+    for project, entry in zip(selected, results, strict=True):
+        daily = _daily(data_dir, project)
+        weekly = daily.with_name("weekly-2020-W53.html")
+        assert entry["error"] is None and entry["written"] == [str(daily), str(weekly)]
+        assert daily.is_file() and weekly.is_file()
+
+
 def test_writer_replaces_architecture_and_links_new_progress_pages(
     ledger: Ledger, data_dir: Path, tmp_project: Path, tmp_path: Path
 ) -> None:

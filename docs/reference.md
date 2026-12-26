@@ -3278,11 +3278,11 @@ publication, but an existing dated page is never rebuilt. If the next day's swee
 that pass still running, it won't start a second one in parallel or wait more than 20 minutes
 from the new sweep.
 
-The worker selects projects for the overview before starting the note pass, so a task
-starting during the pass cannot remove its project from the overview. If project discovery
-fails, the worker still attempts the overview, and it logs written paths and errors
-separately. Manual `progress --write` does not start a note pass. It prints results by
-project, with `Overview` last when written unscoped.
+The worker selects projects for both the project pages and the overview before starting
+the note pass, so a task starting during the pass cannot remove its project from either.
+If project discovery fails, the worker still attempts the overview, and it logs written
+paths and errors separately. Manual `progress --write` does not start a note pass. It
+prints results by project, with `Overview` last when written unscoped.
 `--json` returns project entries `{project, written, skipped, quiet, error}`. `written`,
 `skipped` and `quiet` are lists of paths; `error` is a string or `null`. Each `quiet` path is
 where a page would have been written had something moved. Text output says `Nothing moved`

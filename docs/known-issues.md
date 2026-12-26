@@ -471,12 +471,12 @@ note is damaged. Accepted at landing as not worth another round.
 
 ## KI-35 — One arrow label over the length limit discards a whole structure note
 - **Status:** open
-- **Severity:** medium
+- **Severity:** low
 - **Discovered:** 2026-12-26
 - **Updated:** 2026-12-26
 - **Summary:** when the model writes an arrow label that is slightly too long, the whole explanation is thrown away and the page shows only the facts.
 
-Seen while trying the worker's automatic pass: in three of four passes over the same two landed runs, one of the two
-notes failed with `before.arrows[0].label: at most 18 characters` (`_check_picture` in `loop/structure_note.py`).
-A failed note gets one more attempt in a later pass, after the day's page is written, so that page never gets it.
-Likely fix: drop or shorten an overlong arrow label, or tell the model the error and ask once more in the same pass.
+Seen while trying the worker's automatic pass: 3 of about 18 real notes failed with
+`before.arrows[0].label: at most 18 characters` (`_check_picture` in `loop/structure_note.py`). The model aims right at
+the limits, so box names and details can fail the same way. A failed note gets one more attempt in a later pass, after
+the day's page is written, so that page never gets it. Fix planned as T-70: accept up to one and a half times the limits.

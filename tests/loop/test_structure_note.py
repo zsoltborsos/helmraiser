@@ -1006,6 +1006,39 @@ def test_pending_continues_if_preparation_failure_cannot_be_saved(
     assert _note_events(ledger, broken) == []
 
 
+@pytest.mark.parametrize("after_commit", [False, True], ids=["before-commit", "after-commit"])
+def test_pending_recovers_interrupted_preparation_failure(
+    ledger, tmp_project, pending_clock, note_usage, monkeypatch, after_commit
+):
+    template = _pending_template(ledger, tmp_project, "file")
+    broken = _pending_run(ledger, tmp_project, "broken", template, base_commit=None)
+    later = _pending_run(ledger, tmp_project, "later", template, -1)
+    write = ledger._write
+
+    @contextmanager
+    def interrupt_first_write():
+        monkeypatch.setattr(ledger, "_write", write)
+        with write() as conn:
+            yield conn
+            assert conn.in_transaction
+            if not after_commit:
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ledger, "_write", interrupt_first_write)
+    adapter = ScriptedPiAdapter()
+    rows, interrupted = _pending(ledger, adapter)
+    assert interrupted and not ledger._get_conn().in_transaction
+    assert adapter.calls == [] and _note_events(ledger, later) == []
+    if after_commit:
+        result = {"error": "run commit range is missing"}
+    else:
+        result = {"outcome": "failed", "error": "interrupted", "failure_kind": "interrupted"}
+    assert rows == [{"run_id": broken, "project": str(tmp_project), **result}]
+    [event] = _note_events(ledger, broken)
+    assert event["payload"] == {"outcome": "failed", **result}
+
+
 @pytest.mark.parametrize("interrupt", ["term", "ctrl-c", "before-adapter", "write-error"])
 def test_pending_interrupt_records_current_run_and_stops(
     ledger, tmp_project, pending_clock, note_usage, monkeypatch, interrupt

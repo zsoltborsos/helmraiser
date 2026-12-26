@@ -305,10 +305,14 @@ class _Succeeded(_AttemptUsage):
 _FailureKind = Literal["quota", "interrupted"]
 
 
-class _Failed(_AttemptUsage):
+class _Failed(TypedDict):
     outcome: Literal["failed"]
     error: str
     failure_kind: NotRequired[_FailureKind]
+
+
+class _FailedAttempt(_Failed, _AttemptUsage):
+    pass
 
 
 class _Skipped(TypedDict):
@@ -323,6 +327,10 @@ class _NoteWriteInterrupted(KeyboardInterrupt):
         self.payload = payload
 
 
+def _interrupted_failure() -> _Failed:
+    return {"outcome": "failed", "error": "interrupted", "failure_kind": "interrupted"}
+
+
 def _validate_note_config(config: dict[str, Any]) -> None:
     for key in ("profiles", "subscriptions", "isolation"):
         if not isinstance(config.get(key, {}), dict):
@@ -335,7 +343,7 @@ def generate_structure_note(
     *,
     config: dict[str, Any] | None = None,
     adapter: PiAdapter | None = None,
-) -> _Succeeded | _Failed | _Skipped:
+) -> _Succeeded | _FailedAttempt | _Skipped:
     """Make at most one guarded Pi attempt and save its outcome on the landed run."""
     from helmraiser.config import load_config
     from helmraiser.loop.preflight import interrupt_on_sigterm
@@ -357,7 +365,7 @@ def _generate_eligible_note(
     adapter: PiAdapter | None,
     *,
     on_attempt: Callable[[], None] | None = None,
-) -> _Succeeded | _Failed | _Skipped:
+) -> _Succeeded | _FailedAttempt | _Skipped:
     from helmraiser.config import models_not_configured_message
     from helmraiser.loop import spend
     from helmraiser.task.loader import profile_models
@@ -417,7 +425,7 @@ def _run_note_session(
     adapter: PiAdapter,
     *,
     on_attempt: Callable[[], None] | None = None,
-) -> _Succeeded | _Failed | _Skipped:
+) -> _Succeeded | _FailedAttempt | _Skipped:
     from helmraiser.loop.budget import PAUSE_SECONDS
     from helmraiser.loop.intake import IntakeSandboxError
     from helmraiser.pi.directives import STRUCTURE_NOTE_DIRECTIVE
@@ -511,19 +519,14 @@ def _run_note_session(
         "tokens_in": usage.tokens_in,
         "tokens_out": usage.tokens_out,
     }
-    payload: _Succeeded | _Failed
+    payload: _Succeeded | _FailedAttempt
     if checked is None:
         payload = {**totals, "outcome": "failed", "error": error}
         if failure_kind is not None:
             payload["failure_kind"] = failure_kind
     else:
         payload = {**totals, "outcome": "succeeded", "note": checked}
-    interrupted: _Failed = {
-        **totals,
-        "outcome": "failed",
-        "error": "interrupted",
-        "failure_kind": "interrupted",
-    }
+    interrupted: _FailedAttempt = {**totals, **_interrupted_failure()}
     try:
         if result is not None and not result.ok:
             if result.error_kind == "quota":
@@ -715,17 +718,23 @@ def _pending_lock(ledger: Ledger) -> Iterator[None]:
         os.close(fd)  # Keep the file so that every waiter locks the same inode.
 
 
-def _pending_failure(
-    ledger: Ledger, run_id: str, error: str, *, interrupted: bool = False
-) -> dict[str, Any]:
-    payload = {"outcome": "failed", "error": error}
-    if interrupted:
-        payload["failure_kind"] = "interrupted"
+def _pending_failure(ledger: Ledger, run_id: str, error: str | None) -> tuple[dict[str, Any], bool]:
+    """Record a preparation error or interruption and return the row and stop flag."""
+    interrupted = _interrupted_failure()
+    payload: _Failed = interrupted if error is None else {"outcome": "failed", "error": error}
+    stop = error is None
     try:
-        ledger.append_event(run_id, "helmraiser", "structure_note", payload)
+        _save_note_attempt(ledger, run_id, str(uuid.uuid4()), payload, interrupted)
+        saved = dict(payload)
+    except _NoteWriteInterrupted as exc:
+        saved = dict(exc.payload)
+        stop = True
     except Exception:
-        return {"error": "could not record the structure note failure"}
-    return payload if interrupted else {"error": error}
+        return {"error": "could not record the structure note failure"}, stop
+    # A preparation error committed before the signal is still a single-run refusal.
+    if saved.get("failure_kind") != "interrupted":
+        return {"error": saved["error"]}, stop
+    return saved, stop
 
 
 def generate_pending_structure_notes(
@@ -779,12 +788,10 @@ def generate_pending_structure_notes(
                 except _NoteNotReady:
                     continue
                 except (KeyboardInterrupt, asyncio.CancelledError):
-                    interrupted = True
-                    payload = (
-                        _pending_failure(ledger, run_id, "interrupted", interrupted=True)
-                        if attempts == before
-                        else {"error": "interrupted"}
-                    )
+                    if attempts == before:
+                        payload, interrupted = _pending_failure(ledger, run_id, None)
+                    else:
+                        payload, interrupted = {"error": "interrupted"}, True
                 except Exception as exc:
                     if attempts != before:
                         payload = {"error": "could not finish the structure note attempt"}
@@ -794,7 +801,7 @@ def generate_pending_structure_notes(
                             if isinstance(exc, (StructureNoteError, ProgressProjectError))
                             else "could not prepare the structure note"
                         )
-                        payload = _pending_failure(ledger, run_id, error)
+                        payload, interrupted = _pending_failure(ledger, run_id, error)
                 notes.append({"run_id": run_id, "project": candidate.project, **payload})
                 if interrupted:
                     return notes, True

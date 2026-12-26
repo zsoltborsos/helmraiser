@@ -459,6 +459,6 @@ def render_architecture_html(data: Architecture, *, project: str) -> str:
 <p class="mute">Open a part for its files and import links. Each link counts distinct pairs of files.</p>
 {"".join(_render_part(data, key) for key in order)}{"".join(diagnostics)}</div></section></main>
 <footer class="band"><p class="in note">Names, summaries, positions and arrows are declared in
-<code>docs/architecture/map.toml</code>. Files and import counts come from committed Python code.
+<code>docs/architecture/map.toml</code>. Files and import counts come from committed source code.
 Activity counts come from landed runs' own Git ranges.</p></footer>""",
     )

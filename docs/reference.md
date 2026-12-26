@@ -3027,7 +3027,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser report [--since 24h\|7d\|30d] [--models [--by model\|setup\|pool]] [--json]` | Morning report: Landed, Awaiting your approval, Failed, Cost; `--models` appends a table grouped by implement model, whole setup, or implement model, task size, risk and pool control |
 | `helmraiser progress <repo> [--since 24h\|7d\|30d] [--json\|--html] [--data-dir PATH]` | What moved one project: runs and spend by source, scout drafts and triage, other commits, and changes to the committed plan |
 | `helmraiser progress --write [<repo>] [--json] [--data-dir PATH]` | Writes project progress pages, refreshes architecture maps and, without `<repo>`, writes a daily overview |
-| `helmraiser architecture <repo> [--json\|--html\|--check] [--data-dir PATH]` | Shows the project's [architecture map](#project-architecture) from committed Python or checks its file placement |
+| `helmraiser architecture <repo> [--json\|--html\|--check] [--data-dir PATH]` | Shows the project's [architecture map](#project-architecture) from committed source code or checks its file placement |
 | `helmraiser structure-note <run> [--json] [--data-dir PATH]` | Writes a [structure note](#structure-notes) and before-and-after pictures for a qualifying landed run |
 | `helmraiser structure-note --pending [--project PATH]… [--json] [--data-dir PATH]` | Writes [missing structure notes](#structure-notes) for recent landings |
 | `helmraiser preflight <repo> [--no-wait] [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
@@ -3130,20 +3130,25 @@ The live JSON object has these fields:
   and zero for an empty diff.
 
   `structure` compares the same committed endpoints with `docs/architecture/map.toml` from the
-  run's last commit applied to both. It is `null` if there is no map at that commit or no
-  structure change, and `{"unavailable": "<reason>"}` if the range or relevant committed
-  data cannot be read. Otherwise it has all five lists:
+  run's last commit applied to both. Each endpoint uses its own committed import alias configuration.
+  It is `null` if there is no map at that commit or no structure change, and
+  `{"unavailable": "<reason>"}` if the range or relevant committed data cannot be read.
+  Otherwise it has all five lists:
 
   - `files_added` and `files_removed`: full lists of `{path, part}` sorted by repo-relative path,
-    where `part` is `{id, name}` or `null` for an unplaced file. Only regular `.py` files under
-    the map's source directories count. A rename is a removal and an addition.
+    where `part` is `{id, name}` or `null` for an unplaced file. Only regular Python, TypeScript
+    and JavaScript [source files](#project-architecture) under the map's source directories count.
+    A rename is a removal and an addition.
   - `links_added` and `links_removed`: `{from, to}` pairs sorted by part IDs, with `{id, name}`
-    at each end. These are static Python imports between parts; a change in the count alone
-    does not count. Added pairs also have `mutual`, a Boolean that is true if the reverse
-    import exists after the change.
-  - `dependencies_added`: sorted distribution names newly listed in `[project].dependencies`
-    or `[project.optional-dependencies]` in the root `pyproject.toml`. Names are lowercased and
-    runs of `-`, `_`, and `.` become `-`; version-only changes do not count.
+    at each end. Gaining the first import or losing the last one counts; a change in the count
+    while the pair remains linked does not. Added pairs also have `mutual`,
+    a Boolean that is true if the reverse import exists after the change.
+  - `dependencies_added`: sorted names added in the root `pyproject.toml` or root `package.json`.
+    Python names come from `[project].dependencies` and `[project.optional-dependencies]`;
+    they are lowercased and runs of `-`, `_`, and `.` become `-`. Package names come from
+    `dependencies`, `devDependencies`, `optionalDependencies` and `peerDependencies`, exactly
+    as written. The manifests are compared separately before merging the new names. Version
+    changes and moves between dependency groups do not count.
 
   `structure_note` is the latest checked successful note for this run, or `null` if there is none.
   It is `{title, text, before, after}`. Each picture has `boxes` (`{id, name, detail, at, new}`,
@@ -3305,7 +3310,7 @@ helmraiser architecture <repo> --html > architecture.html
 helmraiser architecture <repo> --check
 ```
 
-The command reads the map and Python files from `HEAD` in the named checkout, including a linked
+The command reads the map and source files from `HEAD` in the named checkout, including a linked
 worktree or a subdirectory. Uncommitted and staged edits do not appear. Text is the default;
 `--json` returns data and `--html` writes a self-contained SVG map with foldable part details.
 The HTML title uses the primary checkout's folder name. These modes open the ledger read-only and
@@ -3315,8 +3320,8 @@ default ledger hidden by the sandbox leaves activity unavailable; it does not pr
 map. No ledger is created.
 
 `--check` does not open the ledger. It exits 0 for a valid map with no unplaced files or stale
-patterns, or 1 with the placement diagnostics or a keyed error. A file that fails to parse is
-listed in reports, but does not by itself fail the check. A missing committed map prints a plain
+patterns, or 1 with the placement diagnostics or a keyed error. An unparsed file is listed in
+reports, but does not by itself fail the check. A missing committed map prints a plain
 message and exits 2 in every mode. Other map and read errors exit 1 (`--json` emits an error object).
 
 Define parts and arrows in the committed UTF-8 `docs/architecture/map.toml`. See
@@ -3329,11 +3334,15 @@ Define parts and arrows in the committed UTF-8 `docs/architecture/map.toml`. See
   part at the bottom of the map and omits its arrows.
 - `[[flows]]`: up to 24 arrows, each with `from` and `to` part IDs and an optional `label`
   (up to 64 characters). These arrows describe how work flows, not which parts import each other.
-- File patterns are case-sensitive, repo-relative `.py` paths or directory paths ending in `/**`,
+- File patterns are case-sensitive, repo-relative exact paths or directory paths ending in `/**`,
   up to 512 characters. An exact path wins over a directory match. Two different parts may not
-  claim the same file at the same rank. Tracked regular Python files under those directories
+  claim the same file at the same rank. Tracked regular source files under those directories
   (including the parent directories of exact paths) are checked for placement. Unclaimed files
   are unplaced; patterns matching no such file are stale. A shadowed match is not stale.
+- Source extensions are `.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mts`, `.cts`, `.mjs` and `.cjs`.
+  For TypeScript and JavaScript only, declaration files (`.d.ts`, `.d.mts`, `.d.cts`) and tests
+  (`.test` or `.spec` before the extension, or anywhere under `__tests__` or `__mocks__`) do not
+  count as sources or import targets. An exact pattern naming one of them is stale.
 
 Import counts come from Python syntax, including imports inside functions, and resolve against
 committed Python files, not installed packages. A relative import starts in the importing file's
@@ -3345,10 +3354,33 @@ uses the first complete match for its base. Without `src/__init__.py`, both
 `from src import worker` and `import worker` can link to `src/worker.py`. With that initializer,
 `src` is a package, not a source root. An explicit package re-export counts as a link to its
 `__init__.py`, even if a submodule has the same name.
-Each directed file pair counts once, grouped by the two parts involved. The activity count is the
-number of runs that landed in the seven days through the report time and touched the part in their
-own Git range.
-Each run counts once per part; ranges that could not be read are reported separately.
+
+For TypeScript and JavaScript, the map reads literal specifiers in imports, re-exports, `import()`
+(including in types), and `require()`. Relative paths start at the importing file's directory and
+cannot climb above the repository root. The first matching committed script source wins:
+
+1. The TypeScript source for a JavaScript extension: `.js` tries `.ts` then `.tsx`; `.jsx` tries
+   `.tsx`, `.mjs` tries `.mts`, and `.cjs` tries `.cts`.
+2. The exact path.
+3. The path with each script extension appended, in the order listed above.
+4. An `index` file under the path, with the same extension order.
+
+Other specifiers can match `compilerOptions.paths` aliases. The search walks up from the importing
+file and uses the first directory with a valid `paths` object in a committed `tsconfig*.json` or
+`jsconfig.json`. It combines the configurations in that directory in filename order, keeping the
+first definition of each alias. An exact alias wins; otherwise the matching `*` pattern with the
+longest prefix wins, with ties going to the first definition. Targets are tried in order using the
+same file lookup, relative to the config directory or that file's `baseUrl`. Configs can contain
+comments and trailing commas. `extends` is not followed; it can refer to an uncommitted package.
+An unreadable or invalid config encountered during the search is ignored and listed under
+`unparsed`, as are script sources that are not valid UTF-8.
+
+Script resolution never looks in `node_modules` or at checkout files. Unresolved specifiers
+(such as unaliased packages or assets) and links to unplaced files are ignored. Python and script
+files do not link to each other. Each directed file pair counts once, grouped by the two parts
+involved. Activity counts runs that landed in the seven days through the report time and touched
+source paths in the part in their own Git range. Each run counts once per part; ranges that could
+not be read are reported separately.
 
 ### Structure notes
 
@@ -3369,9 +3401,10 @@ rework request (if any) are current; progress pages show the latest current succ
 
 The prompt uses the same run-owned Git endpoints as the progress facts, not the current branch tip
 or checkout edits. It contains part names and summaries from the run's last committed map, the
-structure facts, the ledger task snapshot's body, and the patch for changed regular Python files
-under the map's source directories and the root `pyproject.toml`. The task body and patch are
-redacted using known values from the task's declared environment. The patch is cut at 60,000
+structure facts, the ledger task snapshot's body, and the patch for changed regular Python,
+TypeScript and JavaScript sources under the map's source directories and the root `pyproject.toml`
+and `package.json`. Lock files are left out. The task body and patch are redacted using known
+values from the task's declared environment. The patch is cut at 60,000
 characters after redaction, and the prompt says when that happened. Patch generation requires a
 Git version with `--attr-source` support so it can use committed attributes; older versions are
 asked to upgrade rather than falling back to checkout attributes.

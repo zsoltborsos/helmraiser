@@ -35,7 +35,7 @@ def architecture(
     ),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
-    """Show a project's architecture from its committed map and Python code."""
+    """Show a project's architecture from its committed map and source code."""
     if sum((as_json, as_html, check)) > 1:
         raise typer.BadParameter("Use at most one of --json, --html or --check.")
 

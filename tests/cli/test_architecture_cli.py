@@ -53,6 +53,27 @@ def test_architecture_modes(tmp_project: Path, tmp_path: Path, monkeypatch) -> N
     assert not data_dir.exists()
 
 
+def test_architecture_cli_reads_scripts(tmp_project: Path, tmp_path: Path) -> None:
+    _commit_map(
+        tmp_project,
+        PART.replace("a.py", "a.js") + SECOND,
+        {
+            "src/pkg/a.js": 'import "./sub/worker.js";',
+            "src/pkg/sub/worker.ts": "export {};",
+            "src/pkg/sub/worker.test.ts": "// not placed",
+        },
+    )
+    args = ["architecture", str(tmp_project), "--data-dir", str(tmp_path / "absent")]
+    result = runner.invoke(app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["imports"] == [{"from": "first", "to": "second", "count": 1}]
+    result = runner.invoke(app, [*args, "--check"])
+    assert result.exit_code == 0, result.output
+    result = runner.invoke(app, [*args, "--html"])
+    assert result.exit_code == 0, result.output
+    assert "Files and import counts come from committed source code." in result.stdout
+
+
 def test_architecture_check(tmp_project: Path, tmp_path: Path, monkeypatch) -> None:
     def no_ledger(*args, **kwargs):
         pytest.fail("--check must not open the ledger")

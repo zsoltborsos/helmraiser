@@ -58,5 +58,5 @@ is none. Notes from before the latest rework request are not current.
 1. The map, for this repository (T-64).
 2. Structure facts on the progress pages, without a model (T-65).
 3. The written note and picture (T-66).
-4. Other projects: a model drafts each map file and the owner approves it. TypeScript needs its path
-   aliases read from the project's configuration.
+4. The reader now supports TypeScript and JavaScript, including committed path aliases. For other
+   projects, a model still drafts each map file and the owner approves it.

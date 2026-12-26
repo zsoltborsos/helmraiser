@@ -254,7 +254,7 @@ def _exact_pathspec(path: str) -> str:
     # Force glob matching even for plain names: a literal pathspec also matches
     # descendants when a file at that path is replaced by a directory.
     stem, dot, extension = path.rpartition(".")
-    assert dot and extension in ("py", "toml")
+    assert dot and (source_kind(path) is not None or path in _MANIFEST_PATHS)
     escaped = re.sub(r"([\\*?\[\]])", r"\\\1", stem)
     return f":(top,glob){escaped}[.]{extension}"
 
@@ -269,7 +269,7 @@ def structure_note_material(
     parts, _ = _parse_map(_read_blobs(repo, [map_oid])[map_oid])
     before_files, _, _ = _assign_files(before_tree, parts)
     after_files, _, _ = _assign_files(after_tree, parts)
-    scope = before_files.keys() | after_files.keys() | {_PYPROJECT}
+    scope = before_files.keys() | after_files.keys() | set(_MANIFEST_PATHS)
     changed = _changed_paths(repo, before, after)
     if changed is None:
         raise ProgressProjectError("cannot read run commit range")

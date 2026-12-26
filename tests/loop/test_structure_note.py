@@ -397,6 +397,36 @@ def test_scope_uses_regular_python_and_manifest_at_exact_paths(tmp_project):
     assert structure_change.structure_note_material(tmp_project, after, after)[1] == b""
 
 
+def test_scope_includes_script_and_root_package_at_exact_paths(tmp_project):
+    route = "src/pkg/sub/[route].tsx"
+    before = _commit_map(
+        tmp_project,
+        PART + SECOND,
+        {route: "// OLD_ROUTE\n", "package.json": "{}\n"},
+    )
+    (tmp_project / "src/pkg/sub/r.tsx").symlink_to("GLOB_DECOY")
+    _put(tmp_project, route, "// NEW_ROUTE\n")
+    _put(tmp_project, "package.json", '{"dependencies":{"ROOT_DEP":"1"}}\n')
+    _put(tmp_project, "src/pkg/sub/package.json", '{"name":"NESTED_PACKAGE"}\n')
+    _put(tmp_project, "package-lock.json", '"LOCK_FILE"\n')
+    _put(tmp_project, "src/pkg/sub/view.test.tsx", "// TEST_CODE\n")
+    _put(tmp_project, "src/pkg/sub/view.d.ts", "// DECLARATION_CODE\n")
+    _put(tmp_project, "src/pkg/sub/tsconfig.app.json", '{"extends":"CONFIG_FILE"}\n')
+    after = _commit_at(tmp_project, "Change script source and metadata", NOW)
+    _, patch = structure_change.structure_note_material(tmp_project, before, after)
+    for present in (b"OLD_ROUTE", b"NEW_ROUTE", b"ROOT_DEP"):
+        assert present in patch
+    for absent in (
+        b"GLOB_DECOY",
+        b"NESTED_PACKAGE",
+        b"LOCK_FILE",
+        b"TEST_CODE",
+        b"DECLARATION_CODE",
+        b"CONFIG_FILE",
+    ):
+        assert absent not in patch
+
+
 @pytest.mark.parametrize("extra", [0, 1])
 def test_redacts_before_cutting_decoded_patch(ledger, tmp_project, monkeypatch, extra):
     short, long = "secret-token", "secret-token--suffix"

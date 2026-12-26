@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 from unicodedata import category
 
 if TYPE_CHECKING:
-    from helmraiser.ledger.db import Ledger
+    from helmraiser.ledger.db import Ledger, ProjectScope
     from helmraiser.loop.structure_change import StructureChange, StructureUnavailable
     from helmraiser.pi.protocol import PiAdapter, PiEvent, PiSessionResult
     from helmraiser.task.model import ModelSpec
@@ -518,3 +518,55 @@ def latest_structure_note(events: Sequence[dict[str, Any]]) -> StructureNote | N
         except StructureNoteError:
             continue
     return None
+
+
+def _counted_note_failures(events: Sequence[dict[str, Any]]) -> int:
+    count = 0
+    for event in _current_note_events(events):
+        payload = event.get("payload")
+        if (
+            isinstance(payload, dict)
+            and payload.get("outcome") == "failed"
+            and payload.get("failure_kind") not in ("quota", "interrupted")
+        ):
+            count += 1
+    return count
+
+
+@dataclass(frozen=True)
+class _PendingCandidate:
+    run_id: str
+    project: str
+    landed_at: float
+
+
+def _pending_candidates(
+    ledger: Ledger, scope: ProjectScope, *, now: float
+) -> list[_PendingCandidate]:
+    from helmraiser.loop.blinding import blinded
+    from helmraiser.loop.progress import _LANDING_EVENTS, _landed_at
+
+    candidates = []
+    with ledger.read_snapshot():
+        projects = {
+            project
+            for (project,) in ledger._get_conn().execute("SELECT DISTINCT project FROM tasks")
+            if scope.matches(project)
+        }
+        for run in ledger.list_runs(status="landed"):
+            project = run["project"]
+            if project not in projects:
+                continue
+            run_id = run["run_id"]
+            events = ledger.events(run_id, types=(*_LANDING_EVENTS, "structure_note"))
+            landed_at = _landed_at(run, events)
+            if landed_at is None or not now - 8 * 86400 <= landed_at <= now:
+                continue
+            if latest_structure_note(events) is not None or _counted_note_failures(events) >= 2:
+                continue
+            if not blinded(ledger, run_id):
+                candidates.append(_PendingCandidate(run_id, project, landed_at))
+    return sorted(
+        (candidate for candidate in candidates if Path(candidate.project).is_dir()),
+        key=lambda candidate: (-candidate.landed_at, candidate.run_id),
+    )

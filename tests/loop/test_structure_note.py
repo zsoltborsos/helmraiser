@@ -11,7 +11,7 @@ from uuid import UUID
 
 import pytest
 
-from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.db import Ledger, ProjectScope
 from helmraiser.loop import progress, spend, structure_change, structure_note
 from helmraiser.loop.architecture import MAP_PATH
 from helmraiser.loop.budget import PAUSE_SECONDS
@@ -21,6 +21,7 @@ from helmraiser.loop.structure_note import (
     StructureNoteError,
     _build_prompt,
     _eligible_change,
+    _pending_candidates,
     generate_structure_note,
     latest_structure_note,
     parse_structure_note,
@@ -31,6 +32,7 @@ from helmraiser.pi.protocol import PiEvent, Usage
 from tests.loop.test_architecture import PART, SECOND, _commit_map, _put
 from tests.loop.test_progress import (
     NOW,
+    _append_event_at,
     _commit_at,
     _git,
     _seed_iteration_commits,
@@ -646,3 +648,77 @@ def test_latest_checked_success_and_unchanged_run(ledger, tmp_project, note_usag
         ledger.events(run, types=("review_verdict",)),
         ledger.approvals(run),
     ) == before
+
+
+def test_pending_candidates_use_landing_time_and_project_registration(
+    ledger, tmp_project, tmp_path, monkeypatch
+):
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_project, target_is_directory=True)
+    missing = tmp_path / "missing"
+    unregistered = tmp_path / "unregistered"
+    unregistered.mkdir()
+    cutoff = NOW - 8 * 86400
+    task = _seed_task(ledger, tmp_project, "work")
+    alias_task = _seed_task(ledger, alias, "work")
+    missing_task = _seed_task(ledger, missing, "work")
+    with ledger._write() as conn:
+        conn.execute("UPDATE tasks SET updated_at = ?", (NOW - 90 * 86400,))
+    for key, ts, kwargs in [
+        ("cutoff", cutoff, {}),
+        ("old", cutoff - 1, {}),
+        ("future", NOW + 1, {}),
+        ("tie-z", NOW - 2, {}),
+        ("tie-a", NOW - 2, {}),
+        ("open", NOW, {"delivery": "pr"}),
+        ("draft", NOW, {"status": "awaiting_approval"}),
+        ("merged", cutoff - 1, {"started_at": cutoff - 2, "delivery": "pr"}),
+    ]:
+        _seed_run(ledger, tmp_project, key, task, ended_at=ts, **kwargs)
+    _append_event_at(ledger, "open", NOW, "delivered")
+    _append_event_at(ledger, "merged", NOW, "land", result="merged")
+    _seed_run(ledger, alias, "aliased", alias_task, ended_at=NOW - 1)
+    _seed_run(ledger, missing, "missing", missing_task, ended_at=NOW)
+    _seed_run(ledger, unregistered, "unregistered", task, ended_at=NOW)
+    pair_task = _seed_task(ledger, tmp_project, "pair")
+    _unpicked_pair(ledger, _seed_run(ledger, tmp_project, "blinded", pair_task, ended_at=NOW))
+    monkeypatch.setattr(progress, "_git", lambda *_: pytest.fail("unexpected Git read"))
+    monkeypatch.setattr(ScriptedPiAdapter, "run", lambda *_: pytest.fail("unexpected adapter call"))
+
+    def ids(scope):
+        return [candidate.run_id for candidate in _pending_candidates(ledger, scope, now=NOW)]
+
+    assert ids(ProjectScope.of()) == ["merged", "aliased", "tie-a", "tie-z", "cutoff"]
+    assert ids(ProjectScope.of([alias])) == ["aliased"]
+    assert ids(ProjectScope.of(exclude=[alias])) == ["merged", "tie-a", "tie-z", "cutoff"]
+    assert not ledger._get_conn().in_transaction
+
+
+def test_pending_candidates_use_only_current_notes_and_failures(ledger, tmp_project):
+    task = _seed_task(ledger, tmp_project, "work")
+    success = {"outcome": "succeeded", "note": SAMPLE}
+    failed = {"outcome": "failed", "error": "interrupted"}  # Old, unclassified failure counts.
+    quota = {"outcome": "failed", "failure_kind": "quota", "error": "arbitrary text"}
+    interrupted = {**quota, "failure_kind": "interrupted"}
+    boundary = None
+    for run, history in [
+        ("already-noted", [success, failed]),
+        ("one-failure", [failed, quota, interrupted]),
+        ("two-failures", [failed, failed, quota, interrupted]),
+        ("transient", [quota, quota, interrupted]),
+        ("reworked", [success, boundary, success, failed, failed, boundary, failed]),
+        ("failed-since-rework", [success, boundary, failed, failed]),
+    ]:
+        _seed_run(ledger, tmp_project, run, task, ended_at=NOW)
+        for entry in history:
+            if entry is boundary:
+                _append_event_at(ledger, run, NOW, "rework_requested")
+            else:
+                _append_event_at(ledger, run, NOW, "structure_note", **entry)
+
+    candidates = _pending_candidates(ledger, ProjectScope.of(), now=NOW)
+    assert [candidate.run_id for candidate in candidates] == [
+        "one-failure",
+        "reworked",
+        "transient",
+    ]

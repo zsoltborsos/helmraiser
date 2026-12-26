@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from string import Template
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 from unicodedata import category
 
 if TYPE_CHECKING:
@@ -299,14 +299,24 @@ class _Succeeded(_AttemptUsage):
     note: StructureNote
 
 
+_FailureKind = Literal["quota", "interrupted"]
+
+
 class _Failed(_AttemptUsage):
     outcome: Literal["failed"]
     error: str
+    failure_kind: NotRequired[_FailureKind]
 
 
 class _Skipped(TypedDict):
     outcome: Literal["skipped"]
     reason: str
+
+
+def _validate_note_config(config: dict[str, Any]) -> None:
+    for key in ("profiles", "subscriptions", "isolation"):
+        if not isinstance(config.get(key, {}), dict):
+            raise StructureNoteError(f"{key} must be a mapping in Helmraiser configuration")
 
 
 def generate_structure_note(
@@ -326,8 +336,7 @@ def generate_structure_note(
     from helmraiser.task.loader import profile_models
 
     config = load_config() if config is None else config
-    if not isinstance(config.get("profiles", {}), dict):
-        raise StructureNoteError("profiles must be a mapping in Helmraiser configuration")
+    _validate_note_config(config)
     model = profile_models(eligible.checkout, config).get("review")
     if model is None:
         raise StructureNoteError(models_not_configured_message(("review",)))
@@ -376,6 +385,7 @@ def _run_note_session(
     ledger: Ledger, run_id: str, model: ModelSpec, provider: str, prompt: str, adapter: PiAdapter
 ) -> _Succeeded | _Failed | _Skipped:
     from helmraiser.loop.budget import PAUSE_SECONDS
+    from helmraiser.loop.intake import IntakeSandboxError
     from helmraiser.loop.preflight import interrupt_on_sigterm
     from helmraiser.pi.directives import STRUCTURE_NOTE_DIRECTIVE
     from helmraiser.pi.events import is_assistant_message_end, usage_of, usage_readable
@@ -387,6 +397,7 @@ def _run_note_session(
     result: PiSessionResult | None = None
     checked: StructureNote | None = None
     error = "pi structure note session failed"
+    failure_kind: _FailureKind | None = None
 
     async def on_event(event: PiEvent) -> None:
         nonlocal usage
@@ -440,10 +451,20 @@ def _run_note_session(
                     error = str(exc)
             else:
                 error = _session_error(result)
+                if not result.timed_out:
+                    if result.error_kind == "quota":
+                        failure_kind = "quota"
+                    elif result.error_kind == "aborted":
+                        failure_kind = "interrupted"
         except (KeyboardInterrupt, asyncio.CancelledError):
             if not attempted:
                 raise StructureNoteError("interrupted before writing a structure note") from None
             error = "interrupted"
+            failure_kind = "interrupted"
+        except IntakeSandboxError as exc:
+            if not attempted:
+                raise
+            error = str(exc)
         except Exception:
             if not attempted:
                 raise
@@ -458,6 +479,8 @@ def _run_note_session(
         payload: _Succeeded | _Failed
         if checked is None:
             payload = {**totals, "outcome": "failed", "error": error}
+            if failure_kind is not None:
+                payload["failure_kind"] = failure_kind
         else:
             payload = {**totals, "outcome": "succeeded", "note": checked}
         try:

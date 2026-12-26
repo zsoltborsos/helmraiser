@@ -15,6 +15,7 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.loop import progress, spend, structure_change, structure_note
 from helmraiser.loop.architecture import MAP_PATH
 from helmraiser.loop.budget import PAUSE_SECONDS
+from helmraiser.loop.intake import IntakeSandboxError
 from helmraiser.loop.progress import ProgressProjectError
 from helmraiser.loop.structure_note import (
     StructureNoteError,
@@ -538,6 +539,7 @@ def test_quota_hold_expires_and_contract_failure_pauses_dispatch(
     before = ledger.get_run(run)
     quota = generate_structure_note(ledger, run, config=_NOTE_CONFIG, adapter=adapter)
     assert quota["outcome"] == "failed" and "quota" in quota["error"]
+    assert quota["failure_kind"] == "quota"
     assert ledger.provider_holds(NOW, prune_expired=False)[_PROVIDER] == {
         "until": NOW + PAUSE_SECONDS,
         "detail": "quota hit",
@@ -548,18 +550,23 @@ def test_quota_hold_expires_and_contract_failure_pauses_dispatch(
     clock.now += PAUSE_SECONDS
     contract = generate_structure_note(ledger, run, config=_NOTE_CONFIG, adapter=adapter)
     assert contract["outcome"] == "failed" and contract["error"].startswith("pi_contract:")
+    assert "failure_kind" not in contract
     assert "JSON usage contract" in ledger.is_paused()["reason"]
     assert [event["payload"] for event in _note_events(ledger, run)] == [quota, contract]
     assert len(adapter.calls) == 2 and ledger.get_run(run) == before
     assert all(not call.cwd.parent.exists() for call in adapter.calls)
 
 
-@pytest.mark.parametrize("failure", ["timeout", "raised", "term"])
+@pytest.mark.parametrize("failure", ["timeout", "raised", "term", "aborted", "sandbox"])
 def test_failure_cleans_private_files_and_records_usage(ledger, tmp_project, note_usage, failure):
     run = _note_run(ledger, tmp_project, "removed-link")
     previous_handler = signal.getsignal(signal.SIGTERM)
 
+    sandbox_message = "Install srt, or set isolation.intake_unsandboxed: true"
+
     def fail(_):
+        if failure == "sandbox":
+            raise IntakeSandboxError(sandbox_message)
         if failure == "raised":
             raise RuntimeError("private reply")
         if failure == "term":
@@ -569,7 +576,7 @@ def test_failure_cleans_private_files_and_records_usage(ledger, tmp_project, not
         {
             "structure_note": PiScript(
                 ok=False,
-                error_kind="timeout",
+                error_kind="aborted" if failure == "aborted" else "timeout",
                 error_message="private reply",
                 usage=Usage(5, 6, 0.04),
                 events=[_USAGE_EVENT],
@@ -586,10 +593,16 @@ def test_failure_cleans_private_files_and_records_usage(ledger, tmp_project, not
             "timeout": "pi structure note timed out",
             "raised": "pi structure note session failed",
             "term": "interrupted",
+            "aborted": "interrupted",
+            "sandbox": sandbox_message,
         }[failure]
     )
+    if failure in {"term", "aborted"}:
+        assert result["failure_kind"] == "interrupted"
+    else:
+        assert "failure_kind" not in result
     assert (result["tokens_in"], result["tokens_out"], result["cost_usd"]) == (
-        (5, 6, 0.04) if failure == "timeout" else (10, 8, 0.08)
+        (5, 6, 0.04) if failure in {"timeout", "aborted"} else (10, 8, 0.08)
     )
     assert signal.getsignal(signal.SIGTERM) is previous_handler
     assert len(adapter.calls) == 1 and not adapter.calls[0].cwd.parent.exists()

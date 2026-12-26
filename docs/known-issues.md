@@ -480,3 +480,16 @@ Seen while trying the worker's automatic pass: 3 of about 18 real notes failed w
 `before.arrows[0].label: at most 18 characters` (`_check_picture` in `loop/structure_note.py`). The model aims right at
 the limits, so box names and details can fail the same way. A failed note gets one more attempt in a later pass, after
 the day's page is written, so that page never gets it. Fixed by T-70 (`1b7961d`): texts up to one and a half times the length asked for are accepted.
+
+## KI-36 — Two rare code shapes hide one TypeScript or JavaScript import from the architecture map
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-26
+- **Updated:** 2026-12-26
+- **Summary:** in two unusual ways of writing code the map misses one import, so a connection could be missing from the picture.
+
+From the review of T-71, reproduced. `scan_imports` (`loop/script_imports.py`) misses the `require` in a self-closing JSX
+element after a quoted attribute that spans lines (`<Icon title="one⏎two" src={require("./icon")} />`), and a `require`
+used as the divisor after `++` or `--` (`i++ / require("./scale").value`). Later imports in the file are still found.
+Compared with the TypeScript compiler on 29,337 imports in 6,203 files, nothing was missed or made up, so it was accepted at
+landing (46fe8a0) instead of adding more special cases to the scanner.

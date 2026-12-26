@@ -12,7 +12,7 @@ _TS_EQUIVALENTS = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",),
 _LINE_ENDS = "\r\n\u2028\u2029"
 _QUOTES = "\"'"
 _REGEX_KEYWORDS = frozenset(
-    "await case delete do else in instanceof new of return throw typeof void yield".split()
+    "await case default delete do else in instanceof new of return throw typeof void yield".split()
 )
 _REGEX_PUNCTUATION = frozenset("([{,;:=!?~+-*/%&|^>") | {"..."}
 _HEX = frozenset("0123456789abcdefABCDEF")
@@ -154,26 +154,95 @@ def _name_char(char: str) -> bool:
     )
 
 
+def _jsx_name_end(text: str, start: int) -> int:
+    if start == len(text) or not _name_char(text[start]) or text[start].isdigit():
+        return start
+    end = start + 1
+    while end < len(text) and (_name_char(text[end]) or text[end] in ".:-"):
+        end += 1
+    return end
+
+
+def _jsx_closer(text: str, start: int) -> tuple[str, int] | None:
+    end = _jsx_name_end(text, start)
+    name = text[start:end]
+    while end < len(text) and text[end].isspace():
+        end += 1
+    return (name, end + 1) if text.startswith(">", end) else None
+
+
+def _jsx_closing_positions(text: str, start: int) -> dict[str, int]:
+    # Index once: searching for a matching close from every ambiguous '<Name>'
+    # (which could be a TS type assertion) would be quadratic.
+    positions = {}
+    while (start := text.find("</", start)) >= 0:
+        start += 2
+        if (closer := _jsx_closer(text, start)) is not None:
+            positions[closer[0]] = start - 2
+    return positions
+
+
 def _tokens(text: str) -> Iterator[tuple[str, str]]:
     i = 0
-    regex_allowed = True
+    # None means the previous token is member access: a keyword after it is a name.
+    regex_allowed: bool | None = True
     literals = _LineLiterals()
-    # One brace counter per active template hole. Template text is separate
-    # from code, and the next backtick in code always opens a new template.
-    holes: list[int] = []
-    template = False
+    # A JSX or template hole resumes its surrounding mode after balanced braces.
+    holes: list[tuple[str, int]] = []
+    jsx_parents: list[str] = []
+    closing_positions: dict[str, int] | None = None
+    mode = "code"
     while i < len(text):
         char = text[i]
-        if template:
+        if mode in ("jsx_text", "jsx_tag") and char == "{":
+            holes.append((mode, 0))
+            mode = "code"
+            regex_allowed = True
+            yield "boundary", ""
+        elif mode == "jsx_text":
+            # JSX text is not code; quotes here cannot start a string literal.
+            if char == "<":
+                if text.startswith("</", i):
+                    if (closer := _jsx_closer(text, i + 2)) is not None:
+                        mode = jsx_parents.pop()
+                        regex_allowed = False
+                        yield "boundary", ""
+                        i = closer[1]
+                        continue
+                else:
+                    name_end = _jsx_name_end(text, i + 1)
+                    if name_end > i + 1 or text.startswith("<>", i):
+                        jsx_parents.append(mode)
+                        mode = "jsx_tag"
+                        i = name_end
+                        continue
+        elif mode == "jsx_tag":
+            if char == "/" and text.startswith("/>", i):
+                mode = jsx_parents.pop()
+                regex_allowed = False
+                yield "boundary", ""
+                i += 2
+                continue
+            if char == ">":
+                mode = "jsx_text"
+            elif char in _QUOTES:
+                # Quoted JSX attributes can span lines and do not recognize backslash escapes.
+                quote_end = text.find(char, i + 1)
+                if quote_end < 0:
+                    return
+                i = quote_end + 1
+                continue
+        elif mode == "template":
             if char == "\\":
                 i += 2
                 continue
             if char == "`":
-                template = regex_allowed = False
+                mode = "code"
+                regex_allowed = False
                 yield "boundary", ""
             elif char == "$" and text.startswith("${", i):
-                holes.append(0)
-                template = False
+                holes.append((mode, 0))
+                mode = "code"
                 regex_allowed = True
                 yield "boundary", ""
                 i += 2
@@ -187,13 +256,26 @@ def _tokens(text: str) -> Iterator[tuple[str, str]]:
             i = end
             continue
         elif char == "`":
-            template = True
+            mode = "template"
             yield "boundary", ""
-        elif char == "}" and holes and holes[-1] == 0:
-            holes.pop()
-            template = True
+        elif char == "}" and holes and holes[-1][1] == 0:
+            mode, _ = holes.pop()
             yield "boundary", ""
         else:
+            if char == "<" and regex_allowed:
+                name_end = _jsx_name_end(text, i + 1)
+                if name_end > i + 1 and closing_positions is None:
+                    closing_positions = _jsx_closing_positions(text, name_end)
+                if text.startswith("<>", i) or (
+                    name_end > i + 1
+                    and closing_positions is not None
+                    and closing_positions.get(text[i + 1 : name_end], -1) >= name_end
+                ):
+                    jsx_parents.append(mode)
+                    mode = "jsx_tag"
+                    yield "boundary", ""
+                    i = name_end
+                    continue
             if char in _QUOTES or (char == "/" and regex_allowed):
                 end = literals.end(text, i)
                 if end is not None:
@@ -213,20 +295,18 @@ def _tokens(text: str) -> Iterator[tuple[str, str]]:
                 while i < len(text) and _name_char(text[i]):
                     i += 1
                 word = text[start:i]
-                regex_allowed = word in _REGEX_KEYWORDS
+                regex_allowed = regex_allowed is not None and word in _REGEX_KEYWORDS
                 yield ("number" if char.isdigit() else "name"), word
                 continue
-            if holes:
-                if char == "{":
-                    holes[-1] += 1
-                elif char == "}":
-                    holes[-1] -= 1
+            if holes and char in "{}":
+                resume, depth = holes[-1]
+                holes[-1] = (resume, depth + (1 if char == "{" else -1))
             if char in ".?":
                 for punct in ("...", "?."):
                     if text.startswith(punct, i):
                         char = punct
                         break
-            regex_allowed = char in _REGEX_PUNCTUATION
+            regex_allowed = None if char in (".", "?.") else char in _REGEX_PUNCTUATION
             yield "punct", char
         i += len(char)
 
@@ -270,8 +350,13 @@ def _unescape(value: str) -> str:
 def scan_imports(text: str) -> tuple[str, ...]:
     """Return the literal import specifiers in source order, including repeats."""
     imports = []
+    require_with_comma: str | None = None
     a = b = c = d = ("boundary", "")
     for token in _tokens(text):
+        if require_with_comma is not None:
+            if token == ("punct", ")"):
+                imports.append(_unescape(require_with_comma))
+            require_with_comma = None
         if token[0] == "string" and (
             (d == ("name", "import") and c not in (("punct", "."), ("punct", "?.")))
             or (d == ("name", "from") and (c[0] == "name" or c in (("punct", "}"), ("punct", "*"))))
@@ -282,9 +367,12 @@ def scan_imports(text: str) -> tuple[str, ...]:
             and d[0] == "string"
             and c == ("punct", "(")
             and a not in (("punct", "."), ("punct", "?."))
-            and (b == ("name", "import") or (b == ("name", "require") and token[1] == ")"))
+            and b in (("name", "import"), ("name", "require"))
         ):
-            imports.append(_unescape(d[1]))
+            if b[1] == "require" and token[1] == ",":
+                require_with_comma = d[1]
+            else:
+                imports.append(_unescape(d[1]))
         a, b, c, d = b, c, d, token
     return tuple(imports)
 

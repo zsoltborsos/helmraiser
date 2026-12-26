@@ -3339,6 +3339,8 @@ Define parts and arrows in the committed UTF-8 `docs/architecture/map.toml`. See
   claim the same file at the same rank. Tracked regular source files under those directories
   (including the parent directories of exact paths) are checked for placement. Unclaimed files
   are unplaced; patterns matching no such file are stale. A shadowed match is not stale.
+  Exact paths cannot contain `[` or `]`; use a containing directory pattern such as `pages/**`
+  for a route file like `pages/[id].tsx`.
 - Source extensions are `.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mts`, `.cts`, `.mjs` and `.cjs`.
   For TypeScript and JavaScript only, declaration files (`.d.ts`, `.d.mts`, `.d.cts`) and tests
   (`.test` or `.spec` before the extension, or anywhere under `__tests__` or `__mocks__`) do not

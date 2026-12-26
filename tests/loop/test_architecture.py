@@ -212,6 +212,52 @@ def test_architecture_places_files_and_reports_gaps(tmp_project: Path) -> None:
     assert data["unplaced"] == ["src/pkg/sub_extra/outside.py", "src/pkg/unplaced.py"]
 
 
+def test_architecture_reads_mixed_sources(tmp_project: Path) -> None:
+    mapping = PART.replace(
+        '"src/pkg/a.py"',
+        '"src/pkg/a.py", "src/pkg/a.ts", "src/pkg/a.test.ts", "src/pkg/ambient.d.ts"',
+    ) + SECOND.replace('"src/pkg/sub/**"', '"src/pkg/sub/**", "src/pkg/shadow.js"')
+    commit = _commit_map(
+        tmp_project,
+        mapping,
+        {
+            "src/pkg/a.py": "from .sub import worker, entry\n",
+            "src/pkg/a.ts": (
+                'import "@/entry.js"; import "./sub/entry"; '
+                'import "./sub/worker.py"; import "./shadow.js"; '
+                'import "./sub/entry.spec"; import "./ambient.d.ts";'
+            ),
+            "src/pkg/a.test.ts": 'import "@/entry.js";',
+            "src/pkg/ambient.d.ts": 'import "@/entry.js";',
+            "src/pkg/shadow.ts": 'import "./sub/entry";',
+            "src/pkg/shadow.js": "export {};",
+            "src/pkg/sub/entry.tsx": "export {};",
+            "src/pkg/sub/entry.spec.js": 'import "../a";',
+            "src/pkg/sub/__tests__/only.mjs": "export {};",
+            "src/pkg/sub/__mocks__/fake.cjs": "module.exports = {};",
+            "src/pkg/sub/ambient.d.mts": "export {};",
+            "src/pkg/sub/ambient.d.cts": "export {};",
+            "src/pkg/sub/worker.py": "pass\n",
+            "tsconfig.app.json": '{"compilerOptions":{"paths":{"@/*":["src/pkg/sub/*"]}}}',
+        },
+    )
+    _put(tmp_project, "tsconfig.app.json", "{}")
+    (tmp_project / "src/pkg/sub/entry.tsx").unlink()
+    _git(tmp_project, "add", "--all")
+    _put(tmp_project, "src/pkg/sub/entry.ts", 'import "../a";')
+    data = read_architecture(tmp_project, revision=commit)
+    assert data["parts"]["first"]["files"] == ["src/pkg/a.py", "src/pkg/a.ts"]
+    assert data["parts"]["second"]["files"] == [
+        "src/pkg/shadow.js",
+        "src/pkg/sub/entry.tsx",
+        "src/pkg/sub/worker.py",
+    ]
+    assert data["imports"] == [{"from": "first", "to": "second", "count": 2}]
+    assert data["unplaced"] == ["src/pkg/shadow.ts"]
+    assert data["stale"] == ["src/pkg/a.test.ts", "src/pkg/ambient.d.ts"]
+    assert data["unparsed"] == []
+
+
 def test_root_file_pattern_names_repository_root(tmp_project: Path) -> None:
     _commit_map(
         tmp_project,
@@ -567,6 +613,39 @@ def test_architecture_lists_unparsed_files(tmp_project: Path) -> None:
     assert data["imports"] == [{"from": "first", "to": "second", "count": 1}]
 
 
+def test_architecture_reports_unreadable_script_inputs(tmp_project: Path, monkeypatch) -> None:
+    _commit_map(
+        tmp_project,
+        PART.replace("a.py", "a.ts") + SECOND,
+        {
+            "src/pkg/a.ts": 'import "entry";',
+            "src/pkg/bad.ts": b"\xff",
+            "src/pkg/sub/entry.tsx": "export {};",
+            "src/pkg/unplaced/no-imports.js": "// no imports here",
+            "src/pkg/unplaced/tsconfig.json": "broken config",
+            "src/tsconfig.json": "unreadable config",
+            "src/tsconfig.app.json": '{"compilerOptions":{"paths":{"entry":["pkg/sub/entry"]}}}',
+            "elsewhere/jsconfig.json": "unconsulted config",
+        },
+    )
+    unreadable = _git(tmp_project, "rev-parse", "HEAD:src/tsconfig.json")
+    read_blobs = architecture._read_blobs
+
+    def without_config(repo, oids):
+        if unreadable in oids:
+            raise ProgressProjectError("missing config blob")
+        return read_blobs(repo, oids)
+
+    monkeypatch.setattr(architecture, "_read_blobs", without_config)
+    data = read_architecture(tmp_project)
+    assert data["imports"] == [{"from": "first", "to": "second", "count": 1}]
+    assert data["unparsed"] == [
+        "src/pkg/bad.ts",
+        "src/pkg/unplaced/tsconfig.json",
+        "src/tsconfig.json",
+    ]
+
+
 def test_architecture_lists_parser_memory_error_and_continues(
     tmp_project: Path, monkeypatch
 ) -> None:
@@ -591,6 +670,31 @@ def test_architecture_lists_parser_memory_error_and_continues(
         data = read_architecture(tmp_project)
     assert data["unparsed"] == ["src/pkg/sub/deep.py"]
     assert data["imports"] == [{"from": "first", "to": "second", "count": 1}]
+
+
+def test_architecture_activity_ignores_script_tests(ledger: Ledger, tmp_project: Path) -> None:
+    base = _commit_map(
+        tmp_project,
+        PART.replace("a.py", "a.ts") + SECOND,
+        {"src/pkg/a.ts": "export {};", "src/pkg/sub/view.spec.jsx": "// test"},
+    )
+    _put(tmp_project, "src/pkg/a.ts", "export const value = 2;")
+    _put(tmp_project, "src/pkg/sub/view.spec.jsx", "// updated test")
+    end = _commit_at(tmp_project, "Script source and test", NOW - 1)
+    _seed_run(
+        ledger,
+        tmp_project,
+        "script",
+        _seed_task(ledger, tmp_project, "script"),
+        base_commit=base,
+        head_commit=end,
+        ended_at=NOW,
+    )
+    data = with_architecture_activity(
+        read_architecture(tmp_project), ledger, tmp_project, project_key=str(tmp_project), now=NOW
+    )
+    assert data["parts"]["first"]["busy"] == 1
+    assert data["parts"]["second"]["busy"] == 0
 
 
 def test_architecture_counts_run_ranges_in_the_landing_window(

@@ -1,4 +1,4 @@
-"""Read a project's declared architecture and Python source from one commit."""
+"""Read a project's declared architecture and source code from one commit."""
 
 from __future__ import annotations
 
@@ -23,6 +23,12 @@ from helmraiser.loop.progress import (
     _oid,
     _own_commit_range,
     _RunCommits,
+)
+from helmraiser.loop.script_imports import (
+    ScriptResolver,
+    is_script_config,
+    scan_imports,
+    source_kind,
 )
 
 MAP_PATH = "docs/architecture/map.toml"
@@ -148,9 +154,9 @@ def _pattern(value: Any, key: str) -> str:
     if (
         any(piece in ("", ".", "..") for piece in path.split("/"))
         or any(char in path for char in "\\*?[]")
-        or (path == pattern and not path.endswith(".py"))
+        or (path == pattern and source_kind(path, include_excluded_scripts=True) is None)
     ):
-        raise _error(key, "expected a repo-relative .py path or a directory ending in /**")
+        raise _error(key, "expected a repo-relative source file path or a directory ending in /**")
     return pattern
 
 
@@ -244,7 +250,7 @@ def _assign_files(
     unplaced = []
     matched: set[str] = set()
     for path, (mode, oid) in sorted(tree.items()):
-        if mode not in _REGULAR or not path.endswith(".py") or not path.startswith(prefixes):
+        if mode not in _REGULAR or not path.startswith(prefixes) or source_kind(path) is None:
             continue
         sources[path] = oid
         part_id = _match_file(path, parts, matched)
@@ -382,12 +388,13 @@ def _count_imports(
         for path, (mode, _) in tree_entries.items()
         if mode in _REGULAR and path.rpartition("/")[2] == "__init__.py"
     }
-    index = _module_index(sources)
+    python_sources = {path: oid for path, oid in sources.items() if source_kind(path) == "python"}
+    index = _module_index(python_sources)
     # Prefixes with no initializer can still be importable namespace packages.
     module_names = {name[:depth] for name in index for depth in range(1, len(name) + 1)}
     initializers = {
         path: _parse_source(blobs[oid], path)
-        for path, oid in sources.items()
+        for path, oid in python_sources.items()
         if path.rpartition("/")[2] == "__init__.py"
     }
     exports = {
@@ -396,7 +403,7 @@ def _count_imports(
     owners = {path: part_id for part_id, part in parts.items() for path in part["files"]}
     counts: Counter[tuple[str, str]] = Counter()
     unparsed = []
-    for path, oid in sources.items():
+    for path, oid in python_sources.items():
         tree = initializers.pop(path) if path in initializers else _parse_source(blobs[oid], path)
         if tree is None:
             unparsed.append(path)
@@ -408,11 +415,49 @@ def _count_imports(
         for target in set(targets):
             if target in owners and owners[target] != source:
                 counts[source, owners[target]] += 1
+    scripts = {path: oid for path, oid in sources.items() if path not in python_sources}
+    if scripts:
+        unparsed.extend(_add_script_imports(scripts, blobs, tree_entries, owners, counts))
     links: list[ImportCount] = [
         {"from": source, "to": target, "count": count}
         for (source, target), count in sorted(counts.items())
     ]
-    return links, unparsed
+    return links, sorted(unparsed)
+
+
+def _add_script_imports(
+    sources: dict[str, str],
+    blobs: dict[str, bytes],
+    tree: dict[str, tuple[bytes, str]],
+    owners: dict[str, str],
+    counts: Counter[tuple[str, str]],
+) -> set[str]:
+    resolver = ScriptResolver(
+        {
+            path
+            for path, (mode, _) in tree.items()
+            if mode in _REGULAR and source_kind(path) == "script"
+        },
+        {
+            path: blobs.get(oid) if mode in _REGULAR else None
+            for path, (mode, oid) in tree.items()
+            if is_script_config(path)
+        },
+    )
+    unparsed = set()
+    for path, oid in sources.items():
+        try:
+            specifiers = scan_imports(blobs[oid].decode("utf-8"))
+        except UnicodeDecodeError:
+            unparsed.add(path)
+            specifiers = ()
+        targets = set(resolver.targets(path, specifiers))
+        if path in owners:
+            source = owners[path]
+            for target in targets:
+                if target in owners and owners[target] != source:
+                    counts[source, owners[target]] += 1
+    return unparsed | resolver.unparsed
 
 
 def _map_blob_oid(repo: Path, commit: str, tree: dict[str, tuple[bytes, str]]) -> str:
@@ -427,19 +472,35 @@ def _map_blob_oid(repo: Path, commit: str, tree: dict[str, tuple[bytes, str]]) -
 def _read_source_blobs(
     repo: Path, tree: dict[str, tuple[bytes, str]], *extra_oids: str
 ) -> dict[str, bytes]:
-    oids = list(
-        dict.fromkeys(
-            [
-                *extra_oids,
-                *(
-                    oid
-                    for path, (mode, oid) in tree.items()
-                    if mode in _REGULAR and path.endswith(".py")
-                ),
-            ]
+    oids = dict.fromkeys(extra_oids)
+    has_scripts = False
+    for path, (mode, oid) in tree.items():
+        if mode in _REGULAR and (kind := source_kind(path)) is not None:
+            oids[oid] = None
+            has_scripts |= kind == "script"
+    blobs = _read_blobs(repo, list(oids)) if oids else {}
+    if has_scripts:
+        configs = list(
+            dict.fromkeys(
+                oid
+                for path, (mode, oid) in tree.items()
+                if mode in _REGULAR
+                and oid not in blobs
+                and is_script_config(path)
+                and "node_modules" not in path.split("/")
+            )
         )
-    )
-    return _read_blobs(repo, oids) if oids else {}
+        if configs:
+            try:
+                blobs.update(_read_blobs(repo, configs))
+            except ProgressProjectError:
+                # Configs are optional; a bad blob should not suppress readable siblings.
+                for oid in configs:
+                    try:
+                        blobs.update(_read_blobs(repo, [oid]))
+                    except ProgressProjectError:
+                        continue
+    return blobs
 
 
 def _architecture_from_tree(
@@ -461,7 +522,7 @@ def _architecture_from_tree(
 
 
 def read_architecture(repo: Path, *, revision: str = "HEAD") -> Architecture:
-    """Read a map and the Python files at the same committed revision, not the index."""
+    """Read a map and source files at the same committed revision, not the index."""
     repo = repo.expanduser()
     raw = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
     commit = _oid(raw.decode("ascii", errors="replace").strip()) if raw is not None else None
@@ -473,7 +534,7 @@ def read_architecture(repo: Path, *, revision: str = "HEAD") -> Architecture:
     return _architecture_from_tree(commit, tree, blobs, blobs[map_oid])
 
 
-def _changed_python_paths(repo: Path, commits: _RunCommits) -> list[str] | None:
+def _changed_source_paths(repo: Path, commits: _RunCommits) -> list[str] | None:
     endpoints = _own_commit_range(repo, commits)
     if endpoints is None:
         return None
@@ -490,7 +551,7 @@ def _changed_python_paths(repo: Path, commits: _RunCommits) -> list[str] | None:
     )
     if raw is None:
         return None
-    return [os.fsdecode(path) for path in raw.split(b"\0") if path.endswith(b".py")]
+    return [path for item in raw.split(b"\0") if source_kind(path := os.fsdecode(item)) is not None]
 
 
 def with_architecture_activity(
@@ -516,7 +577,7 @@ def with_architecture_activity(
     counts: Counter[str] = Counter()
     unavailable = 0
     for commits in ranges:
-        paths = _changed_python_paths(repo, commits)
+        paths = _changed_source_paths(repo, commits)
         if paths is None:
             unavailable += 1
             continue

@@ -1,0 +1,233 @@
+"""Find literal imports in JavaScript and TypeScript without running a compiler."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+_LINE_ENDS = "\r\n\u2028\u2029"
+_QUOTES = "\"'"
+_REGEX_KEYWORDS = frozenset(
+    "await case delete do else in instanceof new of return throw typeof void yield".split()
+)
+_REGEX_PUNCTUATION = frozenset("([{,;:=!?~+-*/%&|^>") | {"..."}
+_HEX = frozenset("0123456789abcdefABCDEF")
+_ESCAPES = dict(zip("bfnrtv0", "\b\f\n\r\t\v\0", strict=True))
+
+
+def _comment_end(text: str, start: int) -> int | None:
+    if text.startswith("//", start):
+        end = start + 2
+        while end < len(text) and text[end] not in _LINE_ENDS:
+            end += 1
+        return end
+    end = text.find("*/", start + 2)
+    return end + 2 if end >= 0 else None
+
+
+def _literal_end(text: str, start: int) -> tuple[int | None, int]:
+    """Return the closing offset, or the end of the line on a failed probe."""
+    delimiter = text[start]
+    in_class = False
+    i = start + 1
+    while i < len(text) and text[i] not in _LINE_ENDS:
+        char = text[i]
+        if char == "\\":
+            i += 1
+            if i == len(text) or text[i] in _LINE_ENDS:
+                break
+        elif char == delimiter and not in_class:
+            return i, i
+        elif delimiter == "/":
+            if char == "[":
+                in_class = True
+            elif char == "]":
+                in_class = False
+        i += 1
+    return None, i
+
+
+def _closing_offsets(text: str, start: int, stop: int, delimiter: str) -> list[int]:
+    """Tabulate closing offsets for suffixes of a line, treating escapes atomically."""
+    outside = [-1] * (stop - start + 2)
+    inside = outside.copy() if delimiter == "/" else []
+    for i in range(stop - 1, start - 1, -1):
+        j = i - start
+        char = text[i]
+        if char == "\\":
+            outside[j] = outside[j + 2]
+            if inside:
+                inside[j] = inside[j + 2]
+        else:
+            outside[j] = i if char == delimiter else outside[j + 1]
+            if inside:
+                if char == "[":
+                    outside[j] = inside[j + 1]
+                inside[j] = (outside if char == "]" else inside)[j + 1]
+    return outside
+
+
+class _LineLiterals:
+    def __init__(self) -> None:
+        self._stop = 0
+        self._offsets: dict[str, tuple[int, list[int]]] = {}
+
+    def end(self, text: str, start: int) -> int | None:
+        if start >= self._stop and self._offsets:
+            self._offsets.clear()
+        delimiter = text[start]
+        table = self._offsets.get(delimiter)
+        if table is not None:
+            first, offsets = table
+            end = offsets[start + 1 - first]
+            return end if end >= 0 else None
+        end, stop = _literal_end(text, start)
+        if end is None:
+            # After the first failed probe per delimiter, later probes on this
+            # line are constant time, even when escaped openers keep failing.
+            self._stop = stop
+            first = start + 1
+            self._offsets[delimiter] = (first, _closing_offsets(text, first, stop, delimiter))
+        return end
+
+
+def _name_char(char: str) -> bool:
+    return (
+        char.isalnum()
+        or char in "_$\u200c\u200d"
+        or (not char.isascii() and ("a" + char).isidentifier())
+    )
+
+
+def _tokens(text: str) -> Iterator[tuple[str, str]]:
+    i = 0
+    regex_allowed = True
+    literals = _LineLiterals()
+    # One brace counter per active template hole. Template text is separate
+    # from code, and the next backtick in code always opens a new template.
+    holes: list[int] = []
+    template = False
+    while i < len(text):
+        char = text[i]
+        if template:
+            if char == "\\":
+                i += 2
+                continue
+            if char == "`":
+                template = regex_allowed = False
+                yield "boundary", ""
+            elif char == "$" and text.startswith("${", i):
+                holes.append(0)
+                template = False
+                regex_allowed = True
+                yield "boundary", ""
+                i += 2
+                continue
+        elif char.isspace() or char == "\ufeff":
+            pass
+        elif char == "/" and text.startswith(("//", "/*"), i):
+            end = _comment_end(text, i)
+            if end is None:
+                return
+            i = end
+            continue
+        elif char == "`":
+            template = True
+            yield "boundary", ""
+        elif char == "}" and holes and holes[-1] == 0:
+            holes.pop()
+            template = True
+            yield "boundary", ""
+        else:
+            if char in _QUOTES or (char == "/" and regex_allowed):
+                end = literals.end(text, i)
+                if end is not None:
+                    regex_allowed = False
+                    if char == "/":
+                        yield "boundary", ""
+                        i = end + 1
+                        while i < len(text) and _name_char(text[i]):
+                            i += 1
+                    else:
+                        yield "string", text[i + 1 : end]
+                        i = end + 1
+                    continue
+            if _name_char(char):
+                start = i
+                i += 1
+                while i < len(text) and _name_char(text[i]):
+                    i += 1
+                word = text[start:i]
+                regex_allowed = word in _REGEX_KEYWORDS
+                yield ("number" if char.isdigit() else "name"), word
+                continue
+            if holes:
+                if char == "{":
+                    holes[-1] += 1
+                elif char == "}":
+                    holes[-1] -= 1
+            if char in ".?":
+                for punct in ("...", "?."):
+                    if text.startswith(punct, i):
+                        char = punct
+                        break
+            regex_allowed = char in _REGEX_PUNCTUATION
+            yield "punct", char
+        i += len(char)
+
+
+def _unescape(value: str) -> str:
+    if "\\" not in value:
+        return value
+    pieces = []
+    start = i = 0
+    while i < len(value):
+        if value[i] != "\\" or i + 1 == len(value):
+            i += 1
+            continue
+        pieces.append(value[start:i])
+        i += 2
+        char = value[i - 1]
+        size = {"x": 2, "u": 4}.get(char, 0)
+        if size and char == "u" and value.startswith("{", i):
+            end = i + 1
+            code = 0
+            while end < len(value) and value[end] in _HEX and code <= 0x10FFFF:
+                code = code * 16 + int(value[end], 16)
+                end += 1
+            if end > i + 1 and value.startswith("}", end) and code <= 0x10FFFF:
+                char = chr(code)
+                i = end + 1
+        elif size:
+            digits = value[i : i + size]
+            if len(digits) == size and all(digit in _HEX for digit in digits):
+                char = chr(int(digits, 16))
+                i += size
+        else:
+            char = _ESCAPES.get(char, char)
+        pieces.append(char)
+        start = i
+    pieces.append(value[start:])
+    # Join UTF-16 surrogate pairs supplied as two \u escapes.
+    return "".join(pieces).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+
+
+def scan_imports(text: str) -> tuple[str, ...]:
+    """Return the literal import specifiers in source order, including repeats."""
+    imports = []
+    a = b = c = d = ("boundary", "")
+    for token in _tokens(text):
+        if token[0] == "string" and (
+            (d == ("name", "import") and c not in (("punct", "."), ("punct", "?.")))
+            or (d == ("name", "from") and (c[0] == "name" or c in (("punct", "}"), ("punct", "*"))))
+        ):
+            imports.append(_unescape(token[1]))
+        elif (
+            token in (("punct", ")"), ("punct", ","))
+            and d[0] == "string"
+            and c == ("punct", "(")
+            and a not in (("punct", "."), ("punct", "?."))
+            and (b == ("name", "import") or (b == ("name", "require") and token[1] == ")"))
+        ):
+            imports.append(_unescape(d[1]))
+        a, b, c, d = b, c, d, token
+    return tuple(imports)

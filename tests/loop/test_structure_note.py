@@ -62,13 +62,33 @@ def test_trial_reply_round_trips():
 
 
 @pytest.mark.parametrize(
+    ("path", "limit"),
+    [
+        ("title", 90),
+        ("text", 675),
+        ("before.boxes.0.name", 33),
+        ("before.boxes.0.detail", 42),
+        ("before.arrows.0.label", 27),
+    ],
+)
+def test_accepts_text_at_length_limit(path, limit):
+    note = deepcopy(SAMPLE)
+    *parents, field = [int(p) if p.isdigit() else p for p in path.split(".")]
+    obj = note
+    for parent in parents:
+        obj = obj[parent]
+    obj[field] = "字" * limit
+    assert parse_structure_note(json.dumps(note, ensure_ascii=False)) == note
+
+
+@pytest.mark.parametrize(
     ("path", "value", "error"),
     [
         ("extra", True, "note: expected an object"),
         ("title", ..., "note: expected an object"),
         ("title", 7, "title: expected a string"),
-        ("title", "X" * 61, "title: at most 60"),
-        ("text", "X" * 451, "text: at most 450"),
+        ("title", "X" * 91, "title: at most 90 characters, got 91"),
+        ("text", "X" * 676, "text: at most 675 characters, got 676"),
         ("text", "\ud800", "text: control character or unpaired surrogate"),
         ("before.extra", "private", "before: expected an object"),
         ("before.boxes", False, "before.boxes: expected 2 to 6"),
@@ -79,8 +99,12 @@ def test_trial_reply_round_trips():
         ("before.boxes.0.id", [], "before.boxes[0].id: expected a string"),
         ("before.boxes.0.id", "a\x7fb", "before.boxes[0].id: control character"),
         ("before.boxes.1.id", "scout", "before.boxes[1].id: duplicate box ID"),
-        ("before.boxes.0.name", "X" * 23, "before.boxes[0].name: at most 22"),
-        ("before.boxes.0.detail", "X" * 29, "before.boxes[0].detail: at most 28"),
+        ("before.boxes.0.name", "X" * 34, "before.boxes[0].name: at most 33 characters, got 34"),
+        (
+            "before.boxes.0.detail",
+            "X" * 43,
+            "before.boxes[0].detail: at most 42 characters, got 43",
+        ),
         ("before.boxes.1.at", [0, 0], "before.boxes[1].at: duplicate cell"),
         ("before.boxes.1.at", [-1, 0], "before.boxes[1].at: expected two integers"),
         ("before.boxes.1.at", [0, 3], "before.boxes[1].at: expected two integers"),
@@ -98,7 +122,11 @@ def test_trial_reply_round_trips():
         ("before.arrows.0.to", "private", "before.arrows[0].to: unknown box"),
         ("before.arrows.0.to", "scout", "before.arrows[0]: endpoints must differ"),
         ("before.arrows.0.to", "led\u202eger", "before.arrows[0].to: control character"),
-        ("before.arrows.0.label", "X" * 19, "before.arrows[0].label: at most 18"),
+        (
+            "before.arrows.0.label",
+            "X" * 28,
+            "before.arrows[0].label: at most 27 characters, got 28",
+        ),
         ("before.arrows.0.label", "private\n", "before.arrows[0].label: control character"),
         ("before.arrows.0.new", True, "before.arrows[0].new: new is only allowed in after"),
         ("before.arrows.1", SAMPLE["before"]["arrows"][0], "before.arrows[1]: repeated direction"),
@@ -118,6 +146,8 @@ def test_invalid_reply(path, value, error):
         parse_structure_note(json.dumps(note))
     assert str(caught.value).startswith(error)
     assert "private" not in str(caught.value)
+    if " characters, got " in error:
+        assert str(caught.value) == error
 
 
 @pytest.mark.parametrize("end", [(0, 2), (2, 0), (2, 2)])

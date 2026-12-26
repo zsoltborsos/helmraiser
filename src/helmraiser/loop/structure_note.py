@@ -98,13 +98,16 @@ def _fields(value: object, path: str, *keys: str) -> dict[str, object]:
     return value
 
 
-def _string(value: object, path: str, limit: int | None = None) -> str:
+def _string(value: object, path: str, requested_limit: int | None = None) -> str:
     if not isinstance(value, str):
         raise StructureNoteError(f"{path}: expected a string")
     if any(category(char) in {"Cc", "Cf", "Cs"} for char in value):
         raise StructureNoteError(f"{path}: control character or unpaired surrogate")
-    if limit is not None and len(value) > limit:
-        raise StructureNoteError(f"{path}: at most {limit} characters")
+    if requested_limit is not None:
+        accepted_limit = requested_limit * 3 // 2
+        length = len(value)
+        if length > accepted_limit:
+            raise StructureNoteError(f"{path}: at most {accepted_limit} characters, got {length}")
     return value
 
 

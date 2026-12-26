@@ -1126,6 +1126,14 @@ def _batch_child_argv(job_id: str, *, data_dir: Path, no_caps: bool) -> list[str
     return argv
 
 
+def _structure_note_child_argv(*, data_dir: Path, scope: ProjectScope) -> list[str]:
+    argv = [sys.executable, "-m", "helmraiser", "structure-note", "--pending", "--json"]
+    argv += ["--data-dir", str(data_dir)]
+    for project in sorted(scope.include or ()):
+        argv += ["--project", project]
+    return argv
+
+
 def _spawn_child(argv: list[str], output: Path) -> subprocess.Popen[bytes]:
     with output.open("wb") as handle:
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=handle)
@@ -1536,6 +1544,9 @@ def _supervise(
     def spawn_batch(job_id: str, output: Path) -> subprocess.Popen[bytes]:
         return _spawn_child(_batch_child_argv(job_id, data_dir=base, no_caps=no_caps), output)
 
+    def spawn_structure_notes(output: Path) -> subprocess.Popen[bytes]:
+        return _spawn_child(_structure_note_child_argv(data_dir=base, scope=scope), output)
+
     # Keep startup settings, but refresh the subscription policy shared by admission
     # and auto-resume. A batch child reads these settings when it starts.
     scheduling_config = config.copy()
@@ -1598,6 +1609,7 @@ def _supervise(
         spawn=spawn,
         spawn_scout=spawn_scout,
         spawn_batch=spawn_batch,
+        spawn_structure_notes=spawn_structure_notes if watch else None,
         no_caps=no_caps,
         run_config=scheduling_config,
         scout_config=config,

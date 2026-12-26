@@ -4398,7 +4398,39 @@ class TestWorkCommand:
         (call,) = fake_supervisor
         assert call["max_parallel"] == 5 and call["watch"] is False
         assert call["scope"] == ProjectScope.of(["/p1", "/p2"])
+        assert call["spawn_structure_notes"] is None
         assert result.output.startswith("draining the queue: up to 5 run(s) at once")
+
+    @pytest.mark.parametrize("limited", [False, True])
+    def test_structure_note_worker_argv(
+        self, data_dir, config, fake_pi, fake_supervisor, monkeypatch, limited
+    ):
+        config["worker_exclude_projects"] = ["/p1"]
+        flags = ["--project", "/p2", "--project", "/p1"] if limited else []
+        result = work("--watch", "--json", "--no-caps", *flags, data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        (call,) = fake_supervisor
+        spawned = []
+        sentinel = object()
+        monkeypatch.setattr(
+            commands, "_spawn_child", lambda argv, path: spawned.append((argv, path)) or sentinel
+        )
+        output = data_dir / "note-output.json"
+
+        assert call["spawn_structure_notes"](output) is sentinel
+        argv = [
+            sys.executable,
+            "-m",
+            "helmraiser",
+            "structure-note",
+            "--pending",
+            "--json",
+            "--data-dir",
+            str(data_dir),
+        ]
+        if limited:
+            argv += ["--project", "/p1", "--project", "/p2"]
+        assert spawned == [(argv, output)]
 
     def test_scout_supervisor_callback_uses_snapshot_process_environment(
         self,
@@ -4480,7 +4512,9 @@ class TestWorkCommand:
         result = work("--watch", "--max-parallel", "1", "--json", data_dir=data_dir)
         assert result.exit_code == 0, result.output
         (options,) = fake_supervisor
-        instance = Supervisor(**{**options, "spawn_batch": harness.spawn_batch})
+        instance = Supervisor(
+            **{**options, "spawn_batch": harness.spawn_batch, "spawn_structure_notes": None}
+        )
 
         first = queue_batch(ledger, priority="critical")
         queued = queue_batch(ledger, 2)
@@ -4522,7 +4556,9 @@ class TestWorkCommand:
         result = work("--watch", "--json", data_dir=data_dir)
         assert result.exit_code == 0, result.output
         (options,) = fake_supervisor
-        instance = Supervisor(**{**options, "spawn_batch": harness.spawn_batch})
+        instance = Supervisor(
+            **{**options, "spawn_batch": harness.spawn_batch, "spawn_structure_notes": None}
+        )
         subscriptions = instance.run_config["subscriptions"]
         job_id = queue_batch(ledger)
         assert ledger.move_batch_job(job_id, "paused", pause_kind="usage")

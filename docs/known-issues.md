@@ -470,7 +470,7 @@ Ctrl-C after `pi` returned, but while the event payload is being built, is caugh
 note is damaged. Accepted at landing as not worth another round.
 
 ## KI-35 — One arrow label over the length limit discards a whole structure note
-- **Status:** open
+- **Status:** fixed
 - **Severity:** low
 - **Discovered:** 2026-12-26
 - **Updated:** 2026-12-26
@@ -479,4 +479,4 @@ note is damaged. Accepted at landing as not worth another round.
 Seen while trying the worker's automatic pass: 3 of about 18 real notes failed with
 `before.arrows[0].label: at most 18 characters` (`_check_picture` in `loop/structure_note.py`). The model aims right at
 the limits, so box names and details can fail the same way. A failed note gets one more attempt in a later pass, after
-the day's page is written, so that page never gets it. Fix planned as T-70: accept up to one and a half times the limits.
+the day's page is written, so that page never gets it. Fixed by T-70 (`1b7961d`): texts up to one and a half times the length asked for are accepted.

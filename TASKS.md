@@ -176,16 +176,3 @@ practice, architecture and dependency health are not looked at.
 **Acceptance:** lenses `verification` (optional generic web research for current best
 practices) and `architecture` (with an import-graph summary as scout input), and a scheduled
 package-health check outside the scout.
-
-## Progress pages
-
-### T-70 Accept structure notes slightly over the length limits (`structure-note-length-slack`)
-- Status: doing
-- Updated: 2026-12-26
-- Summary: One label that is a few characters too long no longer costs the whole explanation.
-
-**Evidence:** KI-35. The model aims right at the limits, so it sometimes lands just over. The pictures
-stay clean at one and a half times the limits (12,000 random pictures, no overlap).
-
-**Acceptance:** a note with texts up to one and a half times the length asked for is kept and drawn
-cleanly; a longer one still fails, and the error gives the length.

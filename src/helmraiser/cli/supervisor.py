@@ -885,7 +885,19 @@ class Supervisor:
             if self.last_progress_date is not None and today <= self.last_progress_date:
                 return
             self.last_progress_date = today
+        except WorkerTerminated:
+            raise
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+            self._say({"progress_write_error": error}, f"progress report sweep failed: {error}")
+            return
 
+        self._publish_progress_reports(now)
+
+    def _publish_progress_reports(self, now: float) -> None:
+        from helmraiser.cli.commands import WorkerTerminated
+
+        try:
             with _progress_sweep_sigterm():
                 from helmraiser.loop.progress_write import (
                     write_progress_overview,

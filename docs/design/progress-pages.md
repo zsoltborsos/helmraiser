@@ -42,7 +42,8 @@ deadline can still add notes for a later weekly publication; existing dated page
 
 ## Needs you
 
-Fixed rules, no model. The state is read when the page is written, and the page says when that was.
+Fixed rules, no model. The state is read when the page is built. For worker publications,
+the displayed snapshot time is when the sweep found the pages due, before waiting for notes.
 
 | Item | Rule |
 |---|---|

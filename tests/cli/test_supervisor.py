@@ -2692,6 +2692,35 @@ class TestStop:
 
         assert harness.spawned == [] and result.stopped
 
+    def test_stop_requested_during_completion_prevents_dispatch(
+        self, ledger, data_dir, harness, tmp_path, report_writes
+    ):
+        first = queue(ledger, tmp_path / "a", "a1", "critical")
+        waiting = queue(ledger, tmp_path / "b", "b1")
+        worker, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            max_parallel=1,
+            spawn_structure_notes=harness.spawn_structure_notes,
+        )
+
+        def request_stop(outcome):
+            if outcome["task_id"] == first:
+                worker.stop_file.touch()
+
+        worker.notify = request_stop
+        result = worker.run()
+
+        assert result.stopped and harness.now == harness.duration
+        assert [outcome["task_id"] for outcome in result.outcomes] == [first]
+        assert [entry["task_id"] for entry in harness.spawned] == [first]
+        assert ledger.get_task(waiting)["status"] == "queued"
+        (child,) = harness.note_passes
+        assert child.calls == ["terminate", ("wait", 10.0)]
+        assert not child.output.parent.exists() and report_writes == []
+
     @pytest.mark.parametrize("ignore_term", [False, True])
     def test_stop_reaps_notes_and_drops_publication(
         self, ledger, data_dir, harness, report_writes, capsys, ignore_term

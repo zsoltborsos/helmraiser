@@ -632,15 +632,7 @@ class Supervisor:
                 # fails this tick only; the next one tries again, and its reconcile
                 # closes a run whose child died on the same lock.
                 try:
-                    if not self.stopping and self.stop_file.exists():
-                        self.stop_file.unlink(missing_ok=True)
-                        self.stopping = True
-                        self.result.stopped = True
-                        self._say(
-                            {"stopping": True, "running": len(self.children)},
-                            f"stop requested; waiting for {len(self.children)} running run(s)",
-                        )
-                        self._stop_structure_notes()
+                    self._check_stop()
                     if not self.stopping:
                         self._poll_structure_notes()
                     if self._pending_idle_mark_clears:
@@ -651,6 +643,9 @@ class Supervisor:
                         next_check = self.clock()
                     if self._reap() or self._identify_children():
                         next_check = self.clock()  # a slot opened: look again at once
+                    # Completion and status writes can take time. Honor a stop that landed
+                    # during them before restarting or filling the newly freed slots.
+                    self._check_stop()
                     if not self.stopping and self.code is not None and self.restart_to is None:
                         if self.clock() >= next_code_check:
                             next_code_check = self.clock() + self.poll_s
@@ -703,6 +698,18 @@ class Supervisor:
         )
         self.result.paused = self.ledger.is_paused()
         return self.result
+
+    def _check_stop(self) -> None:
+        if self.stopping or not self.stop_file.exists():
+            return
+        self.stop_file.unlink(missing_ok=True)
+        self.stopping = True
+        self.result.stopped = True
+        self._say(
+            {"stopping": True, "running": len(self.children)},
+            f"stop requested; waiting for {len(self.children)} running run(s)",
+        )
+        self._stop_structure_notes()
 
     def _limit_reached(self) -> bool:
         return self.max_runs is not None and self.started >= self.max_runs

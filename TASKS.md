@@ -179,19 +179,8 @@ package-health check outside the scout.
 
 ## Progress pages
 
-### T-69 Explain every structure change, and write all missing notes with one command (`structure-notes-pending`)
+### T-68 Write structure notes automatically after a landing (`worker-writes-structure-notes`)
 - Status: doing
-- Updated: 2026-12-26
-- Summary: Changes that only add or remove source files get an illustrated note too, and one command writes every missing note.
-
-**Evidence:** four trial notes on runs that only added files were accurate and useful, at about $0.14
-each. The worker (T-68) needs one command to start. Also fixes KI-32 and KI-33.
-
-**Acceptance:** `helmraiser structure-note --pending` writes the missing notes of the last 8 days, tries
-a failed one at most once more, and never runs twice at the same time.
-
-### T-68 Write structure notes automatically after a landing
-- Status: next
 - Updated: 2026-12-26
 - Summary: The worker writes the illustrated note itself, in time for the next daily pages.
 
@@ -199,7 +188,8 @@ a failed one at most once more, and never runs twice at the same time.
 The pass runs inside the worker's loop, where a model call would delay starting other work. The manual
 command works: one real note took 38 seconds and $0.10. With today's map applied to two weeks of
 landed runs, 7 of 84 added or removed a connection and 13 only added source files; the owner decided
-on 2026-12-26 that both kinds get a note. Follows T-69.
+on 2026-12-26 that both kinds get a note. `structure-note --pending` writes the
+missing notes of the last 8 days; only starting it is left.
 
 **Acceptance:** a landed run that changes the structure has its note on that day's pages without
 anyone starting it, a failed attempt is retried at most once, and the worker keeps starting other work

@@ -437,23 +437,34 @@ a plain `tests/app/` and the package `src/app/`, Python loads `src/app/worker.py
 records nothing. This repository's counts are not affected. Fixed 2026-12-25 (880c056).
 
 ## KI-32 — Some arrow labels in structure pictures drop into the list below
-- **Status:** open
+- **Status:** fixed
 - **Severity:** low
 - **Discovered:** 2026-12-25
-- **Updated:** 2026-12-25
+- **Updated:** 2026-12-26
 - **Summary:** in the before-and-after pictures, a label too wide for the gap between two boxes is listed under the picture instead of beside its arrow.
 
 The gap between columns (`_COLUMN_PITCH` in `loop/structure_note_html.py`) is 136 px, and " (new)"
 widens every new label, so common ones such as "Startup and hourly (new)" do not fit. Two sample notes
 kept every label beside its arrow at a pitch of 340 instead of 280; 4,000 random pictures at that pitch
-had no overlaps. The width at which the two pictures stack must grow with it.
+had no overlaps. The width at which the two pictures stack must grow with it. Fixed 2026-12-26 (4a31286): the pitch is 340 and the pictures stack below 1,220 px.
 
 ## KI-33 — `structure-note` hides a sandbox error and can fail on malformed settings
-- **Status:** open
+- **Status:** fixed
 - **Severity:** low
 - **Discovered:** 2026-12-25
-- **Updated:** 2026-12-25
+- **Updated:** 2026-12-26
 - **Summary:** when the sandbox cannot start, the command says only that the session failed; some malformed settings end it without a JSON error.
 
 From the review of T-66, not reproduced: `_run_note_session` replaces an `IntakeSandboxError` with a general message, and `subscriptions` or
-`isolation` settings that are not mappings can raise `AttributeError` outside the handled errors.
+`isolation` settings that are not mappings can raise `AttributeError` outside the handled errors. Fixed 2026-12-26 (4a31286).
+
+## KI-34 — A stop signal in a very short window leaves a structure note attempt unrecorded
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-26
+- **Updated:** 2026-12-26
+- **Summary:** if the note command is stopped at exactly the wrong moment, one attempt's cost is not recorded; the next pass tries again.
+
+From the review of T-69, not reproduced. In `_run_note_session` (`loop/structure_note.py`) a SIGTERM or
+Ctrl-C after `pi` returned, but while the event payload is being built, is caught by neither handler. No run or
+note is damaged. Accepted at landing as not worth another round.

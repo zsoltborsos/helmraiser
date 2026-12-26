@@ -14,7 +14,7 @@ _QUOTES = "\"'"
 _REGEX_KEYWORDS = frozenset(
     "await case default delete do else in instanceof new of return throw typeof void yield".split()
 )
-_REGEX_PUNCTUATION = frozenset("([{,;:=!?~+-*/%&|^>") | {"..."}
+_REGEX_PUNCTUATION = frozenset("([{,;:=!?~+-*/%&|^>") | {"...", "=>"}
 _HEX = frozenset("0123456789abcdefABCDEF")
 _ESCAPES = dict(zip("bfnrtv0", "\b\f\n\r\t\v\0", strict=True))
 
@@ -187,17 +187,24 @@ def _tokens(text: str) -> Iterator[tuple[str, str]]:
     # None means the previous token is member access: a keyword after it is a name.
     regex_allowed: bool | None = True
     literals = _LineLiterals()
-    # A JSX or template hole resumes its surrounding mode after balanced braces.
-    holes: list[tuple[str, int]] = []
+    # Resume the surrounding mode after a JSX/template expression or a JSX
+    # type argument list. Nested delimiters within either resume ordinary code.
+    holes: list[tuple[str, str]] = []
     jsx_parents: list[str] = []
     closing_positions: dict[str, int] | None = None
     mode = "code"
     while i < len(text):
         char = text[i]
-        if mode in ("jsx_text", "jsx_tag") and char == "{":
-            holes.append((mode, 0))
+        if char == "/" and mode in ("code", "jsx_tag") and text.startswith(("//", "/*"), i):
+            end = _comment_end(text, i)
+            if end is None:
+                return
+            i = end
+            continue
+        if (mode in ("jsx_text", "jsx_tag") and char == "{") or (mode == "jsx_tag" and char == "<"):
+            holes.append((mode, "}" if char == "{" else ">"))
             mode = "code"
-            regex_allowed = True
+            regex_allowed = char == "{"
             yield "boundary", ""
         elif mode == "jsx_text":
             # JSX text is not code; quotes here cannot start a string literal.
@@ -241,7 +248,7 @@ def _tokens(text: str) -> Iterator[tuple[str, str]]:
                 regex_allowed = False
                 yield "boundary", ""
             elif char == "$" and text.startswith("${", i):
-                holes.append((mode, 0))
+                holes.append((mode, "}"))
                 mode = "code"
                 regex_allowed = True
                 yield "boundary", ""
@@ -249,20 +256,17 @@ def _tokens(text: str) -> Iterator[tuple[str, str]]:
                 continue
         elif char.isspace() or char == "\ufeff":
             pass
-        elif char == "/" and text.startswith(("//", "/*"), i):
-            end = _comment_end(text, i)
-            if end is None:
-                return
-            i = end
-            continue
         elif char == "`":
             mode = "template"
             yield "boundary", ""
-        elif char == "}" and holes and holes[-1][1] == 0:
+        elif holes and char == holes[-1][1]:
             mode, _ = holes.pop()
-            yield "boundary", ""
+            # A matched '>' ends a type list, not an operator before a regex.
+            regex_allowed = False
+            yield ("punct", char) if mode == "code" else ("boundary", "")
         else:
-            if char == "<" and regex_allowed:
+            delimiter = holes[-1][1] if holes else None
+            if char == "<" and regex_allowed and delimiter != ">":
                 name_end = _jsx_name_end(text, i + 1)
                 if name_end > i + 1 and closing_positions is None:
                     closing_positions = _jsx_closing_positions(text, name_end)
@@ -275,6 +279,15 @@ def _tokens(text: str) -> Iterator[tuple[str, str]]:
                     mode = "jsx_tag"
                     yield "boundary", ""
                     i = name_end
+                    continue
+                if name_end > i + 1 and text.startswith("<", name_end):
+                    # With no named closing tag, <Table<Row> may start either
+                    # a self-closing component or a TS assertion. Both have
+                    # type arguments, but neither should enter JSX text.
+                    holes.append(("code", ">"))
+                    regex_allowed = False
+                    yield "boundary", ""
+                    i = name_end + 1
                     continue
             if char in _QUOTES or (char == "/" and regex_allowed):
                 end = literals.end(text, i)
@@ -298,14 +311,16 @@ def _tokens(text: str) -> Iterator[tuple[str, str]]:
                 regex_allowed = regex_allowed is not None and word in _REGEX_KEYWORDS
                 yield ("number" if char.isdigit() else "name"), word
                 continue
-            if holes and char in "{}":
-                resume, depth = holes[-1]
-                holes[-1] = (resume, depth + (1 if char == "{" else -1))
-            if char in ".?":
-                for punct in ("...", "?."):
+            # The arrow in a function type does not close a type argument list.
+            if char in ".?=":
+                for punct in ("...", "?.", "=>"):
                     if text.startswith(punct, i):
                         char = punct
                         break
+            if char == "{" and delimiter == "}":
+                holes.append(("code", "}"))
+            elif char == "<" and delimiter == ">":
+                holes.append(("code", ">"))
             regex_allowed = None if char in (".", "?.") else char in _REGEX_PUNCTUATION
             yield "punct", char
         i += len(char)

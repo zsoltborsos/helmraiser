@@ -98,6 +98,33 @@ def test_jsx_text_does_not_consume_same_line_imports():
         """) == ("./labels", "./after", "./icon", "./more", "./child", "./not-jsx")
 
 
+def test_jsx_tag_comments_do_not_open_expression_holes():
+    assert scan_imports("""
+        const v = <div /* icon={require('./fake')} */>text</div>;
+        const view = <div title="// not a comment" // icon={import('./also-fake')} />
+            icon={require('./icon')}>text</div>;
+        import './after';
+        """) == ("./icon", "./after")
+
+
+def test_generic_jsx_tag_resumes_code_after_self_closing_child():
+    assert scan_imports("""
+        const v = <div><Table<Row> /></div>; const load = () => import('./details');
+        """) == ("./details",)
+    assert scan_imports("""
+        const view = <><Table<List<() => import('./types').Row> /* > */>
+            rows={require('./rows')} /></>;
+        import './after';
+        """) == ("./types", "./rows", "./after")
+
+
+def test_generic_jsx_without_a_named_closing_tag_is_not_a_regex():
+    assert scan_imports("""
+        const v = <Table<Row> />; const load = () => import('./details');
+        const assertion = <List<Row>>require('./rows');
+        """) == ("./details", "./rows")
+
+
 def test_export_default_regex_is_not_an_import():
     assert scan_imports("""
         export default /require("internal")/;
@@ -127,7 +154,8 @@ def test_hostile_input_finishes():
 from helmraiser.loop.script_imports import scan_imports
 for text in ("'" * 200_000, r"\'" * 100_000, "`" * 200_000,
              "/" * 200_000, ("`" + "${") * 100_000, r"= /[ \/" * 50_000,
-             "= <T> " * 50_000, "<>" * 100_000):
+             "= <T> " * 50_000, "<>" * 100_000,
+             "<><Table" + "<T" * 50_000 + ">" * 50_000 + " /></>"):
     assert scan_imports(text) == ()
 """,
         ],

@@ -24,6 +24,7 @@ from helmraiser.loop.architecture import (
     _read_tree,
 )
 from helmraiser.loop.progress import ProgressProjectError, _git, _run_git
+from helmraiser.loop.script_imports import is_script_config, source_kind
 
 _MANIFEST_PATH = "pyproject.toml"
 _METADATA_PATHS = (MAP_PATH.encode(), _MANIFEST_PATH.encode())
@@ -196,7 +197,8 @@ def compare_structure(repo: Path, before: str, after: str) -> StructureResult:
     if paths is None:
         return {"unavailable": "cannot read run commit range"}
     if not any(
-        path.endswith(b".py")
+        source_kind(decoded := os.fsdecode(path)) is not None
+        or is_script_config(decoded)
         or any(path == metadata or path.startswith(metadata + b"/") for metadata in _METADATA_PATHS)
         for path in paths
     ):

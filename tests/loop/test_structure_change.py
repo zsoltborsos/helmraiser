@@ -135,6 +135,47 @@ def test_file_changes_use_the_last_map(tmp_project: Path) -> None:
     }
 
 
+def test_script_file_and_link_changes(tmp_project: Path) -> None:
+    before = _commit_map(
+        tmp_project,
+        PART.replace("a.py", "a.js") + SECOND,
+        {"src/pkg/a.js": "export {};", "src/pkg/sub/worker.ts": 'import "../a";'},
+    )
+    _put(tmp_project, "src/pkg/a.js", 'import "./sub/new.js";')
+    _put(tmp_project, "src/pkg/sub/worker.ts", "export {};")
+    _put(tmp_project, "src/pkg/sub/new.tsx", "export {};")
+    after = _commit_at(tmp_project, "Change script file and imports", NOW)
+    assert compare_structure(tmp_project, before, after) == {
+        **EMPTY,
+        "files_added": [{"path": "src/pkg/sub/new.tsx", "part": SECOND_REF}],
+        "links_added": [{"from": FIRST, "to": SECOND_REF, "mutual": False}],
+        "links_removed": [{"from": SECOND_REF, "to": FIRST}],
+    }
+
+
+@pytest.mark.parametrize("config", ["tsconfig.app.json", "jsconfig.json"])
+def test_alias_only_changes_links(tmp_project: Path, config: str) -> None:
+    third = SECOND.replace("second", "third").replace("Second", "Third")
+    third = third.replace("[2, 0, 1]", "[3, 0, 1]").replace("src/pkg/sub/**", "src/pkg/other/**")
+    before = _commit_map(
+        tmp_project,
+        PART.replace("a.py", "a.ts") + SECOND + third,
+        {
+            "src/pkg/a.ts": 'export * from "choice";',
+            "src/pkg/sub/worker.ts": "export {};",
+            "src/pkg/other/worker.ts": "export {};",
+            config: '{"compilerOptions":{"paths":{"choice":["src/pkg/sub/worker"]}}}',
+        },
+    )
+    _put(tmp_project, config, '{"compilerOptions":{"paths":{"choice":["src/pkg/other/worker"]}}}')
+    after = _commit_at(tmp_project, "Redirect alias", NOW)
+    assert compare_structure(tmp_project, before, after) == {
+        **EMPTY,
+        "links_added": [{"from": FIRST, "to": {"id": "third", "name": "Third"}, "mutual": False}],
+        "links_removed": [{"from": FIRST, "to": SECOND_REF}],
+    }
+
+
 def test_first_map_and_missing_map(tmp_project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _put(tmp_project, "src/pkg/a.py", "import src.pkg.sub.b\n")
     _put(tmp_project, "src/pkg/sub/b.py", "pass\n")
@@ -242,6 +283,21 @@ def test_unavailable_structure(tmp_project: Path, monkeypatch: pytest.MonkeyPatc
     assert compare_structure(tmp_project, bad, fixed) == {
         "unavailable": "cannot read committed trees or files"
     }
+
+
+def test_script_tests_skip_comparison(tmp_project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = _commit_map(tmp_project, PART.replace("a.py", "a.ts") + SECOND)
+    for path in (
+        "src/pkg/sub/add.test.ts",
+        "src/pkg/sub/new.spec.jsx",
+        "src/pkg/sub/__tests__/only.mjs",
+        "src/pkg/sub/__mocks__/fake.cjs",
+        "src/pkg/sub/ambient.d.ts",
+    ):
+        _put(tmp_project, path, "export {};")
+    after = _commit_at(tmp_project, "Add excluded script files", NOW)
+    monkeypatch.setattr(structure_change, "_compare_relevant", lambda *a: pytest.fail("compared"))
+    assert compare_structure(tmp_project, before, after) is None
 
 
 def test_docs_only_skips_comparison(tmp_project: Path, monkeypatch: pytest.MonkeyPatch) -> None:

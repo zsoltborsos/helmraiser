@@ -3055,7 +3055,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser caps hold <provider> [--until <when>] [--reason <text>]` / `helmraiser caps release <provider>` | Set a manual subscription hold or remove a manual or automatic hold (see [Manual provider holds](#manual-provider-holds)) |
 | `helmraiser worker start [--project P]… [--max N] [--max-parallel N] [--no-caps] [--no-notify]` | Starts `work --watch --json` with those options in the background, detached from the terminal; stdout and stderr go to `<data-dir>/worker.log`. The pid, start time, argv, log path, project scope (`projects`: the `--project` values or `null` for all; `exclude_projects`: from config when no `--project` is given) and `max_parallel_runs` are recorded in `<data-dir>/worker.json`. Refuses a second start while a worker is running |
 | `helmraiser worker status` | `running`, `exited` or `none` for the background worker, with pid, start time, argv, log path, its runs against its limit (`runs: 1 of 2` and one line per run's project) and the last 5 log lines |
-| `helmraiser worker stop` | Writes the stop request the worker honours; it starts no new children, lets running children finish, then prints the batch summary and exits. A no-op (exit 0) without a running worker |
+| `helmraiser worker stop` | Writes the stop request the worker honours; it starts no new children, terminates a pending structure-note pass, lets runs, scouts and batch jobs finish, then prints the batch summary and exits. A no-op (exit 0) without a running worker |
 | `helmraiser abort <run-id> --project-dir <repo>` | Stops one exact run through its process lease (SIGTERM, then SIGKILL after a grace period); if no worker is alive, it also closes the ledger run as aborted. On one run of an unpicked pair, or with the pair's task id, it aborts both runs (see [Aborting a pair](#aborting-a-pair)) |
 
 `<run>` accepts a full run ID or a unique prefix. `abort` needs the full UUID4.
@@ -3269,10 +3269,19 @@ projects it could not fully check:
   `- Status:` and `- **Status:**`, and the same two styles for `Summary`.
 
 The watching worker checks for pages during its hourly sweep, attempting one publication
-pass per UTC day per worker process for projects in scope. The overview reuses the project
-selection from the same publication pass. If project discovery fails, the worker still
-attempts the overview, and it logs written paths and errors separately.
-Manual publication prints results by project, with `Overview` last when written unscoped.
+per UTC day per worker process for projects in scope. It first starts a private background
+[pass for missing structure notes](#structure-notes). It publishes when the pass exits (even
+on error) or after 20 minutes, whichever comes first, using the UTC date of the sweep even
+if the pass crosses midnight. If the pass cannot start, the worker publishes immediately.
+At the deadline the pass can keep running: late notes can appear in a later weekly
+publication, but an existing dated page is never rebuilt. If the next day's sweep finds
+that pass still running, it won't start a second one in parallel or wait more than 20 minutes
+from the new sweep.
+
+The overview reuses the project selection from the same publication. If project discovery
+fails, the worker still attempts the overview, and it logs written paths and errors
+separately. Manual `progress --write` does not start a note pass. It prints results by
+project, with `Overview` last when written unscoped.
 `--json` returns project entries `{project, written, skipped, quiet, error}`. `written`,
 `skipped` and `quiet` are lists of paths; `error` is a string or `null`. Each `quiet` path is
 where a page would have been written had something moved. Text output says `Nothing moved`
@@ -3347,9 +3356,11 @@ helmraiser structure-note <run> [--json] [--data-dir PATH]
 helmraiser structure-note --pending [--project PATH]… [--json] [--data-dir PATH]
 ```
 
-Run either mode by hand after landing. A run qualifies when the progress report has structure
-facts: an added or removed connection between parts, an added direct dependency, or an added or
-removed source file, including an unplaced file. A run with no structure change or no committed
+You can run either mode by hand after landing. The watching worker also runs `--pending`
+for projects in its scope before [publishing progress pages](#written-progress-pages).
+A run qualifies when the progress report has structure facts: an added or removed connection
+between parts, an added direct dependency, or an added or removed source file, including an
+unplaced file. A run with no structure change or no committed
 map is skipped. A PR must be merged, not just opened. In single-run mode, an unknown or unlanded
 run, an unpicked experiment pair, or unavailable structure data is an error. An explicit run
 requests a fresh note even if it already has one. Only checked notes written after the latest
@@ -4827,8 +4838,8 @@ never reach its runs. Started from the checkout (the editable install), it expor
 temporary directory renamed into place; an existing snapshot is reused), checks that
 the snapshot imports, and re-execs itself with the same argv and pid, with
 `PYTHONPATH=<snapshot>/src` in front and `HELMRAISER_CODE_SNAPSHOT=<commit>` and
-`HELMRAISER_SOURCE_REPO=<checkout>` set. Its run, scout and batch children inherit that
-environment, so they import the same snapshot. On its snapshot it records the commit as `code` in
+`HELMRAISER_SOURCE_REPO=<checkout>` set. Its run, scout, batch and structure-note children inherit
+that environment, so they import the same snapshot. On its snapshot it records the commit as `code` in
 `worker.json` (`worker status` shows `code: 30f784a (snapshot)`, `status` shows it on
 the `Worker:` line), prints `{"code_snapshot": {commit, path}}`, and deletes older
 snapshots except those still used by running children and the two most recent other
@@ -4855,15 +4866,22 @@ unfinished runs are reconciled and orphaned batch jobs are paused.
 
 The argv and pid, and so `worker.json`, stay the same; the record gains `restarted`.
 It notifies `worker restarted on new code (<old> → <new>)`. `worker stop` still starts
-nothing new and waits for all children, adopted ones included; a pending stop takes
-precedence over restart. When the new snapshot does not import or re-exec fails, it
-stays on its old snapshot with its children, keeps serving, notifies why, and tries
-again only after the next change. It does not restart under `--max`, outside a
-git checkout, or with `"worker_restart_on_code_change": false`.
+nothing new and waits for runs, scouts and batch jobs, adopted ones included; a pending
+stop takes precedence over restart. When the new snapshot does not import or re-exec fails,
+it stays on its old snapshot with those children, keeps serving, notifies why, and tries
+again only after the next change. It does not restart under `--max`, outside a git checkout,
+or with `"worker_restart_on_code_change": false`.
 
-`helmraiser queue pause` stops the worker from starting new runs, scouts and batch jobs,
-and from automatically requeuing paused jobs. Existing children continue. `queue resume`
-permits starts again; see also [Leeboard holds](#leeboard-optional).
+A structure-note pass uses no parallel slot, blocks no project and is not listed as an
+active child. On stop, SIGTERM or before restart the worker terminates and reaps the pass,
+giving it 10 seconds after SIGTERM before sending SIGKILL. A successful restart drops a
+waiting publication; the new worker checks for pages in its own sweep. If restart fails,
+the old worker still publishes those pages.
+
+`helmraiser queue pause` stops the worker from starting new runs, scouts, batch jobs and
+structure-note passes, and from automatically requeuing paused jobs. Existing children
+continue, and a publication already waiting still goes ahead. `queue resume` permits
+starts again; see also [Leeboard holds](#leeboard-optional).
 
 The background worker never ends silently: when it exits for any reason but `worker
 stop` (an error, SIGTERM, `--max N` done), it records `exit` in `worker.json`, which
@@ -4889,6 +4907,9 @@ run_id, kind, started_at}}`, `{"finished": {…, "exit_code", "runs": [outcome�
 (the worker skips that pass rather than using stale caps),
 `{"batch_child_error": {…, "exit_code", "job_id", "error"}}` for a failed child without
 an outcome (exit 5 is a refusal, not an error),
+`{"structure_notes_started": {pid}}`,
+`{"structure_notes_finished": {pid, exit_code, written, failed, skipped, errors}}`
+(counts and diagnostics, not note text), `{"structure_notes_start_error": error}`,
 `{"skipped": task, …}` (once per task and reason; see [Leeboard events](#leeboard-optional)),
 `{"base_sync": {project, status, reason, base_branch, remote, upstream,
 from_commit, to_commit, upstream_commit, …}}` for no-run base attempts (with `detail`
@@ -4915,7 +4936,7 @@ To keep the worker running after the terminal closes, start it in the background
 helmraiser worker start              # work --watch in the background
 helmraiser worker start --project ~/Work/a --project ~/Work/b --max-parallel 3
 helmraiser worker status             # running/exited/none, its runs and errors, log tail
-helmraiser worker stop               # lets running children finish, then stops
+helmraiser worker stop               # lets runs, scouts and batch jobs finish, then stops
 ```
 
 `worker start` spawns `python -m helmraiser work --watch --json` detached (it survives the
@@ -4926,9 +4947,10 @@ children, project errors, scheduling skips and `leeboard_holds` survey in
 `<data-dir>/worker.active.json`. `worker status --json` and `status --json` read this file
 when it belongs to the running worker. `worker status` prints the last five log lines as one short
 line per event (a finished run as `finished <project> (pid, exit 0): landed <task>`),
-cut to 120 characters; `worker status --json` keeps them raw in `tail`. `worker stop` only asks: the worker starts nothing new, lets its running children
-finish and prints the usual batch summary (`stopped: on request`), so no child is killed
-mid-flight. Use `helmraiser abort <run-id>` for an immediate stop of one run. The worker
+cut to 120 characters; `worker status --json` keeps them raw in `tail`. `worker stop` only
+asks: the worker starts nothing new, terminates the structure-note pass if running, lets
+runs, scouts and batch jobs finish and prints the usual batch summary (`stopped: on request`).
+Use `helmraiser abort <run-id>` for an immediate stop of one run. The worker
 lowers its own soft `RLIMIT_CORE` to 0 at startup, so it and every child process it
 spawns write no core dumps.
 

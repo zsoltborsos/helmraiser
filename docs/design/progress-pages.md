@@ -20,6 +20,12 @@ pages to answer three questions: does anything need me, what changed, and what d
 - Every page is one self-contained file: no scripts, no fonts or images from elsewhere. Charts are
   inline SVG drawn by Helmraiser. Pages work in light and dark, on a phone, and in print.
 
+During its hourly sweep, the watching worker checks whether the day's publication is due. It
+starts a background pass for missing structure notes in its project scope, then writes the
+project pages and the overview when the pass exits or after 20 minutes, using the sweep's UTC
+date. If the pass cannot start, the worker publishes immediately. A pass that runs past the
+deadline can still add notes for a later weekly publication; existing dated pages are never rebuilt.
+
 ## Overview, top to bottom
 
 1. **Headline:** the date, how many changes landed in how many projects, how many things need the
@@ -54,7 +60,7 @@ weekly page groups landed runs by day, folded, with the daily figures table fold
 A draft that was reported or dropped and whose task then landed in the same window appears only
 under what landed.
 
-## Later
-
-An architecture map per project, drawn from the code, and a card shown only when a task changed
-the structure.
+Projects with a committed architecture map can show structure facts for qualifying landings.
+When a checked structure note is available, project pages show its explanation and before-and-after
+pictures; the overview shows the explanation without pictures. See [Architecture map and change
+notes](architecture-map.md).

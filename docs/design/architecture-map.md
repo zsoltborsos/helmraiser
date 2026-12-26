@@ -45,8 +45,9 @@ is easy to miss in review.
 The facts and the map need no model. The sentences and the before-and-after picture do: the
 picture shows ideas, such as a lock or an hourly check, that imports do not. After landing, run
 [`helmraiser structure-note <run>`](../reference.md#structure-notes) by hand for a fresh note, or
-`helmraiser structure-note --pending` to fill in missing notes for recent landings. Rules 1–3
-qualify, including file-only changes and unplaced source files. A PR has to be merged first.
+`helmraiser structure-note --pending` to fill in missing notes for recent landings. The watching
+worker also runs `--pending` before daily progress publication. Rules 1–3 qualify, including
+file-only changes and unplaced source files. A PR has to be merged first.
 Each attempt starts a short, separate Pi session that cannot affect the reviewer's verdict.
 It returns boxes and arrows as data; Helmraiser checks them and draws them. An invalid answer
 leaves the latest successful note from the current landing visible, or only the facts if there

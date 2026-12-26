@@ -1,7 +1,9 @@
 import subprocess
 import sys
 
-from helmraiser.loop.script_imports import scan_imports
+import pytest
+
+from helmraiser.loop.script_imports import _resolve_path, scan_imports, source_kind
 
 
 def test_import_forms():
@@ -101,3 +103,60 @@ for text in ("'" * 200_000, r"\'" * 100_000, "`" * 200_000,
         check=True,
         timeout=15,
     )
+
+
+def test_source_kind():
+    for suffix in (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"):
+        assert source_kind(f"src/view{suffix}") == "script"
+        for path in (
+            f"src/view.test{suffix}",
+            f"view.spec{suffix}",
+            f"src/__mocks__/view{suffix}",
+            f"__tests__/nested/view{suffix}",
+        ):
+            assert source_kind(path) is None
+            assert source_kind(path, include_excluded_scripts=True) == "script"
+    for path in ("ambient.d.ts", "ambient.d.mts", "ambient.d.cts"):
+        assert source_kind(path) is None
+        assert source_kind(path, include_excluded_scripts=True) == "script"
+    assert source_kind("__tests__/test_model.spec.py") == "python"
+    assert source_kind("src/model.test.helper.ts") == "script"
+    assert source_kind("src/__tests__.js") == "script"
+    assert source_kind("src/view.TS") is None
+    assert source_kind("src/view.css") is None
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("./x.js", "src/x.ts"),
+        ("./y.js", "src/y.tsx"),
+        ("./y.jsx", "src/y.tsx"),
+        ("./x.mjs", "src/x.mts"),
+        ("./x.cjs", "src/x.cts"),
+        ("./z.js", "src/z.js"),
+        ("./x.ts", "src/x.ts"),
+        ("./x", "src/x.ts"),
+        ("./pkg", "src/pkg/index.tsx"),
+        ("..", "index.js"),
+        ("../../decoy", None),
+        ("/decoy", None),
+        ("../node_modules/x", None),
+    ],
+)
+def test_resolve_script_path(target, expected):
+    sources = {
+        "src/x.ts",
+        "src/x.tsx",
+        "src/x.js",
+        "src/y.tsx",
+        "src/x.mts",
+        "src/x.cts",
+        "src/z.js",
+        "src/pkg/index.tsx",
+        "src/pkg/index.js",
+        "index.js",
+        "decoy.ts",
+        "node_modules/x.ts",
+    }
+    assert _resolve_path("src", target, sources) == expected

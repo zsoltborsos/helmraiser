@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
+_SCRIPT_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
+_TS_EQUIVALENTS = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
 _LINE_ENDS = "\r\n\u2028\u2029"
 _QUOTES = "\"'"
 _REGEX_KEYWORDS = frozenset(
@@ -12,6 +14,57 @@ _REGEX_KEYWORDS = frozenset(
 _REGEX_PUNCTUATION = frozenset("([{,;:=!?~+-*/%&|^>") | {"..."}
 _HEX = frozenset("0123456789abcdefABCDEF")
 _ESCAPES = dict(zip("bfnrtv0", "\b\f\n\r\t\v\0", strict=True))
+
+
+def source_kind(path: str, *, include_excluded_scripts: bool = False) -> str | None:
+    """Classify source paths; exact map patterns may also name excluded scripts."""
+    if path.endswith(".py"):
+        return "python"
+    if not path.endswith(_SCRIPT_SUFFIXES):
+        return None
+    if not include_excluded_scripts:
+        *parents, name = path.split("/")
+        if (
+            name.endswith((".d.ts", ".d.mts", ".d.cts"))
+            or name.rpartition(".")[0].endswith((".test", ".spec"))
+            or any(parent in ("__tests__", "__mocks__") for parent in parents)
+        ):
+            return None
+    return "script"
+
+
+def _normalize_path(directory: str, target: str) -> str | None:
+    if target.startswith("/"):
+        return None
+    parts = directory.split("/") if directory else []
+    for component in target.split("/"):
+        if component in ("", "."):
+            continue
+        if component == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(component)
+    return "/".join(parts)
+
+
+def _resolve_path(directory: str, target: str, sources: set[str]) -> str | None:
+    path = _normalize_path(directory, target)
+    if path is None or "node_modules" in path.split("/"):
+        return None
+    if path:
+        stem, dot, extension = path.rpartition(".")
+        for suffix in _TS_EQUIVALENTS.get(dot + extension, ()):
+            if stem + suffix in sources:
+                return stem + suffix
+        if path in sources:
+            return path
+        for suffix in _SCRIPT_SUFFIXES:
+            if path + suffix in sources:
+                return path + suffix
+    index = f"{path}/index" if path else "index"
+    return next((index + suffix for suffix in _SCRIPT_SUFFIXES if index + suffix in sources), None)
 
 
 def _comment_end(text: str, start: int) -> int | None:

@@ -750,6 +750,10 @@ class Supervisor:
 
         publication = self._progress_publication
         self._stop_structure_notes()
+        # A stop may have arrived during the child's termination grace period.
+        self._check_stop()
+        if self.stopping:
+            return
         handoff = []
         for child in self.children:
             entry = child.restart_dict()
@@ -768,8 +772,11 @@ class Supervisor:
         self.alert(f"worker not restarted on new code ({new.short}): {problem}")
         # Serve on; try again only when the code changes again.
         self.code, self.restart_to = new, None
-        if publication is not None:
+        # Both the failed replacement and publication can take time before _fill resumes.
+        self._check_stop()
+        if not self.stopping and publication is not None:
             self._publish_progress_reports(publication.now)
+            self._check_stop()
 
     def _child_run_id(self, child: Child) -> str | None:
         """Best-effort ID lookup, only with a matching run and child task lock."""

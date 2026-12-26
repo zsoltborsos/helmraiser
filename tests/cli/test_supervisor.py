@@ -3811,6 +3811,66 @@ class TestRestartOnNewCode:
         ]
         assert all(not child.output.parent.exists() for child in harness.note_passes)
 
+    @pytest.mark.parametrize("stop_during", ["wait", "reexec", "publication"])
+    def test_stop_during_restart_prevents_new_work(
+        self, ledger, data_dir, harness, report_writes, tmp_path, monkeypatch, stop_during
+    ):
+        running = queue(ledger, tmp_path / "running", "first")
+        code = FakeCode(harness, problem="exec failed")
+
+        def reexec(new, announce):
+            if stop_during == "reexec":
+                worker.stop_file.touch()
+            return code.reexec(new, announce)
+
+        worker, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            poll_s=1,
+            code_version=code,
+            reexec=reexec,
+            wall_clock=lambda: NOW,
+            spawn_structure_notes=harness.spawn_structure_notes,
+        )
+
+        def change_code():
+            code.version = NEW
+            queue(ledger, tmp_path / "waiting", "second")
+            (child,) = harness.note_passes
+            if stop_during == "wait":
+                wait = child.wait
+
+                def request_stop(timeout=None):
+                    worker.stop_file.touch()
+                    return wait(timeout)
+
+                monkeypatch.setattr(child, "wait", request_stop)
+            elif stop_during == "publication":
+                overview = progress_write.write_progress_overview
+
+                def stop_at_overview(*args, **kwargs):
+                    worker.stop_file.touch()
+                    return overview(*args, **kwargs)
+
+                monkeypatch.setattr(progress_write, "write_progress_overview", stop_at_overview)
+
+        harness.hooks[1] = change_code
+        result = worker.run()
+
+        assert result.stopped and not worker.stop_file.exists()
+        assert len(code.execs) == (0 if stop_during == "wait" else 1)
+        assert not supervisor.read_restart_children(data_dir)
+        assert supervisor.RESTART_CHILDREN_ENV not in os.environ
+        assert report_writes == (
+            [("projects", NOW), ("overview", NOW)] if stop_during == "publication" else []
+        )
+        assert [entry["task_id"] for entry in harness.spawned] == [running]
+        assert [outcome["task_id"] for outcome in result.outcomes] == [running]
+        (child,) = harness.note_passes
+        assert child.calls == ["terminate", ("wait", 10.0)] and not child.output.parent.exists()
+
     @pytest.mark.parametrize("parallel", [2, 3])
     def test_reexecs_immediately_with_running_children(
         self,

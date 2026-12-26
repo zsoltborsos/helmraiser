@@ -4876,7 +4876,7 @@ A structure-note pass uses no parallel slot, blocks no project and is not listed
 active child. On stop, SIGTERM or before restart the worker terminates and reaps the pass,
 giving it 10 seconds after SIGTERM before sending SIGKILL. A successful restart drops a
 waiting publication; the new worker checks for pages in its own sweep. If restart fails,
-the old worker still publishes those pages.
+the old worker still publishes those pages unless a stop was requested.
 
 `helmraiser queue pause` stops the worker from starting new runs, scouts, batch jobs and
 structure-note passes, and from automatically requeuing paused jobs. Existing children

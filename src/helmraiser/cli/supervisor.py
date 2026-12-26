@@ -41,10 +41,12 @@ import fcntl
 import json
 import math
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import uuid
@@ -102,6 +104,8 @@ NO_RUN_BACKOFF_S = 300.0
 # A project whose work raised an error is left out for this long.
 PROJECT_ERROR_BACKOFF_S = 300.0
 WORKTREE_SWEEP_INTERVAL_S = 3600.0
+STRUCTURE_NOTES_WAIT_S = 1200.0
+STRUCTURE_NOTES_TERM_GRACE_S = 10.0
 # ``work``'s exit code for a paused queue: a child without a run for that reason
 # did not fail.
 EXIT_PAUSED = 3
@@ -116,6 +120,39 @@ class ChildProcess(Protocol):
     pid: int
 
     def poll(self) -> int | None: ...
+
+
+class StructureNoteProcess(Protocol):
+    pid: int
+
+    def poll(self) -> int | None: ...
+    def terminate(self) -> None: ...
+    def wait(self, timeout: float | None = None) -> int: ...
+    def kill(self) -> None: ...
+
+
+StructureNoteSpawn = Callable[[Path], StructureNoteProcess]
+
+
+@dataclass
+class _StructureNotePass:
+    process: StructureNoteProcess
+    output: Path
+    poll_error: str | None = None
+
+    def poll(self) -> int | None:
+        try:
+            return self.process.poll()
+        except OSError as exc:
+            self.poll_error = f"poll failed: {exc}"
+            return None
+
+
+@dataclass(frozen=True)
+class _ProgressPublication:
+    now: float
+    deadline: float
+    needs_start: bool
 
 
 def _read_child_stat(pid: int, proc_root: Path = Path("/proc")) -> tuple[str, str] | None:
@@ -418,6 +455,79 @@ def _progress_sweep_sigterm() -> Iterator[None]:
         signal.signal(signal.SIGTERM, previous)
 
 
+@contextmanager
+def _defer_structure_note_sigterm() -> Iterator[None]:
+    """Don't unwind while taking ownership of a child or cleaning it up."""
+    previous = signal.getsignal(signal.SIGTERM)
+    if not callable(previous) or current_thread() is not main_thread():
+        yield
+        return
+
+    received: tuple[int, FrameType | None] | None = None
+
+    def defer(signum: int, frame: FrameType | None) -> None:
+        nonlocal received
+        received = (signum, frame)
+
+    try:
+        signal.signal(signal.SIGTERM, defer)
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if received is not None:
+            previous(*received)
+
+
+def _remove_structure_note_output(directory: Path, errors: list[str]) -> None:
+    try:
+        shutil.rmtree(directory)
+    except OSError as exc:
+        errors.append(f"structure-note output cleanup failed: {exc}")
+
+
+def _read_structure_note_output(path: Path, counts: dict[str, int], errors: list[str]) -> None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        errors.append(f"could not read structure-note output: {exc}")
+        return
+    except (ValueError, RecursionError):
+        errors.append("structure-note output is not valid UTF-8 JSON")
+        return
+    if not isinstance(data, dict):
+        errors.append("structure-note output is not a JSON object")
+        return
+    error = data.get("error")
+    if isinstance(error, str):
+        errors.append(error)
+        if "notes" not in data:
+            return
+    elif "error" in data:
+        errors.append("invalid error in structure-note output")
+    rows = data.get("notes")
+    if not isinstance(rows, list):
+        errors.append("structure-note output has no notes array")
+        return
+    for number, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            errors.append(f"structure-note result {number} is not an object")
+            continue
+        error = row.get("error")
+        if isinstance(error, str):
+            errors.append(error)
+        elif "error" in row:
+            errors.append(f"invalid error in structure-note result {number}")
+        outcome = row.get("outcome")
+        if outcome == "succeeded":
+            counts["written"] += 1
+        elif outcome == "failed" or (outcome is None and isinstance(error, str)):
+            counts["failed"] += 1
+        elif outcome == "skipped":
+            counts["skipped"] += 1
+        else:
+            errors.append(f"invalid outcome in structure-note result {number}")
+
+
 class Supervisor:
     def __init__(
         self,
@@ -447,6 +557,7 @@ class Supervisor:
         scout_config: dict[str, Any] | None = None,
         spawn_scout: ScoutSpawn | None = None,
         spawn_batch: Callable[[str, Path], ChildProcess] | None = None,
+        spawn_structure_notes: StructureNoteSpawn | None = None,
         no_caps: bool = False,
         children: list[Child] | None = None,
         begin_pass: Callable[[], None] | None = None,
@@ -500,6 +611,9 @@ class Supervisor:
         self.paused: dict[str, Any] | None = None
         self.last_worktree_sweep: float | None = None
         self.last_progress_date: date | None = None
+        self.spawn_structure_notes = spawn_structure_notes
+        self._structure_notes: _StructureNotePass | None = None
+        self._progress_publication: _ProgressPublication | None = None
         self.code: CodeVersion | None = None  # the code this process started on
         self.restart_to: CodeVersion | None = None  # new code detected by the latest poll
         self.result = SupervisorResult()
@@ -518,14 +632,6 @@ class Supervisor:
                 # fails this tick only; the next one tries again, and its reconcile
                 # closes a run whose child died on the same lock.
                 try:
-                    if self._pending_idle_mark_clears:
-                        for scout_id in self._pending_idle_mark_clears.copy():
-                            self.ledger.clear_idle_scout(scout_id)
-                            self._pending_idle_mark_clears.remove(scout_id)
-                        self._publish(scouts_only=True)
-                        next_check = self.clock()
-                    if self._reap() or self._identify_children():
-                        next_check = self.clock()  # a slot opened: look again at once
                     if not self.stopping and self.stop_file.exists():
                         self.stop_file.unlink(missing_ok=True)
                         self.stopping = True
@@ -534,6 +640,17 @@ class Supervisor:
                             {"stopping": True, "running": len(self.children)},
                             f"stop requested; waiting for {len(self.children)} running run(s)",
                         )
+                        self._stop_structure_notes()
+                    if not self.stopping:
+                        self._poll_structure_notes()
+                    if self._pending_idle_mark_clears:
+                        for scout_id in self._pending_idle_mark_clears.copy():
+                            self.ledger.clear_idle_scout(scout_id)
+                            self._pending_idle_mark_clears.remove(scout_id)
+                        self._publish(scouts_only=True)
+                        next_check = self.clock()
+                    if self._reap() or self._identify_children():
+                        next_check = self.clock()  # a slot opened: look again at once
                     if not self.stopping and self.code is not None and self.restart_to is None:
                         if self.clock() >= next_code_check:
                             next_code_check = self.clock() + self.poll_s
@@ -570,8 +687,11 @@ class Supervisor:
                     self._ledger_busy("tick", exc)
                 self.sleep(self.tick)
         finally:
-            self.leeboard_holds = []
-            self._publish()
+            try:
+                self._stop_structure_notes()
+            finally:
+                self.leeboard_holds = []
+                self._publish()
         reason = (
             "stopped" if self.result.stopped else "max_runs" if self._limit_reached() else "drained"
         )
@@ -892,7 +1012,118 @@ class Supervisor:
             self._say({"progress_write_error": error}, f"progress report sweep failed: {error}")
             return
 
+        if self.spawn_structure_notes is None:
+            self._publish_progress_reports(now)
+        elif self._structure_notes is None:
+            self._start_structure_notes(now, self.spawn_structure_notes)
+        else:
+            # A previous date may still have a live pass after its pages were published.
+            self._progress_publication = _ProgressPublication(
+                now, self.clock() + STRUCTURE_NOTES_WAIT_S, needs_start=True
+            )
+
+    def _start_structure_notes(
+        self, now: float, spawn: StructureNoteSpawn, *, deadline: float | None = None
+    ) -> None:
+        from helmraiser.cli.commands import WorkerTerminated
+
+        directory: Path | None = None
+        errors: list[str] = []
+        with _defer_structure_note_sigterm():
+            try:
+                directory = Path(tempfile.mkdtemp(prefix="structure-notes-", dir=self.data_dir))
+                output = directory / "stdout.json"
+                process = spawn(output)
+                self._structure_notes = _StructureNotePass(process, output)
+            except WorkerTerminated:
+                raise
+            except Exception as exc:
+                errors.append(str(exc) or type(exc).__name__)
+            else:
+                self._progress_publication = _ProgressPublication(
+                    now,
+                    self.clock() + STRUCTURE_NOTES_WAIT_S if deadline is None else deadline,
+                    needs_start=False,
+                )
+                self._say(
+                    {"structure_notes_started": {"pid": process.pid}},
+                    f"started pending structure notes (pid {process.pid})",
+                )
+                return
+            finally:
+                if directory is not None and self._structure_notes is None:
+                    _remove_structure_note_output(directory, errors)
+        error = "; ".join(errors)
+        self._say(
+            {"structure_notes_start_error": error},
+            f"could not start pending structure notes: {error}",
+        )
         self._publish_progress_reports(now)
+
+    def _poll_structure_notes(self) -> None:
+        child = self._structure_notes
+        if child is not None and (code := child.poll()) is not None:
+            with _defer_structure_note_sigterm():
+                self._finish_structure_notes(child, code)
+
+        pending = self._progress_publication
+        if pending is None:
+            return
+        if self.clock() < pending.deadline:
+            if self._structure_notes is not None:
+                return
+            if (
+                pending.needs_start
+                and not self.ledger.is_paused()
+                and self.clock() < pending.deadline
+            ):
+                spawn = self.spawn_structure_notes
+                assert spawn is not None
+                self._progress_publication = None
+                self._start_structure_notes(pending.now, spawn, deadline=pending.deadline)
+                return
+        self._progress_publication = None
+        self._publish_progress_reports(pending.now)
+
+    def _stop_structure_notes(self) -> None:
+        self._progress_publication = None
+        child = self._structure_notes
+        if child is None:
+            return
+        with _defer_structure_note_sigterm():
+            code = child.poll()
+            if code is None:
+                child.process.terminate()
+                try:
+                    code = child.process.wait(timeout=STRUCTURE_NOTES_TERM_GRACE_S)
+                except subprocess.TimeoutExpired:
+                    child.process.kill()
+                    code = child.process.wait()
+            self._finish_structure_notes(child, code)
+
+    def _finish_structure_notes(self, child: _StructureNotePass, code: int) -> None:
+        errors = [child.poll_error] if child.poll_error is not None else []
+        counts = {"written": 0, "failed": 0, "skipped": 0}
+        try:
+            _read_structure_note_output(child.output, counts, errors)
+        finally:
+            _remove_structure_note_output(child.output.parent, errors)
+            self._structure_notes = None
+        pid = child.process.pid
+        text = f"pending structure notes finished (pid {pid}, exit {code}): " + ", ".join(
+            f"{count} {key}" for key, count in counts.items()
+        )
+        self._say(
+            {
+                "structure_notes_finished": {
+                    "pid": pid,
+                    "exit_code": code,
+                    **counts,
+                    "errors": errors,
+                }
+            },
+            "\n".join([text, *errors]),
+        )
 
     def _publish_progress_reports(self, now: float) -> None:
         from helmraiser.cli.commands import WorkerTerminated

@@ -18,6 +18,7 @@ import sys
 import time
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -51,10 +52,13 @@ from helmraiser.utils.process import process_start_token
 from tests.cli.test_held_base_sync import seed_pr_dependency_chain, stub_sync
 from tests.conftest import FakePi, configured_test_config
 from tests.ledger.test_db import busy_error, make_spec, run_row
-from tests.loop.test_progress import _commit_at
+from tests.loop.test_architecture import PART, _commit_map, _put
+from tests.loop.test_progress import _append_event_at, _commit_at, _seed_run
+from tests.loop.test_progress_overview import NOW, START, _task
 from tests.loop.test_reconcile import FakeController
 from tests.loop.test_scout_recovery import make_scout_lock, seed_scout
 from tests.loop.test_scout_triage import seed_draft
+from tests.loop.test_structure_note import SAMPLE
 
 runner = CliRunner()
 
@@ -92,6 +96,37 @@ class FakeChild:
         if self.code is None and self.harness.now >= self.finish_at:
             self.code = self.finish()
         return self.code
+
+
+class FakeNotePass(FakeChild):
+    def __init__(self, harness: Harness, pid: int, output: Path):
+        super().__init__(harness, pid, lambda: 0)
+        self.finish_at = float("inf")
+        self.output = output
+        self.calls: list[str | tuple[str, float | None]] = []
+        self.ignore_term = False
+        self.poll_error: OSError | None = None
+
+    def poll(self) -> int | None:
+        if self.poll_error is not None:
+            raise self.poll_error
+        return super().poll()
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+        if not self.ignore_term:
+            self.code = -signal.SIGTERM
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.calls.append(("wait", timeout))
+        if self.code is None and timeout is not None:
+            raise subprocess.TimeoutExpired("structure-note", timeout)
+        assert self.code is not None
+        return self.code
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+        self.code = -signal.SIGKILL
 
 
 class TestAdoptedProcess:
@@ -153,6 +188,7 @@ class Harness:
         self.hooks: dict[int, Callable[[], None]] = {}
         self.no_run: set[str] = set()
         self.children: list[FakeChild] = []
+        self.note_passes: list[FakeNotePass] = []
         self.spawned: list[dict[str, Any]] = []
         self.scout_spawned: list[dict[str, Any]] = []
         self.batch_spawned: list[dict[str, Any]] = []
@@ -184,6 +220,13 @@ class Harness:
 
     def alive(self) -> list[FakeChild]:
         return [child for child in self.children if child.code is None]
+
+    def spawn_structure_notes(self, output: Path) -> FakeNotePass:
+        assert output.parent.stat().st_mode & 0o777 == 0o700
+        output.write_text('{"notes": []}')
+        child = FakeNotePass(self, 2000 + len(self.note_passes), output)
+        self.note_passes.append(child)
+        return child
 
     def spawn(self, project: str, output: Path) -> FakeChild:
         """What ``work --once --json --project <project>`` does, in fake time."""
@@ -1520,6 +1563,378 @@ class TestProgressReportSweep:
         assert "progress_write_error" not in capsys.readouterr().out
 
 
+@pytest.fixture
+def report_writes(monkeypatch):
+    calls = []
+
+    def projects(*args, now, **kwargs):
+        calls.append(("projects", now))
+        return []
+
+    def overview(*args, now, **kwargs):
+        calls.append(("overview", now))
+        return {"project": None, "written": [], "skipped": [], "error": None}
+
+    monkeypatch.setattr(progress_write, "write_progress_reports", projects)
+    monkeypatch.setattr(progress_write, "write_progress_overview", overview)
+    return calls
+
+
+def note_events(output):
+    return [
+        event for event in events(output) if any(k.startswith("structure_notes_") for k in event)
+    ]
+
+
+class TestProgressWithStructureNotes:
+    def test_waits_for_note_without_using_slots_or_blocking_projects(
+        self, ledger, data_dir, harness, tmp_project, tmp_path, capsys
+    ):
+        base = _commit_map(tmp_project, PART, {"src/pkg/a.py": "pass\n"})
+        _put(tmp_project, "pyproject.toml", '[project]\ndependencies = ["tiny-dep"]\n')
+        tip = _commit_at(tmp_project, "Add a dependency", START + 10)
+        _seed_run(
+            ledger,
+            tmp_project,
+            "noted",
+            _task(ledger, tmp_project, "Noted landing"),
+            base_commit=base,
+            head_commit=tip,
+            ended_at=START + 11,
+        )
+        projects = {str(tmp_project), str(tmp_path / "other")}
+        for project in projects:
+            queue(ledger, Path(project), "next")
+        worker, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            wall_clock=lambda: NOW,
+            spawn_structure_notes=harness.spawn_structure_notes,
+        )
+        reports = data_dir / "reports"
+
+        def finish():
+            assert not reports.exists()
+            _append_event_at(
+                ledger, "noted", NOW, "structure_note", outcome="succeeded", note=SAMPLE
+            )
+            child.output.write_text(
+                json.dumps({"notes": [{"outcome": "succeeded", "note": SAMPLE}]})
+            )
+            return 0
+
+        def before_completion():
+            nonlocal child
+            assert not reports.exists()
+            (child,) = harness.note_passes
+            assert child.code is None
+            assert {c.project for c in worker.children} == projects
+            assert all(c.process is not child for c in worker.children)
+            child.finish = finish
+            child.finish_at = 2.0
+
+        def after_completion():
+            # This is before the next admission check or ordinary child completion.
+            assert harness.now == 3.0 and len(harness.alive()) == harness.max_alive == 2
+            assert child.code == 0 and not child.output.parent.exists()
+            assert len(list(reports.glob("overview-*.html"))) == 1
+
+        child: FakeNotePass
+        harness.hooks[1] = before_completion
+        harness.hooks[3] = after_completion
+        harness.hooks[6] = lambda: worker.stop_file.touch()
+        worker.run()
+
+        output = capsys.readouterr().out
+        assert note_events(output) == [
+            {"structure_notes_started": {"pid": child.pid}},
+            {
+                "structure_notes_finished": {
+                    "pid": child.pid,
+                    "exit_code": 0,
+                    "written": 1,
+                    "failed": 0,
+                    "skipped": 0,
+                    "errors": [],
+                }
+            },
+        ]
+        overview = (reports / "index.html").read_text()
+        (daily,) = [
+            Path(path).read_text()
+            for event in events(output)
+            if event.get("project") == str(tmp_project)
+            for path in event.get("progress_written", [])
+            if Path(path).name == "daily-2026-12-24.html"
+        ]
+        for page in (daily, overview):
+            assert f'<p class="structure-note-title">{escape(SAMPLE["title"])}</p>' in page
+            assert f'<p class="structure-note-text">{escape(SAMPLE["text"])}</p>' in page
+        assert SAMPLE["title"] not in output and SAMPLE["text"] not in output
+
+    @pytest.mark.parametrize(
+        "stdout, counts, errors",
+        [
+            (
+                json.dumps(
+                    {
+                        "notes": [
+                            {"outcome": "succeeded", "note": SAMPLE},
+                            {"outcome": "failed", "error": "failed attempt"},
+                            {"error": "preparation failed"},
+                            {"outcome": "skipped", "reason": "held"},
+                            {"outcome": ["malformed"]},
+                        ]
+                    }
+                ).encode(),
+                (1, 2, 1),
+                [
+                    "failed attempt",
+                    "preparation failed",
+                    "invalid outcome in structure-note result 5",
+                ],
+            ),
+            (b'{"error": "lock timed out"}', (0, 0, 0), ["lock timed out"]),
+            (b"\xff", (0, 0, 0), ["structure-note output is not valid UTF-8 JSON"]),
+            (b"not json", (0, 0, 0), ["structure-note output is not valid UTF-8 JSON"]),
+            (b"[]", (0, 0, 0), ["structure-note output is not a JSON object"]),
+        ],
+    )
+    def test_exit_errors_still_publish_once(
+        self, ledger, data_dir, harness, report_writes, capsys, stdout, counts, errors
+    ):
+        worker, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            wall_clock=lambda: NOW,
+            spawn_structure_notes=harness.spawn_structure_notes,
+        )
+        worker._sweep_worktrees()
+        assert report_writes == []
+        (child,) = harness.note_passes
+        child.output.write_bytes(stdout)
+        child.code = 1
+        worker._poll_structure_notes()
+        harness.now = 3600.0
+        worker._sweep_worktrees()
+        worker._poll_structure_notes()
+
+        assert report_writes == [("projects", NOW), ("overview", NOW)]
+        assert harness.note_passes == [child] and not child.output.parent.exists()
+        output = capsys.readouterr().out
+        assert note_events(output) == [
+            {"structure_notes_started": {"pid": child.pid}},
+            {
+                "structure_notes_finished": {
+                    "pid": child.pid,
+                    "exit_code": 1,
+                    "written": counts[0],
+                    "failed": counts[1],
+                    "skipped": counts[2],
+                    "errors": errors,
+                }
+            },
+        ]
+        assert SAMPLE["title"] not in output and SAMPLE["text"] not in output
+
+    def test_failed_spawn_removes_partial_output_and_publishes_once(
+        self, ledger, data_dir, harness, report_writes, capsys
+    ):
+        outputs = []
+
+        def fail(output):
+            outputs.append(output)
+            output.write_text("partial output")
+            raise OSError("cannot spawn child")
+
+        worker, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            wall_clock=lambda: NOW,
+            spawn_structure_notes=fail,
+        )
+        worker._sweep_worktrees()
+        assert report_writes == [("projects", NOW), ("overview", NOW)]
+        harness.now = 3600.0
+        worker._sweep_worktrees()
+        worker._poll_structure_notes()
+
+        (output,) = outputs
+        assert not output.parent.exists()
+        assert report_writes == [("projects", NOW), ("overview", NOW)]
+        assert note_events(capsys.readouterr().out) == [
+            {"structure_notes_start_error": "cannot spawn child"}
+        ]
+
+    def test_timeout_keeps_polling_without_signalling_or_starting_again(
+        self, ledger, data_dir, harness, report_writes, capsys
+    ):
+        worker, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            wall_clock=lambda: NOW,
+            spawn_structure_notes=harness.spawn_structure_notes,
+        )
+        worker._sweep_worktrees()
+        (child,) = harness.note_passes
+        child.poll_error = OSError("poll hiccup")
+        harness.now = 1199.0
+        worker._poll_structure_notes()
+        assert report_writes == []
+        harness.now = 1200.0
+        worker._poll_structure_notes()
+        assert report_writes == [("projects", NOW), ("overview", NOW)]
+        assert child.code is None and child.calls == [] and child.output.is_file()
+
+        harness.now = 3600.0
+        worker._sweep_worktrees()
+        assert harness.note_passes == [child]
+        child.poll_error = None
+        child.code = 0
+        worker._poll_structure_notes()
+        assert not child.output.parent.exists() and child.calls == []
+        assert report_writes == [("projects", NOW), ("overview", NOW)]
+        started, finished = note_events(capsys.readouterr().out)
+        assert started == {"structure_notes_started": {"pid": child.pid}}
+        assert finished["structure_notes_finished"]["errors"] == ["poll failed: poll hiccup"]
+
+    def test_crossing_midnight_keeps_original_timestamp(
+        self, ledger, data_dir, harness, report_writes
+    ):
+        midnight = (int(NOW) // 86400 + 1) * 86400
+        before = midnight - 60
+        worker, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            wall_clock=lambda: before + harness.now,
+            spawn_structure_notes=harness.spawn_structure_notes,
+        )
+        worker._sweep_worktrees()
+        (first,) = harness.note_passes
+        harness.now = 90.0
+        first.code = 0
+        worker._poll_structure_notes()
+        assert report_writes == [("projects", before), ("overview", before)]
+        harness.now = 3600.0
+        worker._sweep_worktrees()
+        _, second = harness.note_passes
+        second.code = 0
+        worker._poll_structure_notes()
+        assert report_writes == [
+            ("projects", before),
+            ("overview", before),
+            ("projects", before + 3600),
+            ("overview", before + 3600),
+        ]
+
+    @pytest.mark.parametrize("next_pass", ["start", "paused", "deadline"])
+    def test_new_date_waits_for_old_pass_up_to_its_own_deadline(
+        self, ledger, data_dir, harness, report_writes, monkeypatch, next_pass
+    ):
+        midnight = (int(NOW) // 86400 + 1) * 86400
+        before = midnight - 60
+        worker, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            wall_clock=lambda: before + harness.now,
+            spawn_structure_notes=harness.spawn_structure_notes,
+        )
+        worker._sweep_worktrees()
+        (first,) = harness.note_passes
+        harness.now = 1200.0
+        worker._poll_structure_notes()
+        harness.now = 3600.0
+        worker._sweep_worktrees()
+        assert harness.note_passes == [first]
+        assert report_writes == [("projects", before), ("overview", before)]
+
+        if next_pass == "start":
+            harness.now = 4500.0
+            first.code = 0
+            worker._poll_structure_notes()
+            _, second = harness.note_passes
+            assert not first.output.parent.exists() and second.output.exists()
+            assert report_writes == [("projects", before), ("overview", before)]
+        elif next_pass == "paused":
+            ledger.pause_queue("quota")
+            first.code = 0
+            worker._poll_structure_notes()
+            assert harness.note_passes == [first] and not first.output.parent.exists()
+        else:
+            monkeypatch.setattr(
+                ledger, "is_paused", lambda: pytest.fail("deadline precedes pause query")
+            )
+            harness.now = 4799.0
+            worker._poll_structure_notes()
+            assert report_writes == [("projects", before), ("overview", before)]
+
+        harness.now = 4800.0
+        worker._poll_structure_notes()
+        expected = [
+            ("projects", before),
+            ("overview", before),
+            ("projects", before + 3600),
+            ("overview", before + 3600),
+        ]
+        assert report_writes == expected
+        late = harness.note_passes[-1]
+        if next_pass != "paused":
+            assert late.code is None and late.calls == [] and late.output.is_file()
+            late.code = 0
+            worker._poll_structure_notes()
+        assert not late.output.parent.exists() and report_writes == expected
+
+    def test_pause_prevents_start_but_does_not_prevent_publication(
+        self, ledger, data_dir, harness, report_writes
+    ):
+        worker, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            poll_s=1,
+            wall_clock=lambda: NOW,
+            spawn_structure_notes=harness.spawn_structure_notes,
+        )
+        ledger.pause_queue("quota")
+
+        def unpause():
+            assert harness.note_passes == [] and report_writes == []
+            ledger.resume_queue()
+
+        def pause_and_finish():
+            (child,) = harness.note_passes
+            assert report_writes == []
+            ledger.pause_queue("quota again")
+            child.code = 0
+
+        harness.hooks[1] = unpause
+        harness.hooks[2] = pause_and_finish
+        harness.hooks[3] = lambda: worker.stop_file.touch()
+        result = worker.run()
+        assert result.stopped and result.paused["reason"] == "quota again"
+        assert len(harness.note_passes) == 1
+        assert report_writes == [("projects", NOW), ("overview", NOW)]
+
+    def test_non_watch_does_not_start_a_pass(self, ledger, data_dir, harness, report_writes):
+        result, _ = supervise(
+            ledger, data_dir, harness, spawn_structure_notes=harness.spawn_structure_notes
+        )
+        assert not result.stopped and harness.note_passes == [] and report_writes == []
+
+
 class TestScoutSupervisor:
     def config(self, *projects: Path) -> dict[str, Any]:
         config = configured_test_config()
@@ -2276,6 +2691,127 @@ class TestStop:
         result, _ = supervise(ledger, data_dir, harness, watch=True)
 
         assert harness.spawned == [] and result.stopped
+
+    @pytest.mark.parametrize("ignore_term", [False, True])
+    def test_stop_reaps_notes_and_drops_publication(
+        self, ledger, data_dir, harness, report_writes, capsys, ignore_term
+    ):
+        worker, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            spawn_structure_notes=harness.spawn_structure_notes,
+        )
+
+        def request_stop():
+            (child,) = harness.note_passes
+            child.ignore_term = ignore_term
+            worker.stop_file.touch()
+
+        harness.hooks[1] = request_stop
+        result = worker.run()
+        (child,) = harness.note_passes
+        expected = ["terminate", ("wait", 10.0)]
+        if ignore_term:
+            expected += ["kill", ("wait", None)]
+        assert child.calls == expected
+        assert result.stopped and harness.now == 1.0 and report_writes == []
+        assert not child.output.parent.exists()
+        assert {"stopping": True, "running": 0} in events(capsys.readouterr().out)
+
+    @pytest.mark.parametrize("during_spawn", [False, True])
+    def test_sigterm_reaps_notes_and_propagates(
+        self, ledger, data_dir, harness, report_writes, capsys, during_spawn
+    ):
+        termination = commands.WorkerTerminated("terminated while writing notes")
+
+        def terminate(signum, frame):
+            raise termination
+
+        def deliver_term():
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            assert (handler is not terminate) == during_spawn
+            handler(signal.SIGTERM, None)
+
+        def spawn(output):
+            child = harness.spawn_structure_notes(output)
+            if during_spawn:
+                deliver_term()
+            return child
+
+        if not during_spawn:
+            harness.hooks[1] = deliver_term
+        worker, _ = make_supervisor(
+            ledger, data_dir, harness, watch=True, spawn_structure_notes=spawn
+        )
+        previous = signal.signal(signal.SIGTERM, terminate)
+        try:
+            with pytest.raises(commands.WorkerTerminated) as caught:
+                worker.run()
+            assert caught.value is termination
+            assert signal.getsignal(signal.SIGTERM) is terminate
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+        (child,) = harness.note_passes
+        assert child.calls == ["terminate", ("wait", 10.0)]
+        assert not child.output.parent.exists() and report_writes == []
+        started, finished = note_events(capsys.readouterr().out)
+        assert started == {"structure_notes_started": {"pid": child.pid}}
+        assert finished["structure_notes_finished"]["exit_code"] == -signal.SIGTERM
+
+    def test_worker_sigterm_reaps_a_real_child(
+        self, ledger, data_dir, harness, report_writes, capsys
+    ):
+        children = []
+        outputs = []
+
+        def spawn(output):
+            outputs.append(output)
+            child = commands._spawn_child(
+                [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(60)"],
+                output,
+            )
+            children.append(child)
+            return child
+
+        def terminate(signum, frame):
+            raise commands.WorkerTerminated("terminated")
+
+        def wait_until_ready_then_terminate():
+            (output,) = outputs
+            deadline = time.monotonic() + 5.0
+            while output.read_text() != "ready\n":
+                assert time.monotonic() < deadline, "child did not start"
+                time.sleep(0.01)
+            signal.raise_signal(signal.SIGTERM)
+
+        worker, _ = make_supervisor(
+            ledger, data_dir, harness, watch=True, spawn_structure_notes=spawn
+        )
+        harness.hooks[1] = wait_until_ready_then_terminate
+        previous = signal.signal(signal.SIGTERM, terminate)
+        try:
+            with pytest.raises(commands.WorkerTerminated, match="terminated"):
+                worker.run()
+            (child,) = children
+            assert (
+                child.returncode == -signal.SIGTERM
+            )  # Set by the supervisor's wait, not our poll.
+            with pytest.raises(ChildProcessError):
+                os.waitpid(child.pid, os.WNOHANG)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+
+        (output,) = outputs
+        assert not output.parent.exists() and report_writes == []
+        assert "ready" not in capsys.readouterr().out
 
 
 class TestAdoptedCompletion:

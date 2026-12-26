@@ -151,6 +151,7 @@ class _StructureNotePass:
 @dataclass(frozen=True)
 class _ProgressPublication:
     now: float
+    projects: list[str] | None
     deadline: float
     needs_start: bool
 
@@ -775,7 +776,7 @@ class Supervisor:
         # Both the failed replacement and publication can take time before _fill resumes.
         self._check_stop()
         if not self.stopping and publication is not None:
-            self._publish_progress_reports(publication.now)
+            self._publish_progress_reports(publication.now, publication.projects)
             self._check_stop()
 
     def _child_run_id(self, child: Child) -> str | None:
@@ -1032,16 +1033,37 @@ class Supervisor:
 
         if self.spawn_structure_notes is None:
             self._publish_progress_reports(now)
-        elif self._structure_notes is None:
-            self._start_structure_notes(now, self.spawn_structure_notes)
+            return
+
+        # Dispatch can advance a project's only recent task past the sweep's cutoff.
+        # Save the project keys, not a ledger transaction: notes must be read after the pass.
+        try:
+            with _progress_sweep_sigterm():
+                from helmraiser.loop.progress import progress_projects
+
+                projects = progress_projects(self.ledger, now=now, scope=self.scope.matches)
+        except WorkerTerminated:
+            raise
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+            self._say({"progress_write_error": error}, f"progress report sweep failed: {error}")
+            projects = None  # Fall back to discovery at publication.
+
+        if self._structure_notes is None:
+            self._start_structure_notes(now, projects, self.spawn_structure_notes)
         else:
             # A previous date may still have a live pass after its pages were published.
             self._progress_publication = _ProgressPublication(
-                now, self.clock() + STRUCTURE_NOTES_WAIT_S, needs_start=True
+                now, projects, self.clock() + STRUCTURE_NOTES_WAIT_S, needs_start=True
             )
 
     def _start_structure_notes(
-        self, now: float, spawn: StructureNoteSpawn, *, deadline: float | None = None
+        self,
+        now: float,
+        projects: list[str] | None,
+        spawn: StructureNoteSpawn,
+        *,
+        deadline: float | None = None,
     ) -> None:
         from helmraiser.cli.commands import WorkerTerminated
 
@@ -1060,6 +1082,7 @@ class Supervisor:
             else:
                 self._progress_publication = _ProgressPublication(
                     now,
+                    projects,
                     self.clock() + STRUCTURE_NOTES_WAIT_S if deadline is None else deadline,
                     needs_start=False,
                 )
@@ -1076,7 +1099,7 @@ class Supervisor:
             {"structure_notes_start_error": error},
             f"could not start pending structure notes: {error}",
         )
-        self._publish_progress_reports(now)
+        self._publish_progress_reports(now, projects)
 
     def _poll_structure_notes(self) -> None:
         child = self._structure_notes
@@ -1098,10 +1121,12 @@ class Supervisor:
                 spawn = self.spawn_structure_notes
                 assert spawn is not None
                 self._progress_publication = None
-                self._start_structure_notes(pending.now, spawn, deadline=pending.deadline)
+                self._start_structure_notes(
+                    pending.now, pending.projects, spawn, deadline=pending.deadline
+                )
                 return
         self._progress_publication = None
-        self._publish_progress_reports(pending.now)
+        self._publish_progress_reports(pending.now, pending.projects)
 
     def _stop_structure_notes(self) -> None:
         self._progress_publication = None
@@ -1143,7 +1168,7 @@ class Supervisor:
             "\n".join([text, *errors]),
         )
 
-    def _publish_progress_reports(self, now: float) -> None:
+    def _publish_progress_reports(self, now: float, projects: list[str] | None = None) -> None:
         from helmraiser.cli.commands import WorkerTerminated
 
         try:
@@ -1153,9 +1178,8 @@ class Supervisor:
                     write_progress_reports,
                 )
 
-                scope = self.scope.matches
+                scope = self.scope.matches if projects is None else frozenset(projects).__contains__
                 structure_cache: StructureCache = {}
-                projects: list[str] | None = None
                 try:
                     entries = write_progress_reports(
                         self.ledger,
@@ -1173,7 +1197,8 @@ class Supervisor:
                     )
                     entries = []
                 else:
-                    projects = [entry["project"] for entry in entries]
+                    if projects is None:
+                        projects = [entry["project"] for entry in entries]
                 try:
                     entries.append(
                         write_progress_overview(

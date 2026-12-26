@@ -1587,6 +1587,38 @@ def note_events(output):
 
 
 class TestProgressWithStructureNotes:
+    def test_overview_keeps_sweep_projects_when_dispatch_updates_the_only_task(
+        self, ledger, data_dir, harness, tmp_project, tmp_path, monkeypatch
+    ):
+        _commit_at(tmp_project, "Yesterday's work", START + 10, amend=True)
+        task = _task(ledger, tmp_project, "next", status="queued", queued_at=NOW - 1)
+        excluded = tmp_path / "excluded"
+        _task(ledger, excluded, "excluded")
+        monkeypatch.setattr(time, "time", lambda: NOW + 1)
+        worker, _ = make_supervisor(
+            ledger,
+            data_dir,
+            harness,
+            watch=True,
+            scope=ProjectScope.of(exclude=[excluded]),
+            wall_clock=lambda: NOW,
+            spawn_structure_notes=harness.spawn_structure_notes,
+        )
+
+        def finish_notes():
+            (child,) = harness.note_passes
+            assert ledger.get_task(task)["status"] == "running"
+            assert ledger.get_task(task)["updated_at"] > NOW
+            child.code = 0
+
+        harness.hooks[1] = finish_notes
+        harness.hooks[2] = lambda: worker.stop_file.touch()
+        worker.run()
+
+        overview = (data_dir / "reports/index.html").read_text()
+        assert f'<strong title="{tmp_project}">' in overview
+        assert str(excluded) not in overview
+
     def test_waits_for_note_without_using_slots_or_blocking_projects(
         self, ledger, data_dir, harness, tmp_project, tmp_path, capsys
     ):

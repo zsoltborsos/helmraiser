@@ -3278,7 +3278,8 @@ publication, but an existing dated page is never rebuilt. If the next day's swee
 that pass still running, it won't start a second one in parallel or wait more than 20 minutes
 from the new sweep.
 
-The overview reuses the project selection from the same publication. If project discovery
+The worker selects projects for the overview before starting the note pass, so a task
+starting during the pass cannot remove its project from the overview. If project discovery
 fails, the worker still attempts the overview, and it logs written paths and errors
 separately. Manual `progress --write` does not start a note pass. It prints results by
 project, with `Overview` last when written unscoped.

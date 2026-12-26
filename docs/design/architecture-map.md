@@ -43,11 +43,14 @@ is easy to miss in review.
 ## Who writes the words
 
 The facts and the map need no model. The sentences and the before-and-after picture do: the
-picture shows ideas, such as a lock or an hourly check, that imports do not. Run
-[`helmraiser structure-note <run>`](../reference.md#structure-notes) by hand after landing. It starts
-one short, separate Pi session only when rule 1 or 3 applies. This session cannot affect the
-reviewer's verdict. It returns boxes and arrows as data; Helmraiser checks them and draws them.
-An invalid answer leaves the earlier successful note visible, or only the facts if there is none.
+picture shows ideas, such as a lock or an hourly check, that imports do not. After landing, run
+[`helmraiser structure-note <run>`](../reference.md#structure-notes) by hand for a fresh note, or
+`helmraiser structure-note --pending` to fill in missing notes for recent landings. Rules 1–3
+qualify, including file-only changes and unplaced source files. A PR has to be merged first.
+Each attempt starts a short, separate Pi session that cannot affect the reviewer's verdict.
+It returns boxes and arrows as data; Helmraiser checks them and draws them. An invalid answer
+leaves the latest successful note from the current landing visible, or only the facts if there
+is none. Notes from before the latest rework request are not current.
 
 ## Order
 

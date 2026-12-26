@@ -3029,6 +3029,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser progress --write [<repo>] [--json] [--data-dir PATH]` | Writes project progress pages, refreshes architecture maps and, without `<repo>`, writes a daily overview |
 | `helmraiser architecture <repo> [--json\|--html\|--check] [--data-dir PATH]` | Shows the project's [architecture map](#project-architecture) from committed Python or checks its file placement |
 | `helmraiser structure-note <run> [--json] [--data-dir PATH]` | Writes a [structure note](#structure-notes) and before-and-after pictures for a qualifying landed run |
+| `helmraiser structure-note --pending [--project PATH]… [--json] [--data-dir PATH]` | Writes [missing structure notes](#structure-notes) for recent landings |
 | `helmraiser preflight <repo> [--no-wait] [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
 | `helmraiser ledger compact [--no-vacuum] [--no-run-files] [--json] [--data-dir PATH]` | Manually slims stored pi tool results and vacuums the ledger with the worker stopped (see [Compacting the ledger](#compacting-the-ledger)) |
@@ -3343,12 +3344,16 @@ Each run counts once per part; ranges that could not be read are reported separa
 
 ```bash
 helmraiser structure-note <run> [--json] [--data-dir PATH]
+helmraiser structure-note --pending [--project PATH]… [--json] [--data-dir PATH]
 ```
 
-Run this by hand after landing. It attempts a note only if the run added or removed a connection
-between parts or added a direct dependency. File additions or removals alone, and changes with no
-committed map, are skips. An unknown run, a run that has not landed, an unpicked experiment pair,
-or unavailable structure data is an error.
+Run either mode by hand after landing. A run qualifies when the progress report has structure
+facts: an added or removed connection between parts, an added direct dependency, or an added or
+removed source file, including an unplaced file. A run with no structure change or no committed
+map is skipped. A PR must be merged, not just opened. In single-run mode, an unknown or unlanded
+run, an unpicked experiment pair, or unavailable structure data is an error. An explicit run
+requests a fresh note even if it already has one. Only checked notes written after the latest
+rework request (if any) are current; progress pages show the latest current success.
 
 The prompt uses the same run-owned Git endpoints as the progress facts, not the current branch tip
 or checkout edits. It contains part names and summaries from the run's last committed map, the
@@ -3359,7 +3364,7 @@ characters after redaction, and the prompt says when that happened. Patch genera
 Git version with `--attr-source` support so it can use committed attributes; older versions are
 asked to upgrade rather than falling back to checkout attributes.
 
-There is one Pi attempt using the project's configured `review` profile, not the run's recorded
+Each attempt uses the project's configured Pi `review` profile, not the run's recorded
 model or the task's override. The command skips a held provider or one at or above `stop_at`.
 The session runs for at most five minutes in a private temporary directory with the intake sandbox
 policy, no tools, skills, saved session or context files. A quota error holds the provider as in
@@ -3368,12 +3373,35 @@ scout triage. A Pi usage contract error pauses queue dispatch, without changing 
 Every attempt appends one `structure_note` run event from `helmraiser` with `outcome` (`succeeded`
 or `failed`), `model`, `cost_usd`, `tokens_in`, `tokens_out`, and either a checked `note` or an
 `error`. An invalid reply is a failed attempt; the raw reply is not saved. Note spend stays in that
-event and is not run spend. The run's status, verdict and cost are unchanged. A skip or refusal
-before the attempt records no event.
+event and is not run spend. The run's status, verdict and cost are unchanged. Quota and
+interruption failures carry `failure_kind: "quota"` or `"interrupted"`. A provider skip records
+no event, nor does a single-run refusal before Pi is attempted. In a pending pass, a per-run
+preparation failure (or interruption before the Pi attempt) records a failed event without model or usage.
 
-Exit 0 means success or a reported skip; a refusal or failed attempt exits nonzero. Text output
-prints the title and explanation, or the skip/error reason. `--json` returns one object: `run_id`
-plus the attempt payload (or `outcome: "skipped"` and `reason`), or an `error` on refusal.
+For a single run, exit 0 means success or a reported skip; a refusal or failed attempt exits
+nonzero. Text output prints the title and explanation, or the skip/error reason. `--json` returns
+one object: `run_id` plus the attempt payload (or `outcome: "skipped"` and `reason`), or an `error`
+on refusal.
+
+**Pending pass.** `--pending` looks at runs that landed in the last eight days in registered
+projects, newest landing first. Repeat `--project PATH` to select projects explicitly. Without
+`--project`, the pass leaves out `worker_exclude_projects`, as `work` does. Projects whose
+directories are gone are omitted. `--project` is only valid with `--pending`, and `--pending`
+cannot be combined with a run ID.
+
+The pass omits runs with a current note, runs in unpicked pairs, runs without structure changes,
+and runs with two counted failures since their latest rework. It tries a run at most once per
+pass. A bad reply, timeout, or other counted failure gets one retry on a later pass. Provider quota
+and interruption do not count toward those two failures: neither tells you whether a note can be
+written for the run. The pass makes at most ten Pi calls. Skips for a held provider or `stop_at`
+do not use that allowance, so the pass can still try a run that uses another provider.
+
+Only one pending pass runs per data directory. A second waits up to ten minutes, then checks the
+ledger again after acquiring the lock. A lock timeout or another pass-level error exits nonzero.
+A completed pass exits 0, even with failed rows or nothing to do. SIGTERM or Ctrl-C stops the pass,
+reports the partial results, and exits 130. Text prints one line per attempted run, provider skip,
+or failure. `--json` prints one object, `{"notes": [...]}`, with `run_id` and `project` on every row
+alongside the result payload. Runs that need nothing are not listed.
 
 ### Compacting the ledger
 

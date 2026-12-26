@@ -3382,6 +3382,9 @@ The session runs for at most five minutes in a private temporary directory with 
 policy, no tools, skills, saved session or context files. A quota error holds the provider as in
 scout triage. A Pi usage contract error pauses queue dispatch, without changing the landed run.
 
+Each structure note text may be up to 50% longer than the prompt asks for, rounded down to a whole
+character, but exceeding that limit fails the whole note.
+
 Every attempt appends one `structure_note` run event from `helmraiser` with `outcome` (`succeeded`
 or `failed`), `model`, `cost_usd`, `tokens_in`, `tokens_out`, and either a checked `note` or an
 `error`. An invalid reply is a failed attempt; the raw reply is not saved. Note spend stays in that

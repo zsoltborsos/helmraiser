@@ -492,4 +492,4 @@ From the review of T-71, reproduced. `scan_imports` (`loop/script_imports.py`) m
 element after a quoted attribute that spans lines (`<Icon title="one⏎two" src={require("./icon")} />`), and a `require`
 used as the divisor after `++` or `--` (`i++ / require("./scale").value`). Later imports in the file are still found.
 Compared with the TypeScript compiler on 29,337 imports in 6,203 files, nothing was missed or made up, so it was accepted at
-landing (46fe8a0) instead of adding more special cases to the scanner.
+landing (c2f33d4) instead of adding more special cases to the scanner.

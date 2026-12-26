@@ -7,7 +7,7 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from string import Template
@@ -476,11 +476,17 @@ def _run_note_session(
     return payload
 
 
-def latest_structure_note(events: Sequence[dict[str, Any]]) -> StructureNote | None:
-    """Return the latest checked success from events in ledger (ascending ID) order."""
+def _current_note_events(events: Sequence[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     for event in reversed(events):
-        if event.get("type") != "structure_note":
-            continue
+        if event.get("type") == "rework_requested":
+            break
+        if event.get("type") == "structure_note":
+            yield event
+
+
+def latest_structure_note(events: Sequence[dict[str, Any]]) -> StructureNote | None:
+    """Return the latest checked success since rework, given ascending-ID ledger events."""
+    for event in _current_note_events(events):
         payload = event.get("payload")
         if not isinstance(payload, dict) or payload.get("outcome") != "succeeded":
             continue

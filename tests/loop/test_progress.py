@@ -227,6 +227,35 @@ def test_progress_uses_latest_successful_structure_note(ledger, tmp_project):
     assert "<svg" not in text and "Gets instructions" not in text and "Not saved" not in text
 
 
+@pytest.mark.parametrize("since", ["24h", "7d"])
+def test_progress_hides_notes_from_before_latest_rework(ledger, tmp_project, since):
+    from helmraiser.loop.progress_html import render_progress_html
+    from tests.loop.test_structure_note import SAMPLE, _note_run
+
+    run = _note_run(ledger, tmp_project, "dependency")
+    with ledger._write() as conn:
+        conn.execute("UPDATE runs SET delivery = 'pr' WHERE run_id = ?", (run,))
+    for _ in range(2):
+        _append_event_at(ledger, run, NOW - 1, "structure_note", outcome="succeeded", note=SAMPLE)
+        _append_event_at(ledger, run, NOW - 1, "rework_requested")
+    _append_event_at(ledger, run, NOW - 1, "land", result="merged")
+
+    without = build_progress(ledger, tmp_project, since=since, now=NOW, live=False)
+    [landing] = without["landed"]
+    assert landing["run_id"] == run and landing["structure_note"] is None
+    assert landing["structure"]["dependencies_added"] == ["some-dep"]
+    html = render_progress_html(without)
+    assert "some-dep" in html and SAMPLE["title"] not in html
+
+    current = {**SAMPLE, "title": "The note for this landing"}
+    _append_event_at(ledger, run, NOW - 1, "structure_note", outcome="succeeded", note=current)
+    _append_event_at(ledger, run, NOW - 1, "structure_note", outcome="failed", error="Not saved")
+    with_note = build_progress(ledger, tmp_project, since=since, now=NOW, live=False)
+    assert with_note["landed"] == [{**landing, "structure_note": current}]
+    html = render_progress_html(with_note)
+    assert current["title"] in html and SAMPLE["title"] not in html
+
+
 def test_historical_progress_partitions_midnight(
     ledger: Ledger, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -176,21 +176,3 @@ practice, architecture and dependency health are not looked at.
 **Acceptance:** lenses `verification` (optional generic web research for current best
 practices) and `architecture` (with an import-graph summary as scout input), and a scheduled
 package-health check outside the scout.
-
-## Progress pages
-
-### T-68 Write structure notes automatically after a landing (`worker-writes-structure-notes`)
-- Status: doing
-- Updated: 2026-12-26
-- Summary: The worker writes the illustrated note itself, in time for the next daily pages.
-
-**Evidence:** dated pages are never rebuilt, so a note has to exist before the daily pass writes them.
-The pass runs inside the worker's loop, where a model call would delay starting other work. The manual
-command works: one real note took 38 seconds and $0.10. With today's map applied to two weeks of
-landed runs, 7 of 84 added or removed a connection and 13 only added source files; the owner decided
-on 2026-12-26 that both kinds get a note. `structure-note --pending` writes the
-missing notes of the last 8 days; only starting it is left.
-
-**Acceptance:** a landed run that changes the structure has its note on that day's pages without
-anyone starting it, a failed attempt is retried at most once, and the worker keeps starting other work
-meanwhile.

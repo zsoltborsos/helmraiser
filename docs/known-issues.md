@@ -468,3 +468,15 @@ From the review of T-66, not reproduced: `_run_note_session` replaces an `Intake
 From the review of T-69, not reproduced. In `_run_note_session` (`loop/structure_note.py`) a SIGTERM or
 Ctrl-C after `pi` returned, but while the event payload is being built, is caught by neither handler. No run or
 note is damaged. Accepted at landing as not worth another round.
+
+## KI-35 — One arrow label over the length limit discards a whole structure note
+- **Status:** open
+- **Severity:** medium
+- **Discovered:** 2026-12-26
+- **Updated:** 2026-12-26
+- **Summary:** when the model writes an arrow label that is slightly too long, the whole explanation is thrown away and the page shows only the facts.
+
+Seen while trying the worker's automatic pass: in three of four passes over the same two landed runs, one of the two
+notes failed with `before.arrows[0].label: at most 18 characters` (`_check_picture` in `loop/structure_note.py`).
+A failed note gets one more attempt in a later pass, after the day's page is written, so that page never gets it.
+Likely fix: drop or shorten an overlong arrow label, or tell the model the error and ask once more in the same pass.

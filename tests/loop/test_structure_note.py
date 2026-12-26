@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import signal
+import sqlite3
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -22,6 +27,7 @@ from helmraiser.loop.structure_note import (
     _build_prompt,
     _eligible_change,
     _pending_candidates,
+    generate_pending_structure_notes,
     generate_structure_note,
     latest_structure_note,
     parse_structure_note,
@@ -158,7 +164,7 @@ def test_reply_envelope(reply, error):
     assert "private" not in str(caught.value)
 
 
-def _note_run(ledger: Ledger, repo: Path, change: str, **task_fields) -> str:
+def _note_run(ledger: Ledger, repo: Path, change: str, *, run_fields=None, **task_fields) -> str:
     files = {"src/pkg/a.py": "import src.pkg.sub.b\n", "src/pkg/sub/b.py": "pass\n"}
     if change == "removed-file":
         files["src/pkg/unplaced.py"] = "pass\n"
@@ -180,7 +186,14 @@ def _note_run(ledger: Ledger, repo: Path, change: str, **task_fields) -> str:
     after = _commit_at(repo, change, NOW)
     task = _seed_task(ledger, repo, "goal", **task_fields)
     return _seed_run(
-        ledger, repo, "landed-note", task, base_commit=before, head_commit=after, cost_usd=1.5
+        ledger,
+        repo,
+        "landed-note",
+        task,
+        base_commit=before,
+        head_commit=after,
+        cost_usd=1.5,
+        **(run_fields or {}),
     )
 
 
@@ -722,3 +735,325 @@ def test_pending_candidates_use_only_current_notes_and_failures(ledger, tmp_proj
         "reworked",
         "transient",
     ]
+
+
+@pytest.fixture
+def pending_clock(monkeypatch):
+    clock = SimpleNamespace(now=NOW, monotonic=time.monotonic, sleep=time.sleep)
+    clock.time = lambda: clock.now
+    monkeypatch.setattr(structure_note, "time", clock)
+    return clock
+
+
+def _pending_template(ledger, project, change):
+    return ledger.get_run(
+        _note_run(ledger, project, change, run_fields={"ended_at": NOW - 9 * 86400})
+    )
+
+
+def _pending_run(ledger, project, name, template, offset=0, **overrides):
+    task = _seed_task(ledger, project, name, body=f"Explain {name}.")
+    return _seed_run(
+        ledger,
+        project,
+        name,
+        task,
+        **{
+            "base_commit": template["base_commit"],
+            "head_commit": template["head_commit"],
+            "ended_at": NOW + offset,
+            **overrides,
+        },
+    )
+
+
+def _pending(ledger, adapter, config=_NOTE_CONFIG):
+    return generate_pending_structure_notes(
+        ledger, config=config, scope=ProjectScope.of(), adapter=adapter
+    )
+
+
+def test_pending_retries_only_once_and_continues_after_bad_runs(
+    ledger, tmp_project, note_usage, pending_clock, monkeypatch
+):
+    template = _pending_template(ledger, tmp_project, "dependency")
+    good = _pending_run(ledger, tmp_project, "good", template, -4)
+    broken = _pending_run(ledger, tmp_project, "broken", template, -3, base_commit=None)
+    timeout = _pending_run(ledger, tmp_project, "timeout", template, -2)
+    no_change = _pending_run(
+        ledger, tmp_project, "no-change", template, -1, base_commit=template["head_commit"]
+    )
+    bad = _pending_run(ledger, tmp_project, "bad", template)
+    compare = structure_change.compare_structure
+
+    def compare_without_snapshot(*args):
+        if ledger._get_conn().in_transaction:
+            pytest.fail("Git comparison inside a transaction")
+        return compare(*args)
+
+    monkeypatch.setattr(structure_change, "compare_structure", compare_without_snapshot)
+
+    def check_adapter(_):
+        if ledger._get_conn().in_transaction:
+            pytest.fail("adapter call inside a transaction")
+
+    adapter = ScriptedPiAdapter(
+        prompts={
+            "Explain bad.": PiScript(final_text="private reply", action=check_adapter),
+            "Explain timeout.": PiScript(ok=False, error_kind="timeout", action=check_adapter),
+            "Explain good.": PiScript(final_text=json.dumps(SAMPLE), action=check_adapter),
+        }
+    )
+    first, interrupted = _pending(ledger, adapter)
+    assert not interrupted
+    assert [row["run_id"] for row in first] == [bad, timeout, broken, good]
+    assert first[0]["error"] == "reply: invalid JSON"
+    assert first[1]["error"] == "pi structure note timed out"
+    assert first[2] == {
+        "run_id": broken,
+        "project": str(tmp_project),
+        "error": "run commit range is missing",
+    }
+    assert first[3]["note"] == SAMPLE
+    assert _pending(ledger, adapter) == (first[:3], False)
+    assert _pending(ledger, adapter) == ([], False)
+    assert len(adapter.calls) == 5
+    assert _note_events(ledger, no_change) == []
+    assert [event["payload"] for event in _note_events(ledger, broken)] == [
+        {"outcome": "failed", "error": "run commit range is missing"}
+    ] * 2
+
+
+def test_pending_quota_and_interruption_do_not_spend_retries(
+    ledger, tmp_project, pending_clock, note_usage
+):
+    run = _note_run(ledger, tmp_project, "file")
+    adapter = ScriptedPiAdapter(
+        {
+            "structure_note": [
+                PiScript(ok=False, error_kind="quota"),
+                PiScript(ok=False, error_kind="aborted"),
+                PiScript(final_text="invalid reply"),
+                PiScript(ok=False, error_kind="timeout"),
+            ]
+        }
+    )
+    for kind in ("quota", "interrupted", None, None):
+        notes, interrupted = _pending(ledger, adapter)
+        [row] = notes
+        assert row["run_id"] == run and row["outcome"] == "failed"
+        assert row.get("failure_kind") == kind and interrupted == (kind == "interrupted")
+        if kind == "quota":
+            [skipped], interrupted = _pending(ledger, adapter)
+            assert not interrupted and skipped["outcome"] == "skipped"
+            pending_clock.now += PAUSE_SECONDS
+    assert _pending(ledger, adapter) == ([], False)
+    assert len(adapter.calls) == len(_note_events(ledger, run)) == 4
+
+
+def test_pending_provider_skips_and_ten_call_limit(
+    ledger, tmp_project, tmp_path, git_init, pending_clock, note_usage, monkeypatch
+):
+    template = _pending_template(ledger, tmp_project, "file")
+    for i in range(11):
+        _pending_run(ledger, tmp_project, f"call-{i:02}", template, -1)
+    skips = []
+    for provider, reason in [("at-limit", "is at or above stop_at (week)"), ("held", "is held")]:
+        project = tmp_path / provider
+        project.mkdir()
+        git_init(project)
+        base = _commit_map(project, PART, {"src/pkg/a.py": "pass\n"})
+        _put(project, "src/pkg/new.py", "pass\n")
+        head = _commit_at(project, "Add file", NOW)
+        _pending_run(ledger, project, provider, {"base_commit": base, "head_commit": head})
+        _put(project, ".helmraiser/project.toml", f'[models]\nreview = "{provider}/reviewer"\n')
+        skips.append(
+            {
+                "run_id": provider,
+                "project": str(project),
+                "outcome": "skipped",
+                "reason": f"review provider {provider} {reason}",
+            }
+        )
+    ledger.hold_provider("held", NOW + 100, "manual")
+    monkeypatch.setattr(spend, "usage", lambda *_, **__: {"at-limit": {"week": {"fraction": 0.8}}})
+    config = {**_NOTE_CONFIG, "subscriptions": {"at-limit": {"stop_at": 0.8}}}
+    adapter = ScriptedPiAdapter({"structure_note": PiScript(final_text=json.dumps(SAMPLE))})
+    append = ledger.append_event
+    write_errors = []
+
+    def fail_tenth_write(run, *args, **kwargs):
+        if run == "call-09":
+            write_errors.append(run)
+            raise sqlite3.OperationalError("write failed")
+        return append(run, *args, **kwargs)
+
+    monkeypatch.setattr(ledger, "append_event", fail_tenth_write)
+    notes, interrupted = _pending(ledger, adapter, config)
+    assert not interrupted
+    assert notes[:2] == skips
+    assert [row["run_id"] for row in notes[2:]] == [f"call-{i:02}" for i in range(10)]
+    assert len(adapter.calls) == 10
+    assert write_errors == ["call-09"]
+    assert notes[-1]["error"] == "could not finish the structure note attempt"
+    assert all(call.model.render() == _MODEL for call in adapter.calls)
+    for run in ("call-09", "call-10", "held", "at-limit"):
+        assert _note_events(ledger, run) == []
+
+
+def test_pending_continues_if_preparation_failure_cannot_be_saved(
+    ledger, tmp_project, pending_clock, note_usage, monkeypatch
+):
+    template = _pending_template(ledger, tmp_project, "dependency")
+    broken = _pending_run(ledger, tmp_project, "broken", template, base_commit=None)
+    good = _pending_run(ledger, tmp_project, "good", template, -1)
+    append = ledger.append_event
+
+    def fail_write(run, *args, **kwargs):
+        if run == broken:
+            raise sqlite3.OperationalError("not saved")
+        return append(run, *args, **kwargs)
+
+    monkeypatch.setattr(ledger, "append_event", fail_write)
+    adapter = ScriptedPiAdapter({"structure_note": PiScript(final_text=json.dumps(SAMPLE))})
+    [failure, success], interrupted = _pending(ledger, adapter)
+    assert not interrupted and len(adapter.calls) == 1
+    assert failure == {
+        "run_id": broken,
+        "project": str(tmp_project),
+        "error": "could not record the structure note failure",
+    }
+    assert success["run_id"] == good and success["note"] == SAMPLE
+    assert _note_events(ledger, broken) == []
+
+
+@pytest.mark.parametrize("interrupt", ["term", "ctrl-c", "before-adapter", "write-error"])
+def test_pending_interrupt_records_current_run_and_stops(
+    ledger, tmp_project, pending_clock, note_usage, monkeypatch, interrupt
+):
+    template = _pending_template(ledger, tmp_project, "file")
+    first = _pending_run(ledger, tmp_project, "first", template)
+    middle = _pending_run(ledger, tmp_project, "middle", template, -1)
+    last = _pending_run(ledger, tmp_project, "later", template, -2)
+    previous_handler = signal.getsignal(signal.SIGTERM)
+
+    def stop(_):
+        if interrupt == "term":
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        else:
+            raise KeyboardInterrupt
+
+    if interrupt == "write-error":
+        append = ledger.append_event
+
+        def fail_write(run, *args, **kwargs):
+            if run == middle:
+                raise sqlite3.OperationalError("not saved")
+            return append(run, *args, **kwargs)
+
+        monkeypatch.setattr(ledger, "append_event", fail_write)
+    if interrupt == "before-adapter":
+        build = structure_note._build_prompt
+
+        def interrupt_prompt(eligible):
+            if "Explain middle." in eligible.task_snapshot:
+                raise KeyboardInterrupt
+            return build(eligible)
+
+        monkeypatch.setattr(structure_note, "_build_prompt", interrupt_prompt)
+    adapter = ScriptedPiAdapter(
+        {
+            "structure_note": [
+                PiScript(final_text=json.dumps(SAMPLE)),
+                PiScript(action=stop, files=[("spill", "private")], events=[_USAGE_EVENT]),
+            ]
+        }
+    )
+    rows, interrupted = _pending(ledger, adapter)
+    assert interrupted and [row["run_id"] for row in rows] == [first, middle]
+    assert rows[0]["outcome"] == "succeeded"
+    failure = {"outcome": "failed", "error": "interrupted", "failure_kind": "interrupted"}
+    if interrupt != "before-adapter":
+        failure.update(model=_MODEL, cost_usd=0.08, tokens_in=10, tokens_out=8)
+    if interrupt == "write-error":
+        failure["error"] = "interrupted; could not record the structure note failure"
+    assert rows[1] == {"run_id": middle, "project": str(tmp_project), **failure}
+    assert [event["payload"] for event in _note_events(ledger, middle)] == (
+        [] if interrupt == "write-error" else [failure]
+    )
+    assert _note_events(ledger, last) == []
+    assert len(adapter.calls) == (1 if interrupt == "before-adapter" else 2)
+    assert all(not call.cwd.parent.exists() for call in adapter.calls)
+    assert signal.getsignal(signal.SIGTERM) is previous_handler
+
+
+def test_pending_waiter_rechecks_after_first_pass_saves_note(
+    ledger, tmp_project, pending_clock, note_usage, monkeypatch
+):
+    run = _note_run(ledger, tmp_project, "file")
+    entered, contended = Event(), Event()
+    flock = fcntl.flock
+
+    def observe_contention(*args):
+        try:
+            return flock(*args)
+        except BlockingIOError:
+            contended.set()
+            raise
+
+    def wait_for_second_pass(_):
+        entered.set()
+        if not contended.wait(5):
+            pytest.fail("second pass did not observe contention")
+
+    monkeypatch.setattr(fcntl, "flock", observe_contention)
+    first = ScriptedPiAdapter(
+        {"structure_note": PiScript(final_text=json.dumps(SAMPLE), action=wait_for_second_pass)}
+    )
+    second = ScriptedPiAdapter()
+    with Ledger(ledger.db_path) as other, ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_pending, other, first)
+        assert entered.wait(5)
+        assert _pending(ledger, second) == ([], False)
+        [row], interrupted = future.result(timeout=5)
+    assert not interrupted and row["run_id"] == run and row["note"] == SAMPLE
+    assert contended.is_set() and second.calls == []
+    assert len(first.calls) == len(_note_events(ledger, run)) == 1
+    assert (ledger.db_path.parent / "structure-note-pending.lock").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_pending_lock_timeout_or_interrupt_does_not_scan(
+    ledger, pending_clock, monkeypatch, interrupt
+):
+    elapsed = 0.0
+    scans = []
+    original_handler = signal.getsignal(signal.SIGTERM)
+
+    def sleep(delay):
+        nonlocal elapsed
+        if interrupt:
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        elapsed += delay
+
+    monkeypatch.setattr(pending_clock, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(pending_clock, "sleep", sleep)
+    monkeypatch.setattr(structure_note, "_PENDING_LOCK_TIMEOUT", 0.3)
+    monkeypatch.setattr(
+        structure_note, "_pending_candidates", lambda *a, **k: scans.append(k) or []
+    )
+    path = ledger.db_path.parent / "structure-note-pending.lock"
+    adapter = ScriptedPiAdapter()
+    with path.open("xb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if interrupt:
+            assert _pending(ledger, adapter) == ([], True)
+        else:
+            with pytest.raises(StructureNoteError, match="timed out waiting for the pending"):
+                _pending(ledger, adapter)
+            assert elapsed == pytest.approx(0.3)
+        assert scans == [] and adapter.calls == []
+    assert signal.getsignal(signal.SIGTERM) is original_handler
+    assert _pending(ledger, adapter) == ([], False)
+    assert scans == [{"now": NOW}]
+    assert path.is_file()

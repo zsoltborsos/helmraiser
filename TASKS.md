@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-71
+Next free ID: T-72
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -176,3 +176,17 @@ practice, architecture and dependency health are not looked at.
 **Acceptance:** lenses `verification` (optional generic web research for current best
 practices) and `architecture` (with an import-graph summary as scout input), and a scheduled
 package-health check outside the scout.
+
+## Progress pages
+
+### T-71 Read TypeScript and JavaScript in architecture maps (`architecture-map-typescript`)
+- Status: doing
+- Updated: 2026-12-26
+- Summary: Projects written in TypeScript or JavaScript can have an architecture map and structure facts, not only Python ones.
+
+**Evidence:** the map reader accepts only `.py` files. A trial scanner of about 100 lines, without a new
+dependency, found the same imports as the TypeScript compiler in 9,426 imports from several codebases,
+and resolved every link to a source file the same way.
+
+**Acceptance:** maps and structure facts work for a project in either language or both; test files beside
+the code are left out; Python results do not change.

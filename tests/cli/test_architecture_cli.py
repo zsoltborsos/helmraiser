@@ -2,6 +2,7 @@ import itertools
 import json
 import re
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from helmraiser.cli import architecture_commands, commands
 from helmraiser.cli.app import app
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import architecture, spend
+from helmraiser.loop.intake import IntakeSandboxError
 from helmraiser.pi import adapter as pi_adapter
 from tests.loop.test_architecture import FLOW, PART, SECOND, _commit_map, _put
 from tests.loop.test_progress import NOW, _git, _seed_run, _seed_task
@@ -217,7 +219,7 @@ def test_structure_note_help(monkeypatch) -> None:
     result = runner.invoke(app, ["structure-note", "--help"])
     assert result.exit_code == 0, result.output
     output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
-    for value in ("RUN", "--json", "--data-dir"):
+    for value in ("RUN", "--pending", "--project", "--json", "--data-dir"):
         assert value in output
 
 
@@ -280,16 +282,27 @@ def test_structure_note_attempts(tmp_project, tmp_path, monkeypatch) -> None:
         ]
 
 
-def test_structure_note_reports_invalid_profile_config(tmp_project, tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["single", "pending"])
+@pytest.mark.parametrize(
+    "key,value", [("profiles", None), ("subscriptions", []), ("isolation", "none")]
+)
+def test_structure_note_reports_invalid_config(
+    tmp_project, tmp_path, monkeypatch, mode, key, value
+):
     from helmraiser import config
 
     with Ledger(tmp_path / "helmraiser.db") as ledger:
-        run = _note_run(ledger, tmp_project, "dependency")
-    monkeypatch.setattr(config, "load_config", lambda: {"profiles": None})
-    result = runner.invoke(app, ["structure-note", run, "--json", "--data-dir", str(tmp_path)])
-    assert result.exit_code != 0
+        run = _note_run(ledger, tmp_project, "dependency", run_fields={"ended_at": time.time()})
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps({key: value}))
+    monkeypatch.setattr(config, "CONFIG_FILE", config_file)
+    monkeypatch.setattr(pi_adapter, "PiJsonAdapter", lambda **_: pytest.fail("unexpected adapter"))
+    monkeypatch.setattr(spend, "live_for", lambda *_: pytest.fail("unexpected usage lookup"))
+    target = run if mode == "single" else "--pending"
+    result = runner.invoke(app, ["structure-note", target, "--json", "--data-dir", str(tmp_path)])
+    assert result.exit_code == 1 and not result.stderr
     assert json.loads(result.stdout) == {
-        "error": "profiles must be a mapping in Helmraiser configuration"
+        "error": f"{key} must be a mapping in Helmraiser configuration"
     }
     with Ledger(tmp_path / "helmraiser.db") as ledger:
         assert ledger.events(run, types=("structure_note",)) == []
@@ -299,9 +312,10 @@ def test_structure_note_skips_and_refusals(tmp_project, tmp_path, monkeypatch) -
     directory = tmp_path / "ledger"
     with Ledger(directory / "helmraiser.db") as ledger:
         run = _note_run(ledger, tmp_project, "no-map")
-        other = _seed_run(
-            ledger, tmp_project, "open", ledger.get_run(run)["task_id"], status="awaiting_approval"
-        )
+        task = ledger.get_run(run)["task_id"]
+        other = _seed_run(ledger, tmp_project, "open", task, status="awaiting_approval")
+        pr = _seed_run(ledger, tmp_project, "opened-pr", task, delivery="pr")
+        ledger.append_event(pr, "helmraiser", "delivered", {})
     monkeypatch.setattr(
         pi_adapter, "PiJsonAdapter", lambda **_: pytest.fail("unexpected Pi adapter")
     )
@@ -311,6 +325,7 @@ def test_structure_note_skips_and_refusals(tmp_project, tmp_path, monkeypatch) -
     assert skipped.stdout == "Skipped: no structure change.\n"
     for ref, message in [
         (other, "structure notes require a landed run"),
+        (pr, "the run's pull request is not merged yet"),
         ("typo", "unknown run: typo"),
     ]:
         result = runner.invoke(app, ["structure-note", ref, "--json", *options])
@@ -319,3 +334,174 @@ def test_structure_note_skips_and_refusals(tmp_project, tmp_path, monkeypatch) -
     with Ledger(directory / "helmraiser.db") as ledger:
         assert ledger.events(run, types=("structure_note",)) == []
         assert ledger.events(other, types=("structure_note",)) == []
+        assert ledger.events(pr, types=("structure_note",)) == []
+
+
+@pytest.mark.parametrize(
+    "options,message",
+    [
+        ([], "Give RUN or --pending."),
+        (["run", "--pending"], "Give RUN or --pending, not both."),
+        (["--project", "."], "--project requires --pending."),
+        (["run", "--project", "."], "--project requires --pending."),
+    ],
+)
+@pytest.mark.parametrize("as_json", [False, True])
+def test_structure_note_argument_rules(monkeypatch, options, message, as_json):
+    monkeypatch.setattr(commands, "_ledger", lambda *_: pytest.fail("unexpected ledger open"))
+    result = runner.invoke(app, ["structure-note", *options, *(["--json"] if as_json else [])])
+    assert result.exit_code == 2 and not result.stderr
+    if as_json:
+        assert json.loads(result.stdout) == {"error": message}
+    else:
+        assert result.stdout == f"Error: {message}\n"
+
+
+@pytest.fixture
+def structure_cli_config(monkeypatch):
+    from helmraiser import config
+
+    settings = {"profiles": {"review": "test/reviewer"}, "subscriptions": {}}
+    monkeypatch.setattr(config, "load_config", lambda: settings)
+    monkeypatch.setattr(spend, "live_for", lambda *_: {})
+    return settings
+
+
+_CLI_NOTE_USAGE = {"model": "test/reviewer", "cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0}
+
+
+def test_structure_note_report_sandbox_error(
+    tmp_project, tmp_path, monkeypatch, structure_cli_config
+):
+    message = "intake sandbox unavailable: install srt, or opt out in isolation.intake_unsandboxed"
+    adapter = ScriptedPiAdapter(
+        {"structure_note": PiScript(side_effect=IntakeSandboxError(message))}
+    )
+    monkeypatch.setattr(pi_adapter, "PiJsonAdapter", lambda **_: adapter)
+    with Ledger(tmp_path / "helmraiser.db") as ledger:
+        run = _note_run(ledger, tmp_project, "removed-file")
+    result = runner.invoke(app, ["structure-note", run, "--json", "--data-dir", str(tmp_path)])
+    assert result.exit_code == 1 and not result.stderr
+    payload = {**_CLI_NOTE_USAGE, "outcome": "failed", "error": message}
+    assert json.loads(result.stdout) == {"run_id": run, **payload}
+    assert len(adapter.calls) == 1
+    with Ledger(tmp_path / "helmraiser.db") as ledger:
+        assert [e["payload"] for e in ledger.events(run, types=("structure_note",))] == [payload]
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_structure_note_pending_reports_success_and_failure(
+    tmp_project, tmp_path, monkeypatch, structure_cli_config, as_json
+):
+    now = time.time()
+    error = "The sandbox is unavailable.\nInstall srt."
+    adapter = ScriptedPiAdapter(
+        {
+            "structure_note": [
+                PiScript(side_effect=IntakeSandboxError(error)),
+                PiScript(final_text=json.dumps(SAMPLE)),
+            ]
+        }
+    )
+    monkeypatch.setattr(pi_adapter, "PiJsonAdapter", lambda **_: adapter)
+    with Ledger(tmp_path / "helmraiser.db") as ledger:
+        good = _note_run(ledger, tmp_project, "file", run_fields={"ended_at": now - 1})
+        row = ledger.get_run(good)
+        bad = _seed_run(
+            ledger,
+            tmp_project,
+            "bad",
+            row["task_id"],
+            ended_at=now,
+            base_commit=row["base_commit"],
+            head_commit=row["head_commit"],
+        )
+    args = ["structure-note", "--pending", "--data-dir", str(tmp_path)]
+    result = runner.invoke(app, [*args, *(["--json"] if as_json else [])])
+    assert result.exit_code == 0 and not result.stderr
+    if as_json:
+        assert json.loads(result.stdout) == {
+            "notes": [
+                {
+                    "run_id": bad,
+                    "project": str(tmp_project),
+                    **_CLI_NOTE_USAGE,
+                    "outcome": "failed",
+                    "error": error,
+                },
+                {
+                    "run_id": good,
+                    "project": str(tmp_project),
+                    **_CLI_NOTE_USAGE,
+                    "outcome": "succeeded",
+                    "note": SAMPLE,
+                },
+            ]
+        }
+    else:
+        assert result.stdout == (
+            f"{bad} ({tmp_project}): Error: The sandbox is unavailable. Install srt.\n"
+            f"{good} ({tmp_project}): {SAMPLE['title']}\n"
+        )
+    assert len(adapter.calls) == 2
+
+
+def test_structure_note_pending_reworked_pr_and_explicit_scope(
+    tmp_project, tmp_path, monkeypatch, structure_cli_config
+):
+    structure_cli_config["worker_exclude_projects"] = [str(tmp_project)]
+    note = {**SAMPLE, "title": "The note for this landing"}
+    adapter = ScriptedPiAdapter({"structure_note": PiScript(final_text=json.dumps(note))})
+    monkeypatch.setattr(pi_adapter, "PiJsonAdapter", lambda **_: adapter)
+    with Ledger(tmp_path / "helmraiser.db") as ledger:
+        run = _note_run(ledger, tmp_project, "removed-link", run_fields={"delivery": "pr"})
+        ledger.append_event(
+            run, "helmraiser", "structure_note", {"outcome": "succeeded", "note": SAMPLE}
+        )
+        ledger.append_event(run, "helmraiser", "rework_requested", {})
+        ledger.append_event(run, "helmraiser", "land", {"result": "merged"})
+    args = ["structure-note", "--pending", "--json", "--data-dir", str(tmp_path)]
+    empty = runner.invoke(app, args)
+    assert empty.exit_code == 0 and json.loads(empty.stdout) == {"notes": []}
+    assert adapter.calls == []
+    explicit = [*args, "--project", str(tmp_project), "--project", str(tmp_path / "unknown")]
+    result = runner.invoke(app, explicit)
+    assert result.exit_code == 0, result.output
+    payload = {**_CLI_NOTE_USAGE, "outcome": "succeeded", "note": note}
+    assert json.loads(result.stdout) == {
+        "notes": [{"run_id": run, "project": str(tmp_project), **payload}]
+    }
+    empty = runner.invoke(app, explicit)
+    assert empty.exit_code == 0 and json.loads(empty.stdout) == {"notes": []}
+    assert len(adapter.calls) == 1
+    with Ledger(tmp_path / "helmraiser.db") as ledger:
+        assert [e["payload"] for e in ledger.events(run, types=("structure_note",))] == [
+            {"outcome": "succeeded", "note": SAMPLE},
+            payload,
+        ]
+
+
+def test_structure_note_pending_interrupted_exit(
+    tmp_project, tmp_path, monkeypatch, structure_cli_config
+):
+    with Ledger(tmp_path / "helmraiser.db") as ledger:
+        run = _note_run(ledger, tmp_project, "dependency", run_fields={"ended_at": time.time()})
+    adapter = ScriptedPiAdapter({"structure_note": PiScript(ok=False, error_kind="aborted")})
+    monkeypatch.setattr(pi_adapter, "PiJsonAdapter", lambda **_: adapter)
+    result = runner.invoke(
+        app, ["structure-note", "--pending", "--json", "--data-dir", str(tmp_path)]
+    )
+    assert result.exit_code == 130 and not result.stderr
+    assert json.loads(result.stdout) == {
+        "notes": [
+            {
+                "run_id": run,
+                "project": str(tmp_project),
+                **_CLI_NOTE_USAGE,
+                "outcome": "failed",
+                "error": "interrupted",
+                "failure_kind": "interrupted",
+            }
+        ]
+    }
+    assert len(adapter.calls) == 1

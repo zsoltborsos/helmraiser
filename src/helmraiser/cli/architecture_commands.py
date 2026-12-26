@@ -16,6 +16,7 @@ from helmraiser.cli import commands
 from helmraiser.ledger.db import default_db_path
 
 if TYPE_CHECKING:
+    from helmraiser.ledger.db import Ledger
     from helmraiser.loop.architecture import Architecture
 
 _DIAGNOSTICS: tuple[tuple[str, Literal["unplaced", "stale", "unparsed"]], ...] = (
@@ -79,15 +80,32 @@ def _structure_note_failure(message: str, *, as_json: bool, code: int) -> NoRetu
 
 
 def structure_note(
-    run: str = typer.Argument(..., metavar="RUN", help="Landed run ID or unique prefix"),
+    run: str | None = typer.Argument(None, metavar="RUN", help="Landed run ID or unique prefix"),
+    pending: bool = typer.Option(
+        False, "--pending", help="Write missing notes for recent landings"
+    ),
+    project: list[str] | None = typer.Option(
+        None, "--project", metavar="PATH", help="Limit --pending to this project (repeatable)"
+    ),
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
-    """Write a short note and before/after pictures for a landed structure change."""
+    """Write short notes and before/after pictures for landed structure changes."""
+    if project and not pending:
+        _structure_note_failure("--project requires --pending.", as_json=as_json, code=2)
+    if run is not None and pending:
+        _structure_note_failure("Give RUN or --pending, not both.", as_json=as_json, code=2)
+    if run is None and not pending:
+        _structure_note_failure("Give RUN or --pending.", as_json=as_json, code=2)
+
     from helmraiser.loop.structure_note import generate_structure_note
 
     try:
         with commands._ledger(data_dir) as ledger:
+            if pending:
+                _write_pending_structure_notes(ledger, project, as_json=as_json)
+                return
+            assert run is not None
             row = commands._find_run(ledger, run, as_json=as_json, failure=_structure_note_failure)
             run_id = str(row["run_id"])
             result = generate_structure_note(ledger, run_id)
@@ -108,6 +126,32 @@ def structure_note(
         typer.echo(f'Error: {result["error"]}')
     if result["outcome"] == "failed":
         raise typer.Exit(commands.EXIT_ERROR)
+
+
+def _write_pending_structure_notes(
+    ledger: Ledger, projects: list[str] | None, *, as_json: bool
+) -> None:
+    from helmraiser.cli.worker_commands import work_scope
+    from helmraiser.config import load_config
+    from helmraiser.loop.structure_note import generate_pending_structure_notes
+
+    config = load_config()
+    notes, interrupted = generate_pending_structure_notes(
+        ledger, config=config, scope=work_scope(projects, config)
+    )
+    if as_json:
+        typer.echo(json.dumps({"notes": notes}))
+    else:
+        for row in notes:
+            if row.get("outcome") == "succeeded":
+                detail = row["note"]["title"]
+            elif row.get("outcome") == "skipped":
+                detail = f'Skipped: {row["reason"]}'
+            else:
+                detail = f'Error: {row["error"]}'
+            typer.echo(" ".join(f'{row["run_id"]} ({row["project"]}): {detail}'.splitlines()))
+    if interrupted:
+        raise typer.Exit(130)
 
 
 def _add_activity_if_available(

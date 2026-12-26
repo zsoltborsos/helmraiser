@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from threading import Event
@@ -824,6 +825,84 @@ def test_pending_retries_only_once_and_continues_after_bad_runs(
     ] * 2
 
 
+@pytest.mark.parametrize("update", ["success", "counted-failure"])
+@pytest.mark.parametrize("when", ["earlier-run", "during-preparation"])
+def test_pending_rechecks_note_and_retry_limit(
+    ledger, tmp_project, pending_clock, note_usage, monkeypatch, update, when
+):
+    template = _pending_template(ledger, tmp_project, "file")
+    first = _pending_run(ledger, tmp_project, "first", template)
+    changed = _pending_run(ledger, tmp_project, "changed", template, -1)
+    last = _pending_run(ledger, tmp_project, "last", template, -2)
+    failed = {"outcome": "failed", "error": "reply: invalid JSON"}
+    if update == "counted-failure":
+        ledger.append_event(changed, "helmraiser", "structure_note", failed)
+    new_event = {"outcome": "succeeded", "note": SAMPLE} if update == "success" else failed
+
+    def complete_manual_note(_):
+        with Ledger(ledger.db_path) as manual:
+            manual.append_event(changed, "helmraiser", "structure_note", new_event)
+
+    if when == "during-preparation":
+        build = structure_note._build_prompt
+
+        def build_prompt(eligible):
+            if "Explain changed." in eligible.task_snapshot:
+                complete_manual_note(None)
+            return build(eligible)
+
+        monkeypatch.setattr(structure_note, "_build_prompt", build_prompt)
+    adapter = ScriptedPiAdapter(
+        {"structure_note": PiScript(final_text=json.dumps(SAMPLE))},
+        prompts={
+            "Explain first.": PiScript(
+                final_text=json.dumps(SAMPLE),
+                action=complete_manual_note if when == "earlier-run" else None,
+            )
+        },
+    )
+    notes, interrupted = _pending(ledger, adapter)
+    assert not interrupted and [row["run_id"] for row in notes] == [first, last]
+    assert len(adapter.calls) == 2 and all(
+        "Explain changed." not in req.prompt for req in adapter.calls
+    )
+    assert [event["payload"] for event in _note_events(ledger, changed)] == (
+        [new_event] if update == "success" else [failed, failed]
+    )
+
+
+def test_pending_isolates_corrupt_event_histories(ledger, tmp_project, pending_clock, note_usage):
+    template = _pending_template(ledger, tmp_project, "file")
+    unreadable_landing = _pending_run(ledger, tmp_project, "old-pr", template, delivery="pr")
+    outside_window = _pending_run(ledger, tmp_project, "old-notes", template, -9 * 86400)
+    unreadable_notes = _pending_run(ledger, tmp_project, "broken-history", template, -1)
+    good = _pending_run(ledger, tmp_project, "good", template, -2)
+    _append_event_at(ledger, unreadable_landing, NOW - 9 * 86400, "land", result="merged")
+    for run in (outside_window, unreadable_notes, good):
+        ledger.append_event(run, "helmraiser", "structure_note", {"outcome": "failed"})
+    corrupt = "PRIVATE CORRUPT DATA"
+    with ledger._write() as conn:
+        conn.execute(
+            "UPDATE run_events SET payload = ? WHERE run_id IN (?, ?, ?, ?)",
+            (corrupt, unreadable_landing, outside_window, unreadable_notes, good),
+        )
+    ledger.append_event(good, "helmraiser", "rework_requested", {})
+
+    adapter = ScriptedPiAdapter({"structure_note": PiScript(final_text=json.dumps(SAMPLE))})
+    [error, success], interrupted = _pending(ledger, adapter)
+    assert not interrupted and len(adapter.calls) == 1
+    assert error == {
+        "run_id": unreadable_notes,
+        "project": str(tmp_project),
+        "error": "cannot read the run's structure note history",
+    }
+    assert success["run_id"] == good and success["note"] == SAMPLE
+    # The two new, readable failures still count even though an older row is unreadable.
+    assert _pending(ledger, adapter) == ([error], False)
+    assert _pending(ledger, adapter) == ([], False)
+    assert len(adapter.calls) == 1
+
+
 def test_pending_quota_and_interruption_do_not_spend_retries(
     ledger, tmp_project, pending_clock, note_usage
 ):
@@ -985,6 +1064,78 @@ def test_pending_interrupt_records_current_run_and_stops(
     assert len(adapter.calls) == (1 if interrupt == "before-adapter" else 2)
     assert all(not call.cwd.parent.exists() for call in adapter.calls)
     assert signal.getsignal(signal.SIGTERM) is previous_handler
+
+
+@pytest.mark.parametrize(
+    "boundary", ["provider-hold", "before-write", "before-commit", "after-commit"]
+)
+def test_pending_recovers_interrupted_event_write(
+    ledger, tmp_project, pending_clock, note_usage, monkeypatch, boundary
+):
+    template = _pending_template(ledger, tmp_project, "file")
+    current = _pending_run(ledger, tmp_project, "current", template)
+    later = _pending_run(ledger, tmp_project, "later", template, -1)
+    adapter = ScriptedPiAdapter(
+        {
+            "structure_note": PiScript(
+                final_text=json.dumps(SAMPLE),
+                usage=Usage(4, 5, 0.06),
+                ok=boundary != "provider-hold",
+                error_kind="quota" if boundary == "provider-hold" else None,
+            )
+        }
+    )
+    append, write = ledger.append_event, ledger._write
+    injected = False
+
+    @contextmanager
+    def interrupt_before_commit():
+        with write() as conn:
+            yield conn
+            assert conn.in_transaction
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+    def interrupt_once(run, *args, **kwargs):
+        nonlocal injected
+        if run != current or injected:
+            return append(run, *args, **kwargs)
+        injected = True
+        if boundary == "after-commit":
+            append(run, *args, **kwargs)
+        elif boundary == "before-commit":
+            with monkeypatch.context() as patch:
+                patch.setattr(ledger, "_write", interrupt_before_commit)
+                append(run, *args, **kwargs)
+            pytest.fail("signal did not interrupt the transaction")
+        raise KeyboardInterrupt
+
+    if boundary == "provider-hold":
+        hold = ledger.hold_provider
+
+        def interrupt_hold(*args):
+            nonlocal injected
+            injected = True
+            with monkeypatch.context() as patch:
+                patch.setattr(ledger, "_write", interrupt_before_commit)
+                hold(*args)
+            pytest.fail("signal did not interrupt the provider hold")
+
+        monkeypatch.setattr(ledger, "hold_provider", interrupt_hold)
+    else:
+        monkeypatch.setattr(ledger, "append_event", interrupt_once)
+    [row], interrupted = _pending(ledger, adapter)
+    assert interrupted and injected and len(adapter.calls) == 1
+    assert not ledger._get_conn().in_transaction and not adapter.calls[0].cwd.parent.exists()
+    assert ledger.provider_holds(NOW, prune_expired=False) == {}
+    assert _note_events(ledger, later) == []
+    payload = {"model": _MODEL, "cost_usd": 0.06, "tokens_in": 4, "tokens_out": 5}
+    if boundary == "after-commit":
+        payload.update(outcome="succeeded", note=SAMPLE)
+    else:
+        payload.update(outcome="failed", error="interrupted", failure_kind="interrupted")
+    assert row == {"run_id": current, "project": str(tmp_project), **payload}
+    [event] = _note_events(ledger, current)
+    assert event["payload"] == payload and event["session_id"] == adapter.run_ids[0]
 
 
 def test_pending_waiter_rechecks_after_first_pass_saves_note(

@@ -9,8 +9,9 @@ import os
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from string import Template
 from tempfile import TemporaryDirectory
@@ -315,6 +316,13 @@ class _Skipped(TypedDict):
     reason: str
 
 
+class _NoteWriteInterrupted(KeyboardInterrupt):
+    """Stop the pass while retaining the outcome of the interrupted write."""
+
+    def __init__(self, payload: _Succeeded | _Failed):
+        self.payload = payload
+
+
 def _validate_note_config(config: dict[str, Any]) -> None:
     for key in ("profiles", "subscriptions", "isolation"):
         if not isinstance(config.get(key, {}), dict):
@@ -438,9 +446,9 @@ def _run_note_session(
 
     async def call(request: PiRequest) -> PiSessionResult:
         nonlocal attempted
-        attempted = True
         if on_attempt is not None:
             on_attempt()
+        attempted = True
         return await adapter.run(request, on_event, attempt_id)
 
     try:
@@ -485,6 +493,7 @@ def _run_note_session(
     except (KeyboardInterrupt, asyncio.CancelledError):
         if not attempted:
             raise
+        checked = None
         error = "interrupted"
         failure_kind = "interrupted"
     except IntakeSandboxError as exc:
@@ -509,6 +518,12 @@ def _run_note_session(
             payload["failure_kind"] = failure_kind
     else:
         payload = {**totals, "outcome": "succeeded", "note": checked}
+    interrupted: _Failed = {
+        **totals,
+        "outcome": "failed",
+        "error": "interrupted",
+        "failure_kind": "interrupted",
+    }
     try:
         if result is not None and not result.ok:
             if result.error_kind == "quota":
@@ -518,15 +533,53 @@ def _run_note_session(
                     "pi broke the JSON usage contract (structure note); "
                     "fix Helmraiser, then run helmraiser queue resume"
                 )
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        ledger._get_conn().rollback()
+        payload = interrupted
     finally:
-        try:
-            ledger.append_event(run_id, "helmraiser", "structure_note", dict(payload))
-        except Exception:
-            if payload["outcome"] != "failed" or payload.get("failure_kind") != "interrupted":
-                raise
-            # Even if the event could not be saved, a pending pass must stop.
-            payload["error"] = "interrupted; could not record the structure note failure"
+        _save_note_attempt(ledger, run_id, attempt_id, payload, interrupted)
     return payload
+
+
+def _save_note_attempt(
+    ledger: Ledger,
+    run_id: str,
+    attempt_id: str,
+    payload: _Succeeded | _Failed,
+    interrupted: _Failed,
+) -> None:
+    def append(event: _Succeeded | _Failed) -> None:
+        ledger.append_event(
+            run_id, "helmraiser", "structure_note", dict(event), session_id=attempt_id
+        )
+
+    try:
+        append(payload)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        # An interrupted SQLite call can leave a transaction open, or have
+        # committed before Python received the signal. Keep exactly one event.
+        conn = ledger._get_conn()
+        recovered: _Succeeded | _Failed = interrupted
+        try:
+            conn.rollback()
+            saved = conn.execute(
+                "SELECT 1 FROM run_events "
+                "WHERE run_id = ? AND type = 'structure_note' AND session_id = ?",
+                (run_id, attempt_id),
+            ).fetchone()
+            if saved is None:
+                append(interrupted)
+            else:
+                recovered = payload
+        except (Exception, KeyboardInterrupt, asyncio.CancelledError):
+            conn.rollback()
+            interrupted["error"] = "interrupted; could not confirm the structure note was recorded"
+        raise _NoteWriteInterrupted(recovered) from None
+    except Exception:
+        if payload["outcome"] != "failed" or payload.get("failure_kind") != "interrupted":
+            raise
+        # Even if the event could not be saved, a pending pass must stop.
+        payload["error"] = "interrupted; could not record the structure note failure"
 
 
 def _current_note_events(events: Sequence[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -563,6 +616,32 @@ def _counted_note_failures(events: Sequence[dict[str, Any]]) -> int:
     return count
 
 
+def _require_pending_note(ledger: Ledger, run_id: str) -> None:
+    # Decode only notes from the current landing. A broken row must not hide a
+    # checked success or prevent later preparation failures from counting.
+    events = []
+    unreadable = False
+    with closing(
+        ledger._get_conn().execute(
+            "SELECT type, payload FROM run_events WHERE run_id = ? "
+            "AND type IN ('structure_note', 'rework_requested') ORDER BY id DESC",
+            (run_id,),
+        )
+    ) as rows:
+        for kind, raw in rows:
+            if kind == "rework_requested":
+                break
+            try:
+                events.append({"type": kind, "payload": json.loads(raw)})
+            except (ValueError, TypeError, RecursionError):
+                unreadable = True
+    events.reverse()
+    if latest_structure_note(events) is not None or _counted_note_failures(events) >= 2:
+        raise _NoteNotReady("the run no longer needs a pending structure note")
+    if unreadable:
+        raise StructureNoteError("cannot read the run's structure note history")
+
+
 @dataclass(frozen=True)
 class _PendingCandidate:
     run_id: str
@@ -588,14 +667,21 @@ def _pending_candidates(
             if project not in projects:
                 continue
             run_id = run["run_id"]
-            events = ledger.events(run_id, types=(*_LANDING_EVENTS, "structure_note"))
-            landed_at = _landed_at(run, events)
+            try:
+                landed_at = _landed_at(run, ledger.events(run_id, types=_LANDING_EVENTS))
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                continue  # An unreadable landing history cannot establish a landing time.
             if landed_at is None or not now - 8 * 86400 <= landed_at <= now:
                 continue
-            if latest_structure_note(events) is not None or _counted_note_failures(events) >= 2:
+            if blinded(ledger, run_id):
                 continue
-            if not blinded(ledger, run_id):
-                candidates.append(_PendingCandidate(run_id, project, landed_at))
+            try:
+                _require_pending_note(ledger, run_id)
+            except _NoteNotReady:
+                continue
+            except StructureNoteError:
+                pass  # The per-run check reports an unreadable note history.
+            candidates.append(_PendingCandidate(run_id, project, landed_at))
     return sorted(
         (candidate for candidate in candidates if Path(candidate.project).is_dir()),
         key=lambda candidate: (-candidate.landed_at, candidate.run_id),
@@ -656,8 +742,10 @@ def generate_pending_structure_notes(
     notes: list[dict[str, Any]] = []
     attempts = 0
 
-    def on_attempt() -> None:
+    def on_attempt(run_id: str) -> None:
         nonlocal attempts
+        # A manual note can finish while this pass is preparing a prompt.
+        _require_pending_note(ledger, run_id)
         attempts += 1
 
     try:
@@ -671,14 +759,23 @@ def generate_pending_structure_notes(
                 interrupted = False
                 payload: dict[str, Any]
                 try:
+                    _require_pending_note(ledger, run_id)
                     eligible = _eligible_change(ledger, run_id)
                     if eligible is None:
                         continue
                     result = _generate_eligible_note(
-                        ledger, run_id, eligible, config, adapter, on_attempt=on_attempt
+                        ledger,
+                        run_id,
+                        eligible,
+                        config,
+                        adapter,
+                        on_attempt=partial(on_attempt, run_id),
                     )
                     payload = dict(result)
                     interrupted = payload.get("failure_kind") == "interrupted"
+                except _NoteWriteInterrupted as exc:
+                    payload = dict(exc.payload)
+                    interrupted = True
                 except _NoteNotReady:
                     continue
                 except (KeyboardInterrupt, asyncio.CancelledError):

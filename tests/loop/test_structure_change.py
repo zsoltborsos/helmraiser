@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
 
 import pytest
 
-from helmraiser.loop import structure_change
+from helmraiser.loop import script_imports, structure_change
 from helmraiser.loop.architecture import MAP_PATH
 from helmraiser.loop.progress import ProgressProjectError
 from helmraiser.loop.structure_change import compare_structure
@@ -55,6 +56,43 @@ def test_link_changes(tmp_project: Path) -> None:
         ],
         "links_removed": [{"from": a, "to": c}],
     }
+
+
+def test_shared_script_blob_is_scanned_once(tmp_project: Path, monkeypatch) -> None:
+    shared = 'import "./sub/target";'
+    old = "export const value = 1;"
+    new = "export const value = 2;"
+    before = _commit_map(
+        tmp_project,
+        PART.replace('"src/pkg/a.py"', '"src/pkg/a.py", "src/pkg/a.js"') + SECOND,
+        {"src/pkg/a.py": "pass\n", "src/pkg/a.js": shared, "src/pkg/sub/target.ts": old},
+    )
+    _put(tmp_project, "src/pkg/a.py", "# Trigger comparison\n")
+    _put(tmp_project, "src/pkg/sub/target.ts", new)
+    after = _commit_at(tmp_project, "Update source", NOW)
+    scanned = []
+    scan = script_imports.scan_imports
+
+    def spy(text):
+        scanned.append(text)
+        return scan(text)
+
+    monkeypatch.setattr(script_imports, "_scan_cache", OrderedDict())
+    monkeypatch.setattr(script_imports, "scan_imports", spy)
+    assert compare_structure(tmp_project, before, after) is None
+    assert scanned == [shared, old, new]
+
+
+def test_script_scan_cache_evicts_least_recently_used(monkeypatch) -> None:
+    monkeypatch.setattr(script_imports, "_scan_cache", OrderedDict())
+    monkeypatch.setattr(script_imports, "_SCAN_CACHE_SIZE", 2)
+    first = b'import "./a";'
+    invalid = b"\xff"
+    assert script_imports.scan_blob("a", first) == ("./a",)
+    assert script_imports.scan_blob("b", invalid) is None
+    assert script_imports.scan_blob("a", first) == ("./a",)
+    assert script_imports.scan_blob("c", b"") == ()
+    assert list(script_imports._scan_cache.items()) == [("a", ("./a",)), ("c", ())]
 
 
 def test_file_changes_use_the_last_map(tmp_project: Path) -> None:

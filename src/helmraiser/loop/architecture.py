@@ -27,7 +27,7 @@ from helmraiser.loop.progress import (
 from helmraiser.loop.script_imports import (
     ScriptResolver,
     is_script_config,
-    scan_imports,
+    scan_blob,
     source_kind,
 )
 
@@ -446,12 +446,10 @@ def _add_script_imports(
     )
     unparsed = set()
     for path, oid in sources.items():
-        try:
-            specifiers = scan_imports(blobs[oid].decode("utf-8"))
-        except UnicodeDecodeError:
+        specifiers = scan_blob(oid, blobs[oid])
+        if specifiers is None:
             unparsed.add(path)
-            specifiers = ()
-        targets = set(resolver.targets(path, specifiers))
+        targets = set(resolver.targets(path, specifiers or ()))
         if path in owners:
             source = owners[path]
             for target in targets:

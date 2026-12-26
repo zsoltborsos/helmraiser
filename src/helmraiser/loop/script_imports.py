@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator
 from typing import NoReturn
 
@@ -286,6 +287,25 @@ def scan_imports(text: str) -> tuple[str, ...]:
             imports.append(_unescape(d[1]))
         a, b, c, d = b, c, d, token
     return tuple(imports)
+
+
+_SCAN_CACHE_SIZE = 4096
+_scan_cache: OrderedDict[str, tuple[str, ...] | None] = OrderedDict()
+
+
+def scan_blob(oid: str, content: bytes) -> tuple[str, ...] | None:
+    """Cache unresolved specifiers by Git blob ID, without retaining source text."""
+    if oid in _scan_cache:
+        _scan_cache.move_to_end(oid)
+        return _scan_cache[oid]
+    try:
+        specifiers = scan_imports(content.decode("utf-8"))
+    except UnicodeDecodeError:
+        specifiers = None
+    _scan_cache[oid] = specifiers
+    if len(_scan_cache) > _SCAN_CACHE_SIZE:
+        _scan_cache.popitem(last=False)
+    return specifiers
 
 
 def is_script_config(path: str) -> bool:

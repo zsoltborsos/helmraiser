@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import json
+from collections.abc import Iterable, Iterator
+from typing import NoReturn
 
 _SCRIPT_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
 _TS_EQUIVALENTS = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
@@ -131,8 +133,8 @@ class _LineLiterals:
         table = self._offsets.get(delimiter)
         if table is not None:
             first, offsets = table
-            end = offsets[start + 1 - first]
-            return end if end >= 0 else None
+            closing = offsets[start + 1 - first]
+            return closing if closing >= 0 else None
         end, stop = _literal_end(text, start)
         if end is None:
             # After the first failed probe per delimiter, later probes on this
@@ -284,3 +286,155 @@ def scan_imports(text: str) -> tuple[str, ...]:
             imports.append(_unescape(d[1]))
         a, b, c, d = b, c, d, token
     return tuple(imports)
+
+
+def is_script_config(path: str) -> bool:
+    name = path.rpartition("/")[2]
+    return name == "jsconfig.json" or (name.startswith("tsconfig") and name.endswith(".json"))
+
+
+def _strip_jsonc(text: str) -> str:
+    pieces: list[str] = []
+    previous = ""
+    comma: int | None = None
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char in " \t\r\n":
+            pieces.append(char)
+        elif char == "/" and text.startswith(("//", "/*"), i):
+            end = _comment_end(text, i)
+            if end is None:
+                raise ValueError("unfinished JSONC comment")
+            pieces.append(" ")
+            i = end
+            continue
+        else:
+            if comma is not None and char in "}]":
+                pieces[comma] = " "
+            comma = (
+                len(pieces) if char == "," and previous not in ("", "{", "[", ",", ":") else None
+            )
+            previous = char
+            if char == '"':
+                end, _ = _literal_end(text, i)
+                if end is None:
+                    raise ValueError("unfinished JSONC string")
+                pieces.append(text[i : end + 1])
+                i = end + 1
+                continue
+            pieces.append(char)
+        i += 1
+    return "".join(pieces)
+
+
+def _reject_json_constant(value: str) -> NoReturn:
+    raise ValueError(f"not a JSON value: {value}")
+
+
+def _read_paths(raw: bytes) -> tuple[str, dict[str, list[str]]] | None:
+    config = json.loads(_strip_jsonc(raw.decode("utf-8")), parse_constant=_reject_json_constant)
+    if not isinstance(config, dict):
+        raise ValueError("expected a config object")
+    options = config.get("compilerOptions", {})
+    if not isinstance(options, dict):
+        raise ValueError("expected a compilerOptions object")
+    base = options.get("baseUrl", "")
+    if not isinstance(base, str):
+        raise ValueError("expected a baseUrl string")
+    if "paths" not in options:
+        return None
+    paths = options["paths"]
+    if not isinstance(paths, dict) or any(
+        pattern.count("*") > 1
+        or not isinstance(targets, list)
+        or any(not isinstance(target, str) for target in targets)
+        for pattern, targets in paths.items()
+    ):
+        raise ValueError("expected aliases with lists of target strings")
+    return base, paths
+
+
+type _Aliases = dict[str, tuple[str | None, list[str]]]
+
+
+class ScriptResolver:
+    """Resolve literal specifiers in one committed tree; never load anything from disk."""
+
+    def __init__(self, sources: set[str], configs: dict[str, bytes | None]) -> None:
+        self._sources = sources
+        self._configs: dict[str, list[tuple[str, bytes | None]]] = {}
+        for path, content in sorted(configs.items()):
+            if "node_modules" not in path.split("/"):
+                self._configs.setdefault(path.rpartition("/")[0], []).append((path, content))
+        self._aliases: dict[str, _Aliases | None] = {}
+        self.unparsed: set[str] = set()
+
+    def _directory_aliases(self, directory: str) -> _Aliases | None:
+        if directory not in self._aliases:
+            aliases: _Aliases | None = None
+            for path, content in self._configs.get(directory, ()):
+                try:
+                    if content is None:
+                        raise ValueError("unreadable config")
+                    parsed = _read_paths(content)
+                except (ValueError, RecursionError):
+                    self.unparsed.add(path)
+                    continue
+                if parsed is not None:
+                    base, paths = parsed
+                    root = _normalize_path(directory, base)
+                    if aliases is None:
+                        aliases = {}
+                    for key, targets in paths.items():
+                        aliases.setdefault(key, (root, targets))
+            self._aliases[directory] = aliases
+        return self._aliases[directory]
+
+    def _nearest_aliases(self, directory: str) -> _Aliases:
+        while True:
+            aliases = self._directory_aliases(directory)
+            if aliases is not None:
+                return aliases
+            if not directory:
+                return {}
+            directory = directory.rpartition("/")[0]
+
+    def _alias_target(self, specifier: str, aliases: _Aliases) -> str | None:
+        alias = aliases.get(specifier)
+        capture = None
+        if alias is None:
+            best = -1
+            for pattern, candidate in aliases.items():
+                prefix, star, suffix = pattern.partition("*")
+                if (
+                    star
+                    and len(prefix) > best
+                    and len(specifier) >= len(prefix) + len(suffix)
+                    and specifier.startswith(prefix)
+                    and specifier.endswith(suffix)
+                ):
+                    best = len(prefix)
+                    alias = candidate
+                    capture = specifier[best : len(specifier) - len(suffix)]
+        if alias is not None:
+            base, targets = alias
+            if base is not None:
+                for target in targets:
+                    if capture is not None:
+                        target = target.replace("*", capture)
+                    resolved = _resolve_path(base, target, self._sources)
+                    if resolved is not None:
+                        return resolved
+        return None
+
+    def targets(self, importer: str, specifiers: Iterable[str]) -> Iterator[str]:
+        directory = importer.rpartition("/")[0]
+        aliases = self._nearest_aliases(directory)
+        for specifier in specifiers:
+            if specifier in (".", "..") or specifier.startswith(("./", "../")):
+                path = _resolve_path(directory, specifier, self._sources)
+            else:
+                path = self._alias_target(specifier, aliases)
+            if path is not None:
+                yield path

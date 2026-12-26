@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from helmraiser.loop.script_imports import _resolve_path, scan_imports, source_kind
+from helmraiser.loop.script_imports import ScriptResolver, _resolve_path, scan_imports, source_kind
 
 
 def test_import_forms():
@@ -160,3 +160,113 @@ def test_resolve_script_path(target, expected):
         "node_modules/x.ts",
     }
     assert _resolve_path("src", target, sources) == expected
+
+
+def test_resolver_uses_nearest_paths():
+    resolver = ScriptResolver(
+        {
+            "lib/views/page.tsx",
+            "lib/views/special.ts",
+            "lib/views/blocked/page.ts",
+            "lib/special.ts",
+            "lib/tight/page.ts",
+            "lib/views/views/page.ts",
+            "lib/suffix/x.ts",
+            "lib/tie/x.view.ts",
+            "lib/tie/x.ts",
+            "src/nested/app/local.ts",
+            "root.ts",
+        },
+        {
+            "tsconfig.json": b"""{"compilerOptions":{"paths":{
+                "root": ["root"], "@/*": ["root"]
+            }}}""",
+            "tsconfig.app.json": b"""{
+                // Keep this alias config independent of installed packages.
+                "extends": "@missing/tsconfig",
+                "compilerOptions": {
+                    "baseUrl": "lib", /* targets from this file only */
+                    "paths": {
+                        "@/*": ["missing/*", "views/*",],
+                        "@/special": ["special"],
+                        "@/views/*": ["tight/*"],
+                        "@/blocked/*": ["missing/*"],
+                        "view/*.view": ["suffix/*"],
+                        "view/*": ["tie/*"],
+                        "./missing": ["special"],
+                    },
+                },
+            }""",
+            "src/nested/tsconfig.json": b"""{"compilerOptions":{"baseUrl":"app","paths":{
+                "root": ["local"]
+            }}}""",
+            "src/nested/tsconfig.options.json": b'{"compilerOptions":{"strict":true}}',
+            "src/empty/jsconfig.json": b'{"compilerOptions":{"paths":{}}}',
+        },
+    )
+    assert list(
+        resolver.targets(
+            "src/index.ts",
+            (
+                "@/page.js",
+                "@/special",
+                "@/views/page",
+                "@/blocked/page",
+                "view/x.view",
+                "view/x",
+                "root",
+                "./missing",
+                "next",
+                "@missing/tsconfig",
+            ),
+        )
+    ) == [
+        "lib/views/page.tsx",
+        "lib/special.ts",
+        "lib/tight/page.ts",
+        "lib/suffix/x.ts",
+        "lib/tie/x.ts",
+        "root.ts",
+    ]
+    assert list(resolver.targets("src/nested/deep/index.jsx", ("root", "@/special"))) == [
+        "src/nested/app/local.ts"
+    ]
+    assert list(resolver.targets("src/empty/index.ts", ("root",))) == []
+    assert resolver.unparsed == set()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        None,
+        b"\xff",
+        b"[]",
+        b'{"compilerOptions":null}',
+        b'{"compilerOptions":{"paths":null}}',
+        b'{"compilerOptions":{"baseUrl":0}}',
+        b'{"compilerOptions":{"paths":{"**":[]}}}',
+        b'{"compilerOptions":{"paths":{"x":"lib"}}}',
+        b'{"compilerOptions":{"paths":{"x":[0]}}}',
+        b'{"garbage":[,]}',
+        b'{"garbage":[1,,]}',
+        b'{"garbage":[1/* not a separator */2]}',
+        b'{"garbage":NaN}',
+        b'{"garbage":1+2}',
+        b'{"garbage":"unterminated}',
+        b"{} /* unfinished",
+    ],
+)
+def test_resolver_reports_only_consulted_invalid_configs(invalid):
+    resolver = ScriptResolver(
+        {"root.ts"},
+        {
+            "tsconfig.json": invalid,
+            "tsconfig.app.json": b'{"compilerOptions":{"paths":{"root":["root"]}}}',
+            "src/jsconfig.json": invalid,
+            "unrelated/tsconfig.json": invalid,
+            "node_modules/tsconfig.json": invalid,
+        },
+    )
+    assert list(resolver.targets("src/nested/app.ts", ("root",))) == ["root.ts"]
+    assert list(resolver.targets("node_modules/app.ts", ())) == []
+    assert resolver.unparsed == {"tsconfig.json", "src/jsconfig.json"}

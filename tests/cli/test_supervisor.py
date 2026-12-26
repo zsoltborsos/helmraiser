@@ -3708,6 +3708,80 @@ class FakeCode:
 
 
 class TestRestartOnNewCode:
+    @pytest.mark.parametrize("restart", ["success", "failure", "failure after deadline"])
+    def test_reaps_notes_before_exec_and_only_publishes_on_failure(
+        self, ledger, data_dir, harness, report_writes, tmp_path, monkeypatch, restart
+    ):
+        harness.adopt_waits(monkeypatch)
+        project = tmp_path / "a"
+        queue(ledger, project, "a1", "critical")
+        queue(ledger, tmp_path / "b", "b1")
+        code = FakeCode(harness, problem=None if restart == "success" else "exec failed")
+        after_deadline = restart == "failure after deadline"
+        original = [("projects", NOW), ("overview", NOW)]
+
+        def change_code():
+            code.version = NEW
+            if after_deadline:
+                harness.now = 1200.0
+                harness.children[0].finish_at = 1205.0
+
+        def reexec(new, announce):
+            (child,) = harness.note_passes
+            assert child.calls == ["terminate", ("wait", 10.0)]
+            assert child.code == -signal.SIGTERM and not child.output.parent.exists()
+            handoff = json.loads(os.environ[supervisor.RESTART_CHILDREN_ENV])
+            (entry,) = handoff["children"]
+            assert entry["kind"] == "run" and entry["pid"] == harness.children[0].pid
+            assert report_writes == (original if after_deadline else [])
+            return code.reexec(new, announce)
+
+        options = {
+            "watch": True,
+            "max_parallel": 1,
+            "poll_s": 5.0,
+            "code_version": code,
+            "wall_clock": lambda: NOW + harness.now,
+            "spawn_structure_notes": harness.spawn_structure_notes,
+        }
+        harness.duration = 10.0
+        harness.hooks[2] = change_code
+        harness.hooks[30] = lambda: setattr(harness, "now", 3601.0)  # same UTC date, another sweep
+        harness.hooks[31] = lambda: (data_dir / "worker.stop").touch()
+        worker, _ = make_supervisor(ledger, data_dir, harness, reexec=reexec, **options)
+        if restart == "success":
+            with pytest.raises(Execed):
+                worker.run()
+            assert report_writes == [] and len(harness.note_passes) == 1
+            new_timestamp = NOW + harness.now
+
+            def finish_new_pass():
+                _, child = harness.note_passes
+                child.code = 0
+
+            harness.hooks[6] = finish_new_pass
+            result, _ = supervise(
+                ledger,
+                data_dir,
+                harness,
+                children=supervisor.restore_children(data_dir),
+                reexec=code.reexec,
+                running_code=NEW,
+                **options,
+            )
+            assert report_writes == [("projects", new_timestamp), ("overview", new_timestamp)]
+            assert len(harness.note_passes) == 2
+        else:
+            result = worker.run()
+            assert report_writes == original and len(harness.note_passes) == 1
+            assert not supervisor.read_restart_children(data_dir)
+        assert len(code.execs) == 1 and result.stopped and len(result.outcomes) == 2
+        assert [entry["project"] for entry in harness.spawned] == [
+            str(project),
+            str(tmp_path / "b"),
+        ]
+        assert all(not child.output.parent.exists() for child in harness.note_passes)
+
     @pytest.mark.parametrize("parallel", [2, 3])
     def test_reexecs_immediately_with_running_children(
         self,

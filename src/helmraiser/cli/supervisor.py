@@ -741,6 +741,8 @@ class Supervisor:
             self._say({"restarting": {"from": old.commit, "to": new.commit}}, text)
             self.alert(text)
 
+        publication = self._progress_publication
+        self._stop_structure_notes()
         handoff = []
         for child in self.children:
             entry = child.restart_dict()
@@ -759,6 +761,8 @@ class Supervisor:
         self.alert(f"worker not restarted on new code ({new.short}): {problem}")
         # Serve on; try again only when the code changes again.
         self.code, self.restart_to = new, None
+        if publication is not None:
+            self._publish_progress_reports(publication.now)
 
     def _child_run_id(self, child: Child) -> str | None:
         """Best-effort ID lookup, only with a matching run and child task lock."""

@@ -223,6 +223,31 @@ def _svg_nodes(page):
     return page.findall(f'.//{_SVG}svg[@class="structure-picture"]')
 
 
+def test_render_picture_at_accepted_lengths():
+    narrow_label, wide_label = "i" * 27, "語" * 27
+    picture = {
+        "boxes": [
+            {"id": str(i), "name": char * 33, "detail": char * 42, "at": [i, 0], "new": False}
+            for i, char in enumerate("漢界")
+        ],
+        "arrows": [
+            {"from": "0", "to": "1", "label": narrow_label, "new": False},
+            {"from": "1", "to": "0", "label": wide_label, "new": False},
+        ],
+    }
+    note = validate_structure_note({**SAMPLE, "before": picture, "after": picture})
+    page = ET.fromstring(render_structure_pictures(note))
+    before, after = page
+    fallback = f"{picture['boxes'][1]['name']} → {picture['boxes'][0]['name']}: {wide_label}"
+    for panel, layout in zip((before, after), _layout_pictures(note), strict=True):
+        [svg] = _svg_nodes(panel)
+        labels = svg.findall(f'.//{_SVG}svg[@class="structure-label"]/{_SVG}text')
+        assert [label.text for label in labels] == [narrow_label]
+        [label_list] = panel.findall('./ol[@class="structure-label-list"]')
+        assert [item.text for item in label_list.findall("li")] == [fallback]
+        _assert_label_clearance(layout)
+
+
 def test_render_trial_picture():
     note = parse_structure_note(json.dumps(SAMPLE))
     html = render_structure_pictures(note)

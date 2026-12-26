@@ -26,6 +26,10 @@ class StructureNoteError(ValueError):
     """A refused note request or an invalid reply, safe to show to the owner."""
 
 
+class _NoteNotReady(StructureNoteError):
+    """The run is not yet a merged, unblinded landing."""
+
+
 class Box(TypedDict):
     id: str
     name: str
@@ -194,11 +198,17 @@ def _require_unblinded(ledger: Ledger, run_id: str) -> None:
     from helmraiser.loop.blinding import blinded
 
     if blinded(ledger, run_id):
-        raise StructureNoteError("cannot write a structure note for an unpicked pair")
+        raise _NoteNotReady("cannot write a structure note for an unpicked pair")
 
 
 def _eligible_change(ledger: Ledger, run_id: str) -> _EligibleChange | None:
-    from helmraiser.loop.progress import _own_commit_range, _primary_checkout, _recorded_run_commits
+    from helmraiser.loop.progress import (
+        _LANDING_EVENTS,
+        _landed_at,
+        _own_commit_range,
+        _primary_checkout,
+        _recorded_run_commits,
+    )
     from helmraiser.loop.structure_change import compare_structure
 
     with ledger.read_snapshot():
@@ -206,8 +216,10 @@ def _eligible_change(ledger: Ledger, run_id: str) -> _EligibleChange | None:
         if run is None:
             raise StructureNoteError("unknown run ID")
         _require_unblinded(ledger, run_id)
-        if run["status"] != "landed":
-            raise StructureNoteError("structure notes require a landed run")
+        if _landed_at(run, ledger.events(run_id, types=_LANDING_EVENTS)) is None:
+            if run["status"] == "landed" and run["delivery"] == "pr":
+                raise _NoteNotReady("the run's pull request is not merged yet")
+            raise _NoteNotReady("structure notes require a landed run")
         task = ledger.get_task(run["task_id"])
         if task is None:
             raise StructureNoteError("the run's task snapshot is missing")
@@ -225,10 +237,6 @@ def _eligible_change(ledger: Ledger, run_id: str) -> _EligibleChange | None:
     if "unavailable" in structure:
         reason = cast("StructureUnavailable", structure)["unavailable"]
         raise StructureNoteError(f"structure unavailable: {reason}")
-    if not (
-        structure["links_added"] or structure["links_removed"] or structure["dependencies_added"]
-    ):
-        return None
     return _EligibleChange(checkout, endpoints, structure, task_snapshot)
 
 
@@ -311,10 +319,7 @@ def generate_structure_note(
     """Make at most one guarded Pi attempt and save its outcome on the landed run."""
     eligible = _eligible_change(ledger, run_id)
     if eligible is None:
-        return {
-            "outcome": "skipped",
-            "reason": "no added or removed connections or new dependencies",
-        }
+        return {"outcome": "skipped", "reason": "no structure change"}
 
     from helmraiser.config import load_config, models_not_configured_message
     from helmraiser.loop import spend

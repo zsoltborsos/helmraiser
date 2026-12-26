@@ -298,7 +298,7 @@ def test_structure_note_reports_invalid_profile_config(tmp_project, tmp_path, mo
 def test_structure_note_skips_and_refusals(tmp_project, tmp_path, monkeypatch) -> None:
     directory = tmp_path / "ledger"
     with Ledger(directory / "helmraiser.db") as ledger:
-        run = _note_run(ledger, tmp_project, "file")
+        run = _note_run(ledger, tmp_project, "no-map")
         other = _seed_run(
             ledger, tmp_project, "open", ledger.get_run(run)["task_id"], status="awaiting_approval"
         )
@@ -308,7 +308,7 @@ def test_structure_note_skips_and_refusals(tmp_project, tmp_path, monkeypatch) -
     options = ["--data-dir", str(directory)]
     skipped = runner.invoke(app, ["structure-note", run, *options])
     assert skipped.exit_code == 0, skipped.output
-    assert skipped.stdout == "Skipped: no added or removed connections or new dependencies.\n"
+    assert skipped.stdout == "Skipped: no structure change.\n"
     for ref, message in [
         (other, "structure notes require a landed run"),
         ("typo", "unknown run: typo"),

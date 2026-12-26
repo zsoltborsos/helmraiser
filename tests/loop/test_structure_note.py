@@ -156,17 +156,18 @@ def test_reply_envelope(reply, error):
 
 
 def _note_run(ledger: Ledger, repo: Path, change: str, **task_fields) -> str:
-    before = _commit_map(
-        repo,
-        PART + SECOND,
-        {"src/pkg/a.py": "import src.pkg.sub.b\n", "src/pkg/sub/b.py": "pass\n"},
-    )
+    files = {"src/pkg/a.py": "import src.pkg.sub.b\n", "src/pkg/sub/b.py": "pass\n"}
+    if change == "removed-file":
+        files["src/pkg/unplaced.py"] = "pass\n"
+    before = _commit_map(repo, PART + SECOND, files)
     if change == "removed-link":
         _put(repo, "src/pkg/a.py", "pass\n")
     elif change == "dependency":
         _put(repo, "pyproject.toml", '[project]\ndependencies = ["Some_Dep"]\n')
     elif change == "file":
         _put(repo, "src/pkg/sub/new.py", "pass\n")
+    elif change == "removed-file":
+        (repo / "src/pkg/unplaced.py").unlink()
     elif change == "unavailable":
         _put(repo, MAP_PATH, "[[broken")
     elif change == "no-map":
@@ -183,7 +184,11 @@ def _note_run(ledger: Ledger, repo: Path, change: str, **task_fields) -> str:
 @pytest.mark.parametrize(
     ("change", "facts"),
     [
-        ("file", None),
+        ("file", {**EMPTY, "files_added": [{"path": "src/pkg/sub/new.py", "part": SECOND_REF}]}),
+        (
+            "removed-file",
+            {**EMPTY, "files_removed": [{"path": "src/pkg/unplaced.py", "part": None}]},
+        ),
         ("no-map", None),
         ("removed-link", {**EMPTY, "links_removed": [{"from": FIRST, "to": SECOND_REF}]}),
         ("dependency", {**EMPTY, "dependencies_added": ["some-dep"]}),
@@ -195,7 +200,7 @@ def test_qualifying_structure(ledger, tmp_project, change, facts):
     assert (eligible.structure if eligible else None) == facts
 
 
-def test_refuses_unavailable_range_or_nonlanding(ledger, tmp_project):
+def test_refuses_unavailable_range_or_nonlanding(ledger, tmp_project, monkeypatch):
     run = _note_run(ledger, tmp_project, "unavailable")
     with pytest.raises(
         StructureNoteError, match="structure unavailable: invalid committed architecture map"
@@ -213,6 +218,11 @@ def test_refuses_unavailable_range_or_nonlanding(ledger, tmp_project):
     open_run = _seed_run(ledger, tmp_project, "open", task, status="awaiting_approval")
     with pytest.raises(StructureNoteError, match="require a landed run"):
         _eligible_change(ledger, open_run)
+    pr = _seed_run(ledger, tmp_project, "opened-pr", task, delivery="pr", ended_at=NOW)
+    ledger.append_event(pr, "helmraiser", "delivered", {})
+    monkeypatch.setattr(progress, "_git", lambda *_: pytest.fail("unexpected Git read"))
+    with pytest.raises(StructureNoteError, match="pull request is not merged yet"):
+        _eligible_change(ledger, pr)
 
 
 def _unpicked_pair(ledger, run_id):
@@ -406,7 +416,7 @@ def _note_events(ledger, run_id):
     return events
 
 
-@pytest.mark.parametrize("change", ["removed-link", "dependency"])
+@pytest.mark.parametrize("change", ["removed-link", "dependency", "file", "removed-file"])
 def test_eligible_run_attempts_one_private_session(ledger, tmp_project, note_usage, change):
     run = _note_run(ledger, tmp_project, change, models={"review": "task/override"})
 
@@ -448,19 +458,19 @@ def test_eligible_run_attempts_one_private_session(ledger, tmp_project, note_usa
 
 
 @pytest.mark.parametrize(
-    "gate", ["file", "held", "stop_at", "new_hold", "unpicked", "new_pair", "no_model"]
+    "gate", ["no-map", "held", "stop_at", "new_hold", "unpicked", "new_pair", "no_model"]
 )
 def test_refusals_do_not_attempt(ledger, tmp_project, monkeypatch, note_usage, gate):
-    run = _note_run(ledger, tmp_project, "file" if gate == "file" else "dependency")
+    run = _note_run(ledger, tmp_project, "no-map" if gate == "no-map" else "dependency")
     adapter = ScriptedPiAdapter()
     config = _NOTE_CONFIG
     if gate == "unpicked":
         _unpicked_pair(ledger, run)
     if gate == "no_model":
         config = {"profiles": {"review": ""}}
-    if gate in ("file", "held", "unpicked", "no_model"):
+    if gate in ("no-map", "held", "unpicked", "no_model"):
         monkeypatch.setattr(spend, "live_for", lambda *_: pytest.fail("unexpected usage lookup"))
-    if gate == "file":
+    if gate == "no-map":
         from helmraiser import config as config_module
 
         monkeypatch.setattr(
@@ -492,7 +502,7 @@ def test_refusals_do_not_attempt(ledger, tmp_project, monkeypatch, note_usage, g
     else:
         result = generate_structure_note(ledger, run, config=config, adapter=adapter)
         reasons = {
-            "file": "no added or removed",
+            "no-map": "no structure change",
             "held": "is held",
             "stop_at": "at or above stop_at (week)",
             "new_hold": "is held",

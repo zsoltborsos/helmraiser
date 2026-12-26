@@ -250,10 +250,18 @@ def test_render_trial_picture():
     assert html.count('class="structure-arrow structure-arrow-new"') == 4
     assert "Holds while active (new)</text>" in html
     assert "new</text>" in html and "Released when" in html
-    assert [item.text for item in page.findall('.//ol[@class="structure-label-list"]/li')] == [
-        "Worker → Scout recovery (new): Startup and hourly (new)",
-        "Scout recovery (new) → Scout lock (new): Checks if released (new)",
-    ]
+    labels = ["Startup and hourly", "Checks if released"]
+    rendered = after.findall(f'.//{_SVG}svg[@class="structure-label"]/{_SVG}text')
+    assert all(f"{label} (new)" in [item.text for item in rendered] for label in labels)
+    assert not page.findall('.//ol[@class="structure-label-list"]')
+    _, layout = _layout_pictures(note)
+    _assert_label_clearance(layout)
+    for label, endpoints in zip(
+        labels, [("worker", "recovery"), ("recovery", "lock")], strict=True
+    ):
+        placed = next(item for item in layout.labels if item.text == f"{label} (new)")
+        assert (placed.route.arrow["from"], placed.route.arrow["to"]) == endpoints
+        assert placed.route.start.y == pytest.approx(placed.route.tip.y)
     assert "textLength" not in html and "transform=" not in html
 
 
@@ -261,7 +269,9 @@ def test_side_by_side_rule_and_mobile_override():
     stacked = _note([(0, 0), (1, 0)], [])
     short = render_structure_pictures(stacked)
     assert 'class="structure-pictures structure-pictures-side-by-side"' in short
-    assert [svg.attrib["aria-label"] for svg in _svg_nodes(ET.fromstring(short))] == [
+    svgs = _svg_nodes(ET.fromstring(short))
+    assert [svg.attrib["width"] for svg in svgs] == ["532", "532"]
+    assert [svg.attrib["aria-label"] for svg in svgs] == [
         "Before: No arrows.",
         "After: No arrows.",
     ]
@@ -276,10 +286,12 @@ def test_side_by_side_rule_and_mobile_override():
         validate_structure_note(stacked)
     )
     assert ".structure-pictures-side-by-side { grid-template-columns: repeat(2," in _STYLE
-    assert (
-        ".structure-pictures-side-by-side { grid-template-columns: minmax(0, 1fr); }"
-        in _STYLE.split("@media (max-width: 760px)")[1]
+    stack_rule = ".structure-pictures-side-by-side { grid-template-columns: minmax(0, 1fr); }"
+    narrow, breakpoint, mobile = _STYLE.split("@media (max-width: 1220px)")[1].partition(
+        "@media (max-width: 760px)"
     )
+    assert narrow.strip() == f"{{\n    {stack_rule}\n  }}"
+    assert breakpoint and stack_rule not in mobile
     assert ".structure-picture-scroll { overflow-x: auto; }" in _STYLE
     assert ".structure-box-new { stroke: var(--link); stroke-width: 3; }" in _STYLE
     assert ".structure-arrow-new line { stroke: var(--link); stroke-width: 3; }" in _STYLE

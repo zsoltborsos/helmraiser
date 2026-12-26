@@ -147,9 +147,11 @@ _STYLE = """
   .structure-picture .structure-arrow-new line { stroke: var(--link); stroke-width: 3; }
   .structure-picture .structure-arrow-new polygon { fill: var(--link); }
   .structure-label-list { margin: 4px 0 0; padding-inline-start: 1.75em; font-size: 0.9rem; }
+  @media (max-width: 1220px) {
+    .structure-pictures-side-by-side { grid-template-columns: minmax(0, 1fr); }
+  }
   @media (max-width: 760px) {
     .architecture-part summary em { display: block; float: none; }
-    .structure-pictures-side-by-side { grid-template-columns: minmax(0, 1fr); }
     .hero, .two { grid-template-columns: minmax(0, 1fr); }
     .proj { grid-template-columns: minmax(0, 1fr) 90px; gap: 4px 16px; }
     .proj > :nth-child(3), .proj .error { grid-column: 1; grid-row: 2; }

@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from helmraiser.loop.structure_note import Arrow, Box, Picture, StructureNote
 
 _BOX_WIDTH = 144
-_COLUMN_PITCH = 280
+_COLUMN_PITCH = 340
 _VIEW_PADDING = 24
 _BOX_PADDING = 10
 _NAME_SIZE, _DETAIL_SIZE, _LABEL_SIZE = 15, 13, 13

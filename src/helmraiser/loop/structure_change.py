@@ -132,6 +132,31 @@ def _manifest_entries(
     return entries
 
 
+def _normalise_python_name(name: str) -> str:
+    return _NAME_SEPARATORS.sub("-", name.lower())
+
+
+def _require_table(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise _ManifestError
+    return value
+
+
+def _poetry_dependency_names(manifest: dict[str, object]) -> set[str]:
+    tool = _require_table(manifest.get("tool", {}))
+    poetry = _require_table(tool.get("poetry", {}))
+    main = _require_table(poetry.get("dependencies", {}))
+    names = {_normalise_python_name(name) for name in main}
+    names.discard("python")
+    dev = _require_table(poetry.get("dev-dependencies", {}))
+    names.update(_normalise_python_name(name) for name in dev)
+    groups = _require_table(poetry.get("group", {}))
+    for group in groups.values():
+        dependencies = _require_table(_require_table(group).get("dependencies", {}))
+        names.update(_normalise_python_name(name) for name in dependencies)
+    return names
+
+
 def _dependency_names(raw: bytes) -> set[str]:
     try:
         manifest = tomllib.loads(raw.decode("utf-8"))
@@ -151,8 +176,8 @@ def _dependency_names(raw: bytes) -> set[str]:
             match = _REQUIREMENT_NAME.match(requirement) if isinstance(requirement, str) else None
             if match is None:
                 raise _ManifestError
-            names.add(_NAME_SEPARATORS.sub("-", match[1].lower()))
-    return names
+            names.add(_normalise_python_name(match[1]))
+    return names | _poetry_dependency_names(manifest)
 
 
 def _package_dependency_names(raw: bytes) -> set[str]:

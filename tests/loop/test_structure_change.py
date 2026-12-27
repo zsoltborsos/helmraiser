@@ -228,6 +228,40 @@ def test_dependency_names(tmp_project: Path) -> None:
     assert compare_structure(tmp_project, after, version_only) is None
 
 
+def test_nested_poetry_dependency_names(tmp_project: Path) -> None:
+    manifest = "backend/pyproject.toml"
+    before = _commit_map(
+        tmp_project,
+        PART.replace("src/pkg/a.py", "backend/src/main.py"),
+        {
+            "backend/src/main.py": "pass\n",
+            manifest: '[project]\ndependencies = ["same__name>=1"]\n',
+        },
+    )
+    _put(
+        tmp_project,
+        manifest,
+        """[project]
+        dependencies = ["PEP_Package"]
+        [tool.poetry.dependencies]
+        Python = ">=3.12"
+        "Same.Name" = "^2"
+        Main_Lib = [{version = "^1"}, {version = "^2"}]
+        [tool.poetry.dev-dependencies]
+        Dev_Lib = "^1"
+        [tool.poetry.group.lint.dependencies]
+        "Lint.Lib" = {version = "^1"}
+        [tool.poetry.group.test.dependencies]
+        Test_Lib = "^1"
+        """,
+    )
+    after = _commit_at(tmp_project, "Add Poetry dependencies", NOW)
+    assert compare_structure(tmp_project, before, after) == {
+        **EMPTY,
+        "dependencies_added": ["dev-lib", "lint-lib", "main-lib", "pep-package", "test-lib"],
+    }
+
+
 def test_package_dependency_names(tmp_project: Path) -> None:
     package = {"dependencies": {"moving": "1", "script-already": "1"}}
     before = _commit_map(
@@ -412,6 +446,13 @@ def test_invalid_nested_manifests_are_reported_in_path_order(tmp_project: Path) 
         '[project]\ndependencies = ["abc/def"]',
         '[project]\noptional-dependencies = ["abc"]',
         '[project.optional-dependencies]\ntest = "abc"',
+        'tool = "bad"',
+        "[tool]\npoetry = []",
+        '[tool.poetry]\ndependencies = "abc"',
+        "[tool.poetry]\ndev-dependencies = []",
+        "[tool.poetry]\ngroup = []",
+        "[tool.poetry.group]\nlint = false",
+        '[tool.poetry.group.lint]\ndependencies = "abc"',
     ],
 )
 def test_unavailable_manifest(tmp_project: Path, invalid: str | bytes) -> None:

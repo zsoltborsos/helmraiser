@@ -176,17 +176,3 @@ practice, architecture and dependency health are not looked at.
 **Acceptance:** lenses `verification` (optional generic web research for current best
 practices) and `architecture` (with an import-graph summary as scout input), and a scheduled
 package-health check outside the scout.
-
-## Progress pages
-
-### T-72 Read projects kept in subfolders for architecture maps (`architecture-map-subprojects`)
-- Status: doing
-- Updated: 2026-12-27
-- Summary: A repository that holds several projects in subfolders gets a complete map, and new packages in those subfolders show up as changes.
-
-**Evidence:** in one large repository the map found 238 of 457 Python links between parts, because some
-folders inside a package have no `__init__.py`. Dependencies are read only from manifests in the
-repository root, and Poetry's tables are not read.
-
-**Acceptance:** all 457 links are found there and other maps do not change; a new package in a subfolder's
-manifest is named under the run that added it.

@@ -3143,12 +3143,16 @@ The live JSON object has these fields:
     at each end. Gaining the first import or losing the last one counts; a change in the count
     while the pair remains linked does not. Added pairs also have `mutual`,
     a Boolean that is true if the reverse import exists after the change.
-  - `dependencies_added`: sorted names added in the root `pyproject.toml` or root `package.json`.
-    Python names come from `[project].dependencies` and `[project.optional-dependencies]`;
-    they are lowercased and runs of `-`, `_`, and `.` become `-`. Package names come from
-    `dependencies`, `devDependencies`, `optionalDependencies` and `peerDependencies`, exactly
-    as written. The manifests are compared separately before merging the new names. Version
-    changes and moves between dependency groups do not count.
+  - `dependencies_added`: sorted names added across committed `pyproject.toml` and `package.json`
+    files. Each endpoint selects its own manifests using the newer map: root manifests and nested
+    manifests with a placed or unplaced source file in their directory or below it. Paths with a
+    `node_modules` component are excluded. Python names come from `[project].dependencies`,
+    `[project.optional-dependencies]`, and the keys of `[tool.poetry.dependencies]` (except
+    `python`), `[tool.poetry.dev-dependencies]` and `[tool.poetry.group.<name>.dependencies]`.
+    Python names are lowercased and runs of `-`, `_`, and `.` become `-`. JavaScript package names
+    come from `dependencies`, `devDependencies`, `optionalDependencies` and `peerDependencies`,
+    exactly as written. Names are combined per language before comparison. Version changes and moves
+    between dependency groups or subprojects do not count as additions.
 
   `structure_note` is the latest checked successful note for this run, or `null` if there is none.
   It is `{title, text, before, after}`. Each picture has `boxes` (`{id, name, detail, at, new}`,
@@ -3349,8 +3353,10 @@ Define parts and arrows in the committed UTF-8 `docs/architecture/map.toml`. See
 Import counts come from Python syntax, including imports inside functions, and resolve against
 committed Python files, not installed packages. A relative import starts in the importing file's
 directory and goes up one level per extra dot, stopping at the repository root. An absolute import
-tries the first ancestor without a committed `__init__.py`, then the repository root or conventional
-`src/` layout. At each step of a dotted name, the first module or initialized package wins.
+first tries the parent of the outermost ancestor directory with a committed `__init__.py`, without
+climbing above the repository root. If no such ancestor exists, it starts in the importing file's
+directory. The repository root and conventional `src/` layout remain fallbacks. At each step of a
+dotted name, the first module or initialized package wins.
 If neither exists, the search continues in all matching plain directories. A `from` import
 uses the first complete match for its base. Without `src/__init__.py`, both
 `from src import worker` and `import worker` can link to `src/worker.py`. With that initializer,
@@ -3404,12 +3410,12 @@ rework request (if any) are current; progress pages show the latest current succ
 The prompt uses the same run-owned Git endpoints as the progress facts, not the current branch tip
 or checkout edits. It contains part names and summaries from the run's last committed map, the
 structure facts, the ledger task snapshot's body, and the patch for changed regular Python,
-TypeScript and JavaScript sources under the map's source directories and the root `pyproject.toml`
-and `package.json`. Lock files are left out. The task body and patch are redacted using known
-values from the task's declared environment. The patch is cut at 60,000
-characters after redaction, and the prompt says when that happened. Patch generation requires a
-Git version with `--attr-source` support so it can use committed attributes; older versions are
-asked to upgrade rather than falling back to checkout attributes.
+TypeScript and JavaScript sources under the map's source directories and changed manifests selected
+by the same rule as the [structure facts](#project-progress). Lock files are left out. The task
+body and patch are redacted using known values from the task's declared environment. The patch is
+cut at 60,000 characters after redaction, and the prompt says when that happened. Patch generation
+requires a Git version with `--attr-source` support so it can use committed attributes; older
+versions are asked to upgrade rather than falling back to checkout attributes.
 
 Each attempt uses the project's configured Pi `review` profile, not the run's recorded
 model or the task's override. The command skips a held provider or one at or above `stop_at`.

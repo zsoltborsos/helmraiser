@@ -297,14 +297,106 @@ def test_unavailable_package_manifest(tmp_project: Path, invalid: str | bytes) -
     assert compare_structure(tmp_project, bad, fixed) == INVALID_PACKAGE
 
 
-def test_nested_package_manifest_is_ignored(
-    tmp_project: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    before = _commit_map(tmp_project, PART)
-    _put(tmp_project, "src/pkg/package.json", '{"dependencies":{"nested":"1"}}')
-    after = _commit_at(tmp_project, "Add a nested manifest", NOW)
-    monkeypatch.setattr(structure_change, "_compare_relevant", lambda *a: pytest.fail("compared"))
+def test_nested_manifests_above_placed_and_unplaced_sources_count(tmp_project: Path) -> None:
+    before = _commit_map(
+        tmp_project,
+        PART.replace("src/pkg/a.py", "backend/src/missing.py")
+        + SECOND.replace("src/pkg/sub/**", "phone/src/**"),
+        {
+            "backend/src/worker.py": "pass\n",
+            "phone/src/view.ts": "export {};\n",
+            "backend/pyproject.toml": '[project]\ndependencies = ["existing"]\n',
+            "phone/package.json": "{}\n",
+        },
+    )
+    _put(tmp_project, "backend/pyproject.toml", '[project]\ndependencies = ["Existing", "A_Py"]\n')
+    _put(tmp_project, "phone/package.json", '{"dependencies":{"z-js":"1"}}\n')
+    after = _commit_at(tmp_project, "Add nested dependencies", NOW)
+    assert compare_structure(tmp_project, before, after) == {
+        **EMPTY,
+        "dependencies_added": ["a-py", "z-js"],
+    }
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    ["outside/package.json", "empty/package.json", "phone/node_modules/lib/package.json"],
+)
+def test_nested_manifest_outside_scope_is_ignored(tmp_project: Path, manifest: str) -> None:
+    before = _commit_map(
+        tmp_project,
+        PART.replace('"src/pkg/a.py"', '"src/pkg/a.py", "empty/**", "phone/node_modules/**"'),
+        {
+            "src/pkg/a.py": "pass\n",
+            "outside/source.ts": "export {};\n",
+            "phone/node_modules/lib/src/view.ts": "export {};\n",
+            manifest: "{}\n",
+        },
+    )
+    _put(tmp_project, manifest, "{")
+    after = _commit_at(tmp_project, "Break a manifest outside the scope", NOW)
     assert compare_structure(tmp_project, before, after) is None
+
+
+def test_dependencies_already_used_by_another_subproject_are_not_new(tmp_project: Path) -> None:
+    before = _commit_map(
+        tmp_project,
+        PART.replace('"src/pkg/a.py"', '"web/**", "phone/**"'),
+        {
+            "web/view.ts": "export {};\n",
+            "phone/view.ts": "export {};\n",
+            "web/package.json": '{"dependencies":{"moving":"1","shared":"1"}}',
+            "phone/package.json": "{}",
+        },
+    )
+    _put(tmp_project, "web/package.json", '{"dependencies":{"shared":"1"}}')
+    _put(tmp_project, "phone/package.json", '{"dependencies":{"moving":"1","shared":"2"}}')
+    after = _commit_at(tmp_project, "Move one dependency and share another", NOW)
+    assert compare_structure(tmp_project, before, after) is None
+
+
+def test_manifest_scope_uses_each_endpoints_sources_with_the_last_map(tmp_project: Path) -> None:
+    before = _commit_map(
+        tmp_project,
+        PART,
+        {
+            "old/view.ts": "export {};\n",
+            "old/package.json": '{"dependencies":{"shared":"1"}}',
+            "new/package.json": '{"dependencies":{"shared":"1","new-only":"1"}}',
+        },
+    )
+    (tmp_project / "old/view.ts").unlink()
+    after = _commit_map(
+        tmp_project,
+        PART.replace("src/pkg/a.py", "old/**") + SECOND.replace("src/pkg/sub/**", "new/**"),
+        {"new/view.ts": "export {};\n"},
+    )
+    assert compare_structure(tmp_project, before, after) == {
+        **EMPTY,
+        "files_added": [{"path": "new/view.ts", "part": SECOND_REF}],
+        "files_removed": [{"path": "old/view.ts", "part": FIRST}],
+        "dependencies_added": ["new-only"],
+    }
+
+
+def test_invalid_nested_manifests_are_reported_in_path_order(tmp_project: Path) -> None:
+    before = _commit_map(
+        tmp_project,
+        PART.replace('"src/pkg/a.py"', '"a/**", "z/**"'),
+        {"a/view.ts": "export {};\n", "z/worker.py": "pass\n"},
+    )
+    (tmp_project / "z/pyproject.toml").symlink_to("target.toml")
+    older = _commit_at(tmp_project, "Add symlink manifest", NOW - 1)
+    assert compare_structure(tmp_project, before, older) == {
+        "unavailable": "invalid committed z/pyproject.toml"
+    }
+
+    (tmp_project / "z/pyproject.toml").unlink()
+    _put(tmp_project, "a/package.json", "{")
+    newer = _commit_at(tmp_project, "Add malformed manifest in a different project", NOW)
+    assert compare_structure(tmp_project, older, newer) == {
+        "unavailable": "invalid committed a/package.json"
+    }
 
 
 @pytest.mark.parametrize(

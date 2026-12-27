@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TypedDict
 
@@ -29,8 +30,7 @@ from helmraiser.loop.script_imports import _reject_json_constant, is_script_conf
 
 _PYPROJECT = "pyproject.toml"
 _PACKAGE = "package.json"
-_MANIFEST_PATHS = (_PYPROJECT, _PACKAGE)
-_METADATA_PATHS = tuple(path.encode() for path in (MAP_PATH, *_MANIFEST_PATHS))
+_MANIFEST_NAMES = (_PYPROJECT, _PACKAGE)
 _REQUIREMENT_NAME = re.compile(
     r"\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?=\Z|[\[(@;<>]|~=|!=|==)"
 )
@@ -74,18 +74,18 @@ StructureResult = StructureChange | StructureUnavailable | None
 StructureCache = dict[tuple[Path, str, str], StructureResult]
 
 
-def _file_changes(
-    before: Architecture, after: Architecture
-) -> tuple[list[_FileChange], list[_FileChange]]:
-    def source_files(arch: Architecture) -> dict[str, _PartRef | None]:
-        # _assign_files splits the map's source files into claimed and unplaced paths.
-        files: dict[str, _PartRef | None] = dict.fromkeys(arch["unplaced"])
-        for part_id, part in arch["parts"].items():
-            ref = _PartRef(id=part_id, name=part["name"])
-            files.update((path, ref) for path in part["files"])
-        return files
+def _source_files(arch: Architecture) -> dict[str, _PartRef | None]:
+    # _assign_files splits the map's source files into claimed and unplaced paths.
+    files: dict[str, _PartRef | None] = dict.fromkeys(arch["unplaced"])
+    for part_id, part in arch["parts"].items():
+        ref = _PartRef(id=part_id, name=part["name"])
+        files.update((path, ref) for path in part["files"])
+    return files
 
-    older, newer = source_files(before), source_files(after)
+
+def _file_changes(
+    older: dict[str, _PartRef | None], newer: dict[str, _PartRef | None]
+) -> tuple[list[_FileChange], list[_FileChange]]:
     return (
         [_FileChange(path=path, part=newer[path]) for path in sorted(newer.keys() - older.keys())],
         [_FileChange(path=path, part=older[path]) for path in sorted(older.keys() - newer.keys())],
@@ -111,14 +111,25 @@ class _ManifestError(ValueError):
     """The committed manifest cannot supply dependency names."""
 
 
-def _manifest_oid(tree: dict[str, tuple[bytes, str]], path: str) -> str | None:
-    entry = tree.get(path)
-    if entry is None:
-        return None
-    mode, oid = entry
-    if mode not in _REGULAR:
-        raise _ManifestError(f"invalid committed {path}")
-    return oid
+def _manifest_entries(
+    tree: dict[str, tuple[bytes, str]], source_paths: Iterable[str]
+) -> dict[str, tuple[bytes, str]]:
+    directories = {""}
+    for path in source_paths:
+        directory = path.rpartition("/")[0]
+        while directory not in directories:
+            directories.add(directory)
+            directory = directory.rpartition("/")[0]
+
+    entries: dict[str, tuple[bytes, str]] = {}
+    for directory in directories:
+        if "node_modules" in directory.split("/"):
+            continue
+        for name in _MANIFEST_NAMES:
+            path = f"{directory}/{name}" if directory else name
+            if path in tree:
+                entries[path] = tree[path]
+    return entries
 
 
 def _dependency_names(raw: bytes) -> set[str]:
@@ -160,16 +171,31 @@ def _package_dependency_names(raw: bytes) -> set[str]:
     return names
 
 
-def _manifest_names(oids: dict[str, str], blobs: dict[str, bytes]) -> dict[str, set[str]]:
-    names: dict[str, set[str]] = {}
-    for path in _MANIFEST_PATHS:
-        oid = oids.get(path)
-        parse = _dependency_names if path == _PYPROJECT else _package_dependency_names
-        try:
-            names[path] = parse(blobs[oid]) if oid else set()
-        except _ManifestError as exc:
-            raise _ManifestError(f"invalid committed {path}") from exc
-    return names
+def _added_dependencies(
+    repo: Path,
+    before: dict[str, tuple[bytes, str]],
+    after: dict[str, tuple[bytes, str]],
+) -> list[str]:
+    oids = {
+        oid for entries in (before, after) for mode, oid in entries.values() if mode in _REGULAR
+    }
+    blobs = _read_blobs(repo, sorted(oids)) if oids else {}
+    older: dict[str, set[str]] = {name: set() for name in _MANIFEST_NAMES}
+    newer: dict[str, set[str]] = {name: set() for name in _MANIFEST_NAMES}
+    for path in sorted(before.keys() | after.keys()):
+        name = path.rpartition("/")[2]
+        parse = _dependency_names if name == _PYPROJECT else _package_dependency_names
+        for entries, names in ((before, older), (after, newer)):
+            if path not in entries:
+                continue
+            mode, oid = entries[path]
+            if mode not in _REGULAR:
+                raise _ManifestError(f"invalid committed {path}")
+            try:
+                names[name].update(parse(blobs[oid]))
+            except _ManifestError as exc:
+                raise _ManifestError(f"invalid committed {path}") from exc
+    return sorted({dep for name in _MANIFEST_NAMES for dep in newer[name] - older[name]})
 
 
 def _compare_relevant(repo: Path, before: str, after: str) -> StructureResult:
@@ -180,32 +206,23 @@ def _compare_relevant(repo: Path, before: str, after: str) -> StructureResult:
         return None
 
     before_tree = _read_tree(repo, before)
-    before_manifests = {
-        path: oid
-        for path in _MANIFEST_PATHS
-        if (oid := _manifest_oid(before_tree, path)) is not None
-    }
-    after_manifests = {
-        path: oid
-        for path in _MANIFEST_PATHS
-        if (oid := _manifest_oid(after_tree, path)) is not None
-    }
-    before_blobs = _read_source_blobs(repo, before_tree, *before_manifests.values())
-    after_blobs = _read_source_blobs(repo, after_tree, map_oid, *after_manifests.values())
+    before_blobs = _read_source_blobs(repo, before_tree)
+    after_blobs = _read_source_blobs(repo, after_tree, map_oid)
     map_blob = after_blobs[map_oid]
     before_arch = _architecture_from_tree(before, before_tree, before_blobs, map_blob)
     after_arch = _architecture_from_tree(after, after_tree, after_blobs, map_blob)
-    files_added, files_removed = _file_changes(before_arch, after_arch)
+    before_files, after_files = _source_files(before_arch), _source_files(after_arch)
+    files_added, files_removed = _file_changes(before_files, after_files)
     links_added, links_removed = _link_changes(before_arch, after_arch)
-    before_names = _manifest_names(before_manifests, before_blobs)
-    after_names = _manifest_names(after_manifests, after_blobs)
     change = StructureChange(
         files_added=files_added,
         files_removed=files_removed,
         links_added=links_added,
         links_removed=links_removed,
-        dependencies_added=sorted(
-            {name for path in _MANIFEST_PATHS for name in after_names[path] - before_names[path]}
+        dependencies_added=_added_dependencies(
+            repo,
+            _manifest_entries(before_tree, before_files),
+            _manifest_entries(after_tree, after_files),
         ),
     )
     return change if any(change.values()) else None
@@ -236,7 +253,9 @@ def compare_structure(repo: Path, before: str, after: str) -> StructureResult:
     if not any(
         source_kind(decoded := os.fsdecode(path)) is not None
         or is_script_config(decoded)
-        or any(path == metadata or path.startswith(metadata + b"/") for metadata in _METADATA_PATHS)
+        or decoded == MAP_PATH
+        or decoded.startswith(MAP_PATH + "/")
+        or any(component in _MANIFEST_NAMES for component in decoded.split("/"))
         for path in paths
     ):
         return None
@@ -254,7 +273,7 @@ def _exact_pathspec(path: str) -> str:
     # Force glob matching even for plain names: a literal pathspec also matches
     # descendants when a file at that path is replaced by a directory.
     stem, dot, extension = path.rpartition(".")
-    assert dot and (source_kind(path) is not None or path in _MANIFEST_PATHS)
+    assert dot and (source_kind(path) is not None or path in _MANIFEST_NAMES)
     escaped = re.sub(r"([\\*?\[\]])", r"\\\1", stem)
     return f":(top,glob){escaped}[.]{extension}"
 
@@ -269,7 +288,7 @@ def structure_note_material(
     parts, _ = _parse_map(_read_blobs(repo, [map_oid])[map_oid])
     before_files, _, _ = _assign_files(before_tree, parts)
     after_files, _, _ = _assign_files(after_tree, parts)
-    scope = before_files.keys() | after_files.keys() | set(_MANIFEST_PATHS)
+    scope = before_files.keys() | after_files.keys() | set(_MANIFEST_NAMES)
     changed = _changed_paths(repo, before, after)
     if changed is None:
         raise ProgressProjectError("cannot read run commit range")

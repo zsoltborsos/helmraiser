@@ -437,6 +437,61 @@ files = ["app/b.py", "src/app/b.py", "src/app/missing.py", "src/elsewhere/fallba
     ]
 
 
+@pytest.mark.parametrize(
+    ("caller", "inner_initializer"),
+    [
+        ("backend/src/api/users.py", False),
+        ("backend/src/api/v1/users.py", False),
+        ("backend/src/api/v1/users.py", True),
+    ],
+)
+def test_architecture_uses_outermost_package_across_namespace_dirs(
+    tmp_project: Path, caller: str, inner_initializer: bool
+) -> None:
+    core = "backend/src/core/db.py"
+    files = {
+        "backend/src/__init__.py": "",
+        caller: "from src.core.db import x\n",
+        core: "x = 1\n",
+    }
+    if inner_initializer:
+        files["backend/src/api/v1/__init__.py"] = ""
+    _commit_map(
+        tmp_project,
+        PART.replace("src/pkg/a.py", caller) + SECOND.replace("src/pkg/sub/**", core),
+        files,
+    )
+    assert read_architecture(tmp_project)["imports"] == [
+        {"from": "first", "to": "second", "count": 1},
+    ]
+
+
+def test_architecture_resolves_script_neighbours_without_a_package(tmp_project: Path) -> None:
+    runner, helper = "tools/jobs/runner.py", "tools/jobs/helper.py"
+    _commit_map(
+        tmp_project,
+        PART.replace("src/pkg/a.py", runner) + SECOND.replace("src/pkg/sub/**", helper),
+        {runner: "import helper\n", helper: "pass\n"},
+    )
+    assert read_architecture(tmp_project)["imports"] == [
+        {"from": "first", "to": "second", "count": 1},
+    ]
+
+
+def test_architecture_does_not_resolve_bare_import_inside_namespace_dir(
+    tmp_project: Path,
+) -> None:
+    client, redis = "backend/src/core/client.py", "backend/src/core/redis.py"
+    _commit_map(
+        tmp_project,
+        PART.replace("src/pkg/a.py", client) + SECOND.replace("src/pkg/sub/**", redis),
+        {"backend/src/__init__.py": "", client: "import redis\n", redis: "import redis\n"},
+    )
+    data = read_architecture(tmp_project)
+    assert data["imports"] == []
+    assert data["unparsed"] == []
+
+
 def test_architecture_keeps_from_import_in_one_source_root(tmp_project: Path) -> None:
     callers = PART.replace(
         '"src/pkg/a.py"', '"backend/src/app/a.py", "backend/src/app/__init__.py"'

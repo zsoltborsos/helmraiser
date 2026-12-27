@@ -310,8 +310,11 @@ def _import_targets(
 ) -> Iterator[str]:
     package = tuple(path.split("/")[:-1])
     import_root = package
-    while import_root and import_root in package_dirs:
-        import_root = import_root[:-1]
+    # Namespace directories can sit below an initialized package.
+    for depth in range(len(package) + 1):
+        if package[:depth] in package_dirs:
+            import_root = package[: max(depth - 1, 0)]
+            break
     roots = [import_root, ()]
     # Without src/__init__.py both `import src.worker` (namespace package)
     # and `import worker` (src layout) can refer to src/worker.py.

@@ -152,12 +152,13 @@ def test_progress_json_and_text(
     assert data["headline"] == {
         "drafts_proposed": 4,
         "drafts_queued_by_hand": 1,
+        "drafts_queued_automatically": 0,
         "drafts_reported": 1,
         "drafts_dropped": 1,
         "drafts_auto_closed": 1,
         "runs_landed": 2,
         "runs_in_flight": 1,
-        "cost_by_source_usd": {"manual": 0.1, "scout": 0.2},
+        "cost_by_source_usd": {"manual": 0.1, "scout": 0.2, "auto": 0.0},
         "triage_sessions": 0,
         "triage_cost_usd": 0.0,
     }

@@ -28,6 +28,7 @@ if TYPE_CHECKING:
         _FileChange,
     )
 
+_SCOUT_SOURCES = ("scout", "auto")
 _LANDING_EVENTS = ("land", "rework_requested", "landed_outside")
 _OID = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
 _SHORTSTAT = re.compile(
@@ -125,7 +126,9 @@ def _primary_checkout(project: Path) -> Path:
 
 def _source(frontmatter: dict[str, Any]) -> str:
     source = frontmatter.get("source")
-    return "scout" if isinstance(source, str) and source.startswith("scout") else "manual"
+    if isinstance(source, str) and source.startswith("scout"):
+        return "auto" if frontmatter.get("queued_by") == "helmraiser" else "scout"
+    return "manual"
 
 
 def _goal(body: str) -> str:
@@ -184,16 +187,21 @@ def _draft_timestamp(value: object) -> float | None:
 def _draft_summary(
     tasks: Iterable[dict[str, Any]], cutoff: float, now: float
 ) -> tuple[dict[str, int], dict[str, list[dict[str, Any]]]]:
-    proposed = queued = auto_closed_count = 0
+    proposed = queued = queued_automatically = auto_closed_count = 0
     transitions: dict[str, list[tuple[float, str, dict[str, Any]]]] = {
         "reported": [],
         "dropped": [],
     }
     for task in tasks:
-        if task["source"] != "scout":
+        source = task["source"]
+        if source not in _SCOUT_SOURCES:
             continue
         proposed += cutoff <= task["created_at"] <= now
-        queued += task["queued_at"] is not None and cutoff <= task["queued_at"] <= now
+        if task["queued_at"] is not None and cutoff <= task["queued_at"] <= now:
+            if source == "auto":
+                queued_automatically += 1
+            else:
+                queued += 1
         frontmatter = task["frontmatter"]
         reported_at = _draft_timestamp(frontmatter.get("reported_at"))
         if reported_at is not None and cutoff <= reported_at <= now:
@@ -230,6 +238,7 @@ def _draft_summary(
     counts = {
         "drafts_proposed": proposed,
         "drafts_queued_by_hand": queued,
+        "drafts_queued_automatically": queued_automatically,
         "drafts_reported": len(transitions["reported"]),
         "drafts_dropped": len(transitions["dropped"]) - auto_closed_count,
         "drafts_auto_closed": auto_closed_count,
@@ -275,7 +284,7 @@ def _cost_by_source(
         if row["run_id"] in sources:
             grouped[row["run_id"]].append(row)
 
-    totals = {"manual": 0.0, "scout": 0.0}
+    totals = {"manual": 0.0, "scout": 0.0, "auto": 0.0}
     for run_id, rows in grouped.items():
         source = sources[run_id]
         first = rows[0]
@@ -819,6 +828,7 @@ def render_progress(data: dict[str, Any]) -> str:
     lines = [
         f"{data['project']} ({window['since']}: {window['from']} to {window['to']}) | "
         f"Drafts: {h['drafts_proposed']} proposed, {h['drafts_queued_by_hand']} queued by hand, "
+        f"{h['drafts_queued_automatically']} queued automatically, "
         f"{h['drafts_reported']} reported, {h['drafts_dropped']} dropped, "
         f"{h['drafts_auto_closed']} closed automatically | "
         f"Runs: {h['runs_landed']} landed, {h['runs_in_flight']} in flight | "

@@ -153,6 +153,61 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
     ]
 
 
+def test_progress_automatic_scout_source_and_counts(ledger: Ledger, tmp_project: Path) -> None:
+    automatic = _seed_task(
+        ledger,
+        tmp_project,
+        "automatic",
+        source="scout tests",
+        queued_by="helmraiser",
+        created_at=CUTOFF,
+        queued_at=CUTOFF,
+        reported_at=datetime.fromtimestamp(NOW, UTC).isoformat(),
+    )
+    hand_queued = _seed_task(
+        ledger, tmp_project, "hand-queued", source="scout", created_at=CUTOFF, queued_at=NOW
+    )
+    manual = _seed_task(ledger, tmp_project, "manual", queued_by="helmraiser", queued_at=NOW)
+    for slug, task, cost in (
+        ("auto-run", automatic, 0.3),
+        ("scout-run", hand_queued, 0.2),
+        ("manual-run", manual, 0.1),
+    ):
+        _seed_run(ledger, tmp_project, slug, task, ended_at=NOW, cost_usd=cost)
+    pending = _seed_task(
+        ledger, tmp_project, "automatic-pending", source="scout", queued_by="helmraiser"
+    )
+    _seed_run(ledger, tmp_project, "auto-pending", pending, status="running", ended_at=None)
+
+    data = build_progress(ledger, tmp_project, now=NOW)
+
+    assert [(row["source"], row["cost_usd"]) for row in data["landed"]] == [
+        ("auto", 0.3),
+        ("manual", 0.1),
+        ("scout", 0.2),
+    ]
+    assert [(row["run_id"], row["source"]) for row in data["in_flight"]] == [
+        ("auto-pending", "auto")
+    ]
+    headline = data["headline"]
+    assert headline["cost_by_source_usd"] == {"manual": 0.1, "scout": 0.2, "auto": 0.3}
+    assert headline["drafts_proposed"] == 2
+    assert headline["drafts_queued_by_hand"] == 1
+    assert headline["drafts_queued_automatically"] == 1
+    assert headline["drafts_reported"] == 1
+    assert [row["task_id"] for row in data["drafts"]["reported"]] == [automatic]
+    text = render_progress(data)
+    for fragment in (
+        "[auto] automatic (auto-run)",
+        "[scout] hand-queued (scout-run)",
+        "[manual] manual (manual-run)",
+        "[auto] automatic-pending (auto-pending)",
+        "1 queued by hand, 1 queued automatically",
+        "Run spend: manual $0.1000, scout $0.2000, auto $0.3000",
+    ):
+        assert fragment in text
+
+
 def test_progress_trend_has_no_structure(
     ledger: Ledger, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -303,8 +358,9 @@ def test_historical_progress_partitions_midnight(
         assert "in_flight" not in data
         headline = data["headline"]
         assert "runs_in_flight" not in headline
-        assert headline["cost_by_source_usd"] == {"manual": 0.0, "scout": spend}
+        assert headline["cost_by_source_usd"] == {"manual": 0.0, "scout": spend, "auto": 0.0}
         assert headline["drafts_queued_by_hand"] == queued
+        assert headline["drafts_queued_automatically"] == 0
         assert headline["drafts_reported"] == reported
 
 
@@ -353,6 +409,7 @@ def test_progress_draft_transitions_and_triage(
         tmp_project,
         "duplicate",
         source="scout",
+        queued_by="helmraiser",
         status="dropped",
         created_at=NOW,
         dropped_at=datetime.fromtimestamp(NOW, UTC),
@@ -373,6 +430,7 @@ def test_progress_draft_transitions_and_triage(
         tmp_project,
         "auto-closed",
         source="scout",
+        queued_by="helmraiser",
         status="dropped",
         dropped_at=datetime.fromtimestamp(NOW - 1, UTC).isoformat(),
         drop_reason="Closed by triage",
@@ -436,12 +494,13 @@ def test_progress_draft_transitions_and_triage(
     assert data["headline"] == {
         "drafts_proposed": 2,
         "drafts_queued_by_hand": 1,
+        "drafts_queued_automatically": 0,
         "drafts_reported": 2,
         "drafts_dropped": 2,
         "drafts_auto_closed": 1,
         "runs_landed": 0,
         "runs_in_flight": 0,
-        "cost_by_source_usd": {"manual": 0.0, "scout": 0.0},
+        "cost_by_source_usd": {"manual": 0.0, "scout": 0.0, "auto": 0.0},
         "triage_sessions": 2,
         "triage_cost_usd": 0.3,
     }
@@ -678,7 +737,7 @@ def test_progress_cost_is_windowed_and_project_scoped(
 
     data = build_progress(ledger, tmp_project, now=NOW)
 
-    assert data["headline"]["cost_by_source_usd"] == {"manual": 0.62, "scout": 1.8}
+    assert data["headline"]["cost_by_source_usd"] == {"manual": 0.62, "scout": 1.8, "auto": 0.0}
     assert [(row["run_id"], row["cost_usd"]) for row in data["landed"]] == [("old-scout", 1.6)]
 
 

@@ -177,19 +177,6 @@ practice, architecture and dependency health are not looked at.
 practices) and `architecture` (with an import-graph summary as scout input), and a scheduled
 package-health check outside the scout.
 
-### T-73 Point the tests lens at tests that prove nothing
-- Status: doing
-- Updated: 2026-12-28
-- Summary: The test check looks for fake and duplicate tests instead of missing ones, and draft triage judges against each project's written direction.
-
-**Evidence:** of seven tests-lens drafts decided since 2026-12-21, five asked for a missing test
-and none was run. Its landed drafts added 425 lines and removed 61. Triage still queues "a
-missing test" ([design](docs/design/improvement-cycle.md), "Lenses and scheduling").
-Queued as `tests-lens-fake-tests-first`.
-
-**Acceptance:** the lens proposes fake tests first, then duplicates, and a missing test only for
-safety, privacy or loss of data; triage applies the design's table and the Direction section.
-
 ### T-74 Make a test that proves nothing a severe review finding
 - Status: doing
 - Updated: 2026-12-28
@@ -198,19 +185,18 @@ safety, privacy or loss of data; triage applies the design's table and the Direc
 **Evidence:** no review instruction mentions test quality, and the severity rule makes a fake test
 "minor", which passes. In 30 days, runs changed about 103,000 lines of tests and 63,000 of code.
 This changes a review prompt before T-14's held-out set grows, on the owner's decision of
-2026-12-28, so the rule stays narrow. Queued as `review-fake-tests-severe`, after T-73.
+2026-12-28, so the rule stays narrow. Queued as `review-fake-tests-severe`.
 
 **Acceptance:** the rule names when a test finding is severe and requires the reviewer to name the
 break; before it lands, a review replay on the clean cases shows no rise in wrong severe findings.
 
 ### T-75 Queue proved test drafts automatically
-- Status: next
+- Status: doing
 - Updated: 2026-12-28
 - Summary: Small, proved fixes to fake tests start by themselves, within weekly limits; a review still comes before anything lands.
 
 **Evidence:** the owner agreed the rules on 2026-12-28
 ([design](docs/design/improvement-cycle.md), "Scope" and "Limits"). Nothing queues a draft today.
-Starts after T-73.
 
 **Acceptance:** off by default and enabled per project; documents have their own switch, also off; a draft that misses any gate stays a draft
 with the reason shown; automatic queueing never counts as an owner decision.
@@ -236,13 +222,3 @@ although coordinator sessions decide them. Starts after T-75.
 **Acceptance:** landed runs, counts and cost show automatic work apart; an automatic test task
 names the break it now catches; a pause or a spent budget shows on the page; waiting drafts are
 no longer listed as needing the owner.
-
-### T-78 Make the progress test tell triage's counts apart
-- Status: doing
-- Updated: 2026-12-28
-
-**Evidence:** the fixture in `test_progress_triage_agreement_is_all_time_and_aggregate_only` gives
-"agreed" and "queue on wrong" the same count, so swapping them passes. Queued as
-`test-progress-distinguish-triage-counts`.
-
-**Acceptance:** the counts differ in the fixture, and the test fails when they are swapped.

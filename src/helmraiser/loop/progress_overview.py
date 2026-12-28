@@ -413,8 +413,8 @@ def render_progress_overview(data: ProgressOverview) -> str:
     )
     drafts = _breakdown(
         [
-            ("Queued by hand", sum(project.queued for project in projects)),
-            ("Queued automatically", sum(project.queued_automatically for project in projects)),
+            ("Hand-queued", sum(project.queued for project in projects)),
+            ("Auto-queued", sum(project.queued_automatically for project in projects)),
             ("Reported", sum(project.reported for project in projects)),
             ("Dropped", sum(project.dropped for project in projects)),
             ("Waiting", sum(row.drafts_waiting for row in data.projects)),

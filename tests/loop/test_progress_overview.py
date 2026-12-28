@@ -1,3 +1,4 @@
+import json
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -22,7 +23,13 @@ from helmraiser.loop.progress_overview import (
 )
 from helmraiser.loop.progress_style import LandedDay
 from tests.loop.test_architecture import PART, _commit_map, _put
-from tests.loop.test_progress import _append_event_at, _commit_at, _seed_run, _seed_task
+from tests.loop.test_progress import (
+    _append_event_at,
+    _commit_at,
+    _seed_run,
+    _seed_scout_result_path,
+    _seed_task,
+)
 from tests.loop.test_progress_html import _Page
 from tests.loop.test_structure_note import SAMPLE
 
@@ -514,6 +521,14 @@ def test_overview_renders_sections_and_totals(
             }
         )
 
+    draft = _task(ledger, tmp_project, "waiting-draft", source="scout tests")
+    refusal = "Automatic queue is on hold for this project"
+    record = _seed_scout_result_path(
+        ledger, tmp_project, "refusing-scout", started_at=START, ended_at=START + 60
+    )
+    record.write_text(
+        json.dumps([{"task_id": draft, "queued": False, "reason": refusal}]), encoding="utf-8"
+    )
     page = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
     assert _Page(page).headings == [
         "3 changes landed in 2 projects.\n0 items need you.",
@@ -533,16 +548,18 @@ def test_overview_renders_sections_and_totals(
         "$4.50</b>Run spend",
         "$1.00</b>Scouts",
         "$0.38</b>Draft triage",
-        "<b>1</b>Queued by hand</div>",
-        "<b>1</b>Queued automatically</div>",
+        "<b>1</b>Hand-queued</div>",
+        "<b>1</b>Auto-queued</div>",
         "<b>1</b>Reported",
         "<b>1</b>Dropped",
+        "<b>1</b>Waiting</div>",
         "sibling: tests scout failed at Thursday 24 December 2026, 00:01 UTC — Cannot open results",
         "Snapshot taken Friday 25 December 2026,\n12:32 UTC.",
     ):
         assert fragment in page
     assert page.count('<details class="run">') == 3
     assert '<b class="tag s">auto</b><span>automatic</span>' in page
+    assert "Left for a person" not in page and refusal not in page
     assert "yesterday" not in page.lower()
     assert "passed first time" not in page.lower()
 
@@ -645,7 +662,7 @@ def test_overview_excludes_landed_drafts_only_from_project_counts(
     page = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
 
     assert '<span class="mute">1 reported, 1 dropped</span>' in page
-    assert "<b>1</b>Queued by hand</div>" in page
+    assert "<b>1</b>Hand-queued</div>" in page
     assert "started automatically" not in page
     assert "<b>2</b>Reported" in page
     assert "<b>2</b>Dropped" in page

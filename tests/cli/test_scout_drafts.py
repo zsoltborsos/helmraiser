@@ -1697,7 +1697,13 @@ class TestScoutCommand:
             )
         else:
             assert "auto_queue" not in output
-        report = Path(output["report_path"]).read_text()
+        report_path = Path(output["report_path"])
+        report = report_path.read_text()
+        record = report_path.with_name("auto-queue.json")
+        if auto_enabled and triage_outcome == "succeeded":
+            assert json.loads(record.read_text(encoding="utf-8")) == output["auto_queue"]
+        else:
+            assert not record.exists()
         assert TRIAGE_REASON not in result.output and TRIAGE_REASON not in report
         assert session_id not in report
         with Ledger(data_dir / "helmraiser.db") as ledger:

@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import progress
 from helmraiser.loop.progress import ProgressProjectError, _goal, build_progress, render_progress
 from helmraiser.utils.markdown import serialize_frontmatter
@@ -80,8 +81,34 @@ def _append_event_at(ledger: Ledger, run_id: str, ts: float, kind: str, **payloa
 
 def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: Path) -> None:
     body = f"## Goal\n\nA reason wrapped across\nlines. {'x' * 400}\n\nNot this paragraph."
-    scout = _seed_task(ledger, tmp_project, "scouted", source="scout-findings", body=body)
-    manual = _seed_task(ledger, tmp_project, "by-hand", body="## Verify\n\nNo goal here.")
+    scout = _seed_task(
+        ledger,
+        tmp_project,
+        "scouted",
+        source="scout-findings",
+        body=body,
+        verify={"red_on_base": True, "red_output": "MUTANT SURVIVED: not a list"},
+        evidence=[{"red_on_base": True, "red_output": "MUTANT SURVIVED: not verify"}],
+    )
+    manual = _seed_task(
+        ledger,
+        tmp_project,
+        "by-hand",
+        body="## Verify\n\nNo goal here.",
+        verify=[
+            {"name": "first gate", "red_on_base": True, "red_output": "MUTANT SURVIVED: zoo <b>"},
+            {"red_on_base": True, "red_output": "MUTANT SURVIVED: alpha"},
+            {"red_on_base": True, "red_output": "MUTANT SURVIVED:  zoo <b> \t"},
+            {"red_on_base": True, "red_output": "ordinary failure"},
+            {"red_on_base": True, "red_output": "prefix MUTANT SURVIVED: mid-string"},
+            {"red_on_base": "true", "red_output": "MUTANT SURVIVED: string flag"},
+            {"red_on_base": 1, "red_output": "MUTANT SURVIVED: numeric flag"},
+            {"red_on_base": False, "red_output": "MUTANT SURVIVED: not red on base"},
+            {"red_on_base": True, "red_output": ["MUTANT SURVIVED: not a string"]},
+            {"red_on_base": True, "red_output": "MUTANT SURVIVED:   "},
+            "not a step",
+        ],
+    )
     _seed_run(ledger, tmp_project, "local", manual, ended_at=CUTOFF)
     _seed_run(ledger, tmp_project, "pr", scout, delivery="pr", pr_url=PR_URL, cost_usd=1.234567)
     _append_event_at(ledger, "pr", CUTOFF, "land", result="merged")
@@ -135,6 +162,7 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
         "files_changed": None,
         "insertions": None,
         "deletions": None,
+        "proved": [],
         "structure": {"unavailable": "run commit range is missing"},
         "structure_note": None,
     }
@@ -142,6 +170,13 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
     assert data["landed"][-1]["landed_at"] == datetime.fromtimestamp(CUTOFF, UTC).isoformat()
     assert data["landed"][-1]["source"] == "manual"
     assert data["landed"][-1]["why"] == ""
+    assert data["landed"][-1]["proved"] == ["zoo <b>", "alpha"]
+    assert (
+        render_progress(data)
+        .splitlines()
+        .count("  Now fails when its behaviour breaks: zoo <b>; alpha")
+        == 2
+    )  # Both manual runs used this task.
     assert data["in_flight"] == [
         {
             "run_id": "awaiting",
@@ -151,6 +186,35 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
             "pending": "merge",
         }
     ]
+
+
+def test_progress_prefers_the_runs_own_proof_declaration(ledger: Ledger, tmp_project: Path) -> None:
+    def declaration(name: str) -> dict[str, Any]:
+        return {"verify": [{"red_on_base": True, "red_output": f"MUTANT SURVIVED: {name}"}]}
+
+    task = _seed_task(ledger, tmp_project, "work", **declaration("later task edit"))
+    run = _seed_run(ledger, tmp_project, "63a828b5-b075-4579-9808-8edff65c5caf", task, ended_at=NOW)
+    snapshot = RunDir(run, ledger.db_path.parent).task_md
+
+    def proved() -> list[str]:
+        [landing] = build_progress(ledger, tmp_project, now=NOW)["landed"]
+        return landing["proved"]
+
+    assert proved() == ["later task edit"]  # Older runs may not have a snapshot.
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text(serialize_frontmatter(declaration("original test"), ""), encoding="utf-8")
+    assert proved() == ["original test"]
+    original = snapshot.rename(snapshot.with_name("other.md"))
+    snapshot.symlink_to(original)
+    assert proved() == []
+    snapshot.unlink()
+    snapshot.write_text("---\nverify: [unterminated\n---\n", encoding="utf-8")
+    assert proved() == []
+    snapshot.write_bytes(b"\xff")
+    assert proved() == []
+    snapshot.unlink()
+    snapshot.mkdir()
+    assert proved() == []
 
 
 def test_progress_automatic_scout_source_and_counts(ledger: Ledger, tmp_project: Path) -> None:
@@ -215,6 +279,9 @@ def test_progress_trend_has_no_structure(
     _seed_run(ledger, tmp_project, "local", task, ended_at=NOW - 1)
     monkeypatch.setattr(
         progress, "_structure_for_range", lambda *a: pytest.fail("compared a trend row")
+    )
+    monkeypatch.setattr(
+        progress, "_run_proved", lambda *a: pytest.fail("read proof for a trend row")
     )
     real_events = ledger.events
     queries = []

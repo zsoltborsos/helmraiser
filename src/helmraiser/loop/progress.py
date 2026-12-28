@@ -6,10 +6,11 @@ import math
 import os
 import re
 import shlex
+import stat
 import subprocess
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from itertools import batched
@@ -17,7 +18,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
+from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.report import parse_since
+from helmraiser.pipeline.run_identity import resolve_run_id
 from helmraiser.utils.markdown import parse_frontmatter
 
 if TYPE_CHECKING:
@@ -149,6 +152,44 @@ def _goal(body: str) -> str:
         words = prefix.rsplit(maxsplit=1)
         prefix = words[0] if len(words) == 2 else ""
     return prefix.rstrip() + "…"
+
+
+def _proved_tests(verify: object) -> list[str]:
+    if not isinstance(verify, list):
+        return []
+    marker = "MUTANT SURVIVED:"
+    names = []
+    for step in verify:
+        if not isinstance(step, Mapping) or step.get("red_on_base") is not True:
+            continue
+        output = step.get("red_output")
+        if isinstance(output, str) and output.startswith(marker):
+            if name := output.removeprefix(marker).strip():
+                names.append(name)
+    return list(dict.fromkeys(names))
+
+
+def _run_proved(run_id: str, data_dir: Path, ledger_verify: object) -> list[str]:
+    # The run's own declaration takes precedence over later edits to the ledger task.
+    try:
+        run_id = resolve_run_id(run_id)
+    except ValueError:
+        return _proved_tests(ledger_verify)
+
+    snapshot = RunDir(run_id, data_dir).task_md
+    try:
+        mode = snapshot.lstat().st_mode
+    except FileNotFoundError:
+        return _proved_tests(ledger_verify)
+    except OSError:
+        return []
+    if not stat.S_ISREG(mode):
+        return []
+    try:
+        parsed = parse_frontmatter(snapshot.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return []
+    return _proved_tests(parsed["frontmatter"].get("verify"))
 
 
 def _landed_at(run: dict[str, Any], events: list[dict[str, Any]]) -> float | None:
@@ -718,7 +759,7 @@ def build_progress(
         triage_totals = _triage_totals(ledger, project_key, cutoff, through)
         triage_rows = _triage_summary(ledger, project_key, float("-inf"), through)
 
-    # All Git reads happen after releasing the ledger snapshot.
+    # Read Git and run files after releasing the ledger snapshot.
     output = _git(primary, "rev-parse", "--verify", "HEAD^{commit}")
     if live:
         head = output.decode("ascii").strip() if output else None
@@ -741,11 +782,14 @@ def build_progress(
     cache = {} if structure_cache is None else structure_cache
     landed_rows = []
     for _, entry in landed:
-        commits = own_ranges[entry["run_id"]]
+        run_id = entry["run_id"]
+        commits = own_ranges[run_id]
+        frontmatter = tasks.get(entry["task_id"], {}).get("frontmatter", {})
         landed_rows.append(
             {
                 **entry,
                 **_shortstat(primary, commits),
+                "proved": _run_proved(run_id, ledger.db_path.parent, frontmatter.get("verify")),
                 "structure": _structure_for_range(primary, commits, cache),
             }
         )
@@ -780,6 +824,12 @@ def build_progress(
             else None
         ),
     }
+
+
+def proved_line(run: dict[str, Any]) -> str:
+    if names := run.get("proved"):
+        return "Now fails when its behaviour breaks: " + "; ".join(names)
+    return ""
 
 
 def structure_lines(run: dict[str, Any]) -> list[str]:
@@ -850,6 +900,8 @@ def render_progress(data: dict[str, Any]) -> str:
                 lines.append(f"  Why: {run['why']}")
             if run["pr_url"]:
                 lines.append(f"  PR: {run['pr_url']}")
+            if proof := proved_line(run):
+                lines.append(f"  {proof}")
             if note := run.get("structure_note"):
                 lines.extend((f"  {note['title']}", f"  {note['text']}"))
             lines.extend(f"  {line}" for line in structure_lines(run))

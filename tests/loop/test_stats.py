@@ -1180,6 +1180,38 @@ def test_triage_stats_window_and_agreement(ledger, tmp_path, monkeypatch):
     assert build(ledger, since="all")["triage"] == all_time["triage"]
 
 
+def test_triage_stats_automatic_queue_is_undecided(ledger, tmp_path, monkeypatch):
+    monkeypatch.setattr(stats, "head_commit", lambda p: "head")
+    scout = seed_scout(ledger, tmp_path, started_at=NOW - 100)
+    task = seed_draft(ledger, tmp_path, scout, "automatic", metadata="queued_by: helmraiser\n")
+    ledger.create_triage_session(
+        {
+            "id": "triage",
+            "scout_id": scout,
+            "project": str(tmp_path),
+            "model": "p/review",
+            "started_at": NOW - 50,
+            "outcome": "succeeded",
+            "cost_usd": 0,
+        }
+    )
+    ledger.record_triage_decisions("triage", [triage_verdict(task, decision="queue")])
+    ledger.set_task_status(task, "queued")
+
+    (summary,) = build(ledger)["triage"]
+    assert summary["triaged"] == summary["undecided"] == 1
+    assert summary["decided"] == summary["agreed"] == 0
+    assert not any(summary["confusion"].values())
+    assert summary["disagreements"] == []
+
+    drop_draft(ledger, ledger.get_task(task), "Not worth doing.", NOW, drop_class="unwanted")
+    (summary,) = build(ledger)["triage"]
+    assert summary["triaged"] == summary["decided"] == 1
+    assert summary["undecided"] == summary["agreed"] == 0
+    assert summary["confusion"]["queue->drop"] == 1
+    assert summary["disagreements"][0]["owner_reason"] == "Not worth doing."
+
+
 def test_triage_stats_cli_empty(tmp_path, monkeypatch):
     monkeypatch.setattr(stats, "load_config", lambda: {})
     with Ledger(tmp_path / "helmraiser.db"):

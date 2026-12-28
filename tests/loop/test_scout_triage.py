@@ -90,6 +90,8 @@ def test_triage_directive_requires_current_user_impact():
         "Before choosing `queue`, establish who hits the problem in ordinary use of the "
         "project as it is configured today and what they would notice." in directive
     )
+    assert "the behaviour the test claims to protect" in directive
+    assert "Correct product behaviour today does not rule out `queue`" in directive
     for example in (
         "in a narrow timing window",
         "through inputs nothing produces",
@@ -100,6 +102,30 @@ def test_triage_directive_requires_current_user_impact():
     assert (
         "Choose `report` if it may matter later and `drop` if it is not worth doing." in directive
     )
+
+
+def test_triage_directive_applies_direction_and_missing_test_rules():
+    directive = " ".join(TRIAGE_DIRECTIVE.split())
+    assert "When `project_notes` has a Direction section, judge each draft against it" in directive
+    assert (
+        "Queue a draft that serves none of its goals only if it fixes something a user meets in "
+        "normal use, a document that would mislead someone, or a test that proves nothing"
+        in directive
+    )
+    assert (
+        'Choose `report` or `drop` for work the Direction calls "not now" or "good enough"'
+        in directive
+    )
+    assert (
+        "Choose `report` for a missing test unless it protects safety, privacy or loss of data"
+        in directive
+    )
+    assert "An eligible missing test must still meet the other `queue` rules" in directive
+    assert (
+        "labelled `False picture:` actually asks for a missing test, judge it as a "
+        "missing test and say so in the reason" in directive
+    )
+    assert "These rules override patterns in `recent_owner_decisions`" in directive
 
 
 def test_finish_triage_commits_usage_and_decisions(ledger, tmp_path):

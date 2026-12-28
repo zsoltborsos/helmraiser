@@ -144,6 +144,55 @@ class TestLoadConfig:
             isolated_config.load_config()
         assert isolated_config.CONFIG_FILE.read_text() == original
 
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {},
+            {"projects": ["/focus"], "kinds": ["tests", "docs"]},
+            {"kinds": []},
+            {"max_cost_usd_per_week": 2.5},
+        ],
+    )
+    def test_loads_scout_auto_queue_without_rewriting_config(self, isolated_config, overrides):
+        path = isolated_config.CONFIG_FILE
+        original = json.dumps({"routing": {"scout": {"auto_queue": overrides}}}).encode()
+        path.write_bytes(original)
+        assert isolated_config.load_config()["routing"]["scout"]["auto_queue"] == {
+            "projects": [],
+            "kinds": ["tests"],
+            "max_per_week": 5,
+            "max_cost_usd_per_week": 15,
+            "max_bad_runs_per_week": 2,
+            **overrides,
+        }
+        assert path.read_bytes() == original
+
+    @pytest.mark.parametrize(
+        "key, invalid",
+        [(None, value) for value in (None, True, [])]
+        + [("projects", value) for value in ("/focus", ["relative"], [1], ["/a\x00b"])]
+        + [("kinds", value) for value in ("tests", ["Docs"], [{}], [None])]
+        + [
+            (key, value)
+            for key in ("max_per_week", "max_bad_runs_per_week")
+            for value in (0, -1, True, 1.5, "2")
+        ]
+        + [
+            ("max_cost_usd_per_week", value)
+            for value in (0, -1, True, "15", float("inf"), float("nan"))
+        ],
+    )
+    def test_refuses_invalid_scout_auto_queue(self, isolated_config, key, invalid):
+        value = invalid if key is None else {key: invalid}
+        path = isolated_config.CONFIG_FILE
+        original = json.dumps({"routing": {"scout": {"auto_queue": value}}}).encode()
+        path.write_bytes(original)
+        setting = "routing.scout.auto_queue" + (f".{key}" if key else "")
+        with pytest.raises(ValueError) as error:
+            isolated_config.load_config()
+        assert str(error.value).startswith(f"{setting} must be ")
+        assert path.read_bytes() == original
+
     def test_atomic_config_initialization_keeps_concurrent_save(self, isolated_config, monkeypatch):
         path = isolated_config.CONFIG_FILE
         staged = path.with_name("user-config.json")

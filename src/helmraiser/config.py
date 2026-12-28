@@ -5,6 +5,7 @@ Stores model profiles, budgets and pi settings in ~/.helmraiser/config.json.
 
 import copy
 import json
+import math
 import os
 import stat
 from collections.abc import Iterable
@@ -112,6 +113,13 @@ DEFAULT_ROUTING: dict[str, Any] = {
         "min_gap_hours": 1,
         "model": None,
         "triage": False,
+        "auto_queue": {
+            "projects": [],
+            "kinds": ["tests"],
+            "max_per_week": 5,
+            "max_cost_usd_per_week": 15,
+            "max_bad_runs_per_week": 2,
+        },
         "reported_close_days": DEFAULT_REPORTED_CLOSE_DAYS,
         "idle": {
             "enabled": False,
@@ -211,6 +219,31 @@ def validate_run_limit(value: object, *, key: str = "max_runs_per_project") -> i
     return value
 
 
+def _validate_scout_auto_queue(value: object) -> None:
+    key = "routing.scout.auto_queue"
+    if not isinstance(value, dict):
+        raise ValueError(f"{key} must be an object")
+    projects = value["projects"]
+    if not isinstance(projects, list) or not all(
+        isinstance(path, str) and "\x00" not in path and Path(path).is_absolute()
+        for path in projects
+    ):
+        raise ValueError(f"{key}.projects must be a list of absolute paths")
+    kinds = value["kinds"]
+    if not isinstance(kinds, list) or not all(kind in ("tests", "docs") for kind in kinds):
+        raise ValueError(f"{key}.kinds must be a list containing only tests or docs")
+    for limit in ("max_per_week", "max_bad_runs_per_week"):
+        validate_run_limit(value[limit], key=f"{key}.{limit}")
+    cost = value["max_cost_usd_per_week"]
+    if (
+        isinstance(cost, bool)
+        or not isinstance(cost, (int, float))
+        or cost <= 0
+        or (isinstance(cost, float) and not math.isfinite(cost))
+    ):
+        raise ValueError(f"{key}.max_cost_usd_per_week must be a finite positive number")
+
+
 class ConfigError(ValueError):
     """The config file cannot be parsed as a JSON object."""
 
@@ -265,6 +298,7 @@ def load_config() -> dict[str, Any]:
         if not isinstance(scout["triage"], bool):
             raise ValueError("routing.scout.triage must be a boolean")
         validate_run_limit(scout["reported_close_days"], key="routing.scout.reported_close_days")
+        _validate_scout_auto_queue(scout["auto_queue"])
 
     validate_run_limit(data["max_runs_per_project"])
     validate_run_limit(data["max_preflight_checks"], key="max_preflight_checks")

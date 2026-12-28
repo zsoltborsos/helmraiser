@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-78
+Next free ID: T-79
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -236,3 +236,13 @@ although coordinator sessions decide them. Starts after T-75.
 **Acceptance:** landed runs, counts and cost show automatic work apart; an automatic test task
 names the break it now catches; a pause or a spent budget shows on the page; waiting drafts are
 no longer listed as needing the owner.
+
+### T-78 Make the progress test tell triage's counts apart
+- Status: doing
+- Updated: 2026-12-28
+
+**Evidence:** the fixture in `test_progress_triage_agreement_is_all_time_and_aggregate_only` gives
+"agreed" and "queue on wrong" the same count, so swapping them passes. Queued as
+`test-progress-distinguish-triage-counts`.
+
+**Acceptance:** the counts differ in the fixture, and the test fails when they are swapped.

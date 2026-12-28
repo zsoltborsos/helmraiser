@@ -184,7 +184,8 @@ Each step lands before the next starts.
 6. The reviewer treats a test that proves nothing as a severe finding: the cheapest place to
    stop one is before it lands. (Landed 2026-12-28.)
 7. Automatic queueing behind the gates above, off by default, with the per-project opt-in,
-   budget and pause. (Landed 2026-12-28.) Then failing an automatic run that asks for more paths.
+   budget and pause. (Landed 2026-12-28.) Then failing an automatic run that asks for more paths. (Landed
+   2026-12-28.)
 8. Reports that mark automatic work and say what each task improved.
 9. Per-lens back-off, if the slower pace leaves a need for it.
 10. The architecture lens.

@@ -177,15 +177,6 @@ practice, architecture and dependency health are not looked at.
 practices) and `architecture` (with an import-graph summary as scout input), and a scheduled
 package-health check outside the scout.
 
-### T-76 Fail an automatic run that asks for more paths
-- Status: doing
-- Updated: 2026-12-28
-
-**Evidence:** a scope request parks the run and keeps its slot until someone answers.
-
-**Acceptance:** an automatically queued run that requests paths ends as failed with that reason and
-counts as a bad run; other runs park as today.
-
 ### T-77 Show automatic work and what it improved in the reports
 - Status: doing
 - Updated: 2026-12-28

@@ -17,6 +17,10 @@ from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 runner = CliRunner()
 
 REQUEST = "SCOPE: tests/old_test.txt, docs/notes.md — the old test encodes the replaced behaviour"
+AUTOMATIC_SCOPE_FAILURE = (
+    "scope: automatic run asked for more paths: tests/old_test.txt, docs/notes.md"
+    " — the old test encodes the replaced behaviour"
+)
 PLAN = "# Implementation plan\n\n1. Update the old test and write done.txt.\n2. Run verify."
 
 
@@ -132,6 +136,34 @@ async def test_scope_request_parks_with_work_kept(make_task, make_run, ledger, d
     assert decline_line in report
 
 
+async def test_automatic_implement_scope_request_fails_with_work_kept(make_task, make_run, ledger):
+    task = make_task(paths=("done.txt",), queued_by="helmraiser")
+    adapter = ScriptedPiAdapter(
+        {"implement": PiScript(final_text=REQUEST, files=[("done.txt", "part")])}
+    )
+    run, _ = make_run(task, adapter)
+    outcome = await run.run()
+
+    assert (outcome.status, outcome.failure_reason) == ("failed", AUTOMATIC_SCOPE_FAILURE)
+    row = ledger.get_run(run.run_id)
+    assert (row["status"], row["failure_reason"]) == ("failed", AUTOMATIC_SCOPE_FAILURE)
+    assert outcome.pending_approval is None and outcome.scope_request is None
+    assert ledger.pending_approval(run.run_id) is None
+    assert not events(ledger, run, "scope_requested")
+    assert not events(ledger, run, "verify_result")
+    assert len(adapter.calls_for("implement")) == 1
+    assert not adapter.calls_for("review")
+
+    worktree = outcome.worktree_path
+    branch = f"refs/heads/{outcome.branch_name}"
+    assert git(worktree, "status", "--porcelain") == ""
+    assert outcome.head_commit == git(worktree, "rev-parse", branch) != outcome.base_commit
+    assert git(worktree, "show", f"{branch}:done.txt") == "part"
+    (iteration,) = ledger.iterations(run.run_id)
+    assert iteration["ended_at"] is not None
+    assert iteration["commit_sha"] == outcome.head_commit
+
+
 async def test_approved_scope_resumes_in_the_same_session_and_lands(
     make_task, make_run, ledger, data_dir, config
 ):
@@ -179,8 +211,9 @@ async def test_approved_scope_resumes_in_the_same_session_and_lands(
     assert "docs/notes.md" not in section
 
 
-async def test_scope_request_with_out_of_scope_edits_fails(make_task, make_run, ledger):
-    task = make_task(paths=("done.txt",), max_iterations=3)
+@pytest.mark.parametrize("queued_by", [None, "helmraiser"])
+async def test_scope_request_with_out_of_scope_edits_fails(make_task, make_run, ledger, queued_by):
+    task = make_task(paths=("done.txt",), max_iterations=3, queued_by=queued_by)
     adapter = ScriptedPiAdapter(
         {"implement": PiScript(final_text=REQUEST, files=[("docs/notes.md", "edited anyway")])}
     )
@@ -195,9 +228,12 @@ async def test_scope_request_with_out_of_scope_edits_fails(make_task, make_run, 
     assert ledger.pending_approval(run.run_id) is None
 
 
+@pytest.mark.parametrize("queued_by", [None, "helmraiser"])
 @pytest.mark.parametrize("text", ["SCOPE: — I need more files", "SCOPE:"])
-async def test_malformed_scope_request_fails_as_blocked(make_task, make_run, ledger, text):
-    task = make_task(paths=("done.txt",))
+async def test_malformed_scope_request_fails_as_blocked(
+    make_task, make_run, ledger, text, queued_by
+):
+    task = make_task(paths=("done.txt",), queued_by=queued_by)
     run, _ = make_run(task, ScriptedPiAdapter({"implement": PiScript(final_text=text)}))
     outcome = await run.run()
 

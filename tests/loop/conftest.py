@@ -105,6 +105,7 @@ def make_task(tmp_project: Path, config: dict[str, Any], ledger: Ledger):
         base: str | None = None,
         plan: bool = False,
         paths: tuple[str, ...] | None = None,
+        queued_by: str | None = None,
     ) -> TaskSpec:
         steps = verify or [("marker", "test -f done.txt")]
         models = {
@@ -140,6 +141,8 @@ def make_task(tmp_project: Path, config: dict[str, Any], ledger: Ledger):
             frontmatter["delivery"] = delivery
         if base:
             frontmatter["base"] = base
+        if queued_by is not None:
+            frontmatter["queued_by"] = queued_by
         text = "---\n" + yaml.safe_dump(frontmatter, sort_keys=False) + "---\n" + TASK_BODY
         # Outside the repo: an untracked task file would make the primary checkout
         # dirty and ``finalize_local`` refuse.

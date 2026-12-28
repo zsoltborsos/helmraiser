@@ -2455,7 +2455,7 @@ class GovernedRun:
         cost: float,
         stage: str = "implement",
     ) -> NoReturn:
-        """Park a plan or implement request, committing work only for an iteration."""
+        """Commit iteration work, then fail automatic runs or park other runs."""
         if n is not None:
             if self._git_state()[1] and not self._commit_all(
                 self._commit_message(f"iteration {n} of {self.task.id}")
@@ -2464,6 +2464,11 @@ class GovernedRun:
                 raise _RunFailed("failed", "commit_failed")
             self.head_commit = self._git("rev-parse", "HEAD").stdout.strip()
             self._finish_iteration(n, agent_ok=True, commit_sha=self.head_commit, cost=cost)
+        if self.task.extra.get("queued_by") == "helmraiser":
+            failure_reason = "scope: automatic run asked for more paths: " + ", ".join(paths)
+            if reason:
+                failure_reason += f" — {reason}"
+            raise _RunFailed("failed", failure_reason)
         self.scope_request = {"paths": paths, "reason": reason}
         self.pending_approval = "scope"
         self._event(

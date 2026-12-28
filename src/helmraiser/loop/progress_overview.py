@@ -65,6 +65,7 @@ class ProjectOverview:
     queued_automatically: int
     reported: int
     dropped: int
+    drafts_waiting: int
     needs_you: list[NeedsYou]
     failed_scouts: list[FailedScout]
     reported_also_landed: int = 0
@@ -76,6 +77,7 @@ class UnavailableProject:
     project: str
     error: str
     daily_href: str | None = None
+    drafts_waiting: int = 0
     needs_you: list[NeedsYou] = field(default_factory=list)
     failed_scouts: list[FailedScout] = field(default_factory=list)
 
@@ -99,7 +101,7 @@ def _age(seconds: float) -> str:
 
 def _collect_ledger_items(
     ledger: Ledger, project: str, *, start: float, end: float, now: float
-) -> tuple[list[NeedsYou], float, list[FailedScout]]:
+) -> tuple[list[NeedsYou], float, list[FailedScout], int]:
     needs_you: list[NeedsYou] = []
     failed_scouts: list[FailedScout] = []
     scout_spend = 0.0
@@ -141,18 +143,11 @@ def _collect_ledger_items(
                 detail = f"Run {run_id}" + (f" · {reason}" if reason else "")
                 needs_you.append(NeedsYou(f"Run failed: {title}", detail))
 
-        ages = [
-            now - task["created_at"]
+        drafts_waiting = sum(
+            task["status"] == "draft"
+            and _source(parse_frontmatter(task["snapshot"])["frontmatter"]) in _SCOUT_SOURCES
             for task in tasks.values()
-            if task["status"] == "draft"
-            and now - task["created_at"] > 48 * 3600
-            and _source(parse_frontmatter(task["snapshot"])["frontmatter"]) == "scout"
-        ]
-        if ages:
-            label = "draft" if len(ages) == 1 else "drafts"
-            needs_you.append(
-                NeedsYou(f"{len(ages)} unreviewed scout {label}", f"Oldest: {_age(max(ages))}")
-            )
+        )
 
         for scout in ledger.list_scouts(project):
             if scout["outcome"] != "running" and start <= scout["started_at"] < end:
@@ -162,7 +157,7 @@ def _collect_ledger_items(
                 failed_scouts.append(
                     FailedScout(scout["lens"], datetime.fromtimestamp(ended, UTC), scout["error"])
                 )
-    return needs_you, scout_spend, failed_scouts
+    return needs_you, scout_spend, failed_scouts, drafts_waiting
 
 
 def _daily_href(reports: Path, project: str, day: date) -> str | None:
@@ -197,10 +192,10 @@ def _project_overview(
     day = start.date()
     needs_you: list[NeedsYou] = []
     failed_scouts: list[FailedScout] = []
+    drafts_waiting = 0
     try:
-        # Release the ledger snapshot before reading Git. Keep ledger alerts and
-        # scout failures if the checkout or committed plan cannot be read.
-        needs_you, scout_spend, failed_scouts = _collect_ledger_items(
+        # Keep ledger-only items even if Git or the committed plan cannot be read.
+        needs_you, scout_spend, failed_scouts, drafts_waiting = _collect_ledger_items(
             ledger, project, start=start.timestamp(), end=end.timestamp(), now=now
         )
         daily = build_progress(
@@ -225,6 +220,7 @@ def _project_overview(
             project=project,
             error=str(exc) or type(exc).__name__,
             daily_href=daily_href,
+            drafts_waiting=drafts_waiting,
             needs_you=needs_you,
             failed_scouts=failed_scouts,
         )
@@ -245,6 +241,7 @@ def _project_overview(
         queued_automatically=headline["drafts_queued_automatically"],
         reported=headline["drafts_reported"],
         dropped=headline["drafts_dropped"],
+        drafts_waiting=drafts_waiting,
         needs_you=needs_you,
         failed_scouts=failed_scouts,
         reported_also_landed=headline["drafts_reported"] - len(drafts["reported"]),
@@ -418,6 +415,7 @@ def render_progress_overview(data: ProgressOverview) -> str:
             ("Queued automatically", sum(project.queued_automatically for project in projects)),
             ("Reported", sum(project.reported for project in projects)),
             ("Dropped", sum(project.dropped for project in projects)),
+            ("Waiting", sum(row.drafts_waiting for row in data.projects)),
         ]
     )
     failed = _scout_failures(data.projects)

@@ -180,7 +180,9 @@ def test_needs_you_ignores_later_failure_when_task_landed(
     assert row.needs_you == []
 
 
-def test_needs_you_old_scout_drafts(ledger: Ledger, tmp_project: Path, tmp_path: Path) -> None:
+def test_overview_counts_waiting_scout_drafts(
+    ledger: Ledger, tmp_project: Path, tmp_path: Path
+) -> None:
     for hours in (47, 48, 49, 121):
         _task(ledger, tmp_project, str(hours), source="scout-code", created_at=NOW - 3600 * hours)
     _task(ledger, tmp_project, "manual", created_at=NOW - 3600 * 200)
@@ -192,9 +194,22 @@ def test_needs_you_old_scout_drafts(ledger: Ledger, tmp_project: Path, tmp_path:
         status="reported",
         created_at=NOW - 3600 * 200,
     )
-    assert _project_row(ledger, tmp_path).needs_you == [
-        NeedsYou("2 unreviewed scout drafts", "Oldest: 5 days")
-    ]
+    _task(
+        ledger,
+        tmp_project,
+        "today",
+        source="scout-code",
+        queued_by="helmraiser",
+        created_at=END + 1,
+    )
+
+    html = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
+    drafts = html.split("<h2>What happened to the drafts</h2>")[1].split("</section>")[0]
+    needs_you = html.split("<h2>Needs you</h2>")[1].split("</section>")[0]
+
+    assert "<b>5</b>Waiting</div>" in drafts
+    assert "unreviewed scout" not in needs_you
+    assert "Nothing needs your attention." in needs_you
 
 
 def test_needs_you_waiting_tasks(ledger: Ledger, tmp_project: Path, tmp_path: Path) -> None:
@@ -377,10 +392,13 @@ def test_overview_keeps_ledger_alerts_without_git(ledger: Ledger, tmp_path: Path
     html = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
     needs_you = html.split("<h2>Needs you</h2>")[1].split("</section>")[0]
 
-    assert "3 items need you." in html
+    drafts = html.split("<h2>What happened to the drafts</h2>")[1].split("</section>")[0]
+
+    assert "2 items need you." in html
     assert "Run waits for approval: Review the change</b>merge · 1 hour" in needs_you
     assert "Run failed: Repair the build</b>Run failed-build · Tests failed" in needs_you
-    assert "1 unreviewed scout draft</b>Oldest: 2 days" in needs_you
+    assert "<b>1</b>Waiting</div>" in drafts
+    assert "unreviewed scout" not in needs_you
     assert "Could not be fully checked: missing-checkout." in needs_you
     assert "Nothing needs your attention." not in needs_you
 
@@ -697,7 +715,9 @@ def test_overview_breakdowns_use_value_weights(ledger: Ledger, tmp_project: Path
 
     html = render_progress_overview(ProgressOverview(DAY, SNAPSHOT, [row]))
 
-    assert _segment_styles(html) == [f"flex: {weight} 1 0" for weight in (0.5, 1, 0, 0, 0, 0.25, 1)]
+    assert _segment_styles(html) == [
+        f"flex: {weight} 1 0" for weight in (0.5, 1, 0, 0, 0, 0.25, 1, 0)
+    ]
     assert "min-width: min(100%, 6.5rem)" in html
 
 
@@ -709,6 +729,6 @@ def test_overview_renders_empty_day(ledger: Ledger, tmp_path: Path) -> None:
     assert "No changes landed on this date." in html
     assert "What went wrong" not in html
     assert html.count('<rect class="z"') == 7
-    assert _segment_styles(html) == ["flex: 1 1 0"] * 7
+    assert _segment_styles(html) == ["flex: 1 1 0"] * 8
     assert "Friday 18 December 2026: 0 scout, 0 manual" in html
     assert "Thursday 24 December 2026: 0 scout, 0 manual" in html

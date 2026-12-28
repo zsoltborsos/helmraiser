@@ -560,6 +560,7 @@ def test_seven_day_trend_needs_no_git_or_commit_attribution(
         status="reported",
         reported_at=MONDAY.isoformat(),
     )
+    _seed_task(ledger, tmp_project, "hand-only", source="scout", queued_at=start + 2 * 86400)
 
     def no_commits(*args: object, **kwargs: object) -> None:
         pytest.fail("trend rows must not read Git or look up iteration commits")
@@ -576,6 +577,7 @@ def test_seven_day_trend_needs_no_git_or_commit_attribution(
     assert rows[0].drafts_queued_by_hand == 1 and rows[0].drafts_reported == 1
     assert rows[0].share_worth_queueing == 0.5
     assert rows[1].share_worth_queueing is None
+    assert rows[2].drafts_queued_by_hand == 1 and rows[2].share_worth_queueing == 1.0
 
 
 def test_previous_iso_week_with_daily_trend(

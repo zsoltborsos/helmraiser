@@ -539,6 +539,18 @@ def test_seven_day_trend_needs_no_git_or_commit_attribution(
     )
     _append_event_at(ledger, "pr", start + 86400, "land", result="merged")
     _seed_run(ledger, tmp_project, "local", manual, started_at=start, ended_at=start, cost_usd=0.5)
+    automatic = _seed_task(
+        ledger, tmp_project, "auto", source="scout tests", queued_at=start, queued_by="helmraiser"
+    )
+    _seed_run(
+        ledger,
+        tmp_project,
+        "auto",
+        automatic,
+        started_at=start,
+        ended_at=start + 86400,
+        cost_usd=3.0,
+    )
 
     def no_commits(*args: object, **kwargs: object) -> None:
         pytest.fail("trend rows must not read Git or look up iteration commits")
@@ -548,9 +560,10 @@ def test_seven_day_trend_needs_no_git_or_commit_attribution(
     rows = progress_write._seven_day_trend(ledger, str(tmp_project), MONDAY)
 
     assert len(rows) == 7
-    assert [row.runs_landed for row in rows] == [1, 1, 0, 0, 0, 0, 0]
-    assert [row.scout_runs_landed for row in rows] == [0, 1, 0, 0, 0, 0, 0]
-    assert [row.run_cost_usd for row in rows] == [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert [row.runs_landed for row in rows] == [1, 2, 0, 0, 0, 0, 0]
+    assert [row.scout_runs_landed for row in rows] == [0, 2, 0, 0, 0, 0, 0]
+    assert [row.auto_runs_landed for row in rows] == [0, 1, 0, 0, 0, 0, 0]
+    assert [row.run_cost_usd for row in rows] == [2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     assert rows[0].drafts_queued_by_hand == 1 and rows[0].share_worth_queueing == 1.0
     assert rows[1].share_worth_queueing is None
 
@@ -656,7 +669,7 @@ def test_previous_iso_week_with_daily_trend(
     ]
     assert rows[0] == (
         "<tr><td>2020-12-28</td><td>2</td><td>$3.5000</td><td>1</td>"
-        "<td>1</td><td>1</td><td>2</td><td>3</td><td>25.0%</td></tr>"
+        "<td>0</td><td>1</td><td>1</td><td>2</td><td>3</td><td>25.0%</td></tr>"
     )
     assert rows[1].endswith("<td>3</td><td>0.0%</td></tr>")
     assert rows[2].endswith("<td>3</td><td></td></tr>")

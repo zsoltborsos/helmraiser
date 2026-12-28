@@ -490,7 +490,18 @@ def _historical(report: dict[str, Any], *, weekly: bool = False) -> None:
 def test_progress_html_historical_trend(report: dict[str, Any]) -> None:
     _historical(report, weekly=True)
     original = deepcopy(report)
-    day = ProgressTrendDay(date(2026, 12, 14), 2, 0.6, 1, 0, 0, 0, 1, None)
+    day = ProgressTrendDay(
+        day=date(2026, 12, 14),
+        runs_landed=2,
+        run_cost_usd=0.6,
+        scout_runs_landed=1,
+        auto_runs_landed=1,
+        drafts_queued_by_hand=0,
+        drafts_reported=0,
+        drafts_dropped=0,
+        drafts_auto_closed=1,
+        share_worth_queueing=None,
+    )
     tomorrow = replace(day, day=date(2026, 12, 15), drafts_reported=1, share_worth_queueing=0.0)
 
     html = render_progress_html(report, trend=[day, tomorrow])
@@ -508,6 +519,7 @@ def test_progress_html_historical_trend(report: dict[str, Any]) -> None:
         "Runs landed",
         "Run cost",
         "Scout runs landed",
+        "Started automatically",
         "Drafts queued by hand",
         "Reported",
         "Dropped by the owner",
@@ -516,7 +528,7 @@ def test_progress_html_historical_trend(report: dict[str, Any]) -> None:
     ):
         assert f'<th scope="col">{heading}</th>' in table
     assert (
-        "<td>2026-12-14</td><td>2</td><td>$0.6000</td><td>1</td><td>0</td>"
+        "<td>2026-12-14</td><td>2</td><td>$0.6000</td><td>1</td><td>1</td><td>0</td>"
         "<td>0</td><td>0</td><td>1</td><td></td></tr>" in table
     )
     assert "<td>1</td><td>0.0%</td></tr>" in table
@@ -530,7 +542,16 @@ def test_progress_html_weekly_header_has_one_spend_total(report: dict[str, Any])
     report["headline"]["cost_by_source_usd"] = {"scout": round(sum(raw_costs), 4)}
     trend = [
         ProgressTrendDay(
-            date(2026, 12, 14) + timedelta(days=i), 0, round(cost, 4), 0, 0, 0, 0, 0, None
+            day=date(2026, 12, 14) + timedelta(days=i),
+            runs_landed=0,
+            run_cost_usd=round(cost, 4),
+            scout_runs_landed=0,
+            auto_runs_landed=0,
+            drafts_queued_by_hand=0,
+            drafts_reported=0,
+            drafts_dropped=0,
+            drafts_auto_closed=0,
+            share_worth_queueing=None,
         )
         for i, cost in enumerate(raw_costs)
     ]
@@ -548,10 +569,23 @@ def test_progress_html_weekly_header_has_one_spend_total(report: dict[str, Any])
 
 def test_progress_html_daily_chart_without_table(report: dict[str, Any]) -> None:
     _historical(report)
-    day = ProgressTrendDay(date(2026, 12, 14), 0, 0.0, 0, 0, 0, 0, 0, None)
+    day = ProgressTrendDay(
+        day=date(2026, 12, 14),
+        runs_landed=0,
+        run_cost_usd=0.0,
+        scout_runs_landed=0,
+        auto_runs_landed=0,
+        drafts_queued_by_hand=0,
+        drafts_reported=0,
+        drafts_dropped=0,
+        drafts_auto_closed=0,
+        share_worth_queueing=None,
+    )
     trend = [replace(day, day=day.day + timedelta(days=i)) for i in range(7)]
     trend[-2] = replace(trend[-2], runs_landed=1, run_cost_usd=0.1)
-    trend[-1] = replace(trend[-1], runs_landed=3, run_cost_usd=0.6, scout_runs_landed=2)
+    trend[-1] = replace(
+        trend[-1], runs_landed=3, run_cost_usd=0.6, scout_runs_landed=2, auto_runs_landed=1
+    )
 
     html = render_progress_html(report, trend=trend)
     header, _, activity = html.partition("</header>")

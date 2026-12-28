@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop.progress import (
+    _SCOUT_SOURCES,
     _primary_checkout,
     build_progress,
     daily_progress_path,
@@ -78,7 +79,8 @@ def _seven_day_trend(ledger: Ledger, project: str, start: datetime) -> list[Prog
                 day=day.date(),
                 runs_landed=headline["runs_landed"],
                 run_cost_usd=sum(headline["cost_by_source_usd"].values()),
-                scout_runs_landed=sum(run["source"] == "scout" for run in data["landed"]),
+                scout_runs_landed=sum(run["source"] in _SCOUT_SOURCES for run in data["landed"]),
+                auto_runs_landed=sum(run["source"] == "auto" for run in data["landed"]),
                 drafts_queued_by_hand=queued,
                 drafts_reported=reported,
                 drafts_dropped=dropped,

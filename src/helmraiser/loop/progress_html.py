@@ -204,6 +204,7 @@ class ProgressTrendDay:
     runs_landed: int
     run_cost_usd: float
     scout_runs_landed: int
+    auto_runs_landed: int
     drafts_queued_by_hand: int
     drafts_reported: int
     drafts_dropped: int
@@ -217,6 +218,7 @@ def _trend_table(trend: Sequence[ProgressTrendDay]) -> str:
         "Runs landed",
         "Run cost",
         "Scout runs landed",
+        "Started automatically",
         "Drafts queued by hand",
         "Reported",
         "Dropped by the owner",
@@ -232,6 +234,7 @@ def _trend_table(trend: Sequence[ProgressTrendDay]) -> str:
             row.runs_landed,
             f"${row.run_cost_usd:.4f}",
             row.scout_runs_landed,
+            row.auto_runs_landed,
             row.drafts_queued_by_hand,
             row.drafts_reported,
             row.drafts_dropped,

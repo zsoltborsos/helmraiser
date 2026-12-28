@@ -1827,7 +1827,9 @@ class TestScoutCommand:
             else:
                 assert mode == "upgrade"
 
-    @pytest.mark.parametrize("mode", ["json", "text", "action-error", "publish-error"])
+    @pytest.mark.parametrize(
+        "mode", ["json", "text", "action-error", "publish-error", "publish-interrupted"]
+    )
     def test_auto_queue_after_successful_triage(
         self, tmp_project, tmp_path, cli_config, monkeypatch, fake_pi, scout_srt_log, mode
     ):
@@ -1910,6 +1912,8 @@ class TestScoutCommand:
 
         def publish(ledger, directory):
             publications.append([row["task_id"] for row in ledger.list_tasks(status="queued")])
+            if mode == "publish-interrupted":
+                raise KeyboardInterrupt
             if mode == "publish-error" and publications[-1]:
                 raise OSError(TRIAGE_REASON)
             write(ledger, directory)
@@ -1923,6 +1927,20 @@ class TestScoutCommand:
             )
         else:
             result = run_scout(tmp_project, data_dir, *options)
+        if mode == "publish-interrupted":
+            assert publications == [[]]
+            assert [call["session_id"].rsplit("-", 1)[1] for call in fake_pi.calls()] == [
+                "scout",
+                "intake",
+                "intake",
+            ]
+            with Ledger(data_dir / "helmraiser.db") as ledger:
+                (scout,) = ledger.list_scouts()
+                assert scout["outcome"] == "succeeded"
+                assert triage_session_count(ledger) == 0
+                assert all(ledger.get_task(task_id)["status"] == "draft" for task_id in ids)
+            assert result.exit_code != 0
+            return
         assert result.exit_code == 0, result.output
         assert result.stderr == "" and TRIAGE_REASON not in result.output
         if mode == "text":

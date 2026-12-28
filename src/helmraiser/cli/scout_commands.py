@@ -665,7 +665,7 @@ def scout(
     if outcome.outcome == "succeeded":
         try:
             write_status(ledger, base)
-        except (Exception, KeyboardInterrupt):
+        except Exception:
             if auto_results is None:
                 raise
         if (

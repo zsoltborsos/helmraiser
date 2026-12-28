@@ -203,16 +203,16 @@ This changes a review prompt before T-14's held-out set grows, on the owner's de
 **Acceptance:** the rule names when a test finding is severe and requires the reviewer to name the
 break; before it lands, a review replay on the clean cases shows no rise in wrong severe findings.
 
-### T-75 Queue proved test and document drafts automatically
+### T-75 Queue proved test drafts automatically
 - Status: next
 - Updated: 2026-12-28
-- Summary: Small, proved fixes to tests and documents start by themselves, within weekly limits; a review still comes before anything lands.
+- Summary: Small, proved fixes to fake tests start by themselves, within weekly limits; a review still comes before anything lands.
 
 **Evidence:** the owner agreed the rules on 2026-12-28
 ([design](docs/design/improvement-cycle.md), "Scope" and "Limits"). Nothing queues a draft today.
 Starts after T-73.
 
-**Acceptance:** off by default and enabled per project; a draft that misses any gate stays a draft
+**Acceptance:** off by default and enabled per project; documents have their own switch, also off; a draft that misses any gate stays a draft
 with the reason shown; automatic queueing never counts as an owner decision.
 
 ### T-76 Fail an automatic run that asks for more paths

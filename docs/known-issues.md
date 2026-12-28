@@ -293,7 +293,7 @@ a security review on 2026-12-19.
 - **Status:** open (prompt fix on main 2026-12-19; effect not yet measured)
 - **Severity:** medium
 - **Discovered:** 2026-12-19
-- **Updated:** 2026-12-20
+- **Updated:** 2026-12-28
 - **Summary:** Drafts often size, rate and test a fix by how its problem sounds rather than by the fix, so most need owner edits or are not worth a run.
 
 Of 15 drafts from one project's state scouts reviewed on 2026-12-19, 3 were worth running,
@@ -321,6 +321,11 @@ Still seen after the prompt change (2026-12-20): an intake-written evidence crit
 a specific test style (fake-pi tests for every report), and review marked a correct change
 `concerns` only because some reports were covered by seeded-ledger tests instead. The first
 scout draft written with the new prompts was sound and behaviour-level.
+
+Still seen on 2026-12-28: a coordinator judged 28 drafts from four projects, found nine worth
+running, and had to correct nearly all nine briefs first. The commonest faults: evidence steps
+that test the base again for no reason, no named test that must fail on the old code, and new
+interface wording that nobody had approved.
 
 
 ## KI-24 — The acceptance check ignores a task's own `env`

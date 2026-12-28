@@ -38,7 +38,7 @@ current. Tasks in [TASKS.md](../../TASKS.md) cite it.
   | Draft | Handling |
   |---|---|
   | A test that proves nothing (`False picture:`) | automatic |
-  | A document that contradicts the code | automatic |
+  | A document that contradicts the code | a coordinator session decides; automatic later, behind its own switch |
   | A duplicate test to remove (`Duplicate:`) | a coordinator session decides |
   | A defect normal use reaches; plan and state files; agent instructions and skills | a coordinator session decides |
   | A missing test (`Gap:`) | report only, except for safety, privacy or loss of data, which a coordinator session decides |
@@ -47,10 +47,14 @@ current. Tasks in [TASKS.md](../../TASKS.md) cite it.
   Every automatic draft is also size `S` and risk `normal`, edits only test files or only
   documents (judged on the final paths, after intake's additions), and has passed its
   acceptance check with at least one step red on the base for the declared reason: the weak
-  test survived the break, or the stale text is there. Why these two: of the document drafts
-  triage would have queued, every one was queued by a coordinator and landed (16 of 16), and a
-  fake test can be shown to be fake by breaking the code in a copy. Defect drafts agree less
-  often and stay with a person.
+  test survived the break, or the stale text is there. Fake tests come first because breaking the
+  code in a copy shows that a test is fake. Defect drafts agree less often and stay with a
+  person.
+- **Documents wait for better agreement.** Until 2026-12-21, coordinators queued every document
+  draft that triage would have (16 of 16). On 2026-12-28, the first batch judged against the
+  Direction sections, triage would have queued four of six and the coordinator ran none: true,
+  but nobody was misled. Triage had not seen those sections. Switch documents on once triage,
+  judging by them, agrees with coordinators on at least 80% of ten or more document drafts.
 - **The label is a model's word.** `Gap:` and `False picture:` drafts both name existing tests
   in their checks, so no recorded fact separates them (checked on 22 drafts, 2026-12-28).
   The scout's label and triage's verdict must agree.
@@ -78,7 +82,7 @@ current. Tasks in [TASKS.md](../../TASKS.md) cite it.
 - **The bar:** at least 80% agreement on owner-decided drafts, and no `queue` on a draft the
   owner dropped as `wrong`. Meeting it does not switch anything on by itself. It stood at 56%
   (45 of 80) on 2026-12-28, so it still bars automatic queueing by triage's verdict alone; the
-  two automatic kinds above rest on their proof as well. The "owner" decisions so far were made
+  automatic kind above rests on its proof as well. The "owner" decisions so far were made
   by coordinator sessions, not by the owner.
 
 ### Draft states

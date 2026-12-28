@@ -445,6 +445,16 @@ def test_overview_renders_sections_and_totals(
     scout = _task(ledger, sibling, "scouted", source="scout-code", queued_at=START, status="landed")
     _seed_run(ledger, sibling, "scouted", scout, ended_at=END - 1, cost_usd=2.125)
     _append_event_at(ledger, "scouted", START, "review_feedback")
+    automatic = _task(
+        ledger,
+        sibling,
+        "automatic",
+        source="scout tests",
+        queued_by="helmraiser",
+        queued_at=START,
+        status="landed",
+    )
+    _seed_run(ledger, sibling, "auto", automatic, ended_at=END - 2, cost_usd=0.625)
     abandoned = _task(ledger, sibling, "Other work")
     _seed_run(
         ledger, sibling, "not-landed", abandoned, status="aborted", ended_at=START, cost_usd=0.625
@@ -487,7 +497,7 @@ def test_overview_renders_sections_and_totals(
 
     page = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
     assert _Page(page).headings == [
-        "2 changes landed in 2 projects.\n0 items need you.",
+        "3 changes landed in 2 projects.\n0 items need you.",
         "Needs you",
         "By project",
         "Where the money went",
@@ -497,21 +507,23 @@ def test_overview_renders_sections_and_totals(
     ]
     for fragment in (
         "Thursday 24 December 2026",
-        "24 December 2026: 1 scout, 1 manual",
-        "found by scouts</dt><dd>1",
-        "needed no review fix</dt><dd>1 of 2",
-        "total spend</dt><dd>$5.25",
-        "$3.88</b>Run spend",
+        "24 December 2026: 2 scout, 1 manual",
+        "found by scouts</dt><dd>2 (1 started automatically)</dd>",
+        "needed no review fix</dt><dd>2 of 3",
+        "total spend</dt><dd>$5.88",
+        "$4.50</b>Run spend",
         "$1.00</b>Scouts",
         "$0.38</b>Draft triage",
-        "<b>1</b>Queued",
+        "<b>1</b>Queued by hand</div>",
+        "<b>1</b>Queued automatically</div>",
         "<b>1</b>Reported",
         "<b>1</b>Dropped",
         "sibling: tests scout failed at Thursday 24 December 2026, 00:01 UTC — Cannot open results",
         "Snapshot taken Friday 25 December 2026,\n12:32 UTC.",
     ):
         assert fragment in page
-    assert page.count('<details class="run">') == 2
+    assert page.count('<details class="run">') == 3
+    assert '<b class="tag s">auto</b><span>automatic</span>' in page
     assert "yesterday" not in page.lower()
     assert "passed first time" not in page.lower()
 
@@ -614,7 +626,8 @@ def test_overview_excludes_landed_drafts_only_from_project_counts(
     page = render_progress_overview(build_progress_overview(ledger, tmp_path / "reports", now=NOW))
 
     assert '<span class="mute">1 reported, 1 dropped</span>' in page
-    assert "<b>1</b>Queued" in page
+    assert "<b>1</b>Queued by hand</div>" in page
+    assert "started automatically" not in page
     assert "<b>2</b>Reported" in page
     assert "<b>2</b>Dropped" in page
 
@@ -684,7 +697,7 @@ def test_overview_breakdowns_use_value_weights(ledger: Ledger, tmp_project: Path
 
     html = render_progress_overview(ProgressOverview(DAY, SNAPSHOT, [row]))
 
-    assert _segment_styles(html) == [f"flex: {weight} 1 0" for weight in (0.5, 1, 0, 0, 0.25, 1)]
+    assert _segment_styles(html) == [f"flex: {weight} 1 0" for weight in (0.5, 1, 0, 0, 0, 0.25, 1)]
     assert "min-width: min(100%, 6.5rem)" in html
 
 
@@ -696,6 +709,6 @@ def test_overview_renders_empty_day(ledger: Ledger, tmp_path: Path) -> None:
     assert "No changes landed on this date." in html
     assert "What went wrong" not in html
     assert html.count('<rect class="z"') == 7
-    assert _segment_styles(html) == ["flex: 1 1 0"] * 6
+    assert _segment_styles(html) == ["flex: 1 1 0"] * 7
     assert "Friday 18 December 2026: 0 scout, 0 manual" in html
     assert "Thursday 24 December 2026: 0 scout, 0 manual" in html

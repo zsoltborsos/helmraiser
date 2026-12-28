@@ -18,6 +18,7 @@ from urllib.parse import quote
 from helmraiser.ledger.db import Ledger
 from helmraiser.loop import blinding
 from helmraiser.loop.progress import (
+    _SCOUT_SOURCES,
     _source,
     build_progress,
     daily_progress_path,
@@ -61,6 +62,7 @@ class ProjectOverview:
     scout_spend: float
     triage_spend: float
     queued: int
+    queued_automatically: int
     reported: int
     dropped: int
     needs_you: list[NeedsYou]
@@ -178,7 +180,7 @@ def _daily_href(reports: Path, project: str, day: date) -> str | None:
 
 
 def _landed_day(day: date, landed: list[dict[str, Any]]) -> LandedDay:
-    scout = sum(run["source"] == "scout" for run in landed)
+    scout = sum(run["source"] in _SCOUT_SOURCES for run in landed)
     return LandedDay(day, scout, len(landed) - scout)
 
 
@@ -240,6 +242,7 @@ def _project_overview(
         scout_spend=scout_spend,
         triage_spend=headline["triage_cost_usd"],
         queued=headline["drafts_queued_by_hand"],
+        queued_automatically=headline["drafts_queued_automatically"],
         reported=headline["drafts_reported"],
         dropped=headline["drafts_dropped"],
         needs_you=needs_you,
@@ -299,6 +302,8 @@ def _headline(
     dates = [day - timedelta(days=offset) for offset in range(6, -1, -1)]
     chart = day_bars([LandedDay(date, scout[date], manual[date]) for date in dates])
     landed = [run for project in projects for run in project.landed]
+    automatic = sum(run["source"] == "auto" for run in landed)
+    started_automatically = f" ({automatic} started automatically)" if automatic else ""
     no_fix = sum(run["review_rounds"] == 0 for run in landed)
     project_count = sum(bool(project.landed) for project in projects)
     attention = "item needs" if attention_count == 1 else "items need"
@@ -306,7 +311,7 @@ def _headline(
 <p class="date">{_text(full_date(day))}</p>
 <h1>{_count(len(landed), 'change')} landed in {_count(project_count, 'project')}.
 {attention_count} {attention} you.</h1>
-<dl class="nums"><div><dt>found by scouts</dt><dd>{scout[day]}</dd></div>
+<dl class="nums"><div><dt>found by scouts</dt><dd>{scout[day]}{started_automatically}</dd></div>
 <div><dt>needed no review fix</dt><dd>{no_fix} of {len(landed)}</dd></div>
 <div><dt>total spend</dt><dd>${total_spend:.2f}</dd></div></dl></div>
 <div>{chart}<p class="key"><i class="s" aria-hidden="true"></i>Scout
@@ -409,7 +414,8 @@ def render_progress_overview(data: ProgressOverview) -> str:
     )
     drafts = _breakdown(
         [
-            ("Queued", sum(project.queued for project in projects)),
+            ("Queued by hand", sum(project.queued for project in projects)),
+            ("Queued automatically", sum(project.queued_automatically for project in projects)),
             ("Reported", sum(project.reported for project in projects)),
             ("Dropped", sum(project.dropped for project in projects)),
         ]

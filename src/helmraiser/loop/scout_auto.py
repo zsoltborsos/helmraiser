@@ -369,12 +369,20 @@ def _ledger_check(ledger: Ledger, project: str, data_dir: Path, settings: dict[s
         if ledger.active_experiment() is not None:
             raise _Ineligible("an experiment is active")
         tasks = ledger.list_tasks(project=project)
-        runs = ledger.list_runs(project=project)
         automatic_tasks: dict[str, set[float]] = {}
         for task in tasks:
             _record_automatic_queue(
                 automatic_tasks, task["task_id"], _snapshot_frontmatter(task["snapshot"])
             )
+        unfinished_task_ids = {
+            task["task_id"]
+            for task in tasks
+            if task["status"] in {"queued", "running", "resuming", "awaiting_approval"}
+        }
+        # A worker can mark a task running before it writes the run's snapshot.
+        if not unfinished_task_ids.isdisjoint(automatic_tasks):
+            raise _Ineligible("another automatic task is unfinished")
+        runs = ledger.list_runs(project=project)
         automatic_runs = []
         for run in runs:
             run_id = run["run_id"]
@@ -389,12 +397,9 @@ def _ledger_check(ledger: Ledger, project: str, data_dir: Path, settings: dict[s
                 if not terminal:
                     raise _Ineligible("another automatic task is unfinished")
                 automatic_runs.append(run_id)
-        marked_tasks = [task for task in tasks if task["task_id"] in automatic_tasks]
-        if any(
-            task["status"] in {"queued", "running", "resuming", "awaiting_approval"}
-            for task in marked_tasks
-        ):
+        if not unfinished_task_ids.isdisjoint(automatic_tasks):
             raise _Ineligible("another automatic task is unfinished")
+        marked_tasks = [task for task in tasks if task["task_id"] in automatic_tasks]
         weekly_tasks = set()
         for task in marked_tasks:
             task_id, queued_at = task["task_id"], task["queued_at"]

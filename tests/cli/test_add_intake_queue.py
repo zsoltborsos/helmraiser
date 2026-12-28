@@ -3272,10 +3272,9 @@ class TestCoChangeRules:
         assert ledger.get_task(spec.task_id) == before
         assert ledger.get_run("holder") == run_before
 
-    @pytest.mark.parametrize("approve", [False, True])
     @pytest.mark.parametrize("failure", ["locked", "interrupted", "kept-owner-edit", "committed"])
     def test_intake_restores_file_only_if_ledger_save_did_not_commit_and_file_is_unchanged(
-        self, task, data_dir, ledger, monkeypatch, approve, failure
+        self, task, data_dir, ledger, monkeypatch, failure
     ):
         original = task.read_bytes().replace(b"\n", b"\r\n")
         task.write_bytes(original)
@@ -3286,7 +3285,7 @@ class TestCoChangeRules:
             spec,
             config=DEFAULT_CONFIG,
             data_dir=data_dir,
-            approve=approve,
+            approve=True,
             adapter=None,
             model=None,
         )

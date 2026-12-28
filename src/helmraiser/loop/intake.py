@@ -52,6 +52,7 @@ from helmraiser.task.loader import (
     profile_models,
     render_task,
     spec_to_frontmatter,
+    write_task,
 )
 from helmraiser.task.model import ISOLATIONS, RISKS, ModelSpec, TaskSpec, VerifyStep, project_slug
 from helmraiser.task.project import (
@@ -1202,11 +1203,11 @@ def queue(
         spec = replace(
             spec, extra={key: value for key, value in spec.extra.items() if key != "queued_by"}
         )
-        document = render_task(spec)
         if not _task_file_matches(spec.source_path, source_bytes):
             return stale_task_file(matches)
+        write_task(spec, spec.source_path)
         try:
-            key = _save_task_document(spec, ledger, document, source_bytes)
+            key = ledger.upsert_task(spec, spec.source_path.read_text(encoding="utf-8"))
         except TaskActive as exc:
             return Refused(str(exc), notes=advisories)
         return Queued(key, spec, notes + advisories, 0, [], [])

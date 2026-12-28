@@ -702,8 +702,9 @@ session that queues the task owns its review. The option also works with `--prop
 and editor-based intake; an intake-model proposal cannot set or change the origin.
 When manual intake queues a task or `intake --propose` saves a draft, it removes any
 `queued_by` marker from the file and ledger snapshot. Earlier runs' snapshots do not change.
-If the ledger save fails or is interrupted, intake restores the original file only if no one
-has changed what intake wrote and the ledger does not already hold the new document.
+When queueing a task, if the ledger save fails or is interrupted, intake restores the original
+file only if no one has changed what intake wrote and the ledger does not already hold the new
+document. A failed `intake --propose` ledger save leaves the proposal in the file.
 If the task file already has a valid acceptance block, intake does not ask the model.
 Only when intake asks the model for an acceptance block does it also ask for a risk
 assessment. The model is told to propose `risk: high` for authentication and permissions,

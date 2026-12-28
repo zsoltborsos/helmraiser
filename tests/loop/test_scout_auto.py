@@ -453,6 +453,7 @@ def ledger_check(c):
     [
         "experiment",
         "queued",
+        "running-without-snapshot",
         "manual-queued",
         "manual-running",
         "manual-resuming",
@@ -476,6 +477,10 @@ def test_experiment_and_unfinished_gates(eligible_draft, scenario):
         assert_refused(c, "an experiment is active")
     elif scenario == "queued":
         history_task(c, "queued", status="queued")
+        assert_refused(c, "another automatic task is unfinished")
+    elif scenario == "running-without-snapshot":
+        task = history_task(c, "running", status="running")
+        history_run(c, task, "started", status="running", write=False)
         assert_refused(c, "another automatic task is unfinished")
     elif scenario.startswith("manual-"):
         status = scenario.removeprefix("manual-")

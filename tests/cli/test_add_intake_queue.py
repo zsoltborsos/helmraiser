@@ -6,6 +6,7 @@ import copy
 import json
 import re
 import shutil
+import sqlite3
 import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -3270,6 +3271,62 @@ class TestCoChangeRules:
         assert task.read_bytes() == source
         assert ledger.get_task(spec.task_id) == before
         assert ledger.get_run("holder") == run_before
+
+    @pytest.mark.parametrize("approve", [False, True])
+    @pytest.mark.parametrize("failure", ["locked", "interrupted", "kept-owner-edit", "committed"])
+    def test_intake_restores_file_only_if_ledger_save_did_not_commit_and_file_is_unchanged(
+        self, task, data_dir, ledger, monkeypatch, approve, failure
+    ):
+        original = task.read_bytes().replace(b"\n", b"\r\n")
+        task.write_bytes(original)
+        spec = parse_task(original.decode(), task, DEFAULT_CONFIG)
+        ledger.upsert_task(spec, original.decode())
+        before = ledger.get_task(spec.task_id)
+        prepared = intake_logic.prepare(
+            spec,
+            config=DEFAULT_CONFIG,
+            data_dir=data_dir,
+            approve=approve,
+            adapter=None,
+            model=None,
+        )
+        assert isinstance(prepared, intake_logic.Prepared)
+        real_upsert = ledger.upsert_task
+        owner_edit = original + b"\r\nOwner edited the task.\r\n"
+        error = (
+            KeyboardInterrupt()
+            if failure in {"interrupted", "committed"}
+            else (sqlite3.OperationalError("database is locked"))
+        )
+        written = None
+
+        def fail_save(new_spec, document):
+            nonlocal written
+            written = document.encode()
+            assert task.read_bytes() == written and written != original
+            if failure == "committed":
+                real_upsert(new_spec, document)
+            elif failure == "kept-owner-edit":
+                task.write_bytes(owner_edit)
+            elif failure == "interrupted":
+                with ledger._write() as conn:
+                    conn.execute(
+                        "UPDATE tasks SET snapshot = ? WHERE task_id = ?",
+                        (document, new_spec.task_id),
+                    )
+                    raise error
+            raise error
+
+        monkeypatch.setattr(ledger, "upsert_task", fail_save)
+        with pytest.raises(type(error)) as raised:
+            intake_logic.queue(prepared, ledger, config=DEFAULT_CONFIG)
+        assert raised.value is error
+        if failure == "committed":
+            assert task.read_bytes() == written
+            assert ledger.get_task(spec.task_id)["snapshot"].encode() == written
+        else:
+            assert task.read_bytes() == (owner_edit if failure == "kept-owner-edit" else original)
+            assert ledger.get_task(spec.task_id) == before
 
     @pytest.mark.parametrize("already_queued", [False, True])
     def test_stale_file_refusal_keeps_warnings_without_claiming_additions(

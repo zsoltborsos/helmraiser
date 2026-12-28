@@ -13,8 +13,6 @@ from pathlib import Path, PurePosixPath
 from time import time
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from markdown_it import MarkdownIt
-
 from helmraiser.config import load_config, scout_auto_queue_enabled
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
 from helmraiser.ledger.rundir import RunDir
@@ -34,18 +32,16 @@ from helmraiser.loop.scout_state import (
     configured_paused_projects,
     draft_staleness,
 )
-from helmraiser.loop.spend import caps_enforcement, never_startable
+from helmraiser.loop.spend import WEEK_SECONDS, caps_enforcement, never_startable
 from helmraiser.project_notes import inside_without_symlinks, read_project_notes
 from helmraiser.task.loader import TaskLoadError, parse_task
 from helmraiser.task.model import TaskSpec, VerifyStep
 from helmraiser.task.project import load_project_defaults
-from helmraiser.task.structural import is_test_file
+from helmraiser.task.structural import _RELATED_SOURCE_SUFFIXES, is_test_file
 from helmraiser.utils.markdown import parse_frontmatter
 
 if TYPE_CHECKING:
     from helmraiser.loop.scout import ScoutOutcome
-
-_WEEK = 7 * 86400
 
 _DOC_EXCLUDED_NAMES = {
     "tasks.md",
@@ -54,9 +50,10 @@ _DOC_EXCLUDED_NAMES = {
     "known-issues.md",
     "agents.md",
     "claude.md",
+    "claude.local.md",
     "skill.md",
 }
-_DOC_EXCLUDED_DIRS = {"skills", ".claude", ".github"}
+_DOC_EXCLUDED_DIRS = {"skills", ".claude", ".pi", ".helmraiser", ".github"}
 _STALE = "draft files changed since the scout"
 _UNKNOWN_BASE = "could not verify files at the scout commit and current base"
 _CHANGED_DRAFT = "draft changed since triage started"
@@ -64,6 +61,20 @@ _CHANGED_DRAFT = "draft changed since triage started"
 
 class _Ineligible(Exception):
     """A refusal safe to show to the person deciding on a draft."""
+
+
+def _has_direction_heading(text: str) -> bool:
+    fence = ""
+    for line in text.splitlines():
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        elif re.match(r"^ {0,3}#{1,6}[ \t]+Direction", line):
+            return True
+    return False
 
 
 def _project_check(repo: Path, ledger: Ledger, config: dict[str, Any]) -> dict[str, Any]:
@@ -82,15 +93,8 @@ def _project_check(repo: Path, ledger: Ledger, config: dict[str, Any]) -> dict[s
     if ledger.is_paused() is not None:
         raise _Ineligible("queue is paused")
     notes = read_project_notes(repo)
-    if notes is not None and not notes.truncated:
-        tokens = MarkdownIt("commonmark").parse(notes.text)
-        if any(
-            token.type == "heading_open"
-            and token.level == 0
-            and content.content.startswith("Direction")
-            for token, content in zip(tokens, tokens[1:], strict=False)
-        ):
-            return settings
+    if notes is not None and not notes.truncated and _has_direction_heading(notes.text):
+        return settings
     raise _Ineligible("project notes have no readable Direction heading")
 
 
@@ -159,18 +163,23 @@ def _literal_path(path: str) -> bool:
 
 def _path_check(repo: Path, lens: str, commit: str, paths: tuple[str, ...] | None) -> None:
     if not paths or not all(_literal_path(path) for path in paths):
-        raise _Ineligible("scope must contain only literal file paths")
+        raise _Ineligible("declared paths must contain only literal file paths")
     for path in paths:
         file = PurePosixPath(path)
-        if lens == "tests" and not is_test_file(file.name):
-            raise _Ineligible("test draft scope contains a non-test file")
+        if lens == "tests" and (
+            not is_test_file(file.name) or file.suffix not in _RELATED_SOURCE_SUFFIXES
+        ):
+            raise _Ineligible("test draft paths include a non-test file")
         if lens == "docs" and (
             file.suffix.lower() not in (".md", ".markdown")
             or file.name.lower() in _DOC_EXCLUDED_NAMES
             or any(part.lower() in _DOC_EXCLUDED_DIRS for part in file.parts[:-1])
         ):
-            raise _Ineligible("document draft scope contains an ineligible file")
-    _require_base_files(repo, commit, paths)
+            raise _Ineligible("document draft paths include an ineligible file")
+    if not _all_regular_at_commit(repo, commit, paths):
+        raise _Ineligible(
+            "declared paths include a path that was not a regular file at the scout commit"
+        )
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -186,7 +195,7 @@ def _git(repo: Path, *args: str) -> bytes:
         raise _Ineligible(_UNKNOWN_BASE) from exc
 
 
-def _require_base_files(repo: Path, commit: str, paths: tuple[str, ...]) -> None:
+def _all_regular_at_commit(repo: Path, commit: str, paths: tuple[str, ...]) -> bool:
     if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
         raise _Ineligible(_UNKNOWN_BASE)
     entries = _git(repo, "ls-tree", "-z", "--full-tree", f"{commit}^{{commit}}", "--", *paths)
@@ -195,8 +204,7 @@ def _require_base_files(repo: Path, commit: str, paths: tuple[str, ...]) -> None
         mode, _, name = entry.partition(b"\t")
         if mode.startswith((b"100644 blob ", b"100755 blob ")):
             regular.add(os.fsdecode(name))
-    if not regular.issuperset(paths):
-        raise _Ineligible("scope includes a path that was not a regular file at the scout commit")
+    return regular.issuperset(paths)
 
 
 def _size_risk_check(spec: TaskSpec) -> None:
@@ -233,8 +241,9 @@ def _staleness_check(ledger: Ledger, draft: _Draft, base: str, paths: tuple[str,
                 raise _Ineligible("could not verify the draft's citations")
             premise.add(entry)
     repo = draft.spec.project
-    if cited_only := premise.difference(paths):
-        _require_base_files(repo, draft.commit, tuple(sorted(cited_only)))
+    cited_only = tuple(sorted(premise.difference(paths)))
+    if cited_only and not _all_regular_at_commit(repo, draft.commit, cited_only):
+        raise _Ineligible("a cited path was not a regular file at the scout commit")
     stale = draft_staleness(ledger, draft.spec.task_id)
     if stale is None:
         raise _Ineligible(_UNKNOWN_BASE)
@@ -283,11 +292,11 @@ def _snapshot_frontmatter(text: str) -> dict[str, Any]:
 
 def _run_frontmatter(data_dir: Path, run_id: str) -> dict[str, Any]:
     path = RunDir(run_id, data_dir).task_md
-    if not path.is_file() or path.is_symlink():
-        raise _Ineligible("could not read run task snapshot for weekly limits")
     try:
+        if not path.is_file() or path.is_symlink():
+            raise _Ineligible("not a regular run snapshot")
         return _snapshot_frontmatter(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError) as exc:
+    except (OSError, UnicodeError, _Ineligible) as exc:
         raise _Ineligible("could not read run task snapshot for weekly limits") from exc
 
 
@@ -330,9 +339,22 @@ def _bad_run(ledger: Ledger, run_id: str, oldest: float, now: float) -> bool:
     return False
 
 
+def _has_weekly_event(ledger: Ledger, run_id: str, oldest: float, now: float) -> bool:
+    # Only existence matters. Don't load or decode the run's entire event history.
+    return (
+        ledger._get_conn()
+        .execute(
+            "SELECT 1 FROM run_events WHERE run_id = ? AND ts BETWEEN ? AND ? LIMIT 1",
+            (run_id, oldest, now),
+        )
+        .fetchone()
+        is not None
+    )
+
+
 def _ledger_check(ledger: Ledger, project: str, data_dir: Path, settings: dict[str, Any]) -> None:
     now = time()
-    oldest = now - _WEEK
+    oldest = now - WEEK_SECONDS
     with ledger.read_snapshot():
         if ledger.active_experiment() is not None:
             raise _Ineligible("an experiment is active")
@@ -345,12 +367,18 @@ def _ledger_check(ledger: Ledger, project: str, data_dir: Path, settings: dict[s
             )
         automatic_runs = []
         for run in runs:
-            if _record_automatic_queue(
-                automatic_tasks, run["task_id"], _run_frontmatter(data_dir, run["run_id"])
-            ):
-                if run["status"] not in TERMINAL_RUN_STATUSES:
+            run_id = run["run_id"]
+            terminal = run["status"] in TERMINAL_RUN_STATUSES
+            try:
+                frontmatter = _run_frontmatter(data_dir, run_id)
+            except _Ineligible:
+                if not terminal or _has_weekly_event(ledger, run_id, oldest, now):
+                    raise
+                continue
+            if _record_automatic_queue(automatic_tasks, run["task_id"], frontmatter):
+                if not terminal:
                     raise _Ineligible("another automatic task is unfinished")
-                automatic_runs.append(run["run_id"])
+                automatic_runs.append(run_id)
         marked_tasks = [task for task in tasks if task["task_id"] in automatic_tasks]
         if any(
             task["status"] in {"queued", "running", "resuming", "awaiting_approval"}
@@ -461,7 +489,7 @@ def _queue_one(
     _staleness_check(ledger, draft, base, paths or ())
     _ledger_check(ledger, str(repo), data_dir, settings)
     if isinstance(prepared, Refused) or isinstance(scope, Refused):
-        raise _Ineligible("draft does not have a valid acceptance block or queue scope")
+        raise _Ineligible("draft does not have a valid acceptance block or declared paths")
     if prepared.source_text != draft.text:
         raise _Ineligible(_CHANGED_DRAFT)
     indexes = _proof_indexes(spec, draft.lens)

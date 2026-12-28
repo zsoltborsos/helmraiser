@@ -37,13 +37,27 @@ FILES = (
     "tests/conftest.py",
     "tests/mocks/fake_pi.py",
     "tests/test_dir.py/test_git.py",
+    "tsconfig.spec.json",
+    ".env.test.local",
+    "api.spec.md",
+)
+EXCLUDED_DOCS = (
+    "docs/Tasks.md",
+    "docs/Current_State.md",
+    "docs/STATUS.md",
+    "docs/known-issues.md",
     "docs/AGENTS.md",
+    "docs/CLAUDE.md",
+    "docs/CLAUDE.local.md",
+    "docs/SKILL.md",
     "docs/Skills/usage.md",
     "docs/.claude/usage.md",
+    "docs/.pi/usage.md",
+    "docs/.helmraiser/usage.md",
     "docs/.github/usage.md",
-    "docs/Current_State.md",
 )
 NOW = 2_000_000_000.0
+WEEK = 7 * 86400
 
 
 def git(repo, *args):
@@ -194,7 +208,7 @@ def eligible_draft(tmp_path, monkeypatch, request):
     git(repo, "init", "-q", "-b", "main")
     git(repo, "config", "user.name", "Test")
     git(repo, "config", "user.email", "test@example.invalid")
-    for name in (*FILES, BRACKET_TEST):
+    for name in (*FILES, *EXCLUDED_DOCS, BRACKET_TEST):
         path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("original\n")
@@ -246,6 +260,7 @@ def assert_refused(c, reason, *, checks=()):
             for case in (
                 "notes-missing",
                 "paragraph",
+                "other-heading",
                 "fence",
                 "notes-link",
                 "truncated",
@@ -261,10 +276,11 @@ def assert_refused(c, reason, *, checks=()):
         ("source-link", "draft source is not a regular file"),
         ("gap", "test draft is not labelled False picture:"),
         *(
-            (case, "test draft scope contains a non-test file")
-            for case in ("production", "conftest", "mock")
+            (case, "test draft paths include a non-test file")
+            for case in ("production", "conftest", "mock", "json-spec", "env-test", "markdown-spec")
         ),
-        ("glob", "scope must contain only literal file paths"),
+        ("glob", "declared paths must contain only literal file paths"),
+        ("missing-citation", "a cited path was not a regular file at the scout commit"),
         ("size", "draft is not size S"),
         ("risk-high", "draft does not explicitly have normal risk"),
         ("risk-missing", "draft does not explicitly have normal risk"),
@@ -293,10 +309,11 @@ def test_cheap_draft_gates(eligible_draft, scenario, reason):
         c.ledger.pause_queue("paused by owner")
     elif scenario == "notes-missing":
         c.notes.unlink()
-    elif scenario in {"paragraph", "fence", "truncated", "invalid-notes"}:
+    elif scenario in {"paragraph", "other-heading", "fence", "truncated", "invalid-notes"}:
         c.notes.write_bytes(
             {
                 "paragraph": b"Direction is not a heading.\n",
+                "other-heading": b"## No Direction yet\n",
                 "fence": b"~~~~md\n## Direction\n~~~~\n",
                 "truncated": b"# Direction\n" + b"x" * 8192,
                 "invalid-notes": b"# Direction\n\xff",
@@ -349,6 +366,12 @@ def test_cheap_draft_gates(eligible_draft, scenario, reason):
                     "UPDATE scout_drafts SET candidate = ? WHERE task_id = ?",
                     ('{"files":["docs/guide.md"],"evidence":["widget.py:1"]}', c.task_id),
                 )
+    elif scenario == "missing-citation":
+        with c.ledger._write() as conn:
+            conn.execute(
+                "UPDATE scout_drafts SET candidate = ? WHERE task_id = ?",
+                (json.dumps({"files": [TEST], "evidence": ["missing.py:1"]}), c.task_id),
+            )
     elif scenario == "unavailable-commit":
         with c.ledger._write() as conn:
             conn.execute("UPDATE scouts SET head_commit = ? WHERE id = ?", ("a" * 40, c.scout))
@@ -357,6 +380,9 @@ def test_cheap_draft_gates(eligible_draft, scenario, reason):
             "production": CITED,
             "conftest": "tests/conftest.py",
             "mock": "tests/mocks/fake_pi.py",
+            "json-spec": "tsconfig.spec.json",
+            "env-test": ".env.test.local",
+            "markdown-spec": "api.spec.md",
             "glob": "tests/test_*.py",
             "missing": "tests/test_missing.py",
             "directory": "tests/test_dir.py",
@@ -367,12 +393,12 @@ def test_cheap_draft_gates(eligible_draft, scenario, reason):
 
 
 @pytest.mark.parametrize("eligible_draft", ["docs"], indirect=True)
-@pytest.mark.parametrize("path", [*FILES[6:], None])
+@pytest.mark.parametrize("path", [*EXCLUDED_DOCS, None])
 def test_document_scope_and_opt_in(eligible_draft, path):
     c = eligible_draft
     if path:
         c.amend(paths=[DOC, path])
-        reason = "document draft scope contains an ineligible file"
+        reason = "document draft paths include an ineligible file"
     else:
         c.settings["kinds"] = ["tests"]
         reason = "draft kind is not enabled"
@@ -433,7 +459,6 @@ def ledger_check(c):
         "plan",
         "scope",
         "merge",
-        "unreadable",
     ],
 )
 def test_experiment_and_unfinished_gates(eligible_draft, scenario):
@@ -460,27 +485,44 @@ def test_experiment_and_unfinished_gates(eligible_draft, scenario):
         # The run snapshot, not the current task snapshot, identifies this run.
         task = history_task(c, "older", automatic=False)
         status = "awaiting_approval" if scenario in {"plan", "scope", "merge"} else scenario
-        if scenario == "unreadable":
-            history_run(c, task, "missing-snapshot", write=False)
-            assert_refused(c, "could not read run task snapshot for weekly limits")
-        else:
-            run_id = history_run(c, task, "unfinished", status=status)
-            if status == "awaiting_approval":
-                c.ledger.record_approval(run_id, scenario, "pending")
-            assert_refused(c, "another automatic task is unfinished")
+        run_id = history_run(c, task, "unfinished", status=status)
+        if status == "awaiting_approval":
+            c.ledger.record_approval(run_id, scenario, "pending")
+        assert_refused(c, "another automatic task is unfinished")
+
+
+@pytest.mark.parametrize("snapshot", ["missing", "malformed"])
+@pytest.mark.parametrize("state", ["terminal-old", "terminal-recent-event", "running"])
+def test_unreadable_run_snapshot_only_blocks_relevant_runs(eligible_draft, snapshot, state):
+    c = eligible_draft
+    c.clock.now = NOW - WEEK - 1
+    task = history_task(c, "old-task", automatic=False)
+    status = "running" if state == "running" else "failed"
+    run = history_run(c, task, "old-run", status=status, write=snapshot != "missing")
+    if snapshot == "malformed":
+        RunDir(run, c.data_dir).task_md.write_text("---\nid: [\n---\n")
+    c.ledger.append_event(run, "helmraiser", "run_start", {})
+    if state == "terminal-recent-event":
+        c.clock.now = NOW - WEEK
+        c.ledger.append_event(run, "helmraiser", "review_verdict", {})
+    if state == "terminal-old":
+        assert c.auto_queue() == [{"task_id": c.task_id, "queued": True, "reason": "queued"}]
+        assert c.checks == ["HEAD"]
+    else:
+        assert_refused(c, "could not read run task snapshot for weekly limits")
 
 
 @pytest.mark.parametrize("limit, first, second, under", [(15, 8, 7, 6.9), (0.8, 0.1, 0.7, 0.69)])
 def test_weekly_limits(eligible_draft, limit, first, second, under):
     c = eligible_draft
     c.settings["max_cost_usd_per_week"] = limit
-    c.clock.now = NOW - scout_auto._WEEK - 1
+    c.clock.now = NOW - WEEK - 1
     old = history_task(c, "expired")
     history_run(c, old, "old", cost=99)
     c.clock.now = NOW + 1
     future = history_task(c, "future")
     history_run(c, future, "future", cost=99)
-    c.clock.now = NOW - scout_auto._WEEK
+    c.clock.now = NOW - WEEK
     manual = history_task(c, "manual", automatic=False)
     history_run(c, manual, "manual", cost=99, automatic=False)
     other = history_task(c, "other", project=c.repo.parent / "other")
@@ -527,10 +569,24 @@ def test_weekly_limit_recovers_queue_time_after_delayed_check(eligible_draft, mo
     assert c.ledger.get_task(task)["queued_at"] is None
 
     # Preparation is outside the window, but the queue time is still on its boundary.
-    c.clock.now += scout_auto._WEEK
+    c.clock.now += WEEK
     assert_refused(c, "weekly task limit reached (1 of 1)", checks=("HEAD",))
     c.clock.now += 1
     ledger_check(c)
+
+    row = c.ledger.get_task(task)
+    spec = parse_task(row["snapshot"], Path(row["source_path"]), c.config)
+    proposal = intake.prepare(
+        spec, config=c.config, data_dir=c.data_dir, approve=False, adapter=None, model=None
+    )
+    assert isinstance(proposal, intake.Prepared)
+    assert isinstance(intake.queue(proposal, c.ledger, config=c.config), intake.Queued)
+    draft = c.ledger.get_task(task)
+    assert draft["status"] == "draft" and draft["queued_at"] is None
+    assert draft["snapshot"] == spec.source_path.read_text()
+    fm = parse_frontmatter(draft["snapshot"])["frontmatter"]
+    assert "queued_by" not in fm and "approved_at" not in fm.get("intake", {})
+    assert c.auto_queue() == [{"task_id": c.task_id, "queued": True, "reason": "queued"}]
 
 
 @pytest.mark.parametrize(
@@ -546,7 +602,7 @@ def test_weekly_limit_recovers_queue_time_after_delayed_check(eligible_draft, mo
 def test_weekly_limits_recover_cleared_queue_date(eligible_draft, history, cap, reason):
     c = eligible_draft
     c.settings[cap] = 1
-    c.clock.now = NOW - scout_auto._WEEK - 1 if history == "expired" else NOW - 60
+    c.clock.now = NOW - WEEK - 1 if history == "expired" else NOW - 60
     stamp = datetime.fromtimestamp(c.clock.now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     task = history_task(c, "removed-from-queue", status="queued")
     c.clock.now = NOW - 5  # A run can start much later than its task queued.
@@ -570,6 +626,8 @@ def test_weekly_limits_recover_cleared_queue_date(eligible_draft, history, cap, 
     [
         "failed-then-retried",
         "rejected",
+        "rejected-then-requeued",
+        "expired-rejection",
         "feedback",
         "rebase",
         "rebase-with-feedback",
@@ -582,21 +640,30 @@ def test_weekly_limits_recover_cleared_queue_date(eligible_draft, history, cap, 
 def test_bad_run_history(eligible_draft, outcome):
     c = eligible_draft
     # Bad outcomes use event time, not the task's queue date.
-    c.clock.now = NOW - scout_auto._WEEK - 10
+    c.clock.now = NOW - WEEK - 10
     task = history_task(c, "old-task", automatic=outcome != "manual")
     first = history_run(c, task, "failed", status="failed")
     second = history_run(c, task, "later", automatic=outcome != "manual")
-    c.clock.now = NOW - scout_auto._WEEK
+    c.clock.now = NOW - WEEK
     c.ledger.append_event(first, "helmraiser", "run_end", {"status": "failed"})
     c.ledger.record_approval(first, "merge", "rejected")
     ledger_check(c)  # Two bad signals from one run still leave one slot.
     c.clock.now = (
         NOW
-        if outcome not in {"expired", "future"}
-        else (NOW - scout_auto._WEEK - 1 if outcome == "expired" else NOW + 1)
+        if outcome not in {"expired", "expired-rejection", "future"}
+        else (NOW + 1 if outcome == "future" else NOW - WEEK - 1)
     )
-    if outcome == "rejected":
+    if outcome in {"rejected", "rejected-then-requeued", "expired-rejection"}:
         c.ledger.record_approval(second, "merge", "rejected")
+        if outcome == "rejected-then-requeued":
+            row = c.ledger.get_task(task)
+            source = Path(row["source_path"])
+            doc = parse_frontmatter(row["snapshot"])
+            doc["frontmatter"].pop("queued_by")
+            text = serialize_frontmatter(doc["frontmatter"], doc["body"])
+            source.write_text(text)
+            c.ledger.upsert_task(parse_task(text, source, c.config), text)
+            c.ledger.set_task_status(task, "landed")
     elif outcome in {"feedback", "rebase", "rebase-with-feedback"}:
         c.ledger.append_event(
             second,
@@ -618,7 +685,13 @@ def test_bad_run_history(eligible_draft, outcome):
                 "status": "aborted" if outcome == "aborted" else "failed",
             },
         )
-    if outcome in {"failed-then-retried", "rejected", "feedback", "rebase-with-feedback"}:
+    if outcome in {
+        "failed-then-retried",
+        "rejected",
+        "rejected-then-requeued",
+        "feedback",
+        "rebase-with-feedback",
+    }:
         assert_refused(c, "weekly bad run limit reached (2 of 2)")
     else:
         assert c.auto_queue() == [{"task_id": c.task_id, "queued": True, "reason": "queued"}]
@@ -784,21 +857,23 @@ def test_document_cannot_add_test_through_intake(eligible_draft, monkeypatch, wh
         monkeypatch.setattr(scout_auto, "queue", queue_with_new_scope)
     assert_refused(
         c,
-        "document draft scope contains an ineligible file",
+        "document draft paths include an ineligible file",
         checks=("HEAD",) if when == "before-save" else (),
     )
 
 
 @pytest.mark.parametrize(
-    "scenario, reason",
+    "eligible_draft, scenario, reason",
     [
-        ("base", "base moved during the acceptance check"),
-        ("other-automatic", "another automatic task is unfinished"),
-        ("edited", "draft changed since triage started"),
-        ("opted-out", "project is not enabled for automatic queueing"),
-        ("settings-error", "could not read automatic queue settings"),
-        ("overwritten-verdict", "left for a person"),
+        ("tests", "base", "base moved during the acceptance check"),
+        ("tests", "other-automatic", "another automatic task is unfinished"),
+        ("tests", "edited", "draft changed since triage started"),
+        ("tests", "opted-out", "project is not enabled for automatic queueing"),
+        ("docs", "docs-disabled", "draft kind is not enabled for automatic queueing"),
+        ("tests", "settings-error", "could not read automatic queue settings"),
+        ("tests", "overwritten-verdict", "left for a person"),
     ],
+    indirect=["eligible_draft"],
 )
 def test_rechecks_before_save(eligible_draft, monkeypatch, scenario, reason):
     c = eligible_draft
@@ -817,6 +892,8 @@ def test_rechecks_before_save(eligible_draft, monkeypatch, scenario, reason):
             owner_version = c.path.read_bytes(), c.row
         elif scenario == "opted-out":
             c.settings["projects"] = []
+        elif scenario == "docs-disabled":
+            c.settings["kinds"] = ["tests"]
         elif scenario == "settings-error":
 
             def invalid_config():

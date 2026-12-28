@@ -52,7 +52,6 @@ from helmraiser.task.loader import (
     profile_models,
     render_task,
     spec_to_frontmatter,
-    write_task,
 )
 from helmraiser.task.model import ISOLATIONS, RISKS, ModelSpec, TaskSpec, VerifyStep, project_slug
 from helmraiser.task.project import (
@@ -1145,6 +1144,23 @@ def _task_file_matches(path: Path, expected: bytes) -> bool:
         return False
 
 
+def _save_task_document(spec: TaskSpec, ledger: Ledger, document: str, original: bytes) -> str:
+    path = spec.source_path
+    written = document.encode("utf-8")
+    try:
+        path.write_bytes(written)
+        return ledger.upsert_task(spec, document)
+    except BaseException:
+        # An interruption may leave an uncommitted transaction on this connection.
+        # Reopen before checking whether the ledger actually saved the new document.
+        with suppress(Exception):
+            ledger.close()
+            row = ledger.get_task(spec.task_id)
+            if (row is None or row["snapshot"] != document) and _task_file_matches(path, written):
+                path.write_bytes(original)
+        raise
+
+
 def queue(
     prepared: Prepared,
     ledger: Ledger,
@@ -1183,11 +1199,14 @@ def queue(
     if spec.status == "draft":
         matches = prepared.co_change_matches()
         _, advisories = _select_co_change(matches, [], eligible=False)
+        spec = replace(
+            spec, extra={key: value for key, value in spec.extra.items() if key != "queued_by"}
+        )
+        document = render_task(spec)
         if not _task_file_matches(spec.source_path, source_bytes):
             return stale_task_file(matches)
-        write_task(spec, spec.source_path)
         try:
-            key = ledger.upsert_task(spec, spec.source_path.read_text(encoding="utf-8"))
+            key = _save_task_document(spec, ledger, document, source_bytes)
         except TaskActive as exc:
             return Refused(str(exc), notes=advisories)
         return Queued(key, spec, notes + advisories, 0, [], [])
@@ -1211,15 +1230,11 @@ def queue(
         }
     spec = replace(spec, extra=extra)
     document = render_task(spec)
-    document_bytes = document.encode("utf-8")
     if not _task_file_matches(spec.source_path, source_bytes):
         return stale_task_file(scope.matches, scope.warnings)
-    spec.source_path.write_bytes(document_bytes)
     try:
-        key = ledger.upsert_task(spec, document)
+        key = _save_task_document(spec, ledger, document, source_bytes)
     except TaskActive as exc:
-        if _task_file_matches(spec.source_path, document_bytes):
-            spec.source_path.write_bytes(source_bytes)
         _, advisories = _select_co_change(scope.matches, [], eligible=False)
         return Refused(str(exc), check=prepared.check, notes=advisories)
     return Queued(

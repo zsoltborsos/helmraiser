@@ -334,6 +334,11 @@ def test_prompt_history_excludes_ids_already_selected_for_judging(ledger, tmp_pa
         ("landed", "queued_by: helmraiser\n", None),
         (
             "dropped",
+            "dropped_at: 60\ndrop_reason: 123\n",
+            {"decision": "drop", "drop_class": None, "reason": None, "decided_at": 60.0},
+        ),
+        (
+            "dropped",
             "queued_by: helmraiser\ndropped_at: 60\ndrop_reason: 123\n",
             {"decision": "drop", "drop_class": None, "reason": None, "decided_at": 60.0},
         ),

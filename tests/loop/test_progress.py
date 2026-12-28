@@ -516,6 +516,12 @@ def test_progress_triage_agreement_is_all_time_and_aggregate_only(
     reported = _seed_task(
         ledger, tmp_project, "reported", source="scout", status="reported", reported_at=old_time
     )
+    reported_2 = _seed_task(
+        ledger, tmp_project, "reported-2", source="scout", status="reported", reported_at=old_time
+    )
+    reported_3 = _seed_task(
+        ledger, tmp_project, "reported-3", source="scout", status="reported", reported_at=old_time
+    )
     dropped = _seed_task(
         ledger,
         tmp_project,
@@ -528,10 +534,25 @@ def test_progress_triage_agreement_is_all_time_and_aggregate_only(
     queued = _seed_task(
         ledger, tmp_project, "queued", source="scout", status="queued", queued_at=OLD, size="M"
     )
+    queued_2 = _seed_task(
+        ledger, tmp_project, "queued-2", source="scout", status="queued", queued_at=OLD, size="M"
+    )
     future = _seed_task(ledger, tmp_project, "future", source="scout", status="reported")
     other = _seed_task(ledger, other_project, "reported", source="scout", status="reported")
     for tag, project, timestamp, verdicts in (
-        ("old", tmp_project, OLD, [(reported, "report"), (dropped, "queue"), (queued, "report")]),
+        (
+            "old",
+            tmp_project,
+            OLD,
+            [
+                (reported, "report"),
+                (reported_2, "report"),
+                (reported_3, "report"),
+                (dropped, "queue"),
+                (queued, "report"),
+                (queued_2, "report"),
+            ],
+        ),
         ("future", tmp_project, NOW + 1, [(future, "report")]),
         ("other", other_project, OLD, [(other, "report")]),
     ):
@@ -570,11 +591,13 @@ def test_progress_triage_agreement_is_all_time_and_aggregate_only(
     subdir = tmp_project / "subdir"
     subdir.mkdir()
     data = build_progress(ledger, subdir, now=NOW)
-    assert data["triage"] == {
-        "decided": 2,
-        "agreed": 1,
-        "agreement_rate": 0.5,
-        "gate_held": 1,
+    triage = data["triage"]
+    assert triage["agreed"] == 3, "progress agreed count must count matching decisions"
+    assert triage == {
+        "decided": 4,
+        "agreed": 3,
+        "agreement_rate": 0.75,
+        "gate_held": 2,
         "queue_on_wrong": 1,
     }
     assert data["headline"]["triage_sessions"] == 0
@@ -582,7 +605,7 @@ def test_progress_triage_agreement_is_all_time_and_aggregate_only(
     text = render_progress(data)
     assert text.splitlines()[-2:] == [
         "Triage",
-        "Triage agreement to date: 1/2 (50.0%); gate held: 1; queue on wrong: 1",
+        "Triage agreement to date: 3/4 (75.0%); gate held: 2; queue on wrong: 1",
     ]
     assert shadow_reason not in str(data)
     assert shadow_reason not in text

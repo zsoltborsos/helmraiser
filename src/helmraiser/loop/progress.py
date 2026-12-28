@@ -134,6 +134,14 @@ def _source(frontmatter: dict[str, Any]) -> str:
     return "manual"
 
 
+def _run_source(ledger_source: str, declaration: dict[str, Any] | None) -> str:
+    """Keep ledger attribution unless the run and task disagree about automatic queueing."""
+    if not declaration:
+        return ledger_source
+    run_source = _source(declaration)
+    return run_source if "auto" in (run_source, ledger_source) else ledger_source
+
+
 def _goal(body: str) -> str:
     heading = re.search(r"(?m)^##[ \t]+Goal[ \t]*\r?$", body)
     if heading is None:
@@ -721,8 +729,8 @@ def build_progress(
             task_data = tasks.get(task_id) or {"title": task_id, "source": "manual", "why": ""}
             run_tasks[run_id] = task_data
             queued_at = task_data.get("queued_at")
-            # Re-intake can keep the original timestamp. Its first run, not the
-            # latest task edit or retry, identifies who queued it.
+            # Re-intake can keep the original timestamp. Check its first run
+            # for automatic queueing, not a later retry.
             if (
                 queued_at is not None
                 and cutoff <= queued_at <= through
@@ -773,7 +781,7 @@ def build_progress(
         run_id: _run_frontmatter(run_id, ledger.db_path.parent) for run_id in source_ids
     }
     sources = {
-        run_id: _source(declaration) if declaration else run_tasks[run_id]["source"]
+        run_id: _run_source(run_tasks[run_id]["source"], declaration)
         for run_id, declaration in declarations.items()
     }
     for entry in visible_runs:

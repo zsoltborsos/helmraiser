@@ -193,8 +193,18 @@ def test_progress_prefers_the_runs_own_proof_declaration(ledger: Ledger, tmp_pro
     def declaration(name: str) -> dict[str, Any]:
         return {"verify": [{"red_on_base": True, "red_output": f"MUTANT SURVIVED: {name}"}]}
 
-    task = _seed_task(ledger, tmp_project, "work", **declaration("later task edit"))
-    run = _seed_run(ledger, tmp_project, "63a828b5-b075-4579-9808-8edff65c5caf", task, ended_at=NOW)
+    task = _seed_task(
+        ledger, tmp_project, "work", queued_at=CUTOFF, **declaration("later task edit")
+    )
+    run = _seed_run(
+        ledger,
+        tmp_project,
+        "63a828b5-b075-4579-9808-8edff65c5caf",
+        task,
+        started_at=CUTOFF,
+        ended_at=NOW,
+        cost_usd=0.25,
+    )
     snapshot = RunDir(run, ledger.db_path.parent).task_md
 
     def proved() -> list[str]:
@@ -203,8 +213,18 @@ def test_progress_prefers_the_runs_own_proof_declaration(ledger: Ledger, tmp_pro
 
     assert proved() == ["later task edit"]  # Older runs may not have a snapshot.
     snapshot.parent.mkdir(parents=True)
-    snapshot.write_text(serialize_frontmatter(declaration("original test"), ""), encoding="utf-8")
-    assert proved() == ["original test"]
+    # The later edit removed the scout source. Only proof follows the original
+    # declaration when neither version was queued automatically.
+    original_task = {"source": "scout tests", **declaration("original test")}
+    snapshot.write_text(serialize_frontmatter(original_task, ""), encoding="utf-8")
+    data = build_progress(ledger, tmp_project, now=NOW)
+    [landing] = data["landed"]
+    assert landing["proved"] == ["original test"]
+    assert landing["source"] == "manual"
+    assert data["headline"]["cost_by_source_usd"] == {"manual": 0.25, "scout": 0.0, "auto": 0.0}
+    assert data["headline"]["drafts_queued_by_hand"] == 0
+    assert data["headline"]["drafts_queued_automatically"] == 0
+
     original = snapshot.rename(snapshot.with_name("other.md"))
     snapshot.symlink_to(original)
     assert proved() == []

@@ -3221,11 +3221,10 @@ name in brackets (or `[unplaced]`), with up to five files per list followed by `
 If the comparison is unavailable, the report shows one `Structure unavailable: <reason>` line,
 muted in HTML. A null comparison adds no facts.
 
-A run is labelled `auto` if its saved task declaration's `source` starts with `scout` and
-it has `queued_by: helmraiser`. Other scout runs are labelled `scout`. Runs that did not
-come from scouts are labelled `manual`. These labels apply to landed and in-flight rows
-and run spend. If the run's declaration is unavailable, the ledger task snapshot supplies
-its source.
+A task whose `source` starts with `scout` is labelled `auto` if it has `queued_by: helmraiser`
+and `scout` otherwise. Other tasks are labelled `manual`. Landed runs, in-flight runs and run
+spend use the ledger task snapshot for these labels. If that snapshot and the run's saved task
+declaration disagree about whether the run was automatic, the run's declaration takes precedence.
 
 The live JSON object has these fields:
 
@@ -3233,10 +3232,11 @@ The live JSON object has these fields:
 - `headline`: `drafts_proposed`, `drafts_queued_by_hand`, `drafts_queued_automatically`,
   `drafts_reported`, `drafts_dropped`, `drafts_auto_closed`, `runs_landed`, `runs_in_flight`,
   `cost_by_source_usd` (`manual`, `scout`, and `auto`), `triage_sessions`, and `triage_cost_usd`.
-  Draft counts use the stored creation, queue, report and drop times. When a task has run
-  since its stored queue time, the first such run's declaration identifies that queue's source
-  if available. A manual requeue that retains the original timestamp does not turn an automatic
-  queue into a human decision. Text and project HTML show both queue counts:
+  Draft counts use the stored creation, queue, report and drop times. To classify a queue,
+  the report applies the same source rule to the first run at or after the stored queue time.
+  With no such run it uses the ledger task snapshot alone. A manual requeue that retains the
+  original timestamp does not turn an automatic queue into a human decision. Text and project
+  HTML show both queue counts:
   `drafts_queued_by_hand` excludes `drafts_queued_automatically`, but both kinds of scout draft
   count toward the other draft figures. Drops marked `closed_by: helmraiser` count only toward
   `drafts_auto_closed`, not `drafts_dropped`.

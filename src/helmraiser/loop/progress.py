@@ -1011,6 +1011,9 @@ def render_progress(data: dict[str, Any]) -> str:
             if draft["auto_closed"]:
                 label += " (closed automatically)"
             lines.append(f"- {draft['title']}{label} — {draft['reason']}")
+    if left := data["drafts"]["left_for_a_person"]:
+        lines += ["", "Left for a person"]
+        lines.extend(f"- {draft['title']} — {draft['reason']}" for draft in left)
     if data["other_commits"]:
         lines += ["", "Other commits"]
         lines.extend(

@@ -21,7 +21,7 @@ from helmraiser.task.loader import parse_task
 from helmraiser.utils.markdown import serialize_frontmatter
 from tests.ledger.test_db import run_row
 from tests.loop.test_architecture import PART, SECOND, _put
-from tests.loop.test_progress import _append_event_at, _seed_run
+from tests.loop.test_progress import _append_event_at, _seed_run, _seed_scout_result_path
 
 runner = CliRunner()
 SECTIONS = ["Landed", "In flight", "Reported", "Dropped", "Other commits", "Plan"]
@@ -377,6 +377,25 @@ def test_progress_empty_sections(tmp_project: Path, tmp_path: Path) -> None:
     data = json.loads(result.stdout)
     assert data["plan"] == {}
     assert data["headline"]["drafts_auto_closed"] == 0
+
+
+def test_progress_prints_drafts_left_for_a_person(tmp_project: Path, tmp_path: Path) -> None:
+    data_dir = tmp_path / "selected-data"
+    ended_at = time.time() - 60
+    title = "Improve the report"
+    reason = "weekly task limit reached (1 of 1)"
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        task_id = _task(ledger, tmp_project, "report", title, source="scout tests", status="draft")
+        path = _seed_scout_result_path(
+            ledger, tmp_project, "scout", started_at=ended_at - 10, ended_at=ended_at
+        )
+        path.write_text(
+            json.dumps([{"task_id": task_id, "queued": False, "reason": reason}]), encoding="utf-8"
+        )
+
+    result = runner.invoke(app, ["progress", str(tmp_project), "--data-dir", str(data_dir)])
+    assert result.exit_code == 0, result.output
+    assert f"\nLeft for a person\n- {title} — {reason}\n" in result.stdout
 
 
 def test_progress_rejects_html_and_json_together(tmp_path: Path, monkeypatch) -> None:

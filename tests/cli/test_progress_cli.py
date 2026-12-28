@@ -225,6 +225,7 @@ def test_progress_json_and_text(
                 "auto_closed": True,
             },
         ],
+        "left_for_a_person": [],
     }
     assert [commit["sha"] for commit in data["other_commits"]] == [independent]
     assert data["plan"] == {

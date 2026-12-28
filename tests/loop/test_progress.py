@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 from datetime import UTC, datetime, timedelta, timezone
@@ -53,6 +54,25 @@ def _seed_task(
             ),
         )
     return task_id
+
+
+def _seed_scout_result_path(
+    ledger: Ledger, project: Path, scout_id: str, *, started_at: float, ended_at: float | None
+) -> Path:
+    ledger.create_scout(
+        {
+            "id": scout_id,
+            "project": str(project),
+            "model": "test/scout",
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "outcome": "succeeded" if ended_at is not None else "running",
+            "report_path": "unused",
+        }
+    )
+    rundir = RunDir(scout_id, ledger.db_path.parent).path
+    rundir.mkdir(mode=0o700, parents=True)
+    return rundir / "auto-queue.json"
 
 
 def _seed_run(ledger: Ledger, project: Path, slug: str, task_id: str, **fields: Any) -> str:
@@ -704,7 +724,99 @@ def test_progress_draft_transitions_and_triage(
                 "auto_closed": False,
             },
         ],
+        "left_for_a_person": [],
     }
+
+
+def test_progress_left_for_a_person(
+    ledger: Ledger, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def draft(slug: str, **fields: Any) -> str:
+        return _seed_task(ledger, tmp_project, slug, source="scout tests", **fields)
+
+    def scout(
+        scout_id: str, end: float | None, *, start: float = OLD, project: Path = tmp_project
+    ) -> Path:
+        return _seed_scout_result_path(ledger, project, scout_id, started_at=start, ended_at=end)
+
+    def result(task_id: str, reason: str = "Other refusal") -> dict[str, Any]:
+        return {"task_id": task_id, "queued": False, "reason": reason}
+
+    z = draft("z", title="Current title")
+    a = draft("a")
+    older = draft("older")
+    boundary = draft("boundary")
+    dropped = draft("dropped", status="dropped")
+    hand_queued = draft("hand-queued", status="queued", queued_at=NOW - 1)
+    queued = draft("queued-item")  # Keep it a draft to test the flag separately from status.
+    malformed = draft("malformed")
+    weekly_limit = "weekly task limit reached (1 of 1)"
+    scout("newer-end", NOW - 2).write_text(
+        json.dumps(
+            [
+                None,
+                {**result(a), "reason": 101},
+                result(z, weekly_limit),
+                result(z, "Duplicate in the same file"),
+                {**result(malformed), "queued": 0},
+                result(malformed, "\ud800"),
+                result(a, "Project is paused"),
+                result(dropped),
+                result(hand_queued),
+                {**result(queued), "queued": True},
+                result("unknown-task"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    scout("older-end", CUTOFF, start=OLD + 0.5).write_text(
+        json.dumps([result(z, "Duplicate from an older scout"), result(older)]), encoding="utf-8"
+    )
+    scout("live-boundary", NOW).write_text(json.dumps([result(boundary)]), encoding="utf-8")
+    for scout_id, end, project in (
+        ("old", OLD, tmp_project),
+        ("future", NOW + 1, tmp_project),
+        ("unsettled", None, tmp_project),
+        ("elsewhere", NOW - 1, tmp_path / "other"),
+    ):
+        path = scout(scout_id, end, project=project)
+        path.write_text(json.dumps([result(draft(scout_id))]), encoding="utf-8")
+    scout("missing-file", NOW - 1)
+    scout("bad-json", NOW - 1).write_text("[", encoding="utf-8")
+    scout("not-a-list", NOW - 1).write_text(json.dumps(result(malformed)), encoding="utf-8")
+    scout("bad-utf8", NOW - 1).write_bytes(b"\xff")
+    unreadable = scout("unreadable", NOW - 1)
+    unreadable.write_text(json.dumps([result(draft("unreadable"))]), encoding="utf-8")
+    scout("symlink", NOW - 1).symlink_to(unreadable)
+
+    read_text = Path.read_text
+
+    def read_except_unreadable(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path == unreadable:
+            raise PermissionError("cannot read this record")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_except_unreadable)
+    expected = [
+        {"task_id": z, "title": "Current title", "reason": weekly_limit},
+        {"task_id": a, "title": "a", "reason": "Project is paused"},
+        {"task_id": older, "title": "older", "reason": "Other refusal"},
+    ]
+    live = build_progress(ledger, tmp_project, now=NOW)
+    assert live["drafts"]["left_for_a_person"] == [
+        {"task_id": boundary, "title": "boundary", "reason": "Other refusal"},
+        *expected,
+    ]
+    historical = build_progress(ledger, tmp_project, now=NOW, live=False)
+    assert historical["drafts"]["left_for_a_person"] == expected
+
+    def no_record_read(path: Path, *args: Any, **kwargs: Any) -> str:
+        assert path.name != "auto-queue.json", "trend rows must not read auto queue results"
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", no_record_read)
+    trend = build_progress(ledger, tmp_project, now=NOW, live=False, trend_only=True)
+    assert set(trend) == {"headline", "landed"}
 
 
 def test_progress_without_triage_table(ledger: Ledger, tmp_project: Path) -> None:

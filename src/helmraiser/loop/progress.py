@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -298,6 +299,41 @@ def _draft_summary(
         for kind, rows in transitions.items()
     }
     return counts, drafts
+
+
+def _left_for_a_person(
+    scout_ids: Iterable[str], tasks: Mapping[str, dict[str, Any]], data_dir: Path
+) -> list[dict[str, str]]:
+    rows = []
+    seen: set[str] = set()
+    for scout_id in scout_ids:
+        if scout_id in ("", ".", "..") or "\0" in scout_id or Path(scout_id).name != scout_id:
+            continue
+        record = RunDir(scout_id, data_dir).path / "auto-queue.json"
+        try:
+            if not stat.S_ISREG(record.lstat().st_mode):
+                continue
+            items = json.loads(record.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or item.get("queued") is not False:
+                continue
+            task_id, reason = item.get("task_id"), item.get("reason")
+            if not isinstance(task_id, str) or not isinstance(reason, str) or task_id in seen:
+                continue
+            task = tasks.get(task_id)
+            if task is None or task["status"] != "draft":
+                continue
+            try:
+                reason.encode("utf-8")
+            except UnicodeEncodeError:
+                continue
+            rows.append({"task_id": task_id, "title": task["title"], "reason": reason})
+            seen.add(task_id)
+    return rows
 
 
 def drafts_without_landings(data: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -769,6 +805,15 @@ def build_progress(
         if not trend_only:
             triage_totals = _triage_totals(ledger, project_key, cutoff, through)
             triage_rows = _triage_summary(ledger, project_key, float("-inf"), through)
+            scouts = (
+                ledger._get_conn()
+                .execute(
+                    "SELECT id FROM scouts WHERE project = ? AND ended_at BETWEEN ? AND ? "
+                    "ORDER BY ended_at DESC, id ASC",
+                    (project_key, cutoff, through),
+                )
+                .fetchall()
+            )
 
     # Read each needed run declaration once, after releasing the ledger snapshot.
     visible_runs = [entry for _, entry in landed] + in_flight
@@ -796,6 +841,9 @@ def build_progress(
     }
     if primary is None:
         return {"headline": headline, "landed": [entry for _, entry in landed]}
+    drafts["left_for_a_person"] = _left_for_a_person(
+        (scout_id for (scout_id,) in scouts), tasks, ledger.db_path.parent
+    )
 
     # Git reads also happen outside the ledger snapshot.
     output = _git(primary, "rev-parse", "--verify", "HEAD^{commit}")

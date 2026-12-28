@@ -1079,23 +1079,27 @@ meets in normal use, a document that would mislead someone, or a test that prove
 Work the Direction calls "not now" or "good enough" is `report` or `drop`.
 
 - `queue`: the premise still holds after checking changed files and cited lines. It is a
-  size `S` fix for a normal-use defect, a test that proves nothing, an eligible test gap,
-  or docs or state drift. It is worth running now and does not touch sandboxing, security,
-  locking, data, or migrations. Before choosing `queue`, triage establishes who hits
-  the problem in ordinary use of the project as it is configured today and what they
-  would notice. For a test that proves nothing, the behaviour it claims to protect
-  answers that question, even when the product works correctly today.
+  size `S` fix for a normal-use defect, a test that proves nothing, a test gap involving
+  safety, privacy or loss of data, or docs or state drift. It is worth running now and
+  does not touch sandboxing, security, locking, data, or migrations. An edit that changes
+  only tests does not touch those areas, whatever behaviour the tests protect. Before
+  choosing `queue`, triage establishes who hits the problem in ordinary use of the project
+  as it is configured today and what they would notice. For a test that proves nothing,
+  the behaviour it claims to protect answers that question, even when the product works
+  correctly today. For an eligible gap, the question is who would be harmed if the
+  unprotected behaviour broke.
 - `report`: real work worth knowing about but not running now, such as a feature,
   refactor, larger or high-risk change, or hardening against cases normal use does not
   produce.
 - `drop`: the premise is false or obsolete, the work duplicates something tracked or
   finished, or it isn't worth doing.
 
-A missing test is `report` unless it protects safety, privacy or loss of data. Even
-then, it must meet the other `queue` rules. If a draft labelled `False picture:`
-actually asks for a missing test, triage judges it as a missing test and says so in the
-reason. These rules take precedence over patterns in recent owner decisions, which
-used different rules for test drafts.
+A missing test outside those three areas is `report`. An eligible gap must still meet
+the other `queue` rules. If a draft labelled `False picture:` actually asks for a
+missing test, triage judges it as a missing test and says so in the reason.
+
+The Direction rules and the rules for tests that prove nothing or are missing take
+precedence over patterns in recent owner decisions, which were made under other rules.
 
 A real defect reachable only in a narrow timing window, through inputs nothing produces,
 in code nothing calls, or behind a feature that is switched off is not worth a run now.

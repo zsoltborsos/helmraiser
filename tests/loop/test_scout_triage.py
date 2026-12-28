@@ -92,6 +92,7 @@ def test_triage_directive_requires_current_user_impact():
     )
     assert "the behaviour the test claims to protect" in directive
     assert "Correct product behaviour today does not rule out `queue`" in directive
+    assert "who would be harmed if the unprotected behaviour broke" in directive
     for example in (
         "in a narrow timing window",
         "through inputs nothing produces",
@@ -125,7 +126,14 @@ def test_triage_directive_applies_direction_and_missing_test_rules():
         "labelled `False picture:` actually asks for a missing test, judge it as a "
         "missing test and say so in the reason" in directive
     )
-    assert "These rules override patterns in `recent_owner_decisions`" in directive
+    assert (
+        "An edit that changes only tests does not touch any of those areas, "
+        "whatever behaviour the test protects" in directive
+    )
+    assert (
+        "\n\nThe Direction rules and the rules for tests that prove nothing or are missing\n"
+        "override patterns in `recent_owner_decisions`" in TRIAGE_DIRECTIVE
+    )
 
 
 def test_finish_triage_commits_usage_and_decisions(ledger, tmp_path):

@@ -165,11 +165,12 @@ Choose `report` or `drop` for work the Direction calls "not now" or "good enough
   defect reached in normal use, fixes a test that proves nothing, adds an eligible
   missing test, or corrects docs or state that drifted from the code. It must not
   touch sandboxing, security, locking, data, or migrations, and must be worth a
-  run now. Before choosing `queue`, establish who hits the problem in ordinary
-  use of the project as it is configured today and what they would notice. For a
-  test that proves nothing, answer who hits the problem by identifying the
-  behaviour the test claims to protect. Correct product behaviour today does not
-  rule out `queue` for such a test.
+  run now. An edit that changes only tests does not touch any of those areas,
+  whatever behaviour the test protects. Before choosing `queue`, establish who
+  hits the problem in ordinary use of the project as it is configured today and
+  what they would notice. For a test that proves nothing, answer who hits the
+  problem by identifying the behaviour the test claims to protect. Correct
+  product behaviour today does not rule out `queue` for such a test.
 - `report`: real work worth knowing about but not running now: features,
   refactors, larger or high-risk work, or hardening against cases normal use
   does not produce.
@@ -177,11 +178,15 @@ Choose `report` or `drop` for work the Direction calls "not now" or "good enough
   finished work, or it is not worth doing.
 
 Choose `report` for a missing test unless it protects safety, privacy or loss of
-data. An eligible missing test must still meet the other `queue` rules. If a
-draft labelled `False picture:` actually asks for a missing test, judge it as a
-missing test and say so in the reason. These rules override patterns in
-`recent_owner_decisions`: earlier decisions on test drafts were made under other
-rules.
+data. An eligible missing test must still meet the other `queue` rules. For an
+eligible missing test, answer who hits the problem by identifying who would be
+harmed if the unprotected behaviour broke. If a draft labelled `False picture:`
+actually asks for a missing test, judge it as a missing test and say so in the
+reason.
+
+The Direction rules and the rules for tests that prove nothing or are missing
+override patterns in `recent_owner_decisions`: earlier decisions were made under
+other rules.
 
 A real defect reachable only in a narrow timing window, through inputs nothing
 produces, in code nothing calls, or behind a feature that is switched off is not

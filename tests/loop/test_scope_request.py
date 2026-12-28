@@ -1,4 +1,4 @@
-"""``SCOPE:`` answers park the run for the owner; an approval resumes it in place."""
+"""``SCOPE:`` answers fail automatic runs or park other runs for the owner."""
 
 import subprocess
 
@@ -6,6 +6,7 @@ import pytest
 from typer.testing import CliRunner
 
 from helmraiser.cli import app
+from helmraiser.loop import scout_auto
 from helmraiser.loop.report import build_report, render_report
 from helmraiser.loop.review import ScopeDecision
 from helmraiser.loop.runner import GovernedRun, parse_scope_request
@@ -162,6 +163,25 @@ async def test_automatic_implement_scope_request_fails_with_work_kept(make_task,
     (iteration,) = ledger.iterations(run.run_id)
     assert iteration["ended_at"] is not None
     assert iteration["commit_sha"] == outcome.head_commit
+
+
+async def test_automatic_scope_failure_counts_toward_weekly_bad_run_limit(
+    make_task, make_run, ledger, data_dir, monkeypatch
+):
+    task = make_task(paths=("done.txt",), queued_by="helmraiser")
+    adapter = ScriptedPiAdapter({"implement": PiScript(final_text=REQUEST)})
+    run, _ = make_run(task, adapter)
+    await run.run()
+
+    (run_end,) = ledger.events(run.run_id, types=("run_end",))
+    assert run_end["payload"]["status"] == "failed"
+    monkeypatch.setattr(scout_auto, "time", lambda: run_end["ts"] + 1)
+    settings = {"max_per_week": 5, "max_cost_usd_per_week": 15, "max_bad_runs_per_week": 2}
+    scout_auto._ledger_check(ledger, str(task.project), data_dir, settings)
+
+    settings["max_bad_runs_per_week"] = 1
+    with pytest.raises(scout_auto._Ineligible, match=r"^weekly bad run limit reached \(1 of 1\)$"):
+        scout_auto._ledger_check(ledger, str(task.project), data_dir, settings)
 
 
 async def test_approved_scope_resumes_in_the_same_session_and_lands(

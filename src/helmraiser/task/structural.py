@@ -331,7 +331,7 @@ def related_tests_warnings(task: TaskSpec, outside: list[str] | None = None) -> 
     ]
 
 
-def _is_test_file(path: str) -> bool:
+def is_test_file(path: str) -> bool:
     file = PurePosixPath(path)
     return (
         bool(_TEST_DIRECTORIES.intersection(file.parts[:-1]))
@@ -515,7 +515,7 @@ def related_tests_outside_scope(paths: tuple[str, ...] | None, repo: Path) -> li
     sources = [
         path
         for path in files
-        if not _is_test_file(path)
+        if not is_test_file(path)
         and PurePosixPath(path).suffix in _RELATED_SOURCE_SUFFIXES
         and matches_paths(path, paths)
     ]
@@ -531,7 +531,7 @@ def related_tests_outside_scope(paths: tuple[str, ...] | None, repo: Path) -> li
     for path in files:
         if (
             PurePosixPath(path).suffix not in _RELATED_SOURCE_SUFFIXES
-            or not _is_test_file(path)
+            or not is_test_file(path)
             or matches_paths(path, paths)
         ):
             continue

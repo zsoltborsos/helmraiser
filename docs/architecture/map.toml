@@ -63,6 +63,7 @@ at = [0, 1, 1]
 files = [
   "src/helmraiser/cli/scout_commands.py",
   "src/helmraiser/loop/scout.py",
+  "src/helmraiser/loop/scout_auto.py",
   "src/helmraiser/loop/scout_findings.py",
   "src/helmraiser/loop/scout_idle.py",
   "src/helmraiser/loop/scout_lenses.py",

@@ -894,8 +894,11 @@ unknown names exit 2 and list the known lenses. Each session follows one method:
 - `docs`: find concrete documentation claims contradicted by code, pairing document and code lines.
 - `tests`: find tests that claim protection they do not give (`False picture:`) first,
   then proven duplicates (`Duplicate:`). Propose uncovered behaviour (`Gap:`) only for
-  safety, privacy or loss of data. Strengthen existing tests in place and add one only
-  if no existing test can carry the check.
+  safety, privacy or loss of data. A `False picture:` needs only its own mutation check;
+  only a `Gap:` needs a second check that runs the same mutation against the whole suite.
+  Fan-out rows that catch nothing the other rows miss are `Duplicate:` candidates and
+  need the same mutation evidence as other duplicates. Strengthen existing tests in place
+  and add one only if no existing test can carry the check.
 - `guardrails`: find project-stated rules without enforcing checks and guards that cannot catch the violations they name.
 - `cleanup`: find behaviour-preserving removals backed by repository searches showing the code has no callers.
 - `housekeeping`: check state files against code and recent commits, and name the edited state files in draft `paths`.

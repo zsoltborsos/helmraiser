@@ -39,7 +39,8 @@ markdown lint) if it has them, and a check that the stale text is gone, such as
    example per-feature 401/403 HTTP tests next to a full access-decision grid). Keep the
    lowest level that proves it, plus one case that proves the wiring.
 5. Fan-out: a table or loop whose rows outnumber the distinct branches of the code it
-   tests. Report rows against branches.
+   tests. Report rows against branches. Treat rows that catch nothing the other rows
+   miss as a duplicate candidate, with the same mutation evidence as other duplicates.
 6. False concurrency: a test named as a race whose calls cannot interleave (no barrier,
    pause or controlled scheduling). It is a sequential duplicate.
 7. Change detectors: the same migration filename, config value, constant or copy pinned in
@@ -114,11 +115,15 @@ passes and its report shows the named test ran. A run that fails to load or buil
 runs no test, or where the mutant throws for a reason unrelated to the behaviour (for
 example a name out of scope) is an error, not a kill: exit nonzero without the marker.
 
-For a "Gap:" or "False picture:" candidate, also say whether any other test catches the
-break; a mutant that survives the tests of one file or group is not a gap until the
-whole suite misses it. Give a second check, as evidence only, that runs the same mutation against the
-whole suite, because a break that nothing in the suite catches is the severe finding. It
-needs no unmutated whole-suite baseline. Suites have tests that fail under load, so a
+A "False picture:" candidate needs only its own mutation check; whether another test
+catches the break does not change that this one proves nothing.
+
+Only for a "Gap:" candidate, give a second check, as evidence only, that runs the same
+mutation against the whole suite. Say whether any other test catches the break; a mutant
+that survives the tests of one file or group is not a gap until the
+whole suite misses it, because a break that nothing in the suite catches is the severe
+finding. The second check needs no unmutated whole-suite baseline. Suites have tests
+that fail under load, so a
 failure of any other test is not an error by itself: rerun each such test once, alone, on
 the mutant copy and on a fresh unmutated copy. It catches the mutation only when it fails
 on the mutant and passes unmutated; otherwise report it as flaky or failing on the base

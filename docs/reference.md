@@ -1184,15 +1184,17 @@ running, or waiting for approval. Three per-project limits apply over a rolling 
 A pure `--rebase` and an ordinary abort aren't bad outcomes. An exact limit holds new drafts;
 it does not stop a run already queued. Task and bad-run limits must be positive integers, and
 the cost limit must be a finite positive number. Once queued, an automatic task has `priority: low`,
-`policy: review`, `experiment: false`, `queued_by: helmraiser`, and no `origin`. It still needs
-merge approval; any coordinator session can review it. Each run's own `task.md` preserves its
-automatic marker even if someone manually requeues the task later. A missing or unreadable
-run snapshot holds new drafts if the run is not terminal or has an event in the seven-day
-window. Otherwise it is ignored, so a run that failed before writing its snapshot cannot
-block the project indefinitely. If the ledger queue date was cleared, Helmraiser recovers
-it from the intake approval stamps in automatic task or run snapshots, or holds new drafts
-if it cannot establish the date. Automatic queueing is not an owner decision and does not
-appear as one in triage history or agreement.
+`policy: review`, `experiment: false`, `queued_by: helmraiser`, and no `origin`. Successful runs
+still need merge approval; any coordinator session can review them. A valid plan or implement
+scope request that would otherwise park the run fails it without asking for approval and counts
+toward `max_bad_runs_per_week`. Each run's own `task.md` preserves its automatic marker even if
+someone manually requeues the task later. A missing or unreadable run snapshot holds new
+drafts if the run is not terminal or has an event in the seven-day window. Otherwise it is
+ignored, so a run that failed before writing its snapshot cannot block the project indefinitely.
+If the ledger queue date was cleared, Helmraiser recovers it from the intake approval stamps
+in automatic task or run snapshots, or holds new drafts if it cannot establish the date.
+Automatic queueing is not an owner decision and does not appear as one in triage history or
+agreement.
 
 For an opted-in project, `scout --json` adds `auto_queue`, a list of `{task_id, queued, reason}`
 in the order the drafts were written. It is empty if nothing was considered. Text output gives
@@ -2440,13 +2442,16 @@ landing, so the run neither edits them nor requests them. The review directive t
 reviewers not to expect those updates in a diff with declared paths. As a directive
 exception, a task may edit a `TASKS.md`, `CURRENT_STATE.md`, `STATUS.md` or `known-issues.md`
 it names literally in `paths` as the task directs; globs and directory declarations do not qualify.
-In an implement iteration with no out-of-scope changes, Helmraiser commits any uncommitted work, records
-`scope_requested` (`{n, paths, reason}`) and parks the run as
-`awaiting_approval` with a pending `scope` approval, keeping its worktree and branch. It
-runs no verify and no further iteration. Requested paths that `paths` already covers are
-dropped. A request whose iteration also changed out-of-scope files fails at the path
-scope check (`failed`, `verify_failed: task-paths`). A request that names no valid new
-relative path, or comes from a task without `paths`, fails as `blocked: …`.
+In an implement iteration with no out-of-scope changes, Helmraiser commits any uncommitted
+work and finishes the iteration, keeping the worktree and branch. It does not run verify.
+For a run marked `queued_by: helmraiser`, a valid scope request fails the run without a
+`scope_requested` event or pending approval. The failure reason is
+`scope: automatic run asked for more paths: <path>, <path>`, with ` — <reason>` appended
+only if supplied. For other runs, Helmraiser records `scope_requested` (`{n, paths, reason}`)
+and parks the run as `awaiting_approval` with a pending `scope` approval. Requested paths
+that `paths` already covers are dropped. A request whose iteration also changed out-of-scope
+files fails at the path scope check (`failed`, `verify_failed: task-paths`). A request that
+names no valid new relative path, or comes from a task without `paths`, fails as `blocked: …`.
 `helmraiser approve <run>` adds the requested paths to the `paths:` list of the task file
 with a minimal text edit (the rest of the file is left as it is), re-reads the task as
 `rework` does and hands the run back at `resuming` / `implement`. `--paths a,b` approves
@@ -2485,10 +2490,10 @@ Unlike a decline, `helmraiser reject <run>` ends it `failed` (`rejected`).
 and the JSON of `work`, `report` and `status --json` awaiting rows add `scope_request`
 (`{paths, reason}`).
 The plan stage can also raise `SCOPE:` when it would otherwise proceed straight to
-implementation: Helmraiser saves the following full plan, parks without recording an
-iteration, and starts implementation with that plan after approval or decline. With
-`approve-plan-first`, needed out-of-path files instead belong in the plan's open questions
-for the owner; review-fix rounds still do not recognise `SCOPE:`.
+implementation. Helmraiser saves the following full plan and records no iteration, whether
+the run fails or parks. Only a run that parks starts implementation with that plan after
+approval or decline. With `approve-plan-first`, needed out-of-path files instead belong in
+the plan's open questions for the owner; review-fix rounds still do not recognise `SCOPE:`.
 A task without `paths` has no allowed paths to ask for, so its plan directives and plan
 prompt mention neither `SCOPE:` nor allowed paths. If the planner of a `plan: true` task
 starts its final message with a `SCOPE:` line anyway, Helmraiser drops the line, records

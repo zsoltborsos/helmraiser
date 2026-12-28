@@ -552,6 +552,15 @@ def test_seven_day_trend_needs_no_git_or_commit_attribution(
         cost_usd=3.0,
     )
 
+    _seed_task(
+        ledger,
+        tmp_project,
+        "reported",
+        source="scout",
+        status="reported",
+        reported_at=MONDAY.isoformat(),
+    )
+
     def no_commits(*args: object, **kwargs: object) -> None:
         pytest.fail("trend rows must not read Git or look up iteration commits")
 
@@ -564,7 +573,8 @@ def test_seven_day_trend_needs_no_git_or_commit_attribution(
     assert [row.scout_runs_landed for row in rows] == [0, 2, 0, 0, 0, 0, 0]
     assert [row.auto_runs_landed for row in rows] == [0, 1, 0, 0, 0, 0, 0]
     assert [row.run_cost_usd for row in rows] == [2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    assert rows[0].drafts_queued_by_hand == 1 and rows[0].share_worth_queueing == 1.0
+    assert rows[0].drafts_queued_by_hand == 1 and rows[0].drafts_reported == 1
+    assert rows[0].share_worth_queueing == 0.5
     assert rows[1].share_worth_queueing is None
 
 

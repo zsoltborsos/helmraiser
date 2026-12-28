@@ -339,7 +339,7 @@ def test_overview_collection_scope_and_windows(
         FailedScout("tests", datetime.fromtimestamp(START, UTC), "Failed at start")
     ]
     html = render_progress_overview(data)
-    assert "Totals exclude projects with unavailable data." in html
+    assert "Daily activity totals exclude projects with unavailable data." in html
     assert f"Data unavailable: cannot use the primary Git checkout for {missing}" in html
 
 
@@ -357,7 +357,7 @@ def test_overview_links_unavailable_project_to_existing_daily_page(
     html = render_progress_overview(build_progress_overview(ledger, reports, now=NOW))
 
     assert "Data unavailable: cannot use the primary Git checkout" in html
-    assert "Totals exclude projects with unavailable data." in html
+    assert "Daily activity totals exclude projects with unavailable data." in html
     assert _Page(html).links == [("a", quote(daily.relative_to(reports).as_posix()))]
 
 
@@ -398,6 +398,7 @@ def test_overview_keeps_ledger_alerts_without_git(ledger: Ledger, tmp_path: Path
     assert "Run waits for approval: Review the change</b>merge · 1 hour" in needs_you
     assert "Run failed: Repair the build</b>Run failed-build · Tests failed" in needs_you
     assert "<b>1</b>Waiting</div>" in drafts
+    assert "Daily activity totals exclude projects with unavailable data." in html
     assert "unreviewed scout" not in needs_you
     assert "Could not be fully checked: missing-checkout." in needs_you
     assert "Nothing needs your attention." not in needs_you
@@ -446,7 +447,7 @@ def test_overview_keeps_scout_failures_for_unavailable_project(
         f"{project.name}: tests scout failed at Thursday 24 December 2026, 00:01 UTC"
         " — Cannot open &lt;results&gt;"
     ) in html
-    assert "Totals exclude projects with unavailable data." in html
+    assert "Daily activity totals exclude projects with unavailable data." in html
     assert "total spend</dt><dd>$0.00" in html
     assert "<b>$0.00</b>Scouts" in html
 

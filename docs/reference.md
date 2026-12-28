@@ -3221,9 +3221,11 @@ name in brackets (or `[unplaced]`), with up to five files per list followed by `
 If the comparison is unavailable, the report shows one `Structure unavailable: <reason>` line,
 muted in HTML. A null comparison adds no facts.
 
-A landed or in-flight run is labelled `auto` if its task snapshot's `source` starts with
-`scout` and it has `queued_by: helmraiser`. Other scout runs are labelled `scout`. Runs
-that did not come from scouts are labelled `manual`.
+A run is labelled `auto` if its saved task declaration's `source` starts with `scout` and
+it has `queued_by: helmraiser`. Other scout runs are labelled `scout`. Runs that did not
+come from scouts are labelled `manual`. These labels apply to landed and in-flight rows
+and run spend. If the run's declaration is unavailable, the ledger task snapshot supplies
+its source.
 
 The live JSON object has these fields:
 
@@ -3231,10 +3233,13 @@ The live JSON object has these fields:
 - `headline`: `drafts_proposed`, `drafts_queued_by_hand`, `drafts_queued_automatically`,
   `drafts_reported`, `drafts_dropped`, `drafts_auto_closed`, `runs_landed`, `runs_in_flight`,
   `cost_by_source_usd` (`manual`, `scout`, and `auto`), `triage_sessions`, and `triage_cost_usd`.
-  Draft counts use the stored creation, queue, report and drop times. Text and project HTML
-  show both queue counts: `drafts_queued_by_hand` excludes `drafts_queued_automatically`,
-  but both kinds of scout draft count toward the other draft figures. Drops marked
-  `closed_by: helmraiser` count only toward `drafts_auto_closed`, not `drafts_dropped`.
+  Draft counts use the stored creation, queue, report and drop times. When a task has run
+  since its stored queue time, the first such run's declaration identifies that queue's source
+  if available. A manual requeue that retains the original timestamp does not turn an automatic
+  queue into a human decision. Text and project HTML show both queue counts:
+  `drafts_queued_by_hand` excludes `drafts_queued_automatically`, but both kinds of scout draft
+  count toward the other draft figures. Drops marked `closed_by: helmraiser` count only toward
+  `drafts_auto_closed`, not `drafts_dropped`.
   Run spend includes failed and ongoing work and counts plan cost at run start, iteration
   cost at iteration end (or start), and
   remaining run cost at run end (or start), or at the start of the latest iteration if

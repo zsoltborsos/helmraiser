@@ -10,6 +10,7 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import progress
 from helmraiser.loop.progress import ProgressProjectError, _goal, build_progress, render_progress
+from helmraiser.task.loader import parse_task
 from helmraiser.utils.markdown import serialize_frontmatter
 
 NOW = 1_750_000_000.0
@@ -272,6 +273,72 @@ def test_progress_automatic_scout_source_and_counts(ledger: Ledger, tmp_project:
         assert fragment in text
 
 
+@pytest.mark.parametrize("clear_queue", [False, True])
+def test_progress_keeps_automatic_attribution_after_manual_requeue(
+    ledger: Ledger, tmp_project: Path, monkeypatch: pytest.MonkeyPatch, clear_queue: bool
+) -> None:
+    queue_time = CUTOFF + 10
+    monkeypatch.setattr("helmraiser.ledger.db.time.time", lambda: queue_time)
+    frontmatter = {
+        "id": "repair-test",
+        "title": "Repair test",
+        "project": str(tmp_project),
+        "source": "scout tests",
+        "status": "queued",
+    }
+
+    def save_task(document: str) -> str:
+        return ledger.upsert_task(
+            parse_task(document, tmp_project / "repair-test.md", {}), document
+        )
+
+    def save_run_snapshot(run_id: str, document: str) -> None:
+        path = RunDir(run_id, ledger.db_path.parent).task_md
+        path.parent.mkdir(parents=True)
+        path.write_text(document, encoding="utf-8")
+
+    automatic = serialize_frontmatter({**frontmatter, "queued_by": "helmraiser"}, "")
+    task_id = save_task(automatic)
+    first_queue = queue_time
+    failed = _seed_run(
+        ledger,
+        tmp_project,
+        "d1cf8c9d-29f8-41dd-9d54-051d403dd718",
+        task_id,
+        status="failed",
+        started_at=queue_time + 1,
+        ended_at=queue_time + 2,
+        cost_usd=0.3,
+    )
+    save_run_snapshot(failed, automatic)
+    assert ledger.set_task_status(task_id, "failed", run_id=failed)
+    queued_by_hand = serialize_frontmatter(frontmatter, "")
+    queue_time += 60
+    if clear_queue:
+        save_task(serialize_frontmatter({**frontmatter, "status": "draft"}, ""))
+    assert save_task(queued_by_hand) == task_id
+    task = ledger.get_task(task_id)
+    assert task is not None and task["queued_at"] == (queue_time if clear_queue else first_queue)
+    retry = _seed_run(
+        ledger,
+        tmp_project,
+        "63a828b5-b075-4579-9808-8edff65c5caf",
+        task_id,
+        started_at=queue_time + 1,
+        ended_at=queue_time + 2,
+        cost_usd=0.2,
+    )
+    save_run_snapshot(retry, queued_by_hand)
+
+    for trend_only in (False, True):
+        data = build_progress(ledger, tmp_project, now=NOW, live=False, trend_only=trend_only)
+        assert [(row["run_id"], row["source"]) for row in data["landed"]] == [(retry, "scout")]
+        headline = data["headline"]
+        assert headline["cost_by_source_usd"] == {"manual": 0.0, "scout": 0.2, "auto": 0.3}
+        assert headline["drafts_queued_by_hand"] == int(clear_queue)
+        assert headline["drafts_queued_automatically"] == int(not clear_queue)
+
+
 def test_progress_trend_has_no_structure(
     ledger: Ledger, tmp_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -281,7 +348,7 @@ def test_progress_trend_has_no_structure(
         progress, "_structure_for_range", lambda *a: pytest.fail("compared a trend row")
     )
     monkeypatch.setattr(
-        progress, "_run_proved", lambda *a: pytest.fail("read proof for a trend row")
+        progress, "_proved_tests", lambda *a: pytest.fail("collected proof for a trend row")
     )
     real_events = ledger.events
     queries = []

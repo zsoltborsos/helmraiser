@@ -338,7 +338,9 @@ def _by_project(projects: list[ProjectOverview | UnavailableProject]) -> str:
         "<span>That day</span><span>Run spend</span></div>"
     ]
     if any(isinstance(project, UnavailableProject) for project in projects):
-        rows.append('<p class="mute">Totals exclude projects with unavailable data.</p>')
+        rows.append(
+            '<p class="mute">Daily activity totals exclude projects with unavailable data.</p>'
+        )
     for project in projects:
         name = f'<strong title="{_text(project.project)}">{_project_name(project.project)}</strong>'
         if isinstance(project, UnavailableProject):

@@ -169,27 +169,27 @@ def _proved_tests(verify: object) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def _run_proved(run_id: str, data_dir: Path, ledger_verify: object) -> list[str]:
-    # The run's own declaration takes precedence over later edits to the ledger task.
+def _run_frontmatter(run_id: str, data_dir: Path) -> dict[str, Any] | None:
+    """Return None for a missing snapshot and an empty mapping for an unusable one."""
     try:
         run_id = resolve_run_id(run_id)
     except ValueError:
-        return _proved_tests(ledger_verify)
+        return None
 
     snapshot = RunDir(run_id, data_dir).task_md
     try:
         mode = snapshot.lstat().st_mode
     except FileNotFoundError:
-        return _proved_tests(ledger_verify)
+        return None
     except OSError:
-        return []
+        return {}
     if not stat.S_ISREG(mode):
-        return []
+        return {}
     try:
         parsed = parse_frontmatter(snapshot.read_text(encoding="utf-8"))
     except (OSError, UnicodeError):
-        return []
-    return _proved_tests(parsed["frontmatter"].get("verify"))
+        return {}
+    return cast(dict[str, Any], parsed["frontmatter"])
 
 
 def _landed_at(run: dict[str, Any], events: list[dict[str, Any]]) -> float | None:
@@ -226,7 +226,7 @@ def _draft_timestamp(value: object) -> float | None:
 
 
 def _draft_summary(
-    tasks: Iterable[dict[str, Any]], cutoff: float, now: float
+    tasks: Iterable[dict[str, Any]], queue_sources: dict[str, str], cutoff: float, now: float
 ) -> tuple[dict[str, int], dict[str, list[dict[str, Any]]]]:
     proposed = queued = queued_automatically = auto_closed_count = 0
     transitions: dict[str, list[tuple[float, str, dict[str, Any]]]] = {
@@ -235,14 +235,15 @@ def _draft_summary(
     }
     for task in tasks:
         source = task["source"]
+        if task["queued_at"] is not None and cutoff <= task["queued_at"] <= now:
+            queue_source = queue_sources.get(task["task_id"], source)
+            if queue_source == "auto":
+                queued_automatically += 1
+            elif queue_source == "scout":
+                queued += 1
         if source not in _SCOUT_SOURCES:
             continue
         proposed += cutoff <= task["created_at"] <= now
-        if task["queued_at"] is not None and cutoff <= task["queued_at"] <= now:
-            if source == "auto":
-                queued_automatically += 1
-            else:
-                queued += 1
         frontmatter = task["frontmatter"]
         reported_at = _draft_timestamp(frontmatter.get("reported_at"))
         if reported_at is not None and cutoff <= reported_at <= now:
@@ -318,12 +319,11 @@ def _triage_totals(
 
 
 def _cost_by_source(
-    ledger: Ledger, sources: dict[str, str], cutoff: float, now: float
+    spend_rows: Iterable[dict[str, Any]], sources: dict[str, str], cutoff: float, now: float
 ) -> dict[str, float]:
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in ledger.spend_rows(cutoff):
-        if row["run_id"] in sources:
-            grouped[row["run_id"]].append(row)
+    for row in spend_rows:
+        grouped[row["run_id"]].append(row)
 
     totals = {"manual": 0.0, "scout": 0.0, "auto": 0.0}
     for run_id, rows in grouped.items():
@@ -697,6 +697,8 @@ def build_progress(
     landed: list[tuple[float, dict[str, Any]]] = []
     run_commits: dict[str, _RunCommits] = {}
     in_flight: list[dict[str, Any]] = []
+    first_queued_runs: dict[str, str] = {}
+    run_tasks: dict[str, dict[str, Any]] = {}
     with ledger.read_snapshot():
         tasks = {}
         for task in ledger.list_tasks(project=project_key):
@@ -714,12 +716,20 @@ def build_progress(
             else (*_LANDING_EVENTS, "review_feedback", "structure_note")
         )
         runs = ledger.list_runs(project=project_key)
-        sources: dict[str, str] = {}
         for run in sorted(runs, key=lambda r: (-r["started_at"], r["run_id"])):
             run_id, task_id, status = run["run_id"], run["task_id"], run["status"]
-            task_data = tasks.get(task_id) or {"title": task_id, "source": _source({}), "why": ""}
-            sources[run_id] = task_data["source"]
-            entry = {"run_id": run_id, "title": task_data["title"], "source": sources[run_id]}
+            task_data = tasks.get(task_id) or {"title": task_id, "source": "manual", "why": ""}
+            run_tasks[run_id] = task_data
+            queued_at = task_data.get("queued_at")
+            # Re-intake can keep the original timestamp. Its first run, not the
+            # latest task edit or retry, identifies who queued it.
+            if (
+                queued_at is not None
+                and cutoff <= queued_at <= through
+                and queued_at <= run["started_at"]
+            ):
+                first_queued_runs[task_id] = run_id  # Newest runs are visited first.
+            entry = {"run_id": run_id, "title": task_data["title"]}
             if live and status not in TERMINAL_RUN_STATUSES:
                 pending = ledger.pending_approval(run_id)
                 in_flight.append(
@@ -747,19 +757,39 @@ def build_progress(
                         structure_note=latest_structure_note(events),
                     )
                 landed.append((timestamp, entry))
-        draft_counts, drafts = _draft_summary(tasks.values(), cutoff, through)
-        headline = {
-            **draft_counts,
-            "runs_landed": len(landed),
-            **({"runs_in_flight": len(in_flight)} if live else {}),
-            "cost_by_source_usd": _cost_by_source(ledger, sources, cutoff, through),
-        }
-        if primary is None:
-            return {"headline": headline, "landed": [entry for _, entry in landed]}
-        triage_totals = _triage_totals(ledger, project_key, cutoff, through)
-        triage_rows = _triage_summary(ledger, project_key, float("-inf"), through)
+        spend_rows = [row for row in ledger.spend_rows(cutoff) if row["run_id"] in run_tasks]
+        if not trend_only:
+            triage_totals = _triage_totals(ledger, project_key, cutoff, through)
+            triage_rows = _triage_summary(ledger, project_key, float("-inf"), through)
 
-    # Read Git and run files after releasing the ledger snapshot.
+    # Read each needed run declaration once, after releasing the ledger snapshot.
+    visible_runs = [entry for _, entry in landed] + in_flight
+    source_ids = (
+        {row["run_id"] for row in spend_rows}
+        | {entry["run_id"] for entry in visible_runs}
+        | set(first_queued_runs.values())
+    )
+    declarations = {
+        run_id: _run_frontmatter(run_id, ledger.db_path.parent) for run_id in source_ids
+    }
+    sources = {
+        run_id: _source(declaration) if declaration else run_tasks[run_id]["source"]
+        for run_id, declaration in declarations.items()
+    }
+    for entry in visible_runs:
+        entry["source"] = sources[entry["run_id"]]
+    queue_sources = {task_id: sources[run_id] for task_id, run_id in first_queued_runs.items()}
+    draft_counts, drafts = _draft_summary(tasks.values(), queue_sources, cutoff, through)
+    headline = {
+        **draft_counts,
+        "runs_landed": len(landed),
+        **({"runs_in_flight": len(in_flight)} if live else {}),
+        "cost_by_source_usd": _cost_by_source(spend_rows, sources, cutoff, through),
+    }
+    if primary is None:
+        return {"headline": headline, "landed": [entry for _, entry in landed]}
+
+    # Git reads also happen outside the ledger snapshot.
     output = _git(primary, "rev-parse", "--verify", "HEAD^{commit}")
     if live:
         head = output.decode("ascii").strip() if output else None
@@ -784,12 +814,14 @@ def build_progress(
     for _, entry in landed:
         run_id = entry["run_id"]
         commits = own_ranges[run_id]
-        frontmatter = tasks.get(entry["task_id"], {}).get("frontmatter", {})
+        frontmatter = declarations[run_id]
+        if frontmatter is None:
+            frontmatter = run_tasks[run_id].get("frontmatter", {})
         landed_rows.append(
             {
                 **entry,
                 **_shortstat(primary, commits),
-                "proved": _run_proved(run_id, ledger.db_path.parent, frontmatter.get("verify")),
+                "proved": _proved_tests(frontmatter.get("verify")),
                 "structure": _structure_for_range(primary, commits, cache),
             }
         )

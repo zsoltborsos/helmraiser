@@ -210,7 +210,7 @@ def test_state_files_scope_exception_in_stage_directives():
         (
             ("src/", "*.md"),
             (
-                "6d78f28154c819c2e27cbac51bf63592a57bf60c4127f4f70cd28a7a078f5c59",
+                "03ab482b607eaf03bd327a64b6db3549f577dad26bb67bd89092b0ba317731bb",
                 "3ef1b3a0fdfb04cbe1fd0a240f35447e6e3d7cfc900624fed606fbc9b22a6419",
                 "591c76283b7e53e6b92dd357854223ecd95834d4158feec5f37345e65f87b871",
                 "f6b3c42228fa9a08e5b077fb3b309b917d36eaba4f9b21dced632d789c56a5ec",
@@ -219,7 +219,7 @@ def test_state_files_scope_exception_in_stage_directives():
         (
             None,
             (
-                "16cb562bf63837e464dd3f5f2d4d9dba6628e94e1269dcaca1609fa4dac60e77",
+                "d6eafea3c4f8d95a1fc05998855a25bff0123d3eb1e8a71a804645974a11dc58",
                 "f73b63ec238bc0d33d4bde739c9f5303bdc97117abcfb3aabf38c15392bcf724",
                 "43d83f3182854371ccb2debd243055e2c0047e56d363cb042e350dfe0dfe3fb7",
                 "f94e9cd6f8c5d8f521251439526e73dc620725baaae355d804a44dcf92867a41",
@@ -289,6 +289,8 @@ class TestImplementDirectives:
         assert "Do not run git push" in text
         assert "`BLOCKED:`" in text
         assert "Run them yourself before you stop" in text
+        assert "New tests must fail if their named behaviour breaks" in text
+        assert "Extend existing tests; don't add near-duplicates" in text
 
     def test_shell_environment_limits_are_not_blockers(self):
         text = " ".join(_implement().split())

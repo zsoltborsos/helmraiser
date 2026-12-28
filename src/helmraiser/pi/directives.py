@@ -10,24 +10,23 @@ from helmraiser.project_notes import project_notes_section
 IMPLEMENT_TEMPLATE = """\
 # Helmraiser run {run_id} — governed implementation
 
-You alone implement task "{title}" in worktree
-{worktree}. Modify nothing outside it. Do not run git push,
-open pull requests or change branches. Other repos are unavailable.
+Implement task "{title}" alone at {worktree}; edit only there.
+Do not run git push, open PRs or change branches. Other repos are unavailable.
 
 {path_scope}Working method
-- Read the task file first: {task_path}. Its `verify` block defines done;
-  Helmraiser runs them afterward. Run them yourself before you stop.
-- Your shell is stricter than Helmraiser's verify sandbox. For verify failures from
-  environment limits (denied socket, port, process or path), not your change, commit
-  and stop without `BLOCKED:`; Helmraiser runs verify. Answer `BLOCKED:` only for
-  task or code problems.
-{approval_note}{services}- On "heap out of memory", do not re-run the whole suite or file: run the
-  single suspect test with NODE_OPTIONS=--max-old-space-size=1024 and fix
-  your unbounded loop or collection.
-{survey}- Plan before editing >3 files; no plan or note files in the repository.
-- Commit as you go; stop with a clean tree.
-- Stop on verify pass or blocker. For blockers, start your final message with
-  `BLOCKED:` and why.
+- Read the task file first: {task_path}. `verify` defines done.
+  Run them yourself before you stop; Helmraiser reruns them.
+- Your shell is stricter than Helmraiser's verify sandbox. For failures due to
+  environment limits (denied socket, port, process or path), not your change:
+  commit and stop without `BLOCKED:`; Helmraiser runs verify.
+  Answer `BLOCKED:` only for task or code problems.
+{approval_note}{services}- On "heap out of memory", do not re-run the whole suite or file. Run the
+  single suspect test with NODE_OPTIONS=--max-old-space-size=1024; fix the unbounded loop or collection.
+{survey}- Plan first if editing >3 files; no repo plan or note files.
+- New tests must fail if their named behaviour breaks.
+  Extend existing tests; don't add near-duplicates.
+- Commit as you go; leave a clean tree.
+- Stop on verify pass or blocker; begin a blocker final with `BLOCKED:` and why.
 
 Budget: {max_iterations} verify iterations, {max_minutes} minutes, ${max_cost_usd}.
 This is iteration {iteration}. Iteration {max_iterations} is the last one.

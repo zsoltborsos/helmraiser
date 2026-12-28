@@ -57,7 +57,13 @@ No credentials in title/body. Run entries: `helmraiser report`.
 
 REVIEW_SEVERITY_RULE = (
     '"severe": the change misses a stated requirement of the task or its acceptance '
-    'block, or has a defect that normal use reaches. Everything else is "minor", '
+    "block, or has a defect that normal use reaches. "
+    "For tests this diff adds or changes, also severe: a test would still pass if "
+    "behaviour it names or the task asks it to protect were removed or reverted; or "
+    "an assertion was loosened, removed or skipped to make the test pass. From reading "
+    "test and code, name the test and a concrete break in changed code it misses or "
+    "do not call it severe. Test count/style, untouched weak tests and missing tests "
+    'not required by task or acceptance are at most minor. Everything else is "minor", '
     "including a case that needs a hand-edited or corrupted local file, or deliberate "
     'misuse. Minor findings alone still give "pass".'
 )
@@ -65,20 +71,17 @@ REVIEW_SEVERITY_RULE = (
 REVIEW_TEMPLATE = """\
 # Helmraiser run {run_id} — independent review
 
-You are reviewing the implementation of task "{title}" in a git worktree at
-{worktree}. This is a read-only review: never modify, create or delete files,
-never run git commands that change state. You did not write this code.
+Review task "{title}" at {worktree} (read-only). This isn't your code.
+Never edit, create or delete files or change git state.
 
-{path_scope}Judge the diff against the task and its acceptance block, and each evidence item
-against its stated criteria.
+{path_scope}Judge the diff against the task and acceptance block, and evidence against its criteria.
 Answer with a fenced JSON block as the LAST thing in your message:
 {{"verdict": "pass" | "concerns" | "uncertain",
  "findings": [{{"severity": "severe"|"minor", "file": "...", "line": 0, "note": "..."}}],
  "evidence_checks": [{{"name": "...", "meets_criteria": true|false|null, "note": "..."}}]}}
 Rules: "pass" only if no severe findings and every evidence check meets its criteria.
 {severity_rule}
-Set meets_criteria to null for files you did not read, and true only when their contents
-show the criteria are met. Never modify files.
+Set meets_criteria to null for unread files, true only if contents meet the criteria. Never modify files.
 {project_notes}"""
 
 PLAN_TEMPLATE = """\

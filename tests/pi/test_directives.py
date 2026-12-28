@@ -213,7 +213,7 @@ def test_state_files_scope_exception_in_stage_directives():
                 "6d78f28154c819c2e27cbac51bf63592a57bf60c4127f4f70cd28a7a078f5c59",
                 "3ef1b3a0fdfb04cbe1fd0a240f35447e6e3d7cfc900624fed606fbc9b22a6419",
                 "591c76283b7e53e6b92dd357854223ecd95834d4158feec5f37345e65f87b871",
-                "398f6cde7d761f0336849b468660484abbc6cc0f9a8b41e1ee4c8564621097ba",
+                "f6b3c42228fa9a08e5b077fb3b309b917d36eaba4f9b21dced632d789c56a5ec",
             ),
         ),
         (
@@ -222,14 +222,14 @@ def test_state_files_scope_exception_in_stage_directives():
                 "16cb562bf63837e464dd3f5f2d4d9dba6628e94e1269dcaca1609fa4dac60e77",
                 "f73b63ec238bc0d33d4bde739c9f5303bdc97117abcfb3aabf38c15392bcf724",
                 "43d83f3182854371ccb2debd243055e2c0047e56d363cb042e350dfe0dfe3fb7",
-                "8a4ff0de6c28630ee778df43b1b7be7a932ef8d522bd616392de4a8498beb661",
+                "f94e9cd6f8c5d8f521251439526e73dc620725baaae355d804a44dcf92867a41",
             ),
         ),
     ],
     ids=["glob-and-directory", "unscoped"],
 )
 def test_state_files_scope_legacy_output(paths, legacy_digests):
-    # Digests captured before the exception: implement, both plan modes, review.
+    # Pin all four outputs for scopes that do not name literal status files.
     assert (
         tuple(
             sha256(text.encode("utf-8")).hexdigest()
@@ -337,11 +337,30 @@ class TestReviewDirectives:
 
 
 def test_severity_rule_in_review_directive():
-    assert REVIEW_SEVERITY_RULE == (
+    original_prefix, _, tail = REVIEW_SEVERITY_RULE.partition(
+        " For tests this diff adds or changes, "
+    )
+    changed_test_rule, original_separator, original_suffix = tail.partition(
+        ' Everything else is "minor", '
+    )
+    assert original_prefix + original_separator + original_suffix == (
         '"severe": the change misses a stated requirement of the task or its acceptance '
         'block, or has a defect that normal use reaches. Everything else is "minor", '
         "including a case that needs a hand-edited or corrupted local file, or deliberate "
         'misuse. Minor findings alone still give "pass".'
+    )
+    assert (
+        "also severe: a test would still pass if behaviour it names or the task asks it to "
+        "protect were removed or reverted" in changed_test_rule
+    )
+    assert "assertion was loosened, removed or skipped to make the test pass" in changed_test_rule
+    assert (
+        "From reading test and code, name the test and a concrete break in changed code it misses "
+        "or do not call it severe" in changed_test_rule
+    )
+    assert (
+        "Test count/style, untouched weak tests and missing tests not required by task or "
+        "acceptance are at most minor" in changed_test_rule
     )
     assert REVIEW_SEVERITY_RULE in render_review_directives(
         run_id="r1", title="T", worktree=WORKTREE

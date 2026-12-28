@@ -4,8 +4,9 @@ Scouts propose tasks after every landing (at most one scout per project every tw
 design decides what happens to those drafts: which ones may run without a person, how the
 owner follows what the cycle did, and how the cycle stops itself once a project has run out
 of worthwhile work. It was agreed with the owner on 2026-12-20 and extended the same day with per-lens
-scheduling, daily back-off, staleness checks and an architecture lens. Tasks in
-[TASKS.md](../../TASKS.md) cite it.
+scheduling, daily back-off, staleness checks and an architecture lens. On 2026-12-28 the owner
+revised what may run without a person, the pace and the order of work; the sections below are
+current. Tasks in [TASKS.md](../../TASKS.md) cite it.
 
 ## Why
 
@@ -27,14 +28,39 @@ scheduling, daily back-off, staleness checks and an architecture lens. Tasks in
 - **Opt-in per project.** Automatic queueing is enabled project by project, starting with the
   projects whose drafts are accepted most often. Other focus projects keep scouting with
   drafts reported only. A work project is never automatic.
-- **What may run without a person:** a draft whose category is a defect that normal use
-  reaches, a missing test, or docs or state that drifted from the code; size `S`; risk
-  `normal`; and green on `intake --check`. Everything else is **report only**: features,
-  refactors, size `M` and up, `risk: high`, anything touching sandboxing, security, locking,
-  data or migrations, and hardening against cases nothing produces today.
+- **Direction comes first.** Each project's `.helmraiser/notes.md` opens with a short
+  Direction section: goals now and next, what is not wanted now, and what is good enough.
+  Scouts and triage judge drafts against it. A project without one is never automatic.
+- **What may run without a person (revised 2026-12-28).** Only work that a recorded check
+  proves and that cannot change what a project does:
+
+  | Draft | Handling |
+  |---|---|
+  | A test that proves nothing (`False picture:`) | automatic |
+  | A document that contradicts the code | automatic |
+  | A duplicate test to remove (`Duplicate:`) | a coordinator session decides |
+  | A defect normal use reaches; plan and state files; agent instructions and skills | a coordinator session decides |
+  | A missing test (`Gap:`) | report only, except for safety, privacy or loss of data, which a coordinator session decides |
+  | Features, refactors, guard scripts, hardening | report only |
+
+  Every automatic draft is also size `S` and risk `normal`, edits only test files or only
+  documents (judged on the final paths, after intake's additions), and has passed its
+  acceptance check with at least one step red on the base for the declared reason: the weak
+  test survived the break, or the stale text is there. Why these two: of the document drafts
+  triage would have queued, every one was queued by a coordinator and landed (16 of 16), and a
+  fake test can be shown to be fake by breaking the code in a copy. Defect drafts agree less
+  often and stay with a person.
+- **The label is a model's word.** `Gap:` and `False picture:` drafts both name existing tests
+  in their checks, so no recorded fact separates them (checked on 22 drafts, 2026-12-28).
+  The scout's label and triage's verdict must agree.
 - **Runs still stop for review.** An automatically queued run ends at awaiting approval, and a
   coordinator session reviews and lands it as today. Automatic landing may be reconsidered
-  later for a project with a long record of clean automatic runs.
+  after about 20 clean automatic runs in a row.
+- **No wider access.** An automatic run that asks for more paths fails instead of waiting for
+  an answer: the draft was not as small as it looked.
+- **Ownership.** An automatic task records that Helmraiser queued it and has no owning
+  session, so any coordinator session may review and land it. Its queueing never counts as an
+  owner decision: not in triage's history, not in the agreement rate.
 
 ### Triage
 
@@ -49,7 +75,10 @@ scheduling, daily back-off, staleness checks and an architecture lens. Tasks in
   project, the agreement rate, a confusion table (triage decision against owner decision) and
   the disagreements with both reasons.
 - **The bar:** at least 80% agreement on owner-decided drafts, and no `queue` on a draft the
-  owner dropped as `wrong`. Meeting it does not switch anything on by itself.
+  owner dropped as `wrong`. Meeting it does not switch anything on by itself. It stood at 56%
+  (45 of 80) on 2026-12-28, so it still bars automatic queueing by triage's verdict alone; the
+  two automatic kinds above rest on their proof as well. The "owner" decisions so far were made
+  by coordinator sessions, not by the owner.
 
 ### Draft states
 
@@ -66,6 +95,12 @@ scheduling, daily back-off, staleness checks and an architecture lens. Tasks in
   in a rolling 7 days. Run cost includes reworks and retries of those runs; triage and scout
   costs are reported but not counted; tasks a person queues never count. When the budget is
   spent the project is report-only until the window moves on. Both numbers are configuration.
+- **One at a time.** A project gets no new automatic task while an earlier one is queued,
+  running or waiting for approval, and automatic tasks run at low priority: they must not hold
+  the slots of work a person asked for.
+- **Pause on bad runs.** Two bad automatic runs in a rolling 7 days stop automatic queueing for
+  that project until the window moves on. A run is bad when it fails (including by asking for
+  more paths), is rejected, or needs a coordinator's rework; a rebase is not a rework.
 - **Back-off, per lens and checked daily:** each project and lens keeps its last 10 triaged
   drafts. If fewer than 3 were worth queueing, that lens scouts that project at most once a
   day instead of every gap, and the report says so. The check runs daily: the owner reviews
@@ -75,11 +110,14 @@ scheduling, daily back-off, staleness checks and an architecture lens. Tasks in
 
 ### Lenses and scheduling
 
-- **Every front gets a turn.** The point of several lenses is that no area falls behind:
-  docs drift, untested behaviour and unhandled review findings build up if one lens takes
-  all the slots. All lenses are on; the scheduler gives each due lens of a project a turn
-  at least once a day, then prefers lenses with the fewest pending drafts and the best
-  recent yield.
+- **Four lenses, about daily (revised 2026-12-28).** Tests, documents, state and housekeeping
+  run on their own, each about once a day per project: a six-hour gap between a project's
+  scouts, longest-waiting lens first. Guardrails, cleanup and findings run on request: since
+  2026-12-19, 8 of their 38 decided drafts were worth running, against 81 of 118 for the
+  other four.
+- **The tests lens is about test quality, not test count.** Coding agents write many tests, and
+  some prove nothing. The lens looks for fake tests first, then duplicates; it proposes a
+  missing test only for safety, privacy or loss of data.
 - **Per-lens slots:** the project's pending-draft cap (six) is shared; each lens may hold at
   most two pending drafts. A backed-off lens therefore leaves its slots to the others.
 - **One scout per project per gap:** the minimum gap between scouts (two hours) counts per
@@ -102,7 +140,7 @@ premises that moved without such a check.
 
 So far Helmraiser only shows the changed files (in draft listings, promote and intake) and
 gives them to triage; re-checking or dropping a stale draft before automatic queueing is part
-of step 5.
+of step 7.
 
 ### Reports
 
@@ -136,7 +174,13 @@ Each step lands before the next starts.
    `helmraiser stats`. (Landed 2026-12-20.)
 4. `helmraiser progress --json` and the HTML report; closing reported items after 30 days.
    (Landed 2026-12-24.)
-5. Automatic queueing behind the gates above, with the per-project opt-in, budget and
-   per-lens back-off.
-6. The architecture lens.
-7. A request to the owner dashboard's maintainers to render the report.
+5. The tests lens on fake and duplicate tests, and triage judging by the Direction section and
+   the table above.
+6. The reviewer treats a test that proves nothing as a severe finding: the cheapest place to
+   stop one is before it lands.
+7. Automatic queueing behind the gates above, off by default, with the per-project opt-in,
+   budget and pause. Then failing an automatic run that asks for more paths.
+8. Reports that mark automatic work and say what each task improved.
+9. Per-lens back-off, if the slower pace leaves a need for it.
+10. The architecture lens.
+11. A request to the owner dashboard's maintainers to render the report.

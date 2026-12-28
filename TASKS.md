@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-73
+Next free ID: T-78
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -176,3 +176,63 @@ practice, architecture and dependency health are not looked at.
 **Acceptance:** lenses `verification` (optional generic web research for current best
 practices) and `architecture` (with an import-graph summary as scout input), and a scheduled
 package-health check outside the scout.
+
+### T-73 Point the tests lens at tests that prove nothing
+- Status: doing
+- Updated: 2026-12-28
+- Summary: The test check looks for fake and duplicate tests instead of missing ones, and draft triage judges against each project's written direction.
+
+**Evidence:** of seven tests-lens drafts decided since 2026-12-21, five asked for a missing test
+and none was run. Its landed drafts added 425 lines and removed 61. Triage still queues "a
+missing test" ([design](docs/design/improvement-cycle.md), "Lenses and scheduling").
+Queued as `tests-lens-fake-tests-first`.
+
+**Acceptance:** the lens proposes fake tests first, then duplicates, and a missing test only for
+safety, privacy or loss of data; triage applies the design's table and the Direction section.
+
+### T-74 Make a test that proves nothing a severe review finding
+- Status: doing
+- Updated: 2026-12-28
+- Summary: The reviewer stops new tests that would still pass if the feature they name were broken.
+
+**Evidence:** no review instruction mentions test quality, and the severity rule makes a fake test
+"minor", which passes. In 30 days, runs changed about 103,000 lines of tests and 63,000 of code.
+This changes a review prompt before T-14's held-out set grows, on the owner's decision of
+2026-12-28, so the rule stays narrow. Queued as `review-fake-tests-severe`, after T-73.
+
+**Acceptance:** the rule names when a test finding is severe and requires the reviewer to name the
+break; before it lands, a review replay on the clean cases shows no rise in wrong severe findings.
+
+### T-75 Queue proved test and document drafts automatically
+- Status: next
+- Updated: 2026-12-28
+- Summary: Small, proved fixes to tests and documents start by themselves, within weekly limits; a review still comes before anything lands.
+
+**Evidence:** the owner agreed the rules on 2026-12-28
+([design](docs/design/improvement-cycle.md), "Scope" and "Limits"). Nothing queues a draft today.
+Starts after T-73.
+
+**Acceptance:** off by default and enabled per project; a draft that misses any gate stays a draft
+with the reason shown; automatic queueing never counts as an owner decision.
+
+### T-76 Fail an automatic run that asks for more paths
+- Status: next
+- Updated: 2026-12-28
+
+**Evidence:** a scope request parks the run and keeps its slot until someone answers. Starts after
+T-75.
+
+**Acceptance:** an automatically queued run that requests paths ends as failed with that reason and
+counts as a bad run; other runs park as today.
+
+### T-77 Show automatic work and what it improved in the reports
+- Status: next
+- Updated: 2026-12-28
+- Summary: Progress pages mark work that started by itself and say what each task improved.
+
+**Evidence:** pages know only "scout" and "manual", and list waiting drafts as needing the owner,
+although coordinator sessions decide them. Starts after T-75.
+
+**Acceptance:** landed runs, counts and cost show automatic work apart; an automatic test task
+names the break it now catches; a pause or a spent budget shows on the page; waiting drafts are
+no longer listed as needing the owner.

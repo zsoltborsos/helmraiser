@@ -224,6 +224,7 @@ def eligible_draft(tmp_path, monkeypatch, request):
     lens = getattr(request, "param", "tests")
     with Ledger(data_dir / "helmraiser.db") as ledger:
         scout = seed_scout(ledger, repo, lens=lens, head_commit=commit, outcome="succeeded")
+        RunDir(scout, data_dir).path.mkdir(mode=0o700, parents=True)
         case = Case(repo, ledger, config, clock, commit, data_dir, notes, scout)
         case.scout_config.update(triage=True, focus_projects=[str(repo)])
         case.settings["projects"] = [str(repo)]
@@ -964,3 +965,35 @@ def test_drafts_in_written_order(eligible_draft, monkeypatch, scenario):
     else:
         assert results[1:] == [{"task_id": last, "queued": True, "reason": "queued"}]
         assert c.ledger.get_task(last)["status"] == "queued"
+    record = RunDir(c.scout, c.data_dir).path / "auto-queue.json"
+    assert json.loads(record.read_text(encoding="utf-8")) == results
+
+
+def test_auto_queue_record_write_error_keeps_results(eligible_draft, monkeypatch):
+    c = eligible_draft
+    refused = c.task_id
+    c.amend(size="M")
+    accepted = c.new_draft("accepted")
+    c.vote(task_id=accepted)
+    scout_dir = RunDir(c.scout, c.data_dir).path
+    record = scout_dir / "auto-queue.json"
+    replace = Path.replace
+    attempts = []
+
+    def fail_record(source, destination):
+        if destination == record:
+            attempts.append(source)
+            raise OSError("cannot publish the queue results")
+        return replace(source, destination)
+
+    monkeypatch.setattr(Path, "replace", fail_record)
+    assert c.auto_queue(refused, accepted) == [
+        {"task_id": refused, "queued": False, "reason": "draft is not size S"},
+        {"task_id": accepted, "queued": True, "reason": "queued"},
+    ]
+    assert c.ledger.get_task(refused)["status"] == "draft"
+    row = c.ledger.get_task(accepted)
+    assert row["status"] == "queued"
+    assert parse_frontmatter(row["snapshot"])["frontmatter"]["queued_by"] == "helmraiser"
+    assert len(attempts) == 1
+    assert list(scout_dir.iterdir()) == []

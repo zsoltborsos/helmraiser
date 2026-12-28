@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -11,6 +12,7 @@ from datetime import datetime
 from decimal import Decimal
 from math import isfinite
 from pathlib import Path, PurePosixPath
+from tempfile import NamedTemporaryFile
 from time import time
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -608,4 +610,17 @@ def auto_queue_drafts(
             )
         else:
             results.append({"task_id": task_id, "queued": True, "reason": "queued"})
+    if results:
+        record = RunDir(outcome.scout_id, data_dir).path / "auto-queue.json"
+        with suppress(OSError, KeyboardInterrupt):
+            with NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                prefix=".auto-queue-",
+                dir=record.parent,
+                delete_on_close=False,
+            ) as temp:
+                json.dump(results, temp)
+                temp.close()
+                Path(temp.name).replace(record)
     return results

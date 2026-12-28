@@ -80,7 +80,20 @@ def test_progress_json_and_text(
         scout = _task(
             ledger, repo, "build", "Build the report", source="scout abc", status="queued"
         )
-        manual = _task(ledger, repo, "docs", "Document the report")
+        manual = _task(
+            ledger,
+            repo,
+            "docs",
+            "Document the report",
+            verify=[
+                {
+                    "name": "check-report",
+                    "run": "python -m pytest -k report",
+                    "red_on_base": True,
+                    "red_output": "MUTANT SURVIVED: test report <b>",
+                }
+            ],
+        )
         pending = _task(ledger, repo, "review", "Review the guide")
         reported = _task(
             ledger,
@@ -175,6 +188,7 @@ def test_progress_json_and_text(
         for r in data["landed"]
     ] == [("scout", 0.2, 1, url, 1, 2, 1), ("manual", 0.1, 0, None, 1, 1, 0)]
     assert all(row["structure"] is None for row in data["landed"])
+    assert [row["proved"] for row in data["landed"]] == [[], ["test report <b>"]]
     assert data["landed"][1]["landed_at"] == datetime.fromtimestamp(now - 200, UTC).isoformat()
     assert data["in_flight"] == [
         {
@@ -236,6 +250,7 @@ def test_progress_json_and_text(
     for fragment in (
         "[scout] Build the report",
         "[manual] Document the report",
+        "Now fails when its behaviour breaks: test report <b>",
         "[manual] Review the guide",
         "files changed: 1, +2/-1",
         "pending merge approval",
@@ -263,6 +278,12 @@ def test_progress_json_and_text(
     assert "<span>Build the report</span><em>$0.20</em></summary>" in html.stdout
     assert f'<a href="{url}">{url}</a>' in html.stdout
     assert "(unwanted) (closed automatically) — Closed by triage" in html.stdout
+    manual_fold, after = html.stdout.split("<span>Document the report</span>", 1)[1].split(
+        "</details>", 1
+    )
+    assert "Now fails when its behaviour breaks:" not in manual_fold
+    assert after.startswith("<p>Now fails when its behaviour breaks: test report &lt;b&gt;</p>")
+    assert "test report <b>" not in html.stdout
     for absent in ("<svg", "<table", "Weekly trend", '<details class="day">'):
         assert absent not in html.stdout
     assert not default_dir.exists()

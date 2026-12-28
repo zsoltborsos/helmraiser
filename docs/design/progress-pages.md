@@ -29,15 +29,20 @@ deadline can still add notes for a later weekly publication; existing dated page
 ## Overview, top to bottom
 
 1. **Headline:** the date, how many changes landed in how many projects, how many things need the
-   owner; runs landed from scouts, runs that needed no review fix, total spend; a chart of runs
-   landed per day for the seven days ending that day, split into scout and manual.
+   owner; runs landed from scouts (with how many started automatically, if any), runs that needed
+   no review fix, total spend; a chart of runs landed per day for the seven days ending that day,
+   split into scout (including automatic) and manual.
 2. **Needs you:** see the rules below. With nothing to show, one line says so.
 3. **By project:** one row each with a small seven-day chart, what landed, drafts reported and
    dropped, run spend, and a link to that day's project page when it exists.
 4. **Where the money went:** runs, scouts and draft triage. **What happened to the drafts:**
-   queued, reported, dropped.
-5. **What landed:** one line per run, grouped by project. The reason, size, review rounds, run ID
-   and pull request are folded under it (`<details>`).
+   queued by hand, queued automatically, reported, dropped, and waiting. “Waiting” counts all scout
+   drafts still in `draft` when read, not only those from that day. It comes from the ledger even
+   when Git is unavailable.
+5. **What landed:** one line per run, grouped by project and labelled `auto`, `scout` or `manual`.
+   The reason, size, review rounds, run ID and pull request are folded under it (`<details>`).
+   When the task's own verify steps name tests that now fail against broken behaviour, the line
+   `Now fails when its behaviour breaks: <name>; <name>` is visible outside the run fold.
 6. **What went wrong:** scouts that failed in the window. Left out when there are none.
 
 ## Needs you
@@ -49,14 +54,16 @@ the displayed snapshot time is when the sweep found the pages due, before waitin
 |---|---|
 | A run waits for approval | any run with a pending approval, with its kind and age |
 | A run failed | it failed in the window, and its task has no later run and is not queued again |
-| Drafts nobody has reviewed | scout drafts still `draft` more than 48 hours after they were written; one item per project, with the count and the oldest age |
 | A task now waits | a `TASKS.md` task whose status is `waiting` at the window end and was not at its start; shows the task's `Summary` when it has one |
 
 ## Project pages
 
-The same header, chart, landed lines and colours as the overview. Then issues and tasks that
-changed, drafts kept for later and dropped with their reasons, and other commits (folded). The
-weekly page groups landed runs by day, folded, with the daily figures table folded at the end.
+The same chart, landed lines and colours as the overview, including the proof line outside the
+run fold. The header shows both draft queue counts and run spend by source. Then come issues and
+tasks that changed, drafts kept for later and dropped with their reasons, and other commits
+(folded). The weekly page groups landed runs by day, folded, with the daily figures table folded
+at the end. “Started automatically” counts the automatic runs that landed on each date, already
+included in “Scout runs landed”. The share worth queueing uses human decisions only.
 
 A draft that was reported or dropped and whose task then landed in the same window appears only
 under what landed.

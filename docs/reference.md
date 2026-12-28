@@ -3210,8 +3210,10 @@ Issues show the first word of each status without Markdown marks, with the full 
 when there is more. HTML omits a reported or dropped draft if its task ID already appears in a
 landing in that window. The text report, JSON lists and headline decision counts are not filtered.
 
-Below a landed run, text and HTML show the saved structure note's title and explanation when
-available. Project HTML also draws its before-and-after pictures. The structure facts follow:
+Below a landed run, text and HTML show `Now fails when its behaviour breaks: <name>; <name>`
+when there are names in `proved`. The line stays visible when the run's details are closed.
+The saved structure note's title and explanation follow when available. Project HTML also
+draws its before-and-after pictures. The structure facts follow:
 new connections, removed connections, new dependencies, new files and removed files, omitting empty
 categories. Notes and facts stay visible when the run's details are closed. A new connection that
 makes the imports go both ways says “these two now depend on each other”. Each file shows its part
@@ -3219,24 +3221,28 @@ name in brackets (or `[unplaced]`), with up to five files per list followed by `
 If the comparison is unavailable, the report shows one `Structure unavailable: <reason>` line,
 muted in HTML. A null comparison adds no facts.
 
-A run is labelled `scout` if its task snapshot's `source` starts with `scout`, whether it
-was queued by hand or automatically. Other runs are labelled `manual`.
+A landed or in-flight run is labelled `auto` if its task snapshot's `source` starts with
+`scout` and it has `queued_by: helmraiser`. Other scout runs are labelled `scout`. Runs
+that did not come from scouts are labelled `manual`.
 
 The live JSON object has these fields:
 
 - `project`: the primary checkout path. `window`: `{since, from, to}`, with UTC ISO times.
-- `headline`: `drafts_proposed`, `drafts_queued_by_hand`, `drafts_reported`, `drafts_dropped`,
-  `drafts_auto_closed`, `runs_landed`, `runs_in_flight`, `cost_by_source_usd` (`manual` and
-  `scout`), `triage_sessions`, and `triage_cost_usd`. Draft counts use the stored creation,
-  queue, report and drop times. Despite its name, `drafts_queued_by_hand` includes automatic
-  queues until progress reporting distinguishes them. Drops marked `closed_by: helmraiser` count only toward
-  `drafts_auto_closed`, not `drafts_dropped`. Run spend includes failed and ongoing work
-  and counts plan cost at run start, iteration cost at iteration end (or start), and
+- `headline`: `drafts_proposed`, `drafts_queued_by_hand`, `drafts_queued_automatically`,
+  `drafts_reported`, `drafts_dropped`, `drafts_auto_closed`, `runs_landed`, `runs_in_flight`,
+  `cost_by_source_usd` (`manual`, `scout`, and `auto`), `triage_sessions`, and `triage_cost_usd`.
+  Draft counts use the stored creation, queue, report and drop times. Text and project HTML
+  show both queue counts: `drafts_queued_by_hand` excludes `drafts_queued_automatically`,
+  but both kinds of scout draft count toward the other draft figures. Drops marked
+  `closed_by: helmraiser` count only toward `drafts_auto_closed`, not `drafts_dropped`.
+  Run spend includes failed and ongoing work and counts plan cost at run start, iteration
+  cost at iteration end (or start), and
   remaining run cost at run end (or start), or at the start of the latest iteration if
   it is unfinished. It excludes batch, triage and structure note spend. Triage sessions and their
   recorded cost are counted separately by session start time.
 - `landed`: newest landing first, with `{run_id, task_id, title, source, why, cost_usd,
-  review_rounds, pr_url, files_changed, insertions, deletions, landed_at, structure, structure_note}`.
+  review_rounds, pr_url, files_changed, insertions, deletions, landed_at, proved, structure,
+  structure_note}`.
   `landed_at` is the
   landing time in UTC ISO 8601. A locally merged run uses its end time. A PR landing needs
   a current `landed` run and a successful latest `land`
@@ -3249,6 +3255,13 @@ The live JSON object has these fields:
   iteration commit is recorded or Git cannot find the merge base, the report falls back to
   `base_commit..head_commit`. All three counts are `null` when Git cannot calculate them,
   and zero for an empty diff.
+
+  `proved` lists test names from the run's saved task declaration (or the ledger task snapshot
+  if the run has none). It takes the trimmed text after `MUTANT SURVIVED:` from `red_output`
+  values that start with that marker on the task's own `verify` steps with `red_on_base: true`.
+  Names are in step order, without duplicates; the list is empty if nothing qualifies. These
+  declared markers identify tests that now fail against broken behaviour; the report does not
+  read raw test output.
 
   `structure` compares the same committed endpoints with `docs/architecture/map.toml` from the
   run's last commit applied to both. Each endpoint uses its own committed import alias configuration.
@@ -3349,13 +3362,15 @@ digits of SHA-256 of the project path as stored in the ledger:
 
 Written daily and weekly windows include the start and exclude the end. They omit in-flight runs, which
 only describe the present. Both pages chart scout and manual landings over the seven UTC days
-ending at the window's exclusive end. The weekly page groups landings by UTC date, newest
-first, with each day folded under its date, count and whole-run cost. Its folded “Weekly trend”
-table has one row per UTC date: runs landed, windowed run spend, scout-sourced runs landed,
-and scout drafts queued by hand, reported, dropped by the owner or closed automatically.
-The share worth queueing is queued by hand divided by the sum of queued by hand, reported and
-owner-dropped. It is blank when that sum is zero. Automatic closures are excluded because they
-were already counted when reported.
+ending at the window's exclusive end. Automatic landings count in the scout bars. The weekly
+page groups landings by UTC date, newest first, with each day folded under its date, count and
+whole-run cost. Its folded “Weekly trend” table has one row per UTC date: runs landed, windowed
+run spend, scout-sourced runs landed (including automatic ones), “Started automatically” (the
+subset landed that day), and scout drafts queued by hand, reported, dropped by the owner or
+closed automatically. The share worth queueing counts only decisions by people: queued by hand
+divided by the sum of queued by hand, reported and owner-dropped. It is blank when that sum is
+zero. Automatic queueing is not a decision by a person; automatic closures are excluded because
+they were already counted when reported.
 
 A missing dated project page is written only if the window contains a landing, a reported or dropped
 draft to show, a committed issue or task change, or another commit. Triage agreement, spend and
@@ -3365,23 +3380,27 @@ even if the window would now be quiet.
 After the project pages, `progress --write` without `<repo>` also publishes
 `<data-dir>/reports/overview-<YYYY-MM-DD>.html` for the previous UTC day. A repository-scoped
 command writes no overview. If another overview write is in progress, the attempt reports an
-error without waiting. Daily, weekly and overview pages show the same explanation and facts below
-landed runs and reuse structure comparisons within one publication pass. Only the daily and weekly
-project pages draw the pictures. Existing dated pages are kept without rebuilding them.
+error without waiting. Daily, weekly and overview pages show the same proof line, explanation
+and facts below landed runs and reuse structure comparisons within one publication pass. Only the
+daily and weekly project pages draw the pictures. Existing dated pages are kept without rebuilding them.
 `<data-dir>/reports/index.html` is a copy of the newest overview by report date, even if
 writes finish out of order across UTC midnight. A missing or older index is repaired from
 that newest page.
 
 The overview is self-contained and records the UTC snapshot date and time. It shows a
-seven-day chart of scout and manual landings, counts of changes and of landed runs that
-needed no review fix (zero review rounds), spend on runs, scouts and draft triage, and draft
-counts for queued, reported and dropped. Scout spend is recorded cost for scouts started in
-the day, excluding those still running. Failed scouts are listed by when they ended, and
+seven-day chart of scout and manual landings, with automatic landings in the scout bars.
+The headline shows counts of changes and of landed runs that needed no review fix (zero review
+rounds), plus how many of that day's scout landings started automatically, if any. The overview
+shows spend on runs, scouts and draft triage. The draft breakdown shows counts for “Queued by
+hand”, “Queued automatically”, “Reported” and “Dropped” for the day, plus “Waiting”: scout
+drafts still in `draft` at collection time, regardless of age. Scout spend is recorded cost for
+scouts started in the day, excluding those still running. Failed scouts are listed by when they ended, and
 landed runs are grouped by project with details folded. Every selected project is listed,
 including quiet ones. The per-project rows omit reported and owner-dropped drafts whose tasks
 landed that day, by task ID. The overall draft breakdown keeps the raw decision counts.
 Links are relative and point only to existing daily pages for that date. A project whose data
-cannot be read is named with its diagnostic and excluded from totals.
+cannot be fully read is named with its diagnostic and excluded from the day's activity totals.
+“Waiting” still includes its draft count when the ledger is readable but Git is not.
 
 **Needs you** combines the completed day's activity with current ledger state at the snapshot.
 It still shows available ledger alerts for projects with unreadable Git data and names any
@@ -3392,8 +3411,6 @@ projects it could not fully check:
 - A run that failed during the day, unless its task is currently queued, has landed, or
   has a later run.
   Failure reasons for unpicked experiment pairs hide model names and worker skill paths.
-- Scout drafts still in `draft` more than 48 hours after creation, grouped by project with
-  the count and age of the oldest.
 - A committed `TASKS.md` task that was `waiting` at the window end but not at the start,
   with its `Summary` if present. It uses the project page's plan revisions and accepts
   `- Status:` and `- **Status:**`, and the same two styles for `Summary`.

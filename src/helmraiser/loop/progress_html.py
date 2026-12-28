@@ -139,8 +139,17 @@ def _draft_sections(data: dict[str, Any]) -> str:
     reported = _section("Kept for later", _list(map(_reported, drafts["reported"])))
     dropped = _section("Dropped", _list(map(_dropped, drafts["dropped"])))
     if reported and dropped:
-        return f'<div class="band"><div class="in two">{reported}{dropped}</div></div>'
-    return _band(reported or dropped)
+        decisions = f'<div class="band"><div class="in two">{reported}{dropped}</div></div>'
+    else:
+        decisions = _band(reported or dropped)
+    left = _section(
+        "Left for a person",
+        _list(
+            f"<strong>{_text(draft['title'])}</strong> — {_text(draft['reason'])}"
+            for draft in data["drafts"]["left_for_a_person"]
+        ),
+    )
+    return decisions + _band(left)
 
 
 def _status_label(status: str) -> tuple[str, bool]:

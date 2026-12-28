@@ -133,6 +133,7 @@ def report() -> dict[str, Any]:
                     "auto_closed": True,
                 },
             ],
+            "left_for_a_person": [],
         },
         "other_commits": [
             {
@@ -365,6 +366,26 @@ def test_progress_html_lists_drafts_by_task_not_title(report: dict[str, Any]) ->
     assert "<h2>Kept for later</h2>" not in render_progress_html(report)
 
 
+def test_progress_html_shows_escaped_refusal_as_activity(report: dict[str, Any]) -> None:
+    title = "Improve the <b> report"
+    reason = "Waiting for <b> to settle"
+    report.update(landed=[], in_flight=[], plan={}, other_commits=[], triage=None)
+    report["headline"].update({key: 0 for key in report["headline"] if key != "cost_by_source_usd"})
+    report["headline"]["cost_by_source_usd"] = {"manual": 0.0, "scout": 0.0, "auto": 0.0}
+    report["drafts"] = {
+        "reported": [],
+        "dropped": [],
+        "left_for_a_person": [{"task_id": "project/draft", "title": title, "reason": reason}],
+    }
+
+    html = render_progress_html(report)
+
+    assert _Page(html).headings == ["project: 0 landed", "Left for a person"]
+    assert f"<li><strong>{escape(title)}</strong> — {escape(reason)}</li>" in html
+    assert title not in html and reason not in html
+    assert "Nothing moved in the window." not in html
+
+
 def test_progress_html_folds_long_issue_statuses(report: dict[str, Any]) -> None:
     long_open = '**Open**: Needs a <script> & "quoted" update.\nMore context.'
     long_fixed = "`Fixed` — Now safe after <script>."
@@ -455,7 +476,12 @@ def test_progress_html_invalid_pr_is_not_a_link(report: dict[str, Any], url: str
 
 @pytest.mark.parametrize("with_triage", [False, True])
 def test_progress_html_empty_window(report: dict[str, Any], with_triage: bool) -> None:
-    report.update(landed=[], in_flight=[], drafts={"reported": [], "dropped": []}, other_commits=[])
+    report.update(
+        landed=[],
+        in_flight=[],
+        drafts={"reported": [], "dropped": [], "left_for_a_person": []},
+        other_commits=[],
+    )
     report["plan"] = {"tasks": {"added": [], "removed": []}}
     headline = report["headline"]
     headline.update({key: 0 for key in headline if key != "cost_by_source_usd"})

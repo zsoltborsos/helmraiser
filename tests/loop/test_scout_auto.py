@@ -1,6 +1,6 @@
 import copy
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,8 +10,9 @@ from helmraiser.config import DEFAULT_CONFIG
 from helmraiser.ledger import db
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
-from helmraiser.loop import scout_auto
+from helmraiser.loop import intake, scout_auto
 from helmraiser.loop.prompts import REBASE_NOTE
+from helmraiser.loop.scout import ScoutOutcome
 from helmraiser.task.loader import parse_task
 from helmraiser.utils.markdown import parse_frontmatter, serialize_frontmatter
 from tests.ledger.test_db import run_row
@@ -60,6 +61,9 @@ class Case:
     scout: str
     task_id: str = ""
     session: str = "triage"
+    checks: list = field(default_factory=list)
+    mutate: object = None
+    command_results: dict = field(default_factory=dict)
 
     @property
     def scout_config(self):
@@ -140,6 +144,37 @@ class Case:
             ],
         )
 
+    def preflight(self, repo, steps, *, ref, **kwargs):
+        self.checks.append(ref)
+        head = git(repo, "rev-parse", ref)
+        if self.mutate is not None:
+            self.mutate()
+        commands = []
+        for step in steps:
+            red = step.red_on_base is True
+            commands.append(
+                {
+                    "name": step.name,
+                    "command": step.run,
+                    "red_on_base": red,
+                    "red_output": step.red_output,
+                    "exit_code": int(red),
+                    "passed": not red,
+                    "output": step.red_output or "",
+                    "seconds": 0.1,
+                    **self.command_results.get(step.name, {}),
+                }
+            )
+        return {"head": head, "commands": commands}
+
+    def auto_queue(self, *task_ids):
+        outcome = ScoutOutcome(
+            self.scout, "succeeded", task_ids or (self.task_id,), (), (), (), "", {}
+        )
+        return scout_auto.auto_queue_drafts(
+            self.repo, self.ledger, self.data_dir, outcome, self.session
+        )
+
     def commit_change(self, path):
         (self.repo / path).write_text("changed\n")
         git(self.repo, "add", path)
@@ -180,19 +215,18 @@ def eligible_draft(tmp_path, monkeypatch, request):
         case.task_id = case.new_draft("draft", lens)
         case.start_session()
         case.vote()
+        monkeypatch.setattr(scout_auto, "load_config", lambda: copy.deepcopy(case.config))
+        monkeypatch.setattr(intake, "run_preflight_steps", case.preflight)
         yield case
 
 
-def cheap_checks(case):
-    settings = scout_auto._project_check(case.repo, case.ledger, case.config)
-    draft = scout_auto._read_draft(case.repo, case.ledger, case.config, case.task_id, case.scout)
-    scout_auto._kind_check(draft, settings)
-    scout_auto._path_check(case.repo, draft.lens, draft.commit, draft.spec.paths)
-    scout_auto._size_risk_check(draft.spec)
-    scout_auto._staleness_check(
-        case.ledger, draft, scout_auto._base_commit(draft.spec), draft.spec.paths
-    )
-    scout_auto._triage_check(case.ledger, draft, case.scout, case.session)
+def assert_refused(c, reason, *, checks=()):
+    before = c.path.read_bytes(), c.row
+    (result,) = c.auto_queue()
+    assert result["task_id"] == c.task_id and result["queued"] is False
+    assert reason in result["reason"]
+    assert list(checks) == c.checks
+    assert (c.path.read_bytes(), c.row) == before
 
 
 @pytest.mark.parametrize(
@@ -243,7 +277,6 @@ def cheap_checks(case):
 )
 def test_cheap_draft_gates(eligible_draft, scenario, reason):
     c = eligible_draft
-    cheap_checks(c)
     if scenario == "opt-in":
         c.settings["projects"] = []
     elif scenario == "triage-off":
@@ -321,27 +354,20 @@ def test_cheap_draft_gates(eligible_draft, scenario, reason):
             "symlink": "tests/test_link.py",
         }[scenario]
         c.amend(paths=[TEST, path])
-    before = c.path.read_bytes(), c.row
-    with pytest.raises(scout_auto._Ineligible, match=reason):
-        cheap_checks(c)
-    assert (c.path.read_bytes(), c.row) == before
+    assert_refused(c, reason)
 
 
 @pytest.mark.parametrize("eligible_draft", ["docs"], indirect=True)
 @pytest.mark.parametrize("path", [*FILES[6:], None])
 def test_document_scope_and_opt_in(eligible_draft, path):
     c = eligible_draft
-    cheap_checks(c)
     if path:
         c.amend(paths=[DOC, path])
         reason = "document draft scope contains an ineligible file"
     else:
         c.settings["kinds"] = ["tests"]
         reason = "draft kind is not enabled"
-    before = c.path.read_bytes(), c.row
-    with pytest.raises(scout_auto._Ineligible, match=reason):
-        cheap_checks(c)
-    assert (c.path.read_bytes(), c.row) == before
+    assert_refused(c, reason)
 
 
 def history_task(c, slug, *, automatic=True, status="landed", project=None):
@@ -440,9 +466,11 @@ def test_weekly_limits(eligible_draft):
     ledger_check(c, "weekly run cost limit reached ($15 of $15)")
     c.ledger.update_run("second-run", cost_usd=6.9)
     ledger_check(c)
-    c.clock.now = NOW
-    history_task(c, "fifth")
-    ledger_check(c, "weekly task limit reached (5 of 5)")
+    assert c.auto_queue() == [{"task_id": c.task_id, "queued": True, "reason": "queued"}]
+    c.ledger.set_task_status(c.task_id, "landed")
+    c.task_id = c.new_draft("sixth")
+    c.vote()
+    assert_refused(c, "weekly task limit reached (5 of 5)", checks=("HEAD",))
 
 
 @pytest.mark.parametrize(
@@ -512,3 +540,211 @@ def test_bad_run_history(eligible_draft, outcome):
             else None
         ),
     )
+
+
+@pytest.mark.parametrize("eligible_draft", ["tests", "docs"], indirect=True)
+def test_auto_queue_proved_draft(eligible_draft):
+    c = eligible_draft
+    fm = parse_frontmatter(c.row["snapshot"])["frontmatter"]
+    c.amend(verify=[{"name": "unrelated", "run": "true"}, *fm["verify"]])
+    # The named base differs from HEAD in an unrelated file. Proof uses the named base.
+    c.commit_change("tests/conftest.py")
+    git(c.repo, "branch", "other-base")
+    git(c.repo, "reset", "--hard", c.commit)
+    c.amend(base="other-base")
+    triage = c.ledger.get_triage_session(c.session), c.ledger.triage_decisions()
+    scout = c.ledger.get_scout(c.scout), c.ledger.get_scout_draft(c.task_id)
+
+    assert c.auto_queue() == [{"task_id": c.task_id, "queued": True, "reason": "queued"}]
+
+    assert c.checks == ["refs/heads/other-base"]
+    assert c.row["status"] == "queued" and c.row["queued_at"] is not None
+    assert c.row["snapshot"].encode() == c.path.read_bytes()
+    saved = parse_frontmatter(c.row["snapshot"])["frontmatter"]
+    assert saved["status"] == "queued"
+    assert saved["policy"] == "review"
+    assert saved["priority"] == "low"
+    assert saved["queued_by"] == "helmraiser"
+    assert saved["experiment"] is False
+    assert "origin" not in saved
+    assert saved["paths"] == fm["paths"]
+    assert saved["intake"]["approved_at"].endswith("Z")
+    assert c.ledger.list_runs() == []
+    assert (c.ledger.get_triage_session(c.session), c.ledger.triage_decisions()) == triage
+    assert (c.ledger.get_scout(c.scout), c.ledger.get_scout_draft(c.task_id)) == scout
+
+
+@pytest.mark.parametrize(
+    "scenario, reason, ran",
+    [
+        ("no-marker", "no verify step declares red on base with MUTANT SURVIVED:", False),
+        ("invalid-own-block", "does not have a valid acceptance block", False),
+        ("evidence-only", "no verify step declares red on base", False),
+        ("default-only", "no verify step declares red on base", False),
+        ("green-declared-red", "acceptance check did not pass", True),
+        ("different-output", "acceptance check did not pass", True),
+        ("unrelated-fails", "acceptance check did not pass", True),
+        ("red-in-wrong-position", "declared verify step did not come back expected red", True),
+        ("reordered-results", "acceptance check did not pass", True),
+    ],
+)
+def test_auto_queue_refusals(eligible_draft, scenario, reason, ran):
+    c = eligible_draft
+    unrelated = {"name": "unrelated", "run": "true"}
+    if scenario == "no-marker":
+        c.amend(verify=[{**PROOF, "red_output": "other error"}])
+    elif scenario == "invalid-own-block":
+        c.amend(verify=[])
+    elif scenario == "evidence-only":
+        c.amend(
+            verify=[unrelated],
+            evidence=[{**PROOF, "artifacts": ["out.txt"], "criteria": "Logs mutant"}],
+        )
+    elif scenario == "default-only":
+        c.amend(verify=[unrelated])
+        c.notes.with_name("project.toml").write_text(
+            '[[verify]]\nname = "mutant"\nrun = "./check-mutant"\n'
+        )
+    elif scenario == "green-declared-red":
+        c.command_results["mutant"] = {"passed": True, "exit_code": 0}
+    elif scenario == "different-output":
+        c.command_results["mutant"] = {"output": "private check error"}
+    else:
+        c.amend(verify=[PROOF, unrelated])
+        if scenario == "unrelated-fails":
+            c.command_results["unrelated"] = {"passed": False, "exit_code": 1}
+        elif scenario == "red-in-wrong-position":
+            c.command_results["mutant"] = {"red_on_base": False, "passed": True, "exit_code": 0}
+            c.command_results["unrelated"] = {
+                "red_on_base": True,
+                "passed": False,
+                "exit_code": 1,
+                "red_output": "other failure",
+                "output": "other failure",
+            }
+        else:
+            c.command_results["mutant"] = {"name": "unrelated"}
+            c.command_results["unrelated"] = {"name": "mutant"}
+    assert_refused(c, reason, checks=("HEAD",) if ran else ())
+
+
+def test_factual_refusal_does_not_reveal_verdict(eligible_draft):
+    c = eligible_draft
+    c.amend(size="M")
+    before = c.path.read_bytes(), c.row
+    (with_queue,) = c.auto_queue()
+    c.vote("report")
+    assert (
+        c.auto_queue()
+        == [with_queue]
+        == [{"task_id": c.task_id, "queued": False, "reason": "draft is not size S"}]
+    )
+    assert c.checks == []
+    assert (c.path.read_bytes(), c.row) == before
+
+
+@pytest.mark.parametrize("eligible_draft", ["docs"], indirect=True)
+@pytest.mark.parametrize("when", ["before-check", "before-save"])
+def test_document_cannot_add_test_through_intake(eligible_draft, monkeypatch, when):
+    c = eligible_draft
+
+    def add_co_change():
+        c.notes.with_name("project.toml").write_text(
+            f'[[co_change]]\nwhen = "{DOC}"\nadd = ["{TEST}"]\nmode = "add"\n'
+        )
+
+    if when == "before-check":
+        add_co_change()
+    else:
+        real_queue = scout_auto.queue
+
+        def queue_with_new_scope(*args, **kwargs):
+            add_co_change()
+            return real_queue(*args, **kwargs)
+
+        monkeypatch.setattr(scout_auto, "queue", queue_with_new_scope)
+    assert_refused(
+        c,
+        "document draft scope contains an ineligible file",
+        checks=("HEAD",) if when == "before-save" else (),
+    )
+
+
+@pytest.mark.parametrize(
+    "scenario, reason",
+    [
+        ("base", "base moved during the acceptance check"),
+        ("other-automatic", "another automatic task is unfinished"),
+        ("edited", "draft changed since triage started"),
+        ("opted-out", "project is not enabled for automatic queueing"),
+        ("settings-error", "could not read automatic queue settings"),
+        ("overwritten-verdict", "left for a person"),
+    ],
+)
+def test_rechecks_before_save(eligible_draft, monkeypatch, scenario, reason):
+    c = eligible_draft
+    before = c.path.read_bytes(), c.row
+    owner_version = None
+
+    def mutate():
+        nonlocal owner_version
+        if scenario == "base":
+            c.commit_change(DOC)
+        elif scenario == "other-automatic":
+            history_task(c, "started-during-preflight", status="queued")
+        elif scenario == "edited":
+            c.clock.now = NOW
+            c.amend(title="False picture: owner edit")
+            owner_version = c.path.read_bytes(), c.row
+        elif scenario == "opted-out":
+            c.settings["projects"] = []
+        elif scenario == "settings-error":
+
+            def invalid_config():
+                raise ValueError("private config error")
+
+            monkeypatch.setattr(scout_auto, "load_config", invalid_config)
+        else:
+            c.start_session(session="newer")
+            c.vote(session="newer")
+
+    c.mutate = mutate
+    assert c.auto_queue() == [{"task_id": c.task_id, "queued": False, "reason": reason}]
+    assert c.checks == ["HEAD"]
+    assert (c.path.read_bytes(), c.row) == (owner_version or before)
+
+
+@pytest.mark.parametrize("scenario", ["cheap-refusal", "check-error", "interrupted"])
+def test_drafts_in_written_order(eligible_draft, scenario):
+    c = eligible_draft
+    first = c.new_draft("z-first")
+    last = c.new_draft("a-last")
+    c.vote(task_id=first)
+    c.vote(task_id=last)
+    if scenario == "cheap-refusal":
+        c.task_id = first
+        c.amend(size="M")
+        reason = "draft is not size S"
+    else:
+
+        def stop_first_check():
+            c.mutate = None
+            if scenario == "interrupted":
+                raise KeyboardInterrupt
+            raise RuntimeError("private output")
+
+        c.mutate = stop_first_check
+        reason = (
+            "automatic queueing interrupted"
+            if scenario == "interrupted"
+            else ("could not complete automatic queueing")
+        )
+    results = c.auto_queue(first, last)
+    assert results[0] == {"task_id": first, "queued": False, "reason": reason}
+    assert c.ledger.get_task(first)["status"] == "draft"
+    if scenario == "interrupted":
+        assert len(results) == 1
+        assert c.ledger.get_task(last)["status"] == "draft"
+    else:
+        assert results[1:] == [{"task_id": last, "queued": True, "reason": "queued"}]
+        assert c.ledger.get_task(last)["status"] == "queued"

@@ -5,16 +5,26 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from time import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from markdown_it import MarkdownIt
 
+from helmraiser.config import load_config
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
 from helmraiser.ledger.rundir import RunDir
-from helmraiser.loop.intake import _acceptance_commit, _acceptance_ref
+from helmraiser.loop.intake import (
+    Refused,
+    _acceptance_commit,
+    _acceptance_ref,
+    _acceptance_steps,
+    check_acceptance,
+    prepare,
+    queue,
+    queued_scope,
+)
 from helmraiser.loop.reworks import is_rebase_only
 from helmraiser.loop.scout_state import (
     configured_focus_projects,
@@ -23,9 +33,13 @@ from helmraiser.loop.scout_state import (
 )
 from helmraiser.project_notes import inside_without_symlinks, read_project_notes
 from helmraiser.task.loader import TaskLoadError, parse_task
-from helmraiser.task.model import TaskSpec
+from helmraiser.task.model import TaskSpec, VerifyStep
+from helmraiser.task.project import load_project_defaults
 from helmraiser.task.structural import is_test_file
 from helmraiser.utils.markdown import parse_frontmatter
+
+if TYPE_CHECKING:
+    from helmraiser.loop.scout import ScoutOutcome
 
 _WEEK = 7 * 86400
 
@@ -50,7 +64,9 @@ class _Ineligible(Exception):
 
 def _project_check(repo: Path, ledger: Ledger, config: dict[str, Any]) -> dict[str, Any]:
     scout = config["routing"]["scout"]
-    settings = scout["auto_queue"]
+    settings: object = scout["auto_queue"]
+    if not isinstance(settings, dict):
+        raise _Ineligible("could not read automatic queue settings")
     if repo not in {Path(project).resolve() for project in settings["projects"]}:
         raise _Ineligible("project is not enabled for automatic queueing")
     if scout["triage"] is not True:
@@ -257,7 +273,8 @@ def _automatic_snapshot(text: str) -> bool:
     parsed = parse_frontmatter(text)
     if parsed.get("error") or not parsed["frontmatter"].get("id"):
         raise _Ineligible("could not read task history for weekly limits")
-    return parsed["frontmatter"].get("queued_by") == "helmraiser"
+    marker: object = parsed["frontmatter"].get("queued_by")
+    return marker == "helmraiser"
 
 
 def _automatic_run(data_dir: Path, run_id: str) -> bool:
@@ -335,3 +352,149 @@ def _ledger_check(ledger: Ledger, project: str, data_dir: Path, settings: dict[s
         limit = settings["max_bad_runs_per_week"]
         if bad >= limit:
             raise _Ineligible(f"weekly bad run limit reached ({bad} of {limit})")
+
+
+def _fresh_config() -> dict[str, Any]:
+    try:
+        return load_config()
+    except (OSError, ValueError) as exc:
+        raise _Ineligible("could not read automatic queue settings") from exc
+
+
+def _proof_indexes(spec: TaskSpec, lens: str) -> list[int]:
+    indexes = [
+        i
+        for i, step in enumerate(spec.verify)
+        if step.red_on_base is True
+        and step.red_output
+        and step.red_output.strip()
+        and (lens != "tests" or "MUTANT SURVIVED:" in step.red_output)
+    ]
+    if not indexes:
+        if lens == "tests":
+            raise _Ineligible("no verify step declares red on base with MUTANT SURVIVED:")
+        raise _Ineligible("no verify step declares red on base with expected output")
+    return indexes
+
+
+def _proof_check(
+    checked: dict[str, Any], steps: list[VerifyStep], indexes: list[int], base: str
+) -> None:
+    reused = checked.get("reused")
+    if reused is not None and (not isinstance(reused, dict) or reused.get("commit") != base):
+        raise _Ineligible("acceptance check was for a different base")
+    results = checked.get("steps")
+    if checked.get("error") or not isinstance(results, list) or len(results) != len(steps):
+        raise _Ineligible("acceptance check did not pass")
+    for result, step in zip(results, steps, strict=True):
+        if (
+            not isinstance(result, dict)
+            or result.get("name") != step.name
+            or result.get("class") not in ("green", "expected red")
+        ):
+            raise _Ineligible("acceptance check did not pass")
+    if not any(results[i]["class"] == "expected red" for i in indexes):
+        raise _Ineligible("declared verify step did not come back expected red")
+
+
+def _queue_one(
+    repo: Path, ledger: Ledger, data_dir: Path, task_id: str, scout_id: str, session_id: str
+) -> None:
+    config = _fresh_config()
+    settings = _project_check(repo, ledger, config)
+    draft = _read_draft(repo, ledger, config, task_id, scout_id)
+    _kind_check(draft, settings)
+    _path_check(repo, draft.lens, draft.commit, draft.spec.paths)
+    _size_risk_check(draft.spec)
+    base = _base_commit(draft.spec)
+
+    spec = replace(draft.spec, priority="low", policy="review", origin=None, experiment=False)
+    prepared = prepare(
+        spec, config=config, data_dir=data_dir, approve=True, check=False, adapter=None, model=None
+    )
+    scope = queued_scope(prepared, ledger) if not isinstance(prepared, Refused) else prepared
+    paths = draft.spec.paths if isinstance(scope, Refused) else scope.spec.paths
+    if paths != draft.spec.paths:
+        _path_check(repo, draft.lens, draft.commit, paths)
+    _staleness_check(ledger, draft, base, paths or ())
+    _ledger_check(ledger, str(repo), data_dir, settings)
+    if isinstance(prepared, Refused) or isinstance(scope, Refused):
+        raise _Ineligible("draft does not have a valid acceptance block or queue scope")
+    if prepared.source_text != draft.text:
+        raise _Ineligible(_CHANGED_DRAFT)
+    indexes = _proof_indexes(spec, draft.lens)
+    defaults = load_project_defaults(repo)
+    steps = _acceptance_steps(prepared.spec, defaults)
+
+    if _base_commit(prepared.spec) != base:
+        raise _Ineligible("base moved before the acceptance check")
+    # No cheap factual refusal depends on what the judge said.
+    _triage_check(ledger, draft, scout_id, session_id)
+    checked = check_acceptance(prepared.spec, config=config, data_dir=data_dir)
+    if _base_commit(prepared.spec) != base:
+        raise _Ineligible("base moved during the acceptance check")
+    _proof_check(checked, steps, indexes, base)
+
+    # The check may have taken a while. Honour newer settings and owner decisions.
+    config = _fresh_config()
+    settings = _project_check(repo, ledger, config)
+    current = _read_draft(repo, ledger, config, task_id, scout_id)
+    if current != draft:
+        raise _Ineligible(_CHANGED_DRAFT)
+    _kind_check(current, settings)
+    _ledger_check(ledger, str(repo), data_dir, settings)
+    if load_project_defaults(repo) != defaults:
+        raise _Ineligible("project defaults changed during the acceptance check")
+    _triage_check(ledger, current, scout_id, session_id)
+
+    guard_reason = None
+
+    def guard(final_spec: TaskSpec) -> str | None:
+        nonlocal guard_reason
+        try:
+            if _base_commit(final_spec) != base:
+                raise _Ineligible("base moved during the acceptance check")
+            _path_check(repo, current.lens, current.commit, final_spec.paths)
+            _staleness_check(ledger, current, base, final_spec.paths or ())
+        except _Ineligible as exc:
+            guard_reason = str(exc)
+        return guard_reason
+
+    saved = queue(replace(prepared, check=checked), ledger, config=config, auto_queue_guard=guard)
+    if isinstance(saved, Refused):
+        raise _Ineligible(guard_reason or "intake could not save the draft")
+
+
+class AutoQueueResult(TypedDict):
+    task_id: str
+    queued: bool
+    reason: str
+
+
+def auto_queue_drafts(
+    repo: Path, ledger: Ledger, data_dir: Path, outcome: ScoutOutcome, session_id: str
+) -> list[AutoQueueResult]:
+    """Consider only this scout's drafts, in the order they were written."""
+    results: list[AutoQueueResult] = []
+    for task_id in outcome.written_task_ids:
+        try:
+            _queue_one(repo, ledger, data_dir, task_id, outcome.scout_id, session_id)
+        except KeyboardInterrupt:
+            results.append(
+                {"task_id": task_id, "queued": False, "reason": "automatic queueing interrupted"}
+            )
+            break
+        except _Ineligible as exc:
+            results.append({"task_id": task_id, "queued": False, "reason": str(exc)})
+        except Exception:
+            # A failed check or save must never change the scout/triage outcome or leak output.
+            results.append(
+                {
+                    "task_id": task_id,
+                    "queued": False,
+                    "reason": "could not complete automatic queueing",
+                }
+            )
+        else:
+            results.append({"task_id": task_id, "queued": True, "reason": "queued"})
+    return results

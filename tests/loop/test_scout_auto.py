@@ -274,7 +274,7 @@ def assert_refused(c, reason, *, checks=()):
         ),
         *(
             (case, "draft files changed since the scout")
-            for case in ("citation", "declared", "named-base")
+            for case in ("citation", "head-citation", "declared", "named-base")
         ),
         ("unavailable-commit", "could not verify files at the scout commit"),
     ],
@@ -331,6 +331,11 @@ def test_cheap_draft_gates(eligible_draft, scenario, reason):
         c.amend(size="M")
     elif scenario.startswith("risk-"):
         c.amend(risk="high" if scenario == "risk-high" else None)
+    elif scenario == "head-citation":
+        # Only draft_staleness sees the changed citation: the intake base hasn't moved.
+        git(c.repo, "branch", "unchanged-base")
+        c.amend(base="unchanged-base")
+        c.commit_change(CITED)
     elif scenario in {"citation", "declared", "named-base"}:
         c.commit_change(CITED if scenario == "citation" else TEST)
         if scenario == "named-base":
@@ -497,12 +502,42 @@ def test_weekly_limits(eligible_draft, limit, first, second, under):
     assert_refused(c, "weekly task limit reached (5 of 5)", checks=("HEAD",))
 
 
+def test_weekly_limit_recovers_queue_time_after_delayed_check(eligible_draft, monkeypatch):
+    c = eligible_draft
+    c.settings["max_per_week"] = 1
+    task = c.new_draft("removed-from-queue")
+    c.vote(task_id=task)
+    c.clock.now = NOW
+    monkeypatch.setattr(scout_auto, "time", lambda: c.clock.now)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(c.clock.now, tz)
+
+    monkeypatch.setattr(intake, "datetime", Clock)
+
+    def delay_check():
+        c.clock.now += 60.5
+
+    c.mutate = delay_check
+    assert c.auto_queue(task) == [{"task_id": task, "queued": True, "reason": "queued"}]
+    assert c.ledger.get_task(task)["queued_at"] == NOW + 60.5
+    assert c.ledger.dequeue_task(task)
+    assert c.ledger.get_task(task)["queued_at"] is None
+
+    # Preparation is outside the window, but the queue time is still on its boundary.
+    c.clock.now += scout_auto._WEEK
+    assert_refused(c, "weekly task limit reached (1 of 1)", checks=("HEAD",))
+    c.clock.now += 1
+    ledger_check(c)
+
+
 @pytest.mark.parametrize(
     "history, cap, reason",
     [
         ("run", "max_per_week", "weekly task limit reached (1 of 1)"),
         ("run", "max_cost_usd_per_week", "weekly run cost limit reached ($1 of $1)"),
-        ("task", "max_per_week", "weekly task limit reached (1 of 1)"),
         ("expired", "max_per_week", None),
         ("missing", "max_per_week", "could not establish automatic task queue date"),
         ("malformed", "max_per_week", "could not establish automatic task queue date"),
@@ -515,21 +550,12 @@ def test_weekly_limits_recover_cleared_queue_date(eligible_draft, history, cap, 
     stamp = datetime.fromtimestamp(c.clock.now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     task = history_task(c, "removed-from-queue", status="queued")
     c.clock.now = NOW - 5  # A run can start much later than its task queued.
-    if history == "task":
-        doc = parse_frontmatter(c.ledger.get_task(task)["snapshot"])
-        doc["frontmatter"]["intake"] = {"approved_at": stamp}
-        assert c.ledger.set_task_snapshot(
-            task, serialize_frontmatter(doc["frontmatter"], doc["body"])
-        )
-    else:
-        approved_at = {"missing": None, "malformed": "not a date"}.get(history, stamp)
-        history_run(c, task, "past-run", cost=1, approved_at=approved_at)
-        # A proposal cleared the current approval stamp and a manual intake removed the marker.
-        doc = parse_frontmatter(c.ledger.get_task(task)["snapshot"])
-        doc["frontmatter"].pop("queued_by")
-        assert c.ledger.set_task_snapshot(
-            task, serialize_frontmatter(doc["frontmatter"], doc["body"])
-        )
+    approved_at = {"missing": None, "malformed": "not a date"}.get(history, stamp)
+    history_run(c, task, "past-run", cost=1, approved_at=approved_at)
+    # A proposal cleared the current approval stamp and a manual intake removed the marker.
+    doc = parse_frontmatter(c.ledger.get_task(task)["snapshot"])
+    doc["frontmatter"].pop("queued_by")
+    assert c.ledger.set_task_snapshot(task, serialize_frontmatter(doc["frontmatter"], doc["body"]))
     assert c.ledger.dequeue_task(task)
     assert c.ledger.get_task(task)["queued_at"] is None
     if reason:
@@ -727,9 +753,19 @@ def test_factual_refusal_does_not_reveal_verdict(eligible_draft, gate):
 
 
 @pytest.mark.parametrize("eligible_draft", ["docs"], indirect=True)
-@pytest.mark.parametrize("when", ["before-check", "before-save"])
-def test_document_cannot_add_test_through_intake(eligible_draft, monkeypatch, when):
+@pytest.mark.parametrize(
+    "when, fields",
+    [
+        ("before-check", {}),
+        ("before-check", {"size": "M"}),
+        ("before-check", {"risk": "high"}),
+        ("before-save", {}),
+    ],
+)
+def test_document_cannot_add_test_through_intake(eligible_draft, monkeypatch, when, fields):
     c = eligible_draft
+    if fields:
+        c.amend(**fields)
 
     def add_co_change():
         c.notes.with_name("project.toml").write_text(

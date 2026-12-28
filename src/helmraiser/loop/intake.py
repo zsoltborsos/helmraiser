@@ -1203,6 +1203,12 @@ def queue(
         if reason := auto_queue_guard(spec):
             return Refused(reason, check=prepared.check)
         extra["queued_by"] = "helmraiser"
+        # Weekly limits fall back to this stamp if queued_at is cleared. Don't
+        # count the time spent checking acceptance against the seven days.
+        extra["intake"] = {
+            **extra["intake"],
+            "approved_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        }
     spec = replace(spec, extra=extra)
     document = render_task(spec)
     document_bytes = document.encode("utf-8")

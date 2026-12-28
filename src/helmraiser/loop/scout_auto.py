@@ -447,8 +447,6 @@ def _queue_one(
     draft = _read_draft(repo, ledger, config, task_id, scout_id)
     _kind_check(draft, settings)
     _path_check(repo, draft.lens, draft.commit, draft.spec.paths)
-    _size_risk_check(draft.spec)
-    base = _base_commit(draft.spec)
 
     spec = replace(draft.spec, priority="low", policy="review", origin=None, experiment=False)
     prepared = prepare(
@@ -458,6 +456,8 @@ def _queue_one(
     paths = draft.spec.paths if isinstance(scope, Refused) else scope.spec.paths
     if paths != draft.spec.paths:
         _path_check(repo, draft.lens, draft.commit, paths)
+    _size_risk_check(draft.spec)
+    base = _base_commit(draft.spec)
     _staleness_check(ledger, draft, base, paths or ())
     _ledger_check(ledger, str(repo), data_dir, settings)
     if isinstance(prepared, Refused) or isinstance(scope, Refused):

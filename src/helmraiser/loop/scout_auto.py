@@ -7,12 +7,15 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from time import time
 from typing import Any
 
 from markdown_it import MarkdownIt
 
-from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
+from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.intake import _acceptance_commit, _acceptance_ref
+from helmraiser.loop.reworks import is_rebase_only
 from helmraiser.loop.scout_state import (
     configured_focus_projects,
     configured_paused_projects,
@@ -22,6 +25,9 @@ from helmraiser.project_notes import inside_without_symlinks, read_project_notes
 from helmraiser.task.loader import TaskLoadError, parse_task
 from helmraiser.task.model import TaskSpec
 from helmraiser.task.structural import is_test_file
+from helmraiser.utils.markdown import parse_frontmatter
+
+_WEEK = 7 * 86400
 
 _DOC_EXCLUDED_NAMES = {
     "tasks.md",
@@ -245,3 +251,87 @@ def _triage_check(ledger: Ledger, draft: _Draft, scout_id: str, session_id: str)
         for row in ledger.triage_decisions(project=project)
     ):
         raise _Ineligible("left for a person")
+
+
+def _automatic_snapshot(text: str) -> bool:
+    parsed = parse_frontmatter(text)
+    if parsed.get("error") or not parsed["frontmatter"].get("id"):
+        raise _Ineligible("could not read task history for weekly limits")
+    return parsed["frontmatter"].get("queued_by") == "helmraiser"
+
+
+def _automatic_run(data_dir: Path, run_id: str) -> bool:
+    path = RunDir(run_id, data_dir).task_md
+    if not path.is_file() or path.is_symlink():
+        raise _Ineligible("could not read run task snapshot for weekly limits")
+    try:
+        return _automatic_snapshot(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError) as exc:
+        raise _Ineligible("could not read run task snapshot for weekly limits") from exc
+
+
+def _bad_run(ledger: Ledger, run_id: str, oldest: float, now: float) -> bool:
+    if any(
+        row["decision"] == "rejected" and oldest <= row["decided_at"] <= now
+        for row in ledger.approvals(run_id)
+    ):
+        return True
+    for event in ledger.events(run_id, types=("run_end", "rework_requested")):
+        if oldest <= event["ts"] <= now:
+            payload = event["payload"]
+            if not isinstance(payload, dict):
+                raise _Ineligible("could not read run outcomes for weekly limits")
+            if event["type"] == "rework_requested" and not is_rebase_only(payload):
+                return True
+            if event["type"] == "run_end":
+                if not isinstance(payload.get("status"), str):
+                    raise _Ineligible("could not read run outcomes for weekly limits")
+                if payload["status"] == "failed":
+                    return True
+    return False
+
+
+def _ledger_check(ledger: Ledger, project: str, data_dir: Path, settings: dict[str, Any]) -> None:
+    now = time()
+    oldest = now - _WEEK
+    with ledger.read_snapshot():
+        if ledger.active_experiment() is not None:
+            raise _Ineligible("an experiment is active")
+        tasks = ledger.list_tasks(project=project)
+        runs = ledger.list_runs(project=project)
+        automatic_tasks = set()
+        for task in tasks:
+            if _automatic_snapshot(task["snapshot"]):
+                automatic_tasks.add(task["task_id"])
+                if task["status"] in {"queued", "running", "resuming", "awaiting_approval"}:
+                    raise _Ineligible("another automatic task is unfinished")
+        automatic_runs = []
+        for run in runs:
+            if _automatic_run(data_dir, run["run_id"]):
+                if run["status"] not in TERMINAL_RUN_STATUSES:
+                    raise _Ineligible("another automatic task is unfinished")
+                automatic_runs.append(run["run_id"])
+                automatic_tasks.add(run["task_id"])
+        weekly_tasks = {
+            task["task_id"]
+            for task in tasks
+            if task["task_id"] in automatic_tasks
+            and task["queued_at"] is not None
+            and oldest <= task["queued_at"] <= now
+        }
+        limit = settings["max_per_week"]
+        if len(weekly_tasks) >= limit:
+            raise _Ineligible(f"weekly task limit reached ({len(weekly_tasks)} of {limit})")
+        costs = [run["cost_usd"] for run in runs if run["task_id"] in weekly_tasks]
+        if any(
+            not isinstance(cost, (int, float)) or not 0 <= cost < float("inf") for cost in costs
+        ):
+            raise _Ineligible("could not read run costs for weekly limits")
+        cost = sum(costs)
+        limit = settings["max_cost_usd_per_week"]
+        if cost >= limit:
+            raise _Ineligible(f"weekly run cost limit reached (${cost:g} of ${limit:g})")
+        bad = sum(_bad_run(ledger, run_id, oldest, now) for run_id in automatic_runs)
+        limit = settings["max_bad_runs_per_week"]
+        if bad >= limit:
+            raise _Ineligible(f"weekly bad run limit reached ({bad} of {limit})")

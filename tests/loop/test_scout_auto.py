@@ -9,10 +9,13 @@ import pytest
 from helmraiser.config import DEFAULT_CONFIG
 from helmraiser.ledger import db
 from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import scout_auto
+from helmraiser.loop.prompts import REBASE_NOTE
 from helmraiser.task.loader import parse_task
 from helmraiser.utils.markdown import parse_frontmatter, serialize_frontmatter
-from tests.loop.test_scout_triage import seed_scout, verdict
+from tests.ledger.test_db import run_row
+from tests.loop.test_scout_triage import seed_draft, seed_scout, verdict
 
 TEST = "tests/test_widget.py"
 DOC = "docs/guide.md"
@@ -147,6 +150,7 @@ class Case:
 def eligible_draft(tmp_path, monkeypatch, request):
     clock = SimpleNamespace(now=NOW - 2)
     monkeypatch.setattr(db, "time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(scout_auto, "time", lambda: NOW)
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-q", "-b", "main")
@@ -338,3 +342,173 @@ def test_document_scope_and_opt_in(eligible_draft, path):
     with pytest.raises(scout_auto._Ineligible, match=reason):
         cheap_checks(c)
     assert (c.path.read_bytes(), c.row) == before
+
+
+def history_task(c, slug, *, automatic=True, status="landed", project=None):
+    task_id = seed_draft(
+        c.ledger,
+        project or c.repo,
+        None,
+        slug,
+        status="queued",
+        metadata="queued_by: helmraiser\n" if automatic else "",
+    )
+    if status != "queued":
+        c.ledger.set_task_status(task_id, status)
+    return task_id
+
+
+def history_run(c, task_id, run_id, *, status="landed", cost=0, automatic=True, write=True):
+    task = c.ledger.get_task(task_id)
+    c.ledger.create_run({**run_row(run_id, task_id, task["project"], status), "cost_usd": cost})
+    if write:
+        snapshot = RunDir(run_id, c.data_dir).task_md
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        markdown = parse_frontmatter(task["snapshot"])
+        fm = markdown["frontmatter"]
+        if automatic:
+            fm["queued_by"] = "helmraiser"
+        else:
+            fm.pop("queued_by", None)
+        snapshot.write_text(serialize_frontmatter(fm, markdown["body"]))
+    return run_id
+
+
+def ledger_check(c, reason=None):
+    before = c.path.read_bytes(), c.row
+    if reason is None:
+        scout_auto._ledger_check(c.ledger, str(c.repo), c.data_dir, c.settings)
+    else:
+        with pytest.raises(scout_auto._Ineligible) as refused:
+            scout_auto._ledger_check(c.ledger, str(c.repo), c.data_dir, c.settings)
+        assert str(refused.value) == reason
+    assert (c.path.read_bytes(), c.row) == before
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["experiment", "queued", "running", "resuming", "plan", "scope", "merge", "unreadable"],
+)
+def test_experiment_and_unfinished_gates(eligible_draft, scenario):
+    c = eligible_draft
+    manual = history_task(c, "manual", automatic=False, status="queued")
+    history_run(c, manual, "manual-run", status="running", automatic=False)
+    other = history_task(c, "other", project=c.repo.parent / "other", status="queued")
+    history_run(c, other, "other-run", status="running")
+    ledger_check(c)
+    if scenario == "experiment":
+        c.ledger.start_experiment("trial", {}, quota_brake=0.1, exclude_projects=[str(c.repo)])
+        ledger_check(c, "an experiment is active")
+    elif scenario == "queued":
+        history_task(c, "queued", status="queued")
+        ledger_check(c, "another automatic task is unfinished")
+    else:
+        # The run snapshot, not the current task snapshot, identifies this run.
+        task = history_task(c, "older", automatic=False)
+        status = "awaiting_approval" if scenario in {"plan", "scope", "merge"} else scenario
+        if scenario == "unreadable":
+            history_run(c, task, "missing-snapshot", write=False)
+            ledger_check(c, "could not read run task snapshot for weekly limits")
+        else:
+            run_id = history_run(c, task, "unfinished", status=status)
+            if status == "awaiting_approval":
+                c.ledger.record_approval(run_id, scenario, "pending")
+            ledger_check(c, "another automatic task is unfinished")
+
+
+def test_weekly_limits(eligible_draft):
+    c = eligible_draft
+    c.clock.now = NOW - scout_auto._WEEK - 1
+    old = history_task(c, "expired")
+    history_run(c, old, "old", cost=99)
+    c.clock.now = NOW + 1
+    future = history_task(c, "future")
+    history_run(c, future, "future", cost=99)
+    c.clock.now = NOW - scout_auto._WEEK
+    manual = history_task(c, "manual", automatic=False)
+    history_run(c, manual, "manual", cost=99, automatic=False)
+    other = history_task(c, "other", project=c.repo.parent / "other")
+    history_run(c, other, "other", cost=99)
+    history_task(c, "first")
+    history_task(c, "second")
+    history_task(c, "third")
+    # A hand requeue removed its marker from the ledger, not the previous run.
+    fourth = history_task(c, "hand-requeued", automatic=False)
+    history_run(c, fourth, "first-run", cost=8)
+    ledger_check(c)  # The fifth task may queue.
+    history_run(c, fourth, "second-run", cost=7, automatic=False)
+    ledger_check(c, "weekly run cost limit reached ($15 of $15)")
+    c.ledger.update_run("second-run", cost_usd=6.9)
+    ledger_check(c)
+    c.clock.now = NOW
+    history_task(c, "fifth")
+    ledger_check(c, "weekly task limit reached (5 of 5)")
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "failed-then-retried",
+        "rejected",
+        "feedback",
+        "rebase",
+        "rebase-with-feedback",
+        "aborted",
+        "expired",
+        "future",
+        "manual",
+    ],
+)
+def test_bad_run_history(eligible_draft, outcome):
+    c = eligible_draft
+    # Bad outcomes use event time, not the task's queue date.
+    c.clock.now = NOW - scout_auto._WEEK - 10
+    task = history_task(c, "old-task", automatic=outcome != "manual")
+    first = history_run(c, task, "failed", status="failed")
+    second = history_run(c, task, "later", automatic=outcome != "manual")
+    c.clock.now = NOW - scout_auto._WEEK
+    c.ledger.append_event(first, "helmraiser", "run_end", {"status": "failed"})
+    c.ledger.record_approval(first, "merge", "rejected")
+    ledger_check(c)  # Two bad signals from one run still leave one slot.
+    c.clock.now = (
+        NOW
+        if outcome not in {"expired", "future"}
+        else (NOW - scout_auto._WEEK - 1 if outcome == "expired" else NOW + 1)
+    )
+    if outcome == "rejected":
+        c.ledger.record_approval(second, "merge", "rejected")
+    elif outcome in {"feedback", "rebase", "rebase-with-feedback"}:
+        c.ledger.append_event(
+            second,
+            "helmraiser",
+            "rework_requested",
+            {
+                "approval_id": None,
+                "rebase": outcome != "feedback",
+                "mechanical": outcome == "rebase",
+                "note": REBASE_NOTE if outcome == "rebase" else "Please fix the test.",
+            },
+        )
+    else:
+        c.ledger.append_event(
+            second,
+            "helmraiser",
+            "run_end",
+            {
+                "status": "aborted" if outcome == "aborted" else "failed",
+            },
+        )
+    ledger_check(
+        c,
+        (
+            "weekly bad run limit reached (2 of 2)"
+            if outcome
+            in {
+                "failed-then-retried",
+                "rejected",
+                "feedback",
+                "rebase-with-feedback",
+            }
+            else None
+        ),
+    )

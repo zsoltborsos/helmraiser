@@ -3202,6 +3202,25 @@ class TestCoChangeRules:
         assert again.extra["intake"]["co_change_added"] == [self.PIN]
         assert again.extra["intake"]["related_tests_added"] == related
 
+    def test_manual_checked_queue_removes_automatic_marker(self, task, data_dir, monkeypatch):
+        TestIntakeCheck.preflight(monkeypatch, "green")
+        doc = parse_frontmatter(task.read_text())
+        origin = {"kind": "fo", "session": "owner-session"}
+        doc["frontmatter"].update(queued_by="helmraiser", origin=origin)
+        task.write_text(serialize_frontmatter(doc["frontmatter"], doc["body"]))
+
+        result = invoke("intake", str(task), "--check", "--yes", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 0, result.output
+        row = Ledger(data_dir / "helmraiser.db").get_task(json.loads(result.output)["task_id"])
+        assert row["snapshot"] == task.read_text()
+        for text in (row["snapshot"], task.read_text()):
+            fm = parse_frontmatter(text)["frontmatter"]
+            assert "queued_by" not in fm
+            assert fm["origin"] == origin
+            assert fm["intake"]["co_change_added"] == [self.PIN]
+            assert fm["intake"]["related_tests_added"] == [self.RELATED]
+
     @pytest.mark.parametrize("case", ["warn", "queued", "no-trigger", "propose", "non-interactive"])
     def test_co_change_json_advisories(self, task, data_dir, monkeypatch, case):
         project_toml = task.parent.parent / ".helmraiser/project.toml"

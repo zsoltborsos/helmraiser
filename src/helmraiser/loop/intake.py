@@ -1145,7 +1145,13 @@ def _task_file_matches(path: Path, expected: bytes) -> bool:
         return False
 
 
-def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queued | Refused:
+def queue(
+    prepared: Prepared,
+    ledger: Ledger,
+    *,
+    config: dict[str, Any],
+    auto_queue_guard: Callable[[TaskSpec], str | None] | None = None,
+) -> Queued | Refused:
     """Save the prepared draft or queued task to its file and the ledger."""
     spec = prepared.spec_for_save
     source_bytes = prepared.source_text.encode("utf-8")
@@ -1163,9 +1169,8 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
             )
         else:
             notes.append(_never_startable_warning(never))
-    matches = prepared.co_change_matches()
 
-    def stale_task_file() -> Refused:
+    def stale_task_file(matches: tuple[CoChangeMatch, ...]) -> Refused:
         _, advisories = _select_co_change(matches, [], eligible=False)
         return Refused(
             f"task file for {spec.id} changed or disappeared during intake; rerun intake",
@@ -1174,9 +1179,10 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
         )
 
     if spec.status == "draft":
+        matches = prepared.co_change_matches()
         _, advisories = _select_co_change(matches, [], eligible=False)
         if not _task_file_matches(spec.source_path, source_bytes):
-            return stale_task_file()
+            return stale_task_file(matches)
         write_task(spec, spec.source_path)
         try:
             key = ledger.upsert_task(spec, spec.source_path.read_text(encoding="utf-8"))
@@ -1184,6 +1190,55 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
             return Refused(str(exc), notes=advisories)
         return Queued(key, spec, notes + advisories, 0, [], [])
 
+    scope = queued_scope(prepared, ledger)
+    if isinstance(scope, Refused):
+        return scope
+    spec = scope.spec
+    extra = dict(spec.extra)
+    if auto_queue_guard is None:
+        extra.pop("queued_by", None)
+    else:
+        if reason := auto_queue_guard(spec):
+            return Refused(reason, check=prepared.check)
+        extra["queued_by"] = "helmraiser"
+    spec = replace(spec, extra=extra)
+    document = render_task(spec)
+    document_bytes = document.encode("utf-8")
+    if not _task_file_matches(spec.source_path, source_bytes):
+        return stale_task_file(scope.matches)
+    spec.source_path.write_bytes(document_bytes)
+    try:
+        key = ledger.upsert_task(spec, document)
+    except TaskActive as exc:
+        if _task_file_matches(spec.source_path, document_bytes):
+            spec.source_path.write_bytes(source_bytes)
+        _, advisories = _select_co_change(scope.matches, [], eligible=False)
+        return Refused(str(exc), check=prepared.check, notes=advisories)
+    return Queued(
+        key,
+        spec,
+        notes + scope.notes,
+        scope.count,
+        scope.related_tests_added,
+        scope.co_change_added,
+    )
+
+
+@dataclass(frozen=True)
+class QueuedScope:
+    spec: TaskSpec
+    notes: list[str]
+    count: int
+    related_tests_added: list[str]
+    co_change_added: list[str]
+    matches: tuple[CoChangeMatch, ...]
+
+
+def queued_scope(prepared: Prepared, ledger: Ledger) -> QueuedScope | Refused:
+    """Calculate the scope of an approved task without writing it."""
+    spec = prepared.spec_for_save
+    matches = prepared.co_change_matches()
+    notes: list[str] = []
     eligible = False
     additions: list[str] = []
     omitted: list[str] = []
@@ -1216,18 +1271,6 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
             return Refused("augmented task is not valid", errors)
     if not prepared.edited:
         notes += _scope_warnings(spec)
-    document = render_task(spec)
-    document_bytes = document.encode("utf-8")
-    if not _task_file_matches(spec.source_path, source_bytes):
-        return stale_task_file()
-    spec.source_path.write_bytes(document_bytes)
-    try:
-        key = ledger.upsert_task(spec, document)
-    except TaskActive as exc:
-        if _task_file_matches(spec.source_path, document_bytes):
-            spec.source_path.write_bytes(source_bytes)
-        _, advisories = _select_co_change(matches, [], eligible=False)
-        return Refused(str(exc), check=prepared.check, notes=advisories)
     notes += advisories
     if additions:
         notes.append("Added related tests to paths: " + ", ".join(additions))
@@ -1235,7 +1278,7 @@ def queue(prepared: Prepared, ledger: Ledger, *, config: dict[str, Any]) -> Queu
             notes.append(related_tests_cut_note(len(additions), omitted))
     if co_change_added:
         notes.append("Added co-change paths to paths: " + ", ".join(co_change_added))
-    return Queued(key, spec, notes, count, additions, co_change_added)
+    return QueuedScope(spec, notes, count, additions, co_change_added, matches)
 
 
 def run_intake(

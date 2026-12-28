@@ -26,7 +26,7 @@ Verify hints: the project's existing documentation checks (link checker, doc tes
 markdown lint) if it has them, and a check that the stale text is gone, such as
 "! grep -n 'old-flag' README.md".
 """,
-    "tests": """Find tests that give no real assurance, and behaviour that no test protects. Look for:
+    "tests": """Find tests that give no real assurance first, then duplicates. Look for:
 1. Tests that cannot fail: they would still pass if the behaviour they name were removed
    or reverted. For example, they assert what a mock was told to return, assert on their
    own input, assert only a type or "not None", or catch and discard the failure.
@@ -62,11 +62,12 @@ markdown lint) if it has them, and a check that the stale text is gone, such as
 Look first at tests near recently changed code (recent_commits). Do not flag a test for
 style alone.
 
-Separate the findings into four kinds and start each candidate's title with its kind:
-"Gap:" (a behaviour no test in the suite catches), "False picture:" (a test that claims
-protection it does not give), "Duplicate:" (a true duplicate, removed against a named
-keeper), "Cosmetic:" (a collapse that changes no assurance). Do not mix kinds in one
-candidate. Propose gaps and false pictures before duplicates and cosmetic collapses.
+Propose these three kinds in order and start each candidate's title with its kind:
+"False picture:" (an existing test that claims protection it does not give),
+"Duplicate:" (a true duplicate, removed against a named keeper), "Gap:" (a behaviour
+no test claims to cover, even if the check names an existing test). Do not mix kinds in
+one candidate. Do not propose a standalone cosmetic collapse that changes no assurance.
+Propose a gap only for safety, privacy or loss of data; say which in "why".
 A gap needs a stated intent for the behaviour (a comment, doc, contract or user-facing
 copy); without one, set needs_owner_ruling rather than add a test that freezes what the
 code does today. Many mutants are equivalent or unreachable (an owner-only route, a gate
@@ -82,7 +83,9 @@ by reading" unless mutation checks back it. If you quote the size of the suite, 
 from the runner's own report, and check that the runner does not also collect stale
 copies (other worktrees, .claude/worktrees).
 
-In "change", prefer strengthening the test so it fails when the behaviour is reverted.
+In "change", strengthen the existing test in place so it fails when the behaviour is
+reverted. Add a test only when no existing test can carry the check, and say why in
+"change".
 Merge duplicates. Delete a test only when another named test already proves the same
 behaviour, and name that keeper in "change". Never delete or shrink a test that another
 candidate names as its keeper; a removal that leans on a table or grid is safe only while

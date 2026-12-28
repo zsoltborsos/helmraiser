@@ -50,7 +50,7 @@ current. Tasks in [TASKS.md](../../TASKS.md) cite it.
   test survived the break, or the stale text is there. Fake tests come first because breaking the
   code in a copy shows that a test is fake. Defect drafts agree less often and stay with a
   person.
-- **Documents wait for better agreement.** Until 2026-12-21, coordinators queued every document
+- **Documents wait for better agreement.** Until 2026-12-24, coordinators queued every document
   draft that triage would have (16 of 16). On 2026-12-28, the first batch judged against the
   Direction sections, triage would have queued four of six and the coordinator ran none: true,
   but nobody was misled. Triage had not seen those sections. Switch documents on once triage,

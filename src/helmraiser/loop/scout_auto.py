@@ -6,6 +6,9 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass, replace
+from datetime import datetime
+from decimal import Decimal
+from math import isfinite
 from pathlib import Path, PurePosixPath
 from time import time
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -31,6 +34,7 @@ from helmraiser.loop.scout_state import (
     configured_paused_projects,
     draft_staleness,
 )
+from helmraiser.loop.spend import caps_enforcement, never_startable
 from helmraiser.project_notes import inside_without_symlinks, read_project_notes
 from helmraiser.task.loader import TaskLoadError, parse_task
 from helmraiser.task.model import TaskSpec, VerifyStep
@@ -149,7 +153,7 @@ def _literal_path(path: str) -> bool:
         and not value.is_absolute()
         and ".." not in value.parts
         and value.as_posix() == path
-        and not any(char in path for char in "*?[]\0")
+        and not any(char in path for char in "*?\0")
     )
 
 
@@ -269,22 +273,40 @@ def _triage_check(ledger: Ledger, draft: _Draft, scout_id: str, session_id: str)
         raise _Ineligible("left for a person")
 
 
-def _automatic_snapshot(text: str) -> bool:
+def _snapshot_frontmatter(text: str) -> dict[str, Any]:
     parsed = parse_frontmatter(text)
-    if parsed.get("error") or not parsed["frontmatter"].get("id"):
+    frontmatter: object = parsed["frontmatter"]
+    if parsed.get("error") or not isinstance(frontmatter, dict) or not frontmatter.get("id"):
         raise _Ineligible("could not read task history for weekly limits")
-    marker: object = parsed["frontmatter"].get("queued_by")
-    return marker == "helmraiser"
+    return frontmatter
 
 
-def _automatic_run(data_dir: Path, run_id: str) -> bool:
+def _run_frontmatter(data_dir: Path, run_id: str) -> dict[str, Any]:
     path = RunDir(run_id, data_dir).task_md
     if not path.is_file() or path.is_symlink():
         raise _Ineligible("could not read run task snapshot for weekly limits")
     try:
-        return _automatic_snapshot(path.read_text(encoding="utf-8"))
+        return _snapshot_frontmatter(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError) as exc:
         raise _Ineligible("could not read run task snapshot for weekly limits") from exc
+
+
+def _record_automatic_queue(
+    history: dict[str, set[float]], task_id: str, frontmatter: dict[str, Any]
+) -> bool:
+    if frontmatter.get("queued_by") != "helmraiser":
+        return False
+    dates = history.setdefault(task_id, set())
+    intake = frontmatter.get("intake")
+    stamp = intake.get("approved_at") if isinstance(intake, dict) else None
+    if isinstance(stamp, (str, datetime)):
+        try:
+            date = datetime.fromisoformat(stamp) if isinstance(stamp, str) else stamp
+            if date.tzinfo is not None:
+                dates.add(date.timestamp())
+        except (ValueError, OverflowError, OSError):
+            pass  # The ledger or another marked snapshot may have a usable date.
+    return True
 
 
 def _bad_run(ledger: Ledger, run_id: str, oldest: float, now: float) -> bool:
@@ -316,26 +338,38 @@ def _ledger_check(ledger: Ledger, project: str, data_dir: Path, settings: dict[s
             raise _Ineligible("an experiment is active")
         tasks = ledger.list_tasks(project=project)
         runs = ledger.list_runs(project=project)
-        automatic_tasks = set()
+        automatic_tasks: dict[str, set[float]] = {}
         for task in tasks:
-            if _automatic_snapshot(task["snapshot"]):
-                automatic_tasks.add(task["task_id"])
-                if task["status"] in {"queued", "running", "resuming", "awaiting_approval"}:
-                    raise _Ineligible("another automatic task is unfinished")
+            _record_automatic_queue(
+                automatic_tasks, task["task_id"], _snapshot_frontmatter(task["snapshot"])
+            )
         automatic_runs = []
         for run in runs:
-            if _automatic_run(data_dir, run["run_id"]):
+            if _record_automatic_queue(
+                automatic_tasks, run["task_id"], _run_frontmatter(data_dir, run["run_id"])
+            ):
                 if run["status"] not in TERMINAL_RUN_STATUSES:
                     raise _Ineligible("another automatic task is unfinished")
                 automatic_runs.append(run["run_id"])
-                automatic_tasks.add(run["task_id"])
-        weekly_tasks = {
-            task["task_id"]
-            for task in tasks
-            if task["task_id"] in automatic_tasks
-            and task["queued_at"] is not None
-            and oldest <= task["queued_at"] <= now
-        }
+        marked_tasks = [task for task in tasks if task["task_id"] in automatic_tasks]
+        if any(
+            task["status"] in {"queued", "running", "resuming", "awaiting_approval"}
+            for task in marked_tasks
+        ):
+            raise _Ineligible("another automatic task is unfinished")
+        weekly_tasks = set()
+        for task in marked_tasks:
+            task_id, queued_at = task["task_id"], task["queued_at"]
+            if isinstance(queued_at, (int, float)) and isfinite(queued_at):
+                dates = {queued_at}
+            else:
+                # Queue removal and intake --propose clear queued_at. The preserved
+                # intake stamp, not the run's later start time, proves when it queued.
+                dates = automatic_tasks[task_id]
+                if not dates:
+                    raise _Ineligible("could not establish automatic task queue date")
+            if any(oldest <= date <= now for date in dates):
+                weekly_tasks.add(task_id)
         limit = settings["max_per_week"]
         if len(weekly_tasks) >= limit:
             raise _Ineligible(f"weekly task limit reached ({len(weekly_tasks)} of {limit})")
@@ -344,10 +378,13 @@ def _ledger_check(ledger: Ledger, project: str, data_dir: Path, settings: dict[s
             not isinstance(cost, (int, float)) or not 0 <= cost < float("inf") for cost in costs
         ):
             raise _Ineligible("could not read run costs for weekly limits")
-        cost = sum(costs)
-        limit = settings["max_cost_usd_per_week"]
-        if cost >= limit:
-            raise _Ineligible(f"weekly run cost limit reached (${cost:g} of ${limit:g})")
+        # SQLite stores REAL costs. Use their decimal values at the spending boundary.
+        cost = sum((Decimal(str(amount)) for amount in costs), Decimal(0))
+        cost_limit = Decimal(str(settings["max_cost_usd_per_week"]))
+        if cost >= cost_limit:
+            raise _Ineligible(
+                f"weekly run cost limit reached (${cost.normalize():f} of ${cost_limit.normalize():f})"
+            )
         bad = sum(_bad_run(ledger, run_id, oldest, now) for run_id in automatic_runs)
         limit = settings["max_bad_runs_per_week"]
         if bad >= limit:
@@ -397,6 +434,11 @@ def _proof_check(
         raise _Ineligible("declared verify step did not come back expected red")
 
 
+def _subscription_check(ledger: Ledger, config: dict[str, Any], spec: TaskSpec) -> None:
+    if never_startable(config, spec) is not None and caps_enforcement(ledger, config)[0]:
+        raise _Ineligible("task cannot start under enforced subscription caps")
+
+
 def _queue_one(
     repo: Path, ledger: Ledger, data_dir: Path, task_id: str, scout_id: str, session_id: str
 ) -> None:
@@ -423,6 +465,7 @@ def _queue_one(
     if prepared.source_text != draft.text:
         raise _Ineligible(_CHANGED_DRAFT)
     indexes = _proof_indexes(spec, draft.lens)
+    _subscription_check(ledger, config, prepared.spec)
     defaults = load_project_defaults(repo)
     steps = _acceptance_steps(prepared.spec, defaults)
 
@@ -445,6 +488,7 @@ def _queue_one(
     _ledger_check(ledger, str(repo), data_dir, settings)
     if load_project_defaults(repo) != defaults:
         raise _Ineligible("project defaults changed during the acceptance check")
+    _subscription_check(ledger, config, prepared.spec)
     _triage_check(ledger, current, scout_id, session_id)
 
     guard_reason = None

@@ -1170,12 +1170,14 @@ def queue(
         else:
             notes.append(_never_startable_warning(never))
 
-    def stale_task_file(matches: tuple[CoChangeMatch, ...]) -> Refused:
+    def stale_task_file(
+        matches: tuple[CoChangeMatch, ...], warnings: list[str] | None = None
+    ) -> Refused:
         _, advisories = _select_co_change(matches, [], eligible=False)
         return Refused(
             f"task file for {spec.id} changed or disappeared during intake; rerun intake",
             check=prepared.check,
-            notes=notes + advisories,
+            notes=notes + (warnings or []) + advisories,
         )
 
     if spec.status == "draft":
@@ -1205,7 +1207,7 @@ def queue(
     document = render_task(spec)
     document_bytes = document.encode("utf-8")
     if not _task_file_matches(spec.source_path, source_bytes):
-        return stale_task_file(scope.matches)
+        return stale_task_file(scope.matches, scope.warnings)
     spec.source_path.write_bytes(document_bytes)
     try:
         key = ledger.upsert_task(spec, document)
@@ -1217,7 +1219,7 @@ def queue(
     return Queued(
         key,
         spec,
-        notes + scope.notes,
+        notes + scope.warnings + scope.notes,
         scope.count,
         scope.related_tests_added,
         scope.co_change_added,
@@ -1227,6 +1229,7 @@ def queue(
 @dataclass(frozen=True)
 class QueuedScope:
     spec: TaskSpec
+    warnings: list[str]
     notes: list[str]
     count: int
     related_tests_added: list[str]
@@ -1238,7 +1241,7 @@ def queued_scope(prepared: Prepared, ledger: Ledger) -> QueuedScope | Refused:
     """Calculate the scope of an approved task without writing it."""
     spec = prepared.spec_for_save
     matches = prepared.co_change_matches()
-    notes: list[str] = []
+    warnings: list[str] = []
     eligible = False
     additions: list[str] = []
     omitted: list[str] = []
@@ -1261,7 +1264,7 @@ def queued_scope(prepared: Prepared, ledger: Ledger) -> QueuedScope | Refused:
             additions, omitted = split_ranked_related_tests(candidates)
             spec = _with_scope_additions(spec, "related_tests_added", additions)
         else:
-            notes += related_tests_warnings(spec, candidates)
+            warnings += related_tests_warnings(spec, candidates)
     co_change_added, advisories = _select_co_change(matches, additions, eligible=eligible)
     if co_change_added:
         spec = _with_scope_additions(spec, "co_change_added", co_change_added)
@@ -1270,15 +1273,15 @@ def queued_scope(prepared: Prepared, ledger: Ledger) -> QueuedScope | Refused:
         if errors:
             return Refused("augmented task is not valid", errors)
     if not prepared.edited:
-        notes += _scope_warnings(spec)
-    notes += advisories
+        warnings += _scope_warnings(spec)
+    notes = advisories
     if additions:
         notes.append("Added related tests to paths: " + ", ".join(additions))
         if omitted:
             notes.append(related_tests_cut_note(len(additions), omitted))
     if co_change_added:
         notes.append("Added co-change paths to paths: " + ", ".join(co_change_added))
-    return QueuedScope(spec, notes, count, additions, co_change_added, matches)
+    return QueuedScope(spec, warnings, notes, count, additions, co_change_added, matches)
 
 
 def run_intake(

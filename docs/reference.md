@@ -1159,7 +1159,8 @@ The final intake scope, including related tests and co-change additions, must co
 literal regular files at the scout commit. No globs, directories, or symlinks qualify.
 Changed or unverifiable cited or scoped files hold the draft. A draft must have its own valid
 acceptance block and a `verify` step with `red_on_base: true` and a nonblank `red_output`.
-Tests require `MUTANT SURVIVED:` in that same marker. After those checks and the limits below,
+Tests require `MUTANT SURVIVED:` in that same marker. A task that could never start under
+enforced subscription caps stays a draft. After those checks and the limits below,
 only a `queue` verdict from the session that just ended allows intake to check acceptance
 on the current base. The whole check must pass and the declared step must come back
 `expected red`. Project-default checks, evidence checks, and implicit reds don't count as proof.
@@ -1180,8 +1181,10 @@ it does not stop a run already queued. Task and bad-run limits must be positive 
 the cost limit must be a finite positive number. Once queued, an automatic task has `priority: low`,
 `policy: review`, `experiment: false`, `queued_by: helmraiser`, and no `origin`. It still needs
 merge approval; any coordinator session can review it. Each run's own `task.md` preserves its
-automatic marker for counting even if someone manually requeues the task later. Automatic
-queueing is not an owner decision and does not appear as one in triage history or agreement.
+automatic marker even if someone manually requeues the task later. If the ledger queue date
+was cleared, Helmraiser recovers it from automatic task or run snapshots' intake approval
+stamps, or holds new drafts if it cannot establish the date. Automatic queueing is not an owner
+decision and does not appear as one in triage history or agreement.
 
 For an opted-in project, `scout --json` adds `auto_queue`, a list of `{task_id, queued, reason}`
 in the order the drafts were written. It is empty if nothing was considered. Text output gives

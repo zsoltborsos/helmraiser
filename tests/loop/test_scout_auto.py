@@ -1,6 +1,8 @@
 import copy
+import json
 import subprocess
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +21,7 @@ from tests.ledger.test_db import run_row
 from tests.loop.test_scout_triage import seed_draft, seed_scout, verdict
 
 TEST = "tests/test_widget.py"
+BRACKET_TEST = "pages/[id]/widget.spec.ts"
 DOC = "docs/guide.md"
 CITED = "widget.py"
 PROOF = {
@@ -191,7 +194,7 @@ def eligible_draft(tmp_path, monkeypatch, request):
     git(repo, "init", "-q", "-b", "main")
     git(repo, "config", "user.name", "Test")
     git(repo, "config", "user.email", "test@example.invalid")
-    for name in FILES:
+    for name in (*FILES, BRACKET_TEST):
         path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("original\n")
@@ -227,6 +230,7 @@ def assert_refused(c, reason, *, checks=()):
     assert reason in result["reason"]
     assert list(checks) == c.checks
     assert (c.path.read_bytes(), c.row) == before
+    return result
 
 
 @pytest.mark.parametrize(
@@ -384,7 +388,9 @@ def history_task(c, slug, *, automatic=True, status="landed", project=None):
     return task_id
 
 
-def history_run(c, task_id, run_id, *, status="landed", cost=0, automatic=True, write=True):
+def history_run(
+    c, task_id, run_id, *, status="landed", cost=0, automatic=True, write=True, approved_at=None
+):
     task = c.ledger.get_task(task_id)
     c.ledger.create_run({**run_row(run_id, task_id, task["project"], status), "cost_usd": cost})
     if write:
@@ -396,24 +402,34 @@ def history_run(c, task_id, run_id, *, status="landed", cost=0, automatic=True, 
             fm["queued_by"] = "helmraiser"
         else:
             fm.pop("queued_by", None)
+        if approved_at is not None:
+            fm["intake"] = {"approved_at": approved_at}
         snapshot.write_text(serialize_frontmatter(fm, markdown["body"]))
     return run_id
 
 
-def ledger_check(c, reason=None):
+def ledger_check(c):
     before = c.path.read_bytes(), c.row
-    if reason is None:
-        scout_auto._ledger_check(c.ledger, str(c.repo), c.data_dir, c.settings)
-    else:
-        with pytest.raises(scout_auto._Ineligible) as refused:
-            scout_auto._ledger_check(c.ledger, str(c.repo), c.data_dir, c.settings)
-        assert str(refused.value) == reason
+    scout_auto._ledger_check(c.ledger, str(c.repo), c.data_dir, c.settings)
     assert (c.path.read_bytes(), c.row) == before
 
 
 @pytest.mark.parametrize(
     "scenario",
-    ["experiment", "queued", "running", "resuming", "plan", "scope", "merge", "unreadable"],
+    [
+        "experiment",
+        "queued",
+        "manual-queued",
+        "manual-running",
+        "manual-resuming",
+        "manual-awaiting_approval",
+        "running",
+        "resuming",
+        "plan",
+        "scope",
+        "merge",
+        "unreadable",
+    ],
 )
 def test_experiment_and_unfinished_gates(eligible_draft, scenario):
     c = eligible_draft
@@ -424,26 +440,35 @@ def test_experiment_and_unfinished_gates(eligible_draft, scenario):
     ledger_check(c)
     if scenario == "experiment":
         c.ledger.start_experiment("trial", {}, quota_brake=0.1, exclude_projects=[str(c.repo)])
-        ledger_check(c, "an experiment is active")
+        assert_refused(c, "an experiment is active")
     elif scenario == "queued":
         history_task(c, "queued", status="queued")
-        ledger_check(c, "another automatic task is unfinished")
+        assert_refused(c, "another automatic task is unfinished")
+    elif scenario.startswith("manual-"):
+        status = scenario.removeprefix("manual-")
+        task = history_task(c, "hand-requeued", automatic=False, status=status)
+        history_run(c, task, "past-automatic", status="failed")
+        if status != "queued":
+            history_run(c, task, "manual-requeue", status=status, automatic=False)
+        assert_refused(c, "another automatic task is unfinished")
     else:
         # The run snapshot, not the current task snapshot, identifies this run.
         task = history_task(c, "older", automatic=False)
         status = "awaiting_approval" if scenario in {"plan", "scope", "merge"} else scenario
         if scenario == "unreadable":
             history_run(c, task, "missing-snapshot", write=False)
-            ledger_check(c, "could not read run task snapshot for weekly limits")
+            assert_refused(c, "could not read run task snapshot for weekly limits")
         else:
             run_id = history_run(c, task, "unfinished", status=status)
             if status == "awaiting_approval":
                 c.ledger.record_approval(run_id, scenario, "pending")
-            ledger_check(c, "another automatic task is unfinished")
+            assert_refused(c, "another automatic task is unfinished")
 
 
-def test_weekly_limits(eligible_draft):
+@pytest.mark.parametrize("limit, first, second, under", [(15, 8, 7, 6.9), (0.8, 0.1, 0.7, 0.69)])
+def test_weekly_limits(eligible_draft, limit, first, second, under):
     c = eligible_draft
+    c.settings["max_cost_usd_per_week"] = limit
     c.clock.now = NOW - scout_auto._WEEK - 1
     old = history_task(c, "expired")
     history_run(c, old, "old", cost=99)
@@ -460,17 +485,58 @@ def test_weekly_limits(eligible_draft):
     history_task(c, "third")
     # A hand requeue removed its marker from the ledger, not the previous run.
     fourth = history_task(c, "hand-requeued", automatic=False)
-    history_run(c, fourth, "first-run", cost=8)
+    history_run(c, fourth, "first-run", cost=first)
     ledger_check(c)  # The fifth task may queue.
-    history_run(c, fourth, "second-run", cost=7, automatic=False)
-    ledger_check(c, "weekly run cost limit reached ($15 of $15)")
-    c.ledger.update_run("second-run", cost_usd=6.9)
-    ledger_check(c)
+    history_run(c, fourth, "second-run", cost=second, automatic=False)
+    assert_refused(c, f"weekly run cost limit reached (${limit:g} of ${limit:g})")
+    c.ledger.update_run("second-run", cost_usd=under)
     assert c.auto_queue() == [{"task_id": c.task_id, "queued": True, "reason": "queued"}]
     c.ledger.set_task_status(c.task_id, "landed")
     c.task_id = c.new_draft("sixth")
     c.vote()
     assert_refused(c, "weekly task limit reached (5 of 5)", checks=("HEAD",))
+
+
+@pytest.mark.parametrize(
+    "history, cap, reason",
+    [
+        ("run", "max_per_week", "weekly task limit reached (1 of 1)"),
+        ("run", "max_cost_usd_per_week", "weekly run cost limit reached ($1 of $1)"),
+        ("task", "max_per_week", "weekly task limit reached (1 of 1)"),
+        ("expired", "max_per_week", None),
+        ("missing", "max_per_week", "could not establish automatic task queue date"),
+        ("malformed", "max_per_week", "could not establish automatic task queue date"),
+    ],
+)
+def test_weekly_limits_recover_cleared_queue_date(eligible_draft, history, cap, reason):
+    c = eligible_draft
+    c.settings[cap] = 1
+    c.clock.now = NOW - scout_auto._WEEK - 1 if history == "expired" else NOW - 60
+    stamp = datetime.fromtimestamp(c.clock.now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    task = history_task(c, "removed-from-queue", status="queued")
+    c.clock.now = NOW - 5  # A run can start much later than its task queued.
+    if history == "task":
+        doc = parse_frontmatter(c.ledger.get_task(task)["snapshot"])
+        doc["frontmatter"]["intake"] = {"approved_at": stamp}
+        assert c.ledger.set_task_snapshot(
+            task, serialize_frontmatter(doc["frontmatter"], doc["body"])
+        )
+    else:
+        approved_at = {"missing": None, "malformed": "not a date"}.get(history, stamp)
+        history_run(c, task, "past-run", cost=1, approved_at=approved_at)
+        # A proposal cleared the current approval stamp and a manual intake removed the marker.
+        doc = parse_frontmatter(c.ledger.get_task(task)["snapshot"])
+        doc["frontmatter"].pop("queued_by")
+        assert c.ledger.set_task_snapshot(
+            task, serialize_frontmatter(doc["frontmatter"], doc["body"])
+        )
+    assert c.ledger.dequeue_task(task)
+    assert c.ledger.get_task(task)["queued_at"] is None
+    if reason:
+        assert_refused(c, reason)
+    else:
+        assert c.auto_queue() == [{"task_id": c.task_id, "queued": True, "reason": "queued"}]
+        assert c.checks == ["HEAD"]
 
 
 @pytest.mark.parametrize(
@@ -526,20 +592,11 @@ def test_bad_run_history(eligible_draft, outcome):
                 "status": "aborted" if outcome == "aborted" else "failed",
             },
         )
-    ledger_check(
-        c,
-        (
-            "weekly bad run limit reached (2 of 2)"
-            if outcome
-            in {
-                "failed-then-retried",
-                "rejected",
-                "feedback",
-                "rebase-with-feedback",
-            }
-            else None
-        ),
-    )
+    if outcome in {"failed-then-retried", "rejected", "feedback", "rebase-with-feedback"}:
+        assert_refused(c, "weekly bad run limit reached (2 of 2)")
+    else:
+        assert c.auto_queue() == [{"task_id": c.task_id, "queued": True, "reason": "queued"}]
+        assert c.checks == ["HEAD"]
 
 
 @pytest.mark.parametrize("eligible_draft", ["tests", "docs"], indirect=True)
@@ -547,6 +604,15 @@ def test_auto_queue_proved_draft(eligible_draft):
     c = eligible_draft
     fm = parse_frontmatter(c.row["snapshot"])["frontmatter"]
     c.amend(verify=[{"name": "unrelated", "run": "true"}, *fm["verify"]])
+    if fm["paths"] == [TEST]:
+        fm["paths"] = [BRACKET_TEST]
+        c.amend(paths=fm["paths"])
+        candidate = {"files": [BRACKET_TEST], "evidence": [f"{BRACKET_TEST}:1"]}
+        with c.ledger._write() as conn:
+            conn.execute(
+                "UPDATE scout_drafts SET candidate = ? WHERE task_id = ?",
+                (json.dumps(candidate), c.task_id),
+            )
     # The named base differs from HEAD in an unrelated file. Proof uses the named base.
     c.commit_change("tests/conftest.py")
     git(c.repo, "branch", "other-base")
@@ -628,19 +694,36 @@ def test_auto_queue_refusals(eligible_draft, scenario, reason, ran):
     assert_refused(c, reason, checks=("HEAD",) if ran else ())
 
 
-def test_factual_refusal_does_not_reveal_verdict(eligible_draft):
+@pytest.mark.parametrize("gate", ["size", "subscription-cap"])
+def test_factual_refusal_does_not_reveal_verdict(eligible_draft, gate):
     c = eligible_draft
-    c.amend(size="M")
-    before = c.path.read_bytes(), c.row
-    (with_queue,) = c.auto_queue()
+    if gate == "size":
+        c.amend(size="M")
+        reason = "draft is not size S"
+    else:
+        c.amend(models={"implement": "limited/implement"})
+        c.config["subscriptions"]["limited"] = {
+            "default_monthly_limit_usd": 1,
+            "projection_usd": 1,
+            "stop_at": 0.5,
+        }
+        reason = "task cannot start under enforced subscription caps"
+    with_queue = assert_refused(c, reason)
     c.vote("report")
     assert (
-        c.auto_queue()
-        == [with_queue]
-        == [{"task_id": c.task_id, "queued": False, "reason": "draft is not size S"}]
+        assert_refused(c, reason)
+        == with_queue
+        == {
+            "task_id": c.task_id,
+            "queued": False,
+            "reason": reason,
+        }
     )
-    assert c.checks == []
-    assert (c.path.read_bytes(), c.row) == before
+    if gate == "subscription-cap":
+        c.ledger.set_caps_switch("off")
+        c.vote()
+        assert c.auto_queue() == [{"task_id": c.task_id, "queued": True, "reason": "queued"}]
+        assert c.checks == ["HEAD"]
 
 
 @pytest.mark.parametrize("eligible_draft", ["docs"], indirect=True)

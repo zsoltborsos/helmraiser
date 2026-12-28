@@ -3271,6 +3271,51 @@ class TestCoChangeRules:
         assert ledger.get_task(spec.task_id) == before
         assert ledger.get_run("holder") == run_before
 
+    @pytest.mark.parametrize("already_queued", [False, True])
+    def test_stale_file_refusal_keeps_warnings_without_claiming_additions(
+        self, task, data_dir, ledger, monkeypatch, already_queued
+    ):
+        warning_file = task.parent.parent / "src/outside.py"
+        warning_file.write_text("# Outside the scope\n")
+        subprocess.run(["git", "add", "src/outside.py"], cwd=warning_file.parent.parent, check=True)
+        source = task.read_text() + "\nInspect `src/outside.py` as context.\n"
+        if already_queued:
+            source = source.replace("status: draft", "status: queued")
+        task.write_text(source)
+        spec = parse_task(source, task, {})
+        ledger.upsert_task(spec, source)
+        before = ledger.get_task(spec.task_id)
+        owner_edit = (source + "\nOwner edited during preflight.\n").encode()
+        preflight = TestIntakeCheck.preflight(monkeypatch, "green")
+
+        def edit_during_check(*args, **kwargs):
+            task.write_bytes(owner_edit)
+            return preflight
+
+        monkeypatch.setattr(intake_logic, "run_preflight_steps", edit_during_check)
+        result = invoke("intake", str(task), "--yes", "--check", "--json", data_dir=data_dir)
+
+        assert result.exit_code == 2, result.output
+        payload = json.loads(result.output)
+        assert payload["error"] == (
+            f"task file for {spec.id} changed or disappeared during intake; rerun intake"
+        )
+        expected = [
+            "body mentions files outside paths: src/outside.py — add them to paths if the task edits them",
+            self.ADVISORY,
+        ]
+        if already_queued:
+            expected.insert(
+                0,
+                f"tests outside paths exercise in-scope files: {self.RELATED}"
+                " — add them to paths if the change may need to update them",
+            )
+        assert payload["notes"] == expected
+        assert payload["check"]["summary"] == "green"
+        assert "co_change_added" not in payload and "related_tests_added" not in payload
+        assert task.read_bytes() == owner_edit
+        assert ledger.get_task(spec.task_id) == before
+
     @pytest.mark.parametrize("as_json", [False, True])
     def test_co_change_propose_active_refusal_shows_advisory(self, task, data_dir, ledger, as_json):
         from tests.ledger.test_db import run_row

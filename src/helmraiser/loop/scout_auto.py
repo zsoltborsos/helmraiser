@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from markdown_it import MarkdownIt
 
-from helmraiser.config import load_config
+from helmraiser.config import load_config, scout_auto_queue_enabled
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop.intake import (
@@ -67,7 +67,7 @@ def _project_check(repo: Path, ledger: Ledger, config: dict[str, Any]) -> dict[s
     settings: object = scout["auto_queue"]
     if not isinstance(settings, dict):
         raise _Ineligible("could not read automatic queue settings")
-    if repo not in {Path(project).resolve() for project in settings["projects"]}:
+    if not scout_auto_queue_enabled(config, repo):
         raise _Ineligible("project is not enabled for automatic queueing")
     if scout["triage"] is not True:
         raise _Ineligible("triage is off")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import subprocess
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
@@ -13,7 +14,12 @@ import typer
 
 from helmraiser import config as config_module
 from helmraiser.cli.model_setup import require_models
-from helmraiser.config import load_config, missing_models, models_not_configured_message
+from helmraiser.config import (
+    load_config,
+    missing_models,
+    models_not_configured_message,
+    scout_auto_queue_enabled,
+)
 from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.ledger.db import Ledger, ScoutRequestUnavailable, default_data_dir
 from helmraiser.loop.intake import get_intake_adapter, run_acceptance_check, run_intake
@@ -34,6 +40,7 @@ from helmraiser.task.schema import validate_task
 if TYPE_CHECKING:
     from helmraiser.loop.intake import AcceptanceCheck, IntakeOutcome
     from helmraiser.loop.scout import AcceptanceCallback, IntakeCallback
+    from helmraiser.loop.scout_auto import AutoQueueResult
     from helmraiser.task.model import TaskSpec
 
 EXIT_ERROR = 1
@@ -650,9 +657,17 @@ def scout(
         raise typer.Exit(code=EXIT_ERROR) from None
     except (ScoutError, ValueError) as exc:
         _fail(str(exc), as_json=as_json, lens=lens or "state")
+    auto_results: list[AutoQueueResult] | None = None
+    with suppress(OSError, RuntimeError):
+        if scout_auto_queue_enabled(config, root):
+            auto_results = []
     triage = None
     if outcome.outcome == "succeeded":
-        write_status(ledger, base)
+        try:
+            write_status(ledger, base)
+        except (Exception, KeyboardInterrupt):
+            if auto_results is None:
+                raise
         if (
             outcome.written_task_ids
             and config.get("routing", {}).get("scout", {}).get("triage") is True
@@ -671,10 +686,24 @@ def scout(
             else:
                 if triage.skip_reason is not None:
                     _triage_skip_note(triage.skip_reason)
+    if (
+        auto_results is not None
+        and triage is not None
+        and triage.outcome == "succeeded"
+        and triage.session_id is not None
+    ):
+        with suppress(Exception, KeyboardInterrupt), interrupt_on_sigterm():
+            from helmraiser.loop.scout_auto import auto_queue_drafts
+
+            auto_results = auto_queue_drafts(root, ledger, base, outcome, triage.session_id)
+            if any(result["queued"] for result in auto_results):
+                write_status(ledger, base)
     if as_json:
         payload = outcome.as_dict()
         if triage is not None and triage.session_id is not None:
             payload["triage"] = {"session_id": triage.session_id, "outcome": triage.outcome}
+        if auto_results is not None:
+            payload["auto_queue"] = auto_results
         typer.echo(json.dumps(payload))
     elif outcome.outcome == "succeeded":
         typer.echo(
@@ -684,6 +713,8 @@ def scout(
             typer.echo(f"  drafted {task_id}")
         for ruling in outcome.rulings:
             typer.echo(f"  owner ruling: {ruling['title']} — {ruling['question']}")
+        for result in auto_results or ():
+            typer.echo(f"  auto-queue {result['task_id']}: {result['reason']}")
         typer.echo(f"report: {outcome.report_path}")
     else:
         typer.echo(f"Error: scout {outcome.scout_id} lens={outcome.lens} failed: {outcome.error}")

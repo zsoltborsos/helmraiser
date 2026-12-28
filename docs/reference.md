@@ -700,6 +700,8 @@ It splits at the first colon (so later colons remain in the session), accepts `f
 `claude-code`, and replaces any origin already in the file and ledger snapshot: the
 session that queues the task owns its review. The option also works with `--propose`
 and editor-based intake; an intake-model proposal cannot set or change the origin.
+When manual intake queues a task, it removes any `queued_by` marker from the file and
+ledger snapshot. It does not change the snapshots of earlier runs.
 If the task file already has a valid acceptance block, intake does not ask the model.
 Only when intake asks the model for an acceptance block does it also ask for a risk
 assessment. The model is told to propose `risk: high` for authentication and permissions,
@@ -1063,7 +1065,7 @@ last wrote it` to the draft's intake notes, also shown in the scout report.
 An intake failure is retained on the reviewable draft and does not stop later drafts.
 The scout report records each proposal, intake result, and preflight result.
 
-Set `routing.scout.triage` to `true` to judge drafts in shadow mode. This setting is a
+Set `routing.scout.triage` to `true` to judge drafts. This setting is a
 boolean and defaults to `false`. When enabled, a successful `scout` that wrote at least
 one draft tries triage after preparation, report writing, and recording the scout's
 finish. Triage judges only that scout's drafts that are still pending. It uses one
@@ -1115,20 +1117,80 @@ A quota error during triage holds the review provider for 30 minutes.
 Triage has separate usage and session files under
 `<data-dir>/runs/<scout-id>/triage/<session-id>/sessions`. A triage failure or interruption
 does not change the scout's outcome, finish time, cost, drafts, or report. When a session
-was recorded, `scout --json` adds only `triage: {session_id, outcome}`; human scout output
-is unchanged. No draft is queued, reported, dropped, or reordered by triage in shadow mode.
+was recorded, `scout --json` adds `triage: {session_id, outcome}`. Triage itself only
+records judgments. Unless the project opts into automatic queueing, it runs in shadow mode:
+no drafts change status and the text output is unchanged.
 
 [`helmraiser stats`](#stats) compares triage with the owner's decision from the current
 ledger task. A `draft` is undecided, including a report promoted back to draft. `reported`
 and reports automatically closed by Helmraiser map to `report`, with the original report
 reason and time. Other `dropped` tasks map to `drop` with their stored class, if present.
-Every other status maps to `queue`. Report and drop reasons and times come from the ledger
+Other statuses map to `queue` unless the snapshot has `queued_by: helmraiser`, which
+leaves the draft undecided. A later human drop still counts. Report and drop reasons and times come from the ledger
 snapshot's frontmatter. Queue time comes from `queued_at`. Missing or invalid decision
 times fall back to the task's update time.
 
 The shadow-mode bar is at least 80% agreement on **owner-decided drafts**, excluding
 gate-held drafts, and zero `queue` verdicts on drafts the owner dropped as `wrong`.
 Meeting this bar does not enable any action.
+
+#### Automatic queueing of proved drafts
+
+`routing.scout.auto_queue` opts individual projects into automatic queueing after a successful
+`scout` triage session. `projects` is a list of absolute project paths (default `[]`, off
+everywhere). `kinds` is a list containing `tests` and/or `docs` (default `["tests"]`;
+`[]` allows neither). Documents are off by default until there is better evidence of
+agreement with owner decisions when triage judges by Direction. Nothing enables them
+or opts in projects automatically.
+
+The project must have triage on, be a focus project, have neither scouting nor queue dispatch
+paused, and have a `Direction…` heading in readable, untruncated `.helmraiser/notes.md`.
+`scout --force` does not bypass these gates. A draft must still match its ledger snapshot,
+not have been updated since triage started, be size `S`, explicitly declare `risk: normal`,
+and match one of the enabled kinds:
+
+- **Tests:** the `tests` lens, a title starting `False picture:`, and only test filenames
+  (e.g. `test_widget.py` or `widget.spec.ts`). Being under `tests/` is not enough.
+- **Documents:** the `docs` lens and only `.md` or `.markdown` files. Excluded, ignoring
+  case: `TASKS.md`, `CURRENT_STATE.md`, `STATUS.md`, `known-issues.md`, `AGENTS.md`,
+  `CLAUDE.md`, `SKILL.md`, and anything under `skills`, `.claude` or `.github`.
+
+The final intake scope, including related tests and co-change additions, must contain only
+literal regular files at the scout commit. No globs, directories, or symlinks qualify.
+Changed or unverifiable cited or scoped files hold the draft. A draft must have its own valid
+acceptance block and a `verify` step with `red_on_base: true` and a nonblank `red_output`.
+Tests require `MUTANT SURVIVED:` in that same marker. After those checks and the limits below,
+only a `queue` verdict from the session that just ended allows intake to check acceptance
+on the current base. The whole check must pass and the declared step must come back
+`expected red`. Project-default checks, evidence checks, and implicit reds don't count as proof.
+Helmraiser reloads settings and rechecks eligibility before saving; a draft changed during
+intake is not overwritten.
+
+No draft queues during an active experiment or while that project has an automatic task queued,
+running, or waiting for approval. Three per-project limits apply over a rolling seven days:
+
+| Setting | Default | What counts |
+|---|---:|---|
+| `max_per_week` | 5 | Distinct automatic tasks queued in the window |
+| `max_cost_usd_per_week` | 15 | Cumulative cost of all runs of those tasks, including retries and reworks, but not scout or triage spend |
+| `max_bad_runs_per_week` | 2 | Distinct automatic runs with a failure, rejected approval, or non-mechanical rework in the window |
+
+A pure `--rebase` and an ordinary abort aren't bad outcomes. An exact limit holds new drafts;
+it does not stop a run already queued. Task and bad-run limits must be positive integers, and
+the cost limit must be a finite positive number. Once queued, an automatic task has `priority: low`,
+`policy: review`, `experiment: false`, `queued_by: helmraiser`, and no `origin`. It still needs
+merge approval; any coordinator session can review it. Each run's own `task.md` preserves its
+automatic marker for counting even if someone manually requeues the task later. Automatic
+queueing is not an owner decision and does not appear as one in triage history or agreement.
+
+For an opted-in project, `scout --json` adds `auto_queue`, a list of `{task_id, queued, reason}`
+in the order the drafts were written. It is empty if nothing was considered. Text output gives
+one line per result. The first refusal is shown without quoting check output or triage's reason.
+A draft that passes the factual gates still reveals whether triage let it proceed (`left for a
+person` otherwise); earlier refusals say nothing about the verdict. Automatic queueing does not
+alter the scout or triage outcome, exit code, or scout report.
+
+#### Managing drafts
 
 Use `helmraiser drafts [--project P] [--all] [--json]` (or `drafts list`) to list project, ID, title, size, source,
 age, kind, and the human preflight summary. Only scout drafts are listed by default;
@@ -1199,7 +1261,7 @@ of the scout commit:
 scout draft is older than its files: <files> changed since scout commit <first 8 characters>; check its premise against the current code
 ```
 
-Staleness does not prevent promotion or queueing.
+Staleness does not prevent manual promotion or queueing.
 
 Use `helmraiser drafts triage <scout-id> [--json] [--data-dir …]` to re-judge a scout's
 still-pending drafts, independent of the triage setting, scout eligibility, and cooldown.
@@ -1208,11 +1270,11 @@ drafts, an unavailable ledger, or a missing review model is a refusal (exit 2).
 A provider hold or `stop_at` skip prints one line on stderr, starts no session, and
 exits 0. JSON gives `session_id`, `outcome`, `cost_usd`, and `counts` for `queue`, `report`,
 and `drop`; a skip has a null session ID, zero cost and counts, and `outcome: "skipped"`.
-Human output shows the same totals. A failed session exits 1.
+Human output shows the same totals. A failed session exits 1. Manual triage never queues a draft.
 
-Scout output, draft commands, and the scout report do not show individual triage judgments
-or reasons. This keeps the owner's decisions independent so later comparisons can measure
-agreement.
+Draft commands and the scout report do not show individual triage judgments or reasons.
+Scout output does not show them directly; see the [automatic queueing output](#automatic-queueing-of-proved-drafts)
+for what opted-in projects can infer.
 
 ### Idle-time maintenance
 
@@ -1543,6 +1605,7 @@ punctuation-only input prints an empty line. Leave `test_slug.py` unchanged.
 | `risk` | no | Exactly `high` or `normal`; omitted means not assessed. Invalid values are refused |
 | `risk_reason` | no | Non-empty text explaining the assessment; requires `risk`. Invalid values are refused |
 | `origin` | no | Review origin as `{kind: claude-code | fo, session: <id>}`; `session` is a non-empty string of at most 1024 characters with no control characters |
+| `queued_by` | no | `helmraiser` marks a task queued automatically by a scout; manual intake removes this field when queueing |
 | `plan` | no | `true` runs the `plan` profile before implementation without waiting for plan approval; default `false` |
 | `experiment` | no | `false` keeps the task out of the active [experiment](#experiments): it runs once, with no arm; must be a boolean, default `true` |
 | `delivery` | no | `merge` (default) or `pr`; new PR runs safely synchronize the base from its configured upstream (see [Policies](#policies)) |
@@ -1944,6 +2007,14 @@ whole nested dictionaries.
       "cooldown_hours": 24,
       "min_gap_hours": 1,
       "model": null,
+      "triage": false,
+      "auto_queue": {
+        "projects": [],
+        "kinds": ["tests"],
+        "max_per_week": 5,
+        "max_cost_usd_per_week": 15,
+        "max_bad_runs_per_week": 2
+      },
       "idle": {
         "enabled": false,
         "idle_hours": 6,
@@ -1978,6 +2049,9 @@ whole nested dictionaries.
 
 - **Scout fallback.** `routing.scout.fallback` is an optional `provider/id[:thinking]`
   string with no default. It is tried only when `routing.scout.model` is unusable.
+
+- **Scout automatic queueing.** `routing.scout.auto_queue` sets opt-in projects, eligible
+  kinds and rolling weekly limits. See [Automatic queueing of proved drafts](#automatic-queueing-of-proved-drafts).
 
 - **Idle scout eligibility.** `routing.scout.idle` configures the worker's
   [idle-time maintenance](#idle-time-maintenance), separately from ordinary scouting.
@@ -4113,8 +4187,8 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
   - `project`, `sessions` (all selected sessions), `failed_sessions` (outcome exactly
     `failed`), and `cost_usd` (sum of their triage spend, separate from scout, run,
     maintenance, and weekly costs).
-  - `triaged` counts drafts with selected verdicts; `undecided` counts those still in
-    `draft` status. `decided` counts owner-decided drafts excluding gate-held drafts;
+  - `triaged` counts drafts with selected verdicts; `undecided` counts those in `draft`
+    status and automatic tasks without a later owner decision. `decided` counts owner-decided drafts excluding gate-held drafts;
     `agreed` counts matching verdicts among them. `agreement_rate` is `agreed / decided`,
     or `null` when `decided` is zero.
   - `confusion`: counts of all owner-decided drafts for all nine `triage->owner` pairs,

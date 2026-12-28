@@ -244,6 +244,13 @@ def _validate_scout_auto_queue(value: object) -> None:
         raise ValueError(f"{key}.max_cost_usd_per_week must be a finite positive number")
 
 
+def scout_auto_queue_enabled(config: dict[str, Any], project: Path) -> bool:
+    """Whether the canonical project is explicitly opted in (independent of triage)."""
+    scout = config.get("routing", {}).get("scout", {})
+    projects = scout.get("auto_queue", {}).get("projects", [])
+    return any(Path(path).resolve() == project for path in projects)
+
+
 class ConfigError(ValueError):
     """The config file cannot be parsed as a JSON object."""
 

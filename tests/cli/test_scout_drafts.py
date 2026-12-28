@@ -7,10 +7,12 @@ import json
 import re
 import signal
 import subprocess
+import sys
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from textwrap import dedent
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -1551,7 +1553,43 @@ def triage_session_count(ledger: Ledger) -> int:
     return ledger._get_conn().execute("SELECT COUNT(*) FROM triage_sessions").fetchone()[0]
 
 
+@pytest.mark.import_weight
+def test_auto_queue_import_weight(tmp_path, tmp_project, monkeypatch):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setenv("HELMRAISER_CONFIG_DIR", str(config_dir))
+    scout = {
+        "focus_projects": [str(tmp_project)],
+        "triage": True,
+        "auto_queue": {"projects": [str(tmp_project)]},
+    }
+    (config_dir / "config.json").write_text(json.dumps({"routing": {"scout": scout}}))
+    data_dir = tmp_path / "data"
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        seed_draft(ledger, tmp_project)
+    script = dedent("""
+        import json
+        import sys
+
+        from typer.testing import CliRunner
+        from helmraiser.cli.app import app
+
+        runner = CliRunner()
+        for command in (["status"], ["drafts", "list"]):
+            args = [*command, "--json", "--data-dir", sys.argv[1]]
+            result = runner.invoke(app, args, catch_exceptions=False)
+            assert result.exit_code == 0, result.output
+            json.loads(result.stdout)
+            assert "helmraiser.loop.scout_auto" not in sys.modules, command
+        """)
+    process = subprocess.run(
+        [sys.executable, "-c", script, str(data_dir)], capture_output=True, text=True
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+
+
 class TestScoutCommand:
+    @pytest.mark.parametrize("auto_enabled", [False, True])
     @pytest.mark.parametrize("triage_outcome", ["succeeded", "malformed", "interrupted"])
     def test_automatic_triage_keeps_scout_result_and_report(
         self,
@@ -1562,8 +1600,15 @@ class TestScoutCommand:
         cli_config,
         monkeypatch,
         triage_outcome,
+        auto_enabled,
     ):
         cli_config["routing"]["scout"]["triage"] = True
+        if auto_enabled:
+            cli_config["routing"]["scout"]["auto_queue"] = {"projects": [str(tmp_project)]}
+            # Successful triage for this non-focus project still cannot queue any draft.
+            from helmraiser.loop import scout_auto
+
+            monkeypatch.setattr(scout_auto, "load_config", lambda: cli_config)
         ids = [f"{project_slug(tmp_project)}:{slug}" for slug in ("one", "two")]
         fake_pi.write_script(
             {
@@ -1637,6 +1682,21 @@ class TestScoutCommand:
         session_id = output["triage"]["session_id"]
         expected_outcome = "succeeded" if triage_outcome == "succeeded" else "failed"
         assert output["triage"] == {"session_id": session_id, "outcome": expected_outcome}
+        if auto_enabled:
+            assert output["auto_queue"] == (
+                [
+                    {
+                        "task_id": task_id,
+                        "queued": False,
+                        "reason": "project is not a focus project",
+                    }
+                    for task_id in ids
+                ]
+                if triage_outcome == "succeeded"
+                else []
+            )
+        else:
+            assert "auto_queue" not in output
         report = Path(output["report_path"]).read_text()
         assert TRIAGE_REASON not in result.output and TRIAGE_REASON not in report
         assert session_id not in report
@@ -1687,6 +1747,7 @@ class TestScoutCommand:
             assert str(triage_entered[0].run_dir) not in allow_write
         assert not triage_entered[0].run_dir.exists()
 
+    @pytest.mark.parametrize("auto_enabled", [False, True])
     @pytest.mark.parametrize(
         "mode", ["disabled", "failed", "empty", "upgrade", "skip", "start-error"]
     )
@@ -1699,11 +1760,14 @@ class TestScoutCommand:
         cli_config,
         monkeypatch,
         mode,
+        auto_enabled,
     ):
         from helmraiser.loop import scout_triage
 
         data_dir = tmp_path / "data"
         cli_config["routing"]["scout"]["triage"] = mode != "disabled"
+        if auto_enabled:
+            cli_config["routing"]["scout"]["auto_queue"] = {"projects": [str(tmp_project)]}
         fake_pi.write_script(
             {
                 "sessions": {
@@ -1743,6 +1807,10 @@ class TestScoutCommand:
         assert result.exit_code == int(mode == "failed"), result.output
         output = json.loads(result.stdout)
         assert "triage" not in output
+        if auto_enabled:
+            assert output["auto_queue"] == []
+        else:
+            assert "auto_queue" not in output
         assert output["outcome"] == ("failed" if mode == "failed" else "succeeded")
         expected_stderr = {
             "upgrade": "triage skipped: ledger upgrade to version 14 pending: 1 run still running\n",
@@ -1758,6 +1826,143 @@ class TestScoutCommand:
                 assert triage_session_count(ledger) == 0
             else:
                 assert mode == "upgrade"
+
+    @pytest.mark.parametrize("mode", ["json", "text", "action-error", "publish-error"])
+    def test_auto_queue_after_successful_triage(
+        self, tmp_project, tmp_path, cli_config, monkeypatch, fake_pi, scout_srt_log, mode
+    ):
+        cli_config["routing"]["scout"].update(
+            triage=True,
+            focus_projects=[str(tmp_project)],
+            auto_queue={"projects": [str(tmp_project)]},
+        )
+        config_path = tmp_path / "auto-config.json"
+        config_path.write_text(json.dumps(cli_config))
+        monkeypatch.setattr(config_module, "CONFIG_FILE", config_path)
+        slugs = ["z-first", "a-second"]
+        ids = [f"{project_slug(tmp_project)}:{slug}" for slug in slugs]
+        (tmp_project / ".helmraiser").mkdir(exist_ok=True)
+        (tmp_project / ".helmraiser/notes.md").write_text("# Direction\n\nStrengthen tests.\n")
+        (tmp_project / "tests").mkdir(exist_ok=True)
+        candidates = []
+        for slug in slugs:
+            test_path = f"tests/test_{slug.replace('-', '_')}.py"
+            (tmp_project / test_path).write_text("def test_widget():\n    assert True\n")
+            candidates.append(
+                candidate(
+                    id=slug,
+                    title=f"False picture: {slug}",
+                    files=[test_path],
+                    evidence=[f"{test_path}:1"],
+                )
+            )
+        subprocess.run(["git", "-C", str(tmp_project), "add", "tests"], check=True)
+        subprocess.run(["git", "-C", str(tmp_project), "commit", "-qm", "Add tests"], check=True)
+        proposal = (
+            intake_proposal()
+            .replace(
+                "    timeout: 120\n",
+                '    timeout: 120\n    red_on_base: true\n    red_output: "MUTANT SURVIVED: widget"\n',
+            )
+            .replace("plan: false", "plan: false\nrisk: normal")
+        )
+        votes = json.loads(triage_reply(ids[1], decision="queue")) + json.loads(
+            triage_reply(ids[0])
+        )
+        fake_pi.write_script(
+            {
+                "sessions": {
+                    "*-scout": {"text": json.dumps(candidates)},
+                    "*-intake": {"text": proposal},
+                    "*-triage": {"text": json.dumps(votes)},
+                }
+            }
+        )
+
+        def preflight(repo, steps, **kwargs):
+            return {
+                "head": head_commit(repo),
+                "commands": [
+                    {
+                        "name": step.name,
+                        "command": step.run,
+                        "red_on_base": step.red_on_base,
+                        "red_output": step.red_output,
+                        "exit_code": 1,
+                        "passed": False,
+                        "output": "MUTANT SURVIVED: widget",
+                        "seconds": 0.1,
+                    }
+                    for step in steps
+                ],
+            }
+
+        monkeypatch.setattr("helmraiser.loop.intake.run_preflight_steps", preflight)
+        if mode == "action-error":
+            from helmraiser.loop import scout_auto
+
+            def fail(*args):
+                raise RuntimeError(TRIAGE_REASON)
+
+            monkeypatch.setattr(scout_auto, "auto_queue_drafts", fail)
+        publications = []
+        write = scout_commands.write_status
+
+        def publish(ledger, directory):
+            publications.append([row["task_id"] for row in ledger.list_tasks(status="queued")])
+            if mode == "publish-error" and publications[-1]:
+                raise OSError(TRIAGE_REASON)
+            write(ledger, directory)
+
+        monkeypatch.setattr(scout_commands, "write_status", publish)
+        data_dir = tmp_path / "data"
+        options = ["--force", "--lens", "tests"]
+        if mode == "text":
+            result = runner.invoke(
+                app, ["scout", str(tmp_project), "--data-dir", str(data_dir), *options]
+            )
+        else:
+            result = run_scout(tmp_project, data_dir, *options)
+        assert result.exit_code == 0, result.output
+        assert result.stderr == "" and TRIAGE_REASON not in result.output
+        if mode == "text":
+            assert [
+                line.strip() for line in result.stdout.splitlines() if "auto-queue" in line
+            ] == [
+                f"auto-queue {ids[0]}: left for a person",
+                f"auto-queue {ids[1]}: queued",
+            ]
+        else:
+            payload = json.loads(result.stdout)
+            assert payload["outcome"] == "succeeded" and payload["written_task_ids"] == ids
+            assert payload["triage"]["outcome"] == "succeeded"
+            assert payload["auto_queue"] == (
+                []
+                if mode == "action-error"
+                else [
+                    {"task_id": ids[0], "queued": False, "reason": "left for a person"},
+                    {"task_id": ids[1], "queued": True, "reason": "queued"},
+                ]
+            )
+        assert publications == ([[]] if mode == "action-error" else [[], [ids[1]]])
+        assert [call["session_id"].rsplit("-", 1)[1] for call in fake_pi.calls()] == [
+            "scout",
+            "intake",
+            "intake",
+            "triage",
+        ]
+        with Ledger(data_dir / "helmraiser.db") as ledger:
+            (scout,) = ledger.list_scouts()
+            assert scout["outcome"] == "succeeded"
+            assert TRIAGE_REASON not in Path(scout["report_path"]).read_text()
+            decisions = ledger.triage_decisions()
+            assert {row["decision"] for row in decisions} == {"report", "queue"}
+            assert all(row["reason"] == TRIAGE_REASON for row in decisions)
+            assert ledger.get_triage_session(decisions[0]["session_id"])["outcome"] == "succeeded"
+            assert ledger.get_task(ids[0])["status"] == "draft"
+            assert ledger.get_task(ids[1])["status"] == (
+                "draft" if mode == "action-error" else "queued"
+            )
 
     @pytest.mark.parametrize("declared", [True, False])
     def test_body_path_notes_are_saved_in_scout_drafts(

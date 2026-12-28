@@ -8,7 +8,7 @@ from html import escape
 from typing import Any
 from urllib.parse import urlsplit
 
-from helmraiser.loop.progress import structure_lines
+from helmraiser.loop.progress import _SCOUT_SOURCES, structure_lines
 
 _STYLE = """
   :root {
@@ -261,7 +261,7 @@ def day_bars(days: Sequence[LandedDay], *, compact: bool = False) -> str:
 
 
 def landed_item(run: dict[str, Any], *, pictures: bool = True) -> str:
-    css = "s" if run["source"] == "scout" else "m"
+    css = "s" if run["source"] in _SCOUT_SOURCES else "m"
     diff = (
         f"{run['files_changed']} files, +{run['insertions']} −{run['deletions']}"
         if run["files_changed"] is not None

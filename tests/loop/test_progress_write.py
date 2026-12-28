@@ -606,6 +606,7 @@ def test_previous_iso_week_with_daily_trend(
             "headline": {
                 "drafts_proposed": 0,
                 "drafts_queued_by_hand": 1 if first_day else 0,
+                "drafts_queued_automatically": 0,
                 "drafts_reported": 1 if first_day or second_day else 0,
                 "drafts_dropped": 2 if first_day else 0,
                 "drafts_auto_closed": 3,

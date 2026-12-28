@@ -11,7 +11,7 @@ from pathlib import Path
 from string import punctuation, whitespace
 from typing import Any
 
-from helmraiser.loop.progress import drafts_without_landings
+from helmraiser.loop.progress import _SCOUT_SOURCES, drafts_without_landings
 from helmraiser.loop.progress_style import (
     LandedDay,
     _text,
@@ -67,6 +67,7 @@ def _headline(
 <dl class="nums">{figures}</dl>
 <p class="note">Run spend: {_text(spend)}</p>
 <p class="note">Drafts: {_text(h['drafts_proposed'])} proposed, {_text(h['drafts_queued_by_hand'])} queued by hand,
+{_text(h['drafts_queued_automatically'])} queued automatically,
 {_text(h['drafts_reported'])} reported, {_text(h['drafts_dropped'])} dropped,
 {_text(h['drafts_auto_closed'])} closed automatically</p>
 {in_flight}
@@ -112,7 +113,7 @@ def _landed_section(runs: list[dict[str, Any]], *, weekly: bool) -> str:
 
 
 def _in_flight(run: dict[str, Any]) -> str:
-    css = "s" if run["source"] == "scout" else "m"
+    css = "s" if run["source"] in _SCOUT_SOURCES else "m"
     pending = f"; pending {run['pending']} approval" if run["pending"] else ""
     return (
         f'<details class="run"><summary><b class="tag {css}">{_text(run["source"])}</b>'

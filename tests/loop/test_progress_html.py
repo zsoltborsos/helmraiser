@@ -59,12 +59,13 @@ def report() -> dict[str, Any]:
         "headline": {
             "drafts_proposed": 5,
             "drafts_queued_by_hand": 2,
+            "drafts_queued_automatically": 0,
             "drafts_reported": 1,
             "drafts_dropped": 1,
             "drafts_auto_closed": 1,
             "runs_landed": 2,
             "runs_in_flight": 1,
-            "cost_by_source_usd": {"manual": 0.1, "scout": 0.2},
+            "cost_by_source_usd": {"manual": 0.1, "scout": 0.2, "auto": 0.0},
             "triage_sessions": 3,
             "triage_cost_usd": 0.25,
         },
@@ -189,8 +190,9 @@ def test_progress_html_sections_and_content(report: dict[str, Any]) -> None:
     fragments = [
         "24h: 2026-12-20 00:00 to 2026-12-21 00:00 (UTC)",
         '<p class="note">/work/project</p>',
-        "Run spend: manual $0.1000, scout $0.2000",
-        "Drafts: 5 proposed, 2 queued by hand, 1 reported, 1 dropped, 1 closed automatically",
+        "Run spend: manual $0.1000, scout $0.2000, auto $0.0000",
+        "Drafts: 5 proposed, 2 queued by hand, 0 queued automatically, "
+        "1 reported, 1 dropped, 1 closed automatically",
         "1 in flight",
         "Triage: 3 sessions, $0.2500",
         "<h2>What landed</h2>",
@@ -244,6 +246,34 @@ def test_progress_html_sections_and_content(report: dict[str, Any]) -> None:
     assert html.count("PR:") == 1
     assert "Nothing moved" not in html
     assert "<svg" not in html and "<table" not in html and '<p class="key">' not in html
+
+
+def test_progress_html_automatic_work(report: dict[str, Any]) -> None:
+    report["landed"].append(
+        {**report["landed"][0], "source": "auto", "title": "Repair a test", "cost_usd": 0.3}
+    )
+    report["in_flight"][0]["source"] = "auto"
+    report["headline"]["runs_landed"] = 3
+    report["headline"]["drafts_queued_automatically"] = 1
+    report["headline"]["cost_by_source_usd"]["auto"] = 0.3
+
+    html = render_progress_html(report)
+
+    header = " ".join(html.split("</header>", 1)[0].split())
+    assert "2 queued by hand, 1 queued automatically" in header
+    assert "Run spend: manual $0.1000, scout $0.2000, auto $0.3000" in header
+    assert "<dt>Run spend in the window</dt><dd>$0.60</dd>" in header
+    landed = html.split("<h2>What landed</h2>", 1)[1].split("</section>", 1)[0]
+    assert re.findall(r"<summary>(.*?)</summary>", landed) == [
+        '<b class="tag s">scout</b><span>Build progress</span><em>$0.20</em>',
+        '<b class="tag m">manual</b><span>Document progress</span><em>$0.10</em>',
+        '<b class="tag s">auto</b><span>Repair a test</span><em>$0.30</em>',
+    ]
+    in_flight = html.split("<h2>In flight</h2>", 1)[1].split("</section>", 1)[0]
+    assert (
+        '<summary><b class="tag s">auto</b>'
+        "<span>Review the guide — awaiting_approval; pending merge approval</span></summary>"
+    ) in in_flight
 
 
 @pytest.mark.parametrize("weekly", [False, True])

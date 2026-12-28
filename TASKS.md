@@ -177,25 +177,12 @@ practice, architecture and dependency health are not looked at.
 practices) and `architecture` (with an import-graph summary as scout input), and a scheduled
 package-health check outside the scout.
 
-### T-77 Show automatic work and what it improved in the reports
-- Status: doing
-- Updated: 2026-12-28
-- Summary: Progress pages mark work that started by itself and say what each task improved.
-
-**Evidence:** pages know only "scout" and "manual", and list waiting drafts as needing the owner,
-although coordinator sessions decide them.
-
-**Acceptance:** landed runs, counts and cost show automatic work apart; a landed test repair names
-the test that now fails when its behaviour breaks; waiting drafts are no longer listed as needing the
-owner. Drafts queued automatically are not counted as "queued by hand" (`loop/progress.py`).
-
 ### T-79 Keep and show why an automatic draft was left for a person
-- Status: next
+- Status: doing
 - Updated: 2026-12-28
 - Summary: When a draft does not start by itself, the progress page says why, including a spent weekly limit or a pause after bad runs.
 
 **Evidence:** the scout command prints the reason, but the worker, which starts most scouts, drops it.
-Starts after T-77.
 
 **Acceptance:** the reason of each draft considered is kept with the scout and shown on the project
 page while the draft waits; no reason reveals more of triage's verdict than the command does today.

@@ -186,7 +186,7 @@ Each step lands before the next starts.
 7. Automatic queueing behind the gates above, off by default, with the per-project opt-in,
    budget and pause. (Landed 2026-12-28.) Then failing an automatic run that asks for more paths. (Landed
    2026-12-28.)
-8. Reports that mark automatic work and say what each task improved.
+8. Reports that mark automatic work and say what each task improved. (Landed 2026-12-28.)
 9. Per-lens back-off, if the slower pace leaves a need for it.
 10. The architecture lens.
 11. A request to the owner dashboard's maintainers to render the report.

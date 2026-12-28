@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-28 (main @ c19820c)
+As of: 2026-12-28 (main @ ca00ef8)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -114,7 +114,7 @@ After a review fix fails verify and its round is rolled back, the PR body, `show
 `drafts list`, `drafts promote` and `intake` show which files a scout draft cites or declares have changed since its scout's commit (`stale_files` in JSON; intake adds a note and still proceeds).
 The ledger is at schema version 14 (`triage_sessions`, `triage_decisions`). With `routing.scout.triage` on, a read-only review-model session after each successful scout judges its drafts `queue`, `report` or `drop` with a reason. Only automatic queueing acts on the decisions, and they are not shown in draft listings or scout reports so owner decisions stay independent. It is skipped while the review provider is held or at its `stop_at`. `helmraiser drafts triage <scout>` re-runs it and prints only counts.
 `helmraiser stats` reports, per project, how often triage agreed with the owner's later decision (rate, confusion table, `queue` on drafts dropped as `wrong`, and each disagreement with both reasons); this completes step 3 of docs/design/improvement-cycle.md.
-Automatic queueing (`loop/scout_auto.py`, `routing.scout.auto_queue`) is off until a project is listed. After triage it queues a scout draft only when it is a size S, normal-risk repair of a test that proves nothing, changes test files only, and its own check fails on the current base as declared; documents have their own switch, also off. Per project: one unfinished automatic task at a time, and in seven days at most 5 tasks, $15 of run cost and 2 bad runs. The runs wait for merge approval; one that asks for more paths fails instead of waiting, and counts as a bad run.
+Automatic queueing (`loop/scout_auto.py`, `routing.scout.auto_queue`) is off until a project is listed. After triage it queues a scout draft only when it is a size S, normal-risk repair of a test that proves nothing, changes test files only, and its own check fails on the current base as declared; documents have their own switch, also off. Per project: one unfinished automatic task at a time, and in seven days at most 5 tasks, $15 of run cost and 2 bad runs. The runs wait for merge approval; one that asks for more paths fails instead of waiting, and counts as a bad run. Progress reports label automatic work `auto`, with its own counts and cost, and name the tests a landed run proved.
 Triage judges drafts against the Direction section of the project's notes when there is one, may queue a fix to a test that proves nothing although the product works today, and reports a missing test unless it protects safety, privacy or loss of data; these rules override the pattern in recent owner decisions.
 The triage rubric requires naming who hits a problem in ordinary use today before `queue`; a draft the owner queued that triage reported because it is larger than `S` or high-risk counts as `gate_held`, outside the agreement rate.
 

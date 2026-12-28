@@ -74,6 +74,8 @@ def owner_decision(task: dict[str, Any]) -> dict[str, Any] | None:
             reason, at = meta.get("drop_reason"), meta.get("dropped_at")
             drop_class = meta.get("drop_class")
     else:
+        if parse_frontmatter(task["snapshot"])["frontmatter"].get("queued_by") == "helmraiser":
+            return None
         decision = "queue"
         at = task["queued_at"]
     return {

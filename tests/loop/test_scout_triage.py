@@ -330,9 +330,11 @@ def test_prompt_history_excludes_ids_already_selected_for_judging(ledger, tmp_pa
                 "decided_at": 100.0,
             },
         ),
+        ("queued", "queued_by: helmraiser\n", None),
+        ("landed", "queued_by: helmraiser\n", None),
         (
             "dropped",
-            "dropped_at: 60\ndrop_reason: 123\n",
+            "queued_by: helmraiser\ndropped_at: 60\ndrop_reason: 123\n",
             {"decision": "drop", "drop_class": None, "reason": None, "decided_at": 60.0},
         ),
         (
@@ -388,6 +390,9 @@ def test_owner_history_orders_and_limits_decided_scout_drafts(ledger, tmp_path, 
     )
     Path(ledger.get_task(reported)["source_path"]).write_text("Edited since owner decision")
     seed_draft(ledger, repo, scout, "pending")
+    seed_draft(
+        ledger, repo, scout, "automatic", status="queued", metadata="queued_by: helmraiser\n"
+    )
     seed_draft(ledger, repo, None, "manual-report", status="reported")
     other = tmp_path / "other"
     other_scout = seed_scout(ledger, other, "other-scout")

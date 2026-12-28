@@ -25,6 +25,14 @@ _Avoid_: Discovery agent
 A scout the worker starts because a project has had no work and no new commit for a set time.
 _Avoid_: maintenance run
 
+**Automatic task**:
+A task Helmraiser queued by itself from a scout draft (`queued_by: helmraiser`). Its runs still wait
+for approval.
+_Avoid_: Auto task (`policy: auto` is about landing)
+
+**Bad run**:
+An automatic task's run that failed, was rejected, or was sent back for more than a rebase.
+
 **Intake**:
 The step that turns a draft into a queued task, with a model proposing the acceptance block
 unless the task file already has one.

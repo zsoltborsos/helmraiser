@@ -195,8 +195,9 @@ available and the task needs a valid acceptance block. It merges and validates t
 proposal, optionally checks acceptance, and exposes scope notes and a read-only
 preview of related-test additions. `queue` applies the never-startable gate,
 adds related tests to declared paths when eligible, writes the task file and
-upserts its ledger row. If an active run prevents the upsert, `queue` restores
-the original file for a queued task but leaves a rewritten draft in place.
+upserts its ledger row. If the upsert fails or is interrupted, `queue`
+restores the original file for a queued task, unless the ledger already holds the new
+document or someone changed the file; it leaves a rewritten draft in place.
 
 The pattern: a command module parses and renders; a loop module takes the adapter
 and ledger as arguments, returns a result or `Refused`, and is tested with

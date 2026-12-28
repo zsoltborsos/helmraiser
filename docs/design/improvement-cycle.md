@@ -180,11 +180,11 @@ Each step lands before the next starts.
 4. `helmraiser progress --json` and the HTML report; closing reported items after 30 days.
    (Landed 2026-12-24.)
 5. The tests lens on fake and duplicate tests, and triage judging by the Direction section and
-   the table above.
+   the table above. (Landed 2026-12-28.)
 6. The reviewer treats a test that proves nothing as a severe finding: the cheapest place to
-   stop one is before it lands.
+   stop one is before it lands. (Landed 2026-12-28.)
 7. Automatic queueing behind the gates above, off by default, with the per-project opt-in,
-   budget and pause. Then failing an automatic run that asks for more paths.
+   budget and pause. (Landed 2026-12-28.) Then failing an automatic run that asks for more paths.
 8. Reports that mark automatic work and say what each task improved.
 9. Per-lens back-off, if the slower pace leaves a need for it.
 10. The architecture lens.

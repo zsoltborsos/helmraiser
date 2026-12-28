@@ -37,8 +37,9 @@ write a task → intake → queue → worktree → implement → verify → evid
   also waits before implementation. Opt-in `auto` requires process isolation,
   evidence and a passing review. A reviewer cannot grant merge authority by itself.
 - **Work across repositories.** A background worker serves the queue with concurrency
-  limits, dependencies and per-project settings. Optional scouting proposes drafts;
-  it does not queue them automatically.
+  limits, dependencies and per-project settings. Optional scouting proposes drafts. A
+  project can opt in to queueing small, proved ones automatically, within weekly limits;
+  their runs still wait for approval.
 - **Inspect and recover.** Read the diff, command output, review and usage; approve,
   reject, rework or retry eligible runs. The ledger retains the history.
 

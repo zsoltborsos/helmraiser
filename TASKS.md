@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-79
+Next free ID: T-80
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -177,37 +177,34 @@ practice, architecture and dependency health are not looked at.
 practices) and `architecture` (with an import-graph summary as scout input), and a scheduled
 package-health check outside the scout.
 
-### T-75 Queue proved test drafts automatically
+### T-76 Fail an automatic run that asks for more paths
 - Status: doing
 - Updated: 2026-12-28
-- Summary: Small, proved fixes to fake tests start by themselves, within weekly limits; a review still comes before anything lands.
 
-**Evidence:** the owner agreed the rules on 2026-12-28
-([design](docs/design/improvement-cycle.md), "Scope" and "Limits"). Nothing queues a draft today.
-
-**Acceptance:** off by default and enabled per project; documents have their own switch, also off; a draft that misses any gate stays a draft
-with the reason shown; automatic queueing never counts as an owner decision.
-
-### T-76 Fail an automatic run that asks for more paths
-- Status: next
-- Updated: 2026-12-28
-
-**Evidence:** a scope request parks the run and keeps its slot until someone answers. Starts after
-T-75.
+**Evidence:** a scope request parks the run and keeps its slot until someone answers.
 
 **Acceptance:** an automatically queued run that requests paths ends as failed with that reason and
 counts as a bad run; other runs park as today.
 
 ### T-77 Show automatic work and what it improved in the reports
-- Status: next
+- Status: doing
 - Updated: 2026-12-28
 - Summary: Progress pages mark work that started by itself and say what each task improved.
 
 **Evidence:** pages know only "scout" and "manual", and list waiting drafts as needing the owner,
-although coordinator sessions decide them. Starts after T-75.
+although coordinator sessions decide them.
 
-**Acceptance:** landed runs, counts and cost show automatic work apart; an automatic test task
-names the break it now catches; a pause or a spent budget shows on the page; waiting drafts are
-no longer listed as needing the owner. The reason an automatic draft was left for
-a person is kept and shown: a scout started by the worker prints it, and the worker drops it.
-Drafts queued automatically are not counted as "queued by hand" (`loop/progress.py`).
+**Acceptance:** landed runs, counts and cost show automatic work apart; a landed test repair names
+the test that now fails when its behaviour breaks; waiting drafts are no longer listed as needing the
+owner. Drafts queued automatically are not counted as "queued by hand" (`loop/progress.py`).
+
+### T-79 Keep and show why an automatic draft was left for a person
+- Status: next
+- Updated: 2026-12-28
+- Summary: When a draft does not start by itself, the progress page says why, including a spent weekly limit or a pause after bad runs.
+
+**Evidence:** the scout command prints the reason, but the worker, which starts most scouts, drops it.
+Starts after T-77.
+
+**Acceptance:** the reason of each draft considered is kept with the scout and shown on the project
+page while the draft waits; no reason reveals more of triage's verdict than the command does today.

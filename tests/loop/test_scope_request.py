@@ -358,6 +358,38 @@ async def test_plan_scope_request_parks_with_saved_plan(make_task, make_run, led
 
 
 @pytest.mark.parametrize(
+    "header, expected_reason",
+    [
+        (REQUEST, AUTOMATIC_SCOPE_FAILURE),
+        (
+            "SCOPE: tests/old_test.txt, docs/notes.md",
+            "scope: automatic run asked for more paths: tests/old_test.txt, docs/notes.md",
+        ),
+    ],
+    ids=["with-reason", "without-reason"],
+)
+async def test_automatic_plan_scope_request_fails_without_widening_paths(
+    make_task, make_run, ledger, header, expected_reason
+):
+    task = make_task(plan=True, paths=("done.txt",), queued_by="helmraiser")
+    before = task.source_path.read_bytes()
+    adapter = ScriptedPiAdapter({"plan": PiScript(final_text=f"{header}\n\n{PLAN}")})
+    run, _ = make_run(task, adapter)
+    outcome = await run.run()
+
+    assert (outcome.status, outcome.failure_reason) == ("failed", expected_reason)
+    row = ledger.get_run(run.run_id)
+    assert (row["status"], row["failure_reason"]) == ("failed", expected_reason)
+    assert outcome.pending_approval is None and outcome.scope_request is None
+    assert ledger.pending_approval(run.run_id) is None
+    assert not events(ledger, run, "scope_requested")
+    assert task.source_path.read_bytes() == before
+    assert run.rundir.plan_md.read_text() == PLAN + "\n"
+    assert not ledger.iterations(run.run_id)
+    assert not adapter.calls_for("implement")
+
+
+@pytest.mark.parametrize(
     "header",
     ["SCOPE:", "SCOPE: — no path", "SCOPE: /etc/passwd — absolute", "SCOPE: done.txt — allowed"],
 )

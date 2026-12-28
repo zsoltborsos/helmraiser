@@ -177,19 +177,6 @@ practice, architecture and dependency health are not looked at.
 practices) and `architecture` (with an import-graph summary as scout input), and a scheduled
 package-health check outside the scout.
 
-### T-74 Make a test that proves nothing a severe review finding
-- Status: doing
-- Updated: 2026-12-28
-- Summary: The reviewer stops new tests that would still pass if the feature they name were broken.
-
-**Evidence:** no review instruction mentions test quality, and the severity rule makes a fake test
-"minor", which passes. In 30 days, runs changed about 103,000 lines of tests and 63,000 of code.
-This changes a review prompt before T-14's held-out set grows, on the owner's decision of
-2026-12-28, so the rule stays narrow. Queued as `review-fake-tests-severe`.
-
-**Acceptance:** the rule names when a test finding is severe and requires the reviewer to name the
-break; before it lands, a review replay on the clean cases shows no rise in wrong severe findings.
-
 ### T-75 Queue proved test drafts automatically
 - Status: doing
 - Updated: 2026-12-28

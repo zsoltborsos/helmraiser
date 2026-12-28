@@ -208,4 +208,5 @@ although coordinator sessions decide them. Starts after T-75.
 
 **Acceptance:** landed runs, counts and cost show automatic work apart; an automatic test task
 names the break it now catches; a pause or a spent budget shows on the page; waiting drafts are
-no longer listed as needing the owner.
+no longer listed as needing the owner. The reason an automatic draft was left for
+a person is kept and shown: a scout started by the worker prints it, and the worker drops it.

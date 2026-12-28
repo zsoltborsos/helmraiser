@@ -631,6 +631,25 @@ def test_progress_html_weekly_landings_grouped_by_utc_day(report: dict[str, Any]
     assert "<svg" not in html and "<table" not in html
 
 
+@pytest.mark.parametrize("weekly", [False, True])
+def test_progress_html_shows_proof_outside_run_fold(report: dict[str, Any], weekly: bool) -> None:
+    _historical(report, weekly=weekly)
+    scout, manual = report["landed"]
+    scout["proved"] = ["test <b>", "test two"]
+    manual["proved"] = []
+
+    html = render_progress_html(report)
+
+    proof = "<p>Now fails when its behaviour breaks: test &lt;b&gt;; test two</p>"
+    folds = list(re.finditer(r'<details class="run">.*?</details>', html, re.S))
+    first, second = folds
+    assert "Build progress" in first[0] and "Document progress" in second[0]
+    assert all("Now fails when its behaviour breaks:" not in fold[0] for fold in folds)
+    assert html.startswith(proof, first.end())
+    assert html.count("Now fails when its behaviour breaks:") == 1
+    assert "test <b>" not in html
+
+
 def test_shared_day_bars() -> None:
     days = [LandedDay(date(2026, 12, 18) + timedelta(days=i), 0, 0) for i in range(7)]
     assert day_bars(days).count('<rect class="z"') == 7

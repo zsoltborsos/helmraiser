@@ -8,7 +8,7 @@ from html import escape
 from typing import Any
 from urllib.parse import urlsplit
 
-from helmraiser.loop.progress import _SCOUT_SOURCES, structure_lines
+from helmraiser.loop.progress import _SCOUT_SOURCES, proved_line, structure_lines
 
 _STYLE = """
   :root {
@@ -277,6 +277,8 @@ def landed_item(run: dict[str, Any], *, pictures: bool = True) -> str:
         f'<div>{why}<p class="mute">{details} · run <code>{_text(run["run_id"])}</code>'
         f"{pr}</p></div></details>"
     )
+    if proof := proved_line(run):
+        item += f"<p>{_text(proof)}</p>"
     note_html = ""
     if note := run.get("structure_note"):
         drawings = ""

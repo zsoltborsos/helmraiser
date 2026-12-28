@@ -658,7 +658,14 @@ def test_overview_escapes_values_and_only_links_existing_daily_pages(
     project = tmp_path / 'work #<project> "one"'
     project.symlink_to(tmp_project, target_is_directory=True)
     title, reason, summary = "Fix <title>", 'Avoid <reason> & "quotes".', "Try <task-summary>."
-    task = _task(ledger, project, "work", title=title, body=f"## Goal\n\n{reason}")
+    task = _task(
+        ledger,
+        project,
+        "work",
+        title=title,
+        body=f"## Goal\n\n{reason}",
+        verify=[{"red_on_base": True, "red_output": "MUTANT SURVIVED: test <b>"}],
+    )
     _seed_run(ledger, project, "run", task, ended_at=START)
     (tmp_project / "TASKS.md").write_text(
         f"## T-2 Try it\n- Status: waiting\n- Summary: {summary}\n"
@@ -686,6 +693,12 @@ def test_overview_escapes_values_and_only_links_existing_daily_pages(
         html = render_progress_overview(data)
     for value in (str(project), title, reason, summary):
         assert escape(value) in html
+    landing = html.split('<details class="run">', 1)[1]
+    fold, after = landing.split("</details>", 1)
+    assert escape(title) in fold
+    assert "Now fails when its behaviour breaks:" not in fold
+    assert after.startswith("<p>Now fails when its behaviour breaks: test &lt;b&gt;</p>")
+    assert "test <b>" not in html
     page = _Page(html)
     assert {tag for tag, _ in page.tags}.isdisjoint(
         {"project", "reason", "task-summary", "img", "script"}

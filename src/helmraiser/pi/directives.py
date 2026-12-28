@@ -56,15 +56,14 @@ No credentials in title/body. Run entries: `helmraiser report`.
 
 REVIEW_SEVERITY_RULE = (
     '"severe": the change misses a stated requirement of the task or its acceptance '
-    "block, or has a defect that normal use reaches. "
-    "For tests this diff adds or changes, also severe: a test would still pass if "
-    "behaviour it names or the task asks it to protect were removed or reverted; or "
-    "an assertion was loosened, removed or skipped to make the test pass. From reading "
-    "test and code, name the test and a concrete break in changed code it misses or "
-    "do not call it severe. Test count/style, untouched weak tests and missing tests "
-    'not required by task or acceptance are at most minor. Everything else is "minor", '
-    "including a case that needs a hand-edited or corrupted local file, or deliberate "
-    'misuse. Minor findings alone still give "pass".'
+    "block, or has a defect that normal use reaches. For tests this diff adds or changes, "
+    "also severe: a test that would still pass with the whole behaviour it names removed; "
+    "or a check dropped or loosened with nothing left that catches what it caught. "
+    "Name the test and that break from reading both, or it is not severe. "
+    "A test that catches its behaviour breaking but misses a case, branch or variant is minor; "
+    "so are test count/style, untouched tests and missing tests nobody asked for. "
+    'Everything else is "minor", including a case that needs a hand-edited or corrupted '
+    'local file, or deliberate misuse. Minor findings alone still give "pass".'
 )
 
 REVIEW_TEMPLATE = """\

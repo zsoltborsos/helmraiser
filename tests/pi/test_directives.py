@@ -213,7 +213,7 @@ def test_state_files_scope_exception_in_stage_directives():
                 "03ab482b607eaf03bd327a64b6db3549f577dad26bb67bd89092b0ba317731bb",
                 "3ef1b3a0fdfb04cbe1fd0a240f35447e6e3d7cfc900624fed606fbc9b22a6419",
                 "591c76283b7e53e6b92dd357854223ecd95834d4158feec5f37345e65f87b871",
-                "f6b3c42228fa9a08e5b077fb3b309b917d36eaba4f9b21dced632d789c56a5ec",
+                "dc07d4bf640a235d660c9c45345b803ccb397004230e6e60a18f38e62ade81c6",
             ),
         ),
         (
@@ -222,7 +222,7 @@ def test_state_files_scope_exception_in_stage_directives():
                 "d6eafea3c4f8d95a1fc05998855a25bff0123d3eb1e8a71a804645974a11dc58",
                 "f73b63ec238bc0d33d4bde739c9f5303bdc97117abcfb3aabf38c15392bcf724",
                 "43d83f3182854371ccb2debd243055e2c0047e56d363cb042e350dfe0dfe3fb7",
-                "f94e9cd6f8c5d8f521251439526e73dc620725baaae355d804a44dcf92867a41",
+                "c98b5091582ef2f555cb37d22e540134120cc73b51f2eeaa3d8668597b41d703",
             ),
         ),
     ],
@@ -339,30 +339,16 @@ class TestReviewDirectives:
 
 
 def test_severity_rule_in_review_directive():
-    original_prefix, _, tail = REVIEW_SEVERITY_RULE.partition(
-        " For tests this diff adds or changes, "
-    )
-    changed_test_rule, original_separator, original_suffix = tail.partition(
-        ' Everything else is "minor", '
-    )
-    assert original_prefix + original_separator + original_suffix == (
+    assert REVIEW_SEVERITY_RULE == (
         '"severe": the change misses a stated requirement of the task or its acceptance '
-        'block, or has a defect that normal use reaches. Everything else is "minor", '
-        "including a case that needs a hand-edited or corrupted local file, or deliberate "
-        'misuse. Minor findings alone still give "pass".'
-    )
-    assert (
-        "also severe: a test would still pass if behaviour it names or the task asks it to "
-        "protect were removed or reverted" in changed_test_rule
-    )
-    assert "assertion was loosened, removed or skipped to make the test pass" in changed_test_rule
-    assert (
-        "From reading test and code, name the test and a concrete break in changed code it misses "
-        "or do not call it severe" in changed_test_rule
-    )
-    assert (
-        "Test count/style, untouched weak tests and missing tests not required by task or "
-        "acceptance are at most minor" in changed_test_rule
+        "block, or has a defect that normal use reaches. For tests this diff adds or changes, "
+        "also severe: a test that would still pass with the whole behaviour it names removed; "
+        "or a check dropped or loosened with nothing left that catches what it caught. "
+        "Name the test and that break from reading both, or it is not severe. "
+        "A test that catches its behaviour breaking but misses a case, branch or variant is minor; "
+        "so are test count/style, untouched tests and missing tests nobody asked for. "
+        'Everything else is "minor", including a case that needs a hand-edited or corrupted '
+        'local file, or deliberate misuse. Minor findings alone still give "pass".'
     )
     assert REVIEW_SEVERITY_RULE in render_review_directives(
         run_id="r1", title="T", worktree=WORKTREE

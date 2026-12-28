@@ -2432,12 +2432,12 @@ binary files keep the path-only fallback. A different model then reviews the
 diff, the verify results and the evidence in a clean, read-only context. It answers
 `pass`, `concerns` or `uncertain`. A finding is `severe` if the change misses a stated
 requirement of the task or its acceptance block, or has a defect that normal use reaches.
-A test added or changed by the diff also warrants a severe finding if it would still pass
-with the behaviour it names or the task asks it to protect removed or reverted, or if an
-assertion was loosened, removed or skipped to make it pass. The reviewer must name the test
-and a concrete break in the changed code it would miss, based on reading both. Missing tests
-not required by the task or acceptance block, test count or style, and untouched weak tests
-are at most minor.
+For tests added or changed by the diff, a finding is `severe` only if a test would still
+pass with the whole behaviour it names removed, or if a check was dropped or loosened and
+nothing else catches what it caught. The reviewer must name the test and the break based
+on reading the test and the code. A test that catches its behaviour breaking but misses
+a case, branch or variant is `minor`, as are findings about test count or style, untouched
+tests, and missing tests nobody asked for.
 Everything else is `minor`, including cases that need a hand-edited or corrupted local
 file or deliberate misuse. A `pass` requires no severe findings and every evidence check
 met; minor findings alone do not prevent a `pass`. A `pass` is downgraded when an evidence

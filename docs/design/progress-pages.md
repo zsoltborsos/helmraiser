@@ -16,7 +16,9 @@ pages to answer three questions: does anything need me, what changed, and what d
 - `reports/overview-<YYYY-MM-DD>.html`: one page for all projects in scope, for the previous UTC
   day. `reports/index.html` is a copy of the newest one, so there is one address to open.
 - `reports/<repo>-<hash>/daily-…` and `weekly-…`: the project pages, at their existing paths.
-- A window in which nothing moved gets no project page. The overview names the quiet projects.
+- A window in which nothing moved gets no project page. A draft listed under “Left for a person”
+  is enough to publish a dated page; a successful automatic queue result alone is not.
+  The overview names the quiet projects.
 - Every page is one self-contained file: no scripts, no fonts or images from elsewhere. Charts are
   inline SVG drawn by Helmraiser. Pages work in light and dark, on a phone, and in print.
 
@@ -36,13 +38,15 @@ deadline can still add notes for a later weekly publication; existing dated page
 3. **By project:** one row each with a small seven-day chart, what landed, drafts reported and
    dropped, run spend, and a link to that day's project page when it exists.
 4. **Where the money went:** runs, scouts and draft triage. **What happened to the drafts:**
-   queued by hand, queued automatically, reported, dropped, and waiting. “Waiting” counts all scout
+   “Hand-queued”, “Auto-queued”, “Reported”, “Dropped”, and “Waiting”. “Waiting” counts all scout
    drafts still in `draft` when read, not only those from that day. It comes from the ledger even
-   when Git is unavailable.
+   when Git is unavailable. The overview does not list drafts left for a person or their reasons.
 5. **What landed:** one line per run, grouped by project and labelled `auto`, `scout` or `manual`.
    The reason, size, review rounds, run ID and pull request are folded under it (`<details>`).
    When the task's own verify steps name tests that now fail against broken behaviour, the line
-   `Now fails when its behaviour breaks: <name>; <name>` is visible outside the run fold.
+   `Test that now fails when its behaviour breaks: "<name>"`, or for several names,
+   `Tests that now fail when their behaviour breaks: "<name>"; "<name>"`, is visible outside
+   the run fold.
 6. **What went wrong:** scouts that failed in the window. Left out when there are none.
 
 ## Needs you
@@ -60,13 +64,21 @@ the displayed snapshot time is when the sweep found the pages due, before waitin
 
 The same chart, landed lines and colours as the overview, including the proof line outside the
 run fold. The header shows both draft queue counts and run spend by source. Then come issues and
-tasks that changed, drafts kept for later and dropped with their reasons, and other commits
-(folded). The weekly page groups landed runs by day, folded, with the daily figures table folded
-at the end. “Started automatically” counts the automatic runs that landed on each date, already
-included in “Scout runs landed”. The share worth queueing uses human decisions only.
+tasks that changed, drafts kept for later and dropped with their reasons, drafts left for a
+person, and other commits (folded). The weekly page groups landed runs by day, folded, with the
+daily figures table folded at the end. “Started automatically” counts the automatic runs that
+landed on each date, already included in “Scout runs landed”. The share worth queueing uses human
+decisions only.
 
 A draft that was reported or dropped and whose task then landed in the same window appears only
 under what landed.
+
+“Left for a person” shows the current title and saved automatic queueing reason of each task
+still in `draft`. The same section appears in text progress. Results come from `auto-queue.json`
+beside `scout.md` in the ledger's data directory, for scouts of that project that ended in the
+window. The newest scout comes first, with results in file order within a scout; each draft is
+shown once. Bad or missing files and malformed items are ignored, and the section is omitted
+when empty. Trend rows don't read these files.
 
 Projects with a committed architecture map can show structure facts for qualifying landings.
 When a checked structure note is available, project pages show its explanation and before-and-after

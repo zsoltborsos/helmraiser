@@ -1002,7 +1002,8 @@ the last `land` result must be `merged`), plus each run's latest nonblank approv
 note, with finding and approval notes truncated to 600 characters each.
 Helmraiser then runs exactly one scout-model pi session under srt in a detached throwaway worktree
 of HEAD, with only `read`, `grep`, `find` and `ls`; the worktree is removed afterwards.
-The report is `<data-dir>/runs/<scout-id>/scout.md`.
+The report is `<data-dir>/runs/<scout-id>/scout.md`. If automatic queueing considers any drafts,
+its results are saved in `auto-queue.json` beside the report.
 
 The watching worker's hourly maintenance sweep (also run on its first eligible tick)
 closes in-scope running scouts as failed when their lifetime lock is no longer held.
@@ -1201,7 +1202,10 @@ in the order the drafts were written. It is empty if nothing was considered. Tex
 one line per result. The first refusal is shown without quoting check output or triage's reason.
 A draft that passes the factual gates still reveals whether triage let it proceed (`left for a
 person` otherwise); earlier refusals say nothing about the verdict. Automatic queueing does not
-alter the scout or triage outcome, exit code, or scout report.
+alter the scout or triage outcome, exit code, or scout report. If the result list is nonempty,
+Helmraiser writes that same list to `<data-dir>/runs/<scout-id>/auto-queue.json`, including a
+partial list after an interruption. This applies to worker-started scouts too. If the file
+cannot be written, the results and exit code are unchanged.
 
 #### Managing drafts
 
@@ -3204,14 +3208,17 @@ shell redirection, not Helmraiser, writes the file.
 The HTML header shows the project name, full path, window dates and key figures. Below it are
 landed runs, live in-flight runs if any, issues and tasks that changed, drafts kept for later
 and dropped (with reasons), then folded sections for other commits and triage agreement.
+Both text and project HTML list drafts still waiting after automatic queueing under “Left for a
+person”, with each draft's title and saved reason. The section is omitted when empty.
 Open a landed line for the run ID, exact spend, review rounds, diff size, reason (with inline
 code) and pull request. Open a reported draft's “Promote this draft” fold for its command.
 Issues show the first word of each status without Markdown marks, with the full text folded
 when there is more. HTML omits a reported or dropped draft if its task ID already appears in a
 landing in that window. The text report, JSON lists and headline decision counts are not filtered.
 
-Below a landed run, text and HTML show `Now fails when its behaviour breaks: <name>; <name>`
-when there are names in `proved`. The line stays visible when the run's details are closed.
+Below a landed run, text and HTML show `Test that now fails when its behaviour breaks: "<name>"`
+for one name in `proved`, or `Tests that now fail when their behaviour breaks: "<name>"; "<name>"`
+for several. The line stays visible when the run's details are closed.
 The saved structure note's title and explanation follow when available. Project HTML also
 draws its before-and-after pictures. The structure facts follow:
 new connections, removed connections, new dependencies, new files and removed files, omitting empty
@@ -3307,6 +3314,12 @@ The live JSON object has these fields:
   automatic closures “closed automatically”. Each list uses the latest recorded
   transition of its kind, even if the draft has since moved on. The promote command
   shell-quotes the full task ID and works only while the draft is still reported.
+  `left_for_a_person` lists `{task_id, title, reason}` for tasks still in `draft` when the report
+  is built. It takes `queued: false` results from `auto-queue.json` under the ledger's data
+  directory, only for scouts of this project that ended in the window. Rows are ordered by
+  newest scout end time, then file order within each scout. The first valid refusal per task
+  wins. Missing, unreadable or malformed files and malformed items are ignored. The list is
+  empty if there are no qualifying results. Trend rows do not read these files.
 - `other_commits`: `{sha, subject, committed_at}` on the primary checkout's current
   branch, oldest first by committer time. A commit is excluded if its `git patch-id --stable`
   matches a commit in a confirmed landed run's effective range (the same range used for
@@ -3378,9 +3391,10 @@ zero. Automatic queueing is not a decision by a person; automatic closures are e
 they were already counted when reported.
 
 A missing dated project page is written only if the window contains a landing, a reported or dropped
-draft to show, a committed issue or task change, or another commit. Triage agreement, spend and
-earlier chart activity do not make a window active. Existing pages are skipped, never deleted,
-even if the window would now be quiet.
+draft to show, a draft listed under “Left for a person”, a committed issue or task change, or another
+commit. A listed refusal is enough on its own; a successful automatic queue result is not.
+Triage agreement, spend and earlier chart activity do not make a window active. Existing pages
+are skipped, never deleted, even if the window would now be quiet.
 
 After the project pages, `progress --write` without `<repo>` also publishes
 `<data-dir>/reports/overview-<YYYY-MM-DD>.html` for the previous UTC day. A repository-scoped
@@ -3396,10 +3410,11 @@ The overview is self-contained and records the UTC snapshot date and time. It sh
 seven-day chart of scout and manual landings, with automatic landings in the scout bars.
 The headline shows counts of changes and of landed runs that needed no review fix (zero review
 rounds), plus how many of that day's scout landings started automatically, if any. The overview
-shows spend on runs, scouts and draft triage. The draft breakdown shows counts for “Queued by
-hand”, “Queued automatically”, “Reported” and “Dropped” for the day, plus “Waiting”: scout
-drafts still in `draft` at collection time, regardless of age. Scout spend is recorded cost for
-scouts started in the day, excluding those still running. Failed scouts are listed by when they ended, and
+shows spend on runs, scouts and draft triage. The draft breakdown shows counts for “Hand-queued”,
+“Auto-queued”, “Reported” and “Dropped” for the day, plus “Waiting”: scout drafts still in
+`draft` at collection time, regardless of age. The overview does not list drafts left for a person
+or their reasons. Scout spend is recorded cost for scouts started in the day, excluding those
+still running. Failed scouts are listed by when they ended, and
 landed runs are grouped by project with details folded. Every selected project is listed,
 including quiet ones. The per-project rows omit reported and owner-dropped drafts whose tasks
 landed that day, by task ID. The overall draft breakdown keeps the raw decision counts.

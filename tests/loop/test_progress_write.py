@@ -1,4 +1,5 @@
 import fcntl
+import json
 import os
 import sqlite3
 import stat
@@ -16,15 +17,24 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.loop import progress, progress_overview, progress_write, structure_change
 from helmraiser.loop.progress_write import write_progress_overview, write_progress_reports
 from tests.loop.test_architecture import PART, _commit_map, _put
-from tests.loop.test_progress import _append_event_at, _commit_at, _git, _seed_run, _seed_task
+from tests.loop.test_progress import (
+    _append_event_at,
+    _commit_at,
+    _git,
+    _seed_run,
+    _seed_scout_result_path,
+    _seed_task,
+)
 
 MONDAY = datetime(2021, 1, 4, tzinfo=UTC)
 NOW = (MONDAY + timedelta(hours=12)).timestamp()
 RECENT_CUTOFF = NOW - 30 * 86400
 
 
-def _seed_project(ledger: Ledger, project: Path, slug: str, *, updated_at: float = NOW) -> str:
-    task_id = _seed_task(ledger, project, slug, created_at=RECENT_CUTOFF - 86400)
+def _seed_project(
+    ledger: Ledger, project: Path, slug: str, *, updated_at: float = NOW, source: str = "manual"
+) -> str:
+    task_id = _seed_task(ledger, project, slug, created_at=RECENT_CUTOFF - 86400, source=source)
     with ledger._write() as conn:
         conn.execute("UPDATE tasks SET updated_at = ? WHERE task_id = ?", (updated_at, task_id))
     return task_id
@@ -641,7 +651,7 @@ def test_previous_iso_week_with_daily_trend(
                 "triage_cost_usd": 0.0,
             },
             "landed": landed,
-            "drafts": {"dropped": [], "reported": []},
+            "drafts": {"dropped": [], "reported": [], "left_for_a_person": []},
             "other_commits": (
                 []
                 if trend_only
@@ -907,6 +917,42 @@ def test_draft_or_plan_change_alone_is_enough_to_publish(
     assert "<summary>Other commits</summary>" not in html
     assert "<h2>What landed</h2>" not in html
     assert not daily.exists()
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_automatic_queue_result_alone_publishes_only_for_refusals(
+    ledger: Ledger, data_dir: Path, tmp_project: Path, queued: bool
+) -> None:
+    _commit_at(tmp_project, "Old baseline", (MONDAY - timedelta(days=8)).timestamp(), amend=True)
+    task_id = _seed_project(ledger, tmp_project, "recent-draft", source="scout tests")
+    ended_at = (MONDAY - timedelta(hours=12)).timestamp()
+    record = _seed_scout_result_path(
+        ledger, tmp_project, "sunday-scout", started_at=ended_at - 60, ended_at=ended_at
+    )
+    reason = "queued" if queued else "weekly task limit reached (1 of 1)"
+    record.write_text(
+        json.dumps([{"task_id": task_id, "queued": queued, "reason": reason}]), encoding="utf-8"
+    )
+    daily = _daily(data_dir, tmp_project)
+    pages = [daily, daily.with_name("weekly-2020-W53.html")]
+    names = list(map(str, pages))
+
+    [result] = write_progress_reports(ledger, data_dir, now=NOW)
+
+    assert result == {
+        "project": str(tmp_project),
+        "written": [] if queued else names,
+        "skipped": [],
+        "quiet": names if queued else [],
+        "error": None,
+    }
+    for page in pages:
+        if queued:
+            assert not page.exists()
+        else:
+            html = page.read_text(encoding="utf-8")
+            assert "<h2>Left for a person</h2>" in html
+            assert f"<li><strong>recent-draft</strong> — {reason}</li>" in html
 
 
 def test_write_overview_and_repair_index(

@@ -1,6 +1,7 @@
 # Improvement cycle: triage, reports and limits
 
-Scouts propose tasks after every landing (at most one scout per project every two hours). This
+Scouts propose tasks on a timer: the worker starts a due scout when it has a free slot. A landing
+does not start one, and no lens is guaranteed a turn on a given day. This
 design decides what happens to those drafts: which ones may run without a person, how the
 owner follows what the cycle did, and how the cycle stops itself once a project has run out
 of worthwhile work. It was agreed with the owner on 2026-12-20 and extended the same day with per-lens

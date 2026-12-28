@@ -714,8 +714,10 @@ def test_overview_escapes_values_and_only_links_existing_daily_pages(
     landing = html.split('<details class="run">', 1)[1]
     fold, after = landing.split("</details>", 1)
     assert escape(title) in fold
-    assert "Now fails when its behaviour breaks:" not in fold
-    assert after.startswith("<p>Now fails when its behaviour breaks: test &lt;b&gt;</p>")
+    assert "behaviour breaks:" not in fold
+    assert after.startswith(
+        "<p>Test that now fails when its behaviour breaks: &quot;test &lt;b&gt;&quot;</p>"
+    )
     assert "test <b>" not in html
     page = _Page(html)
     assert {tag for tag, _ in page.tags}.isdisjoint(

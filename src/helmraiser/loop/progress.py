@@ -915,9 +915,14 @@ def build_progress(
 
 
 def proved_line(run: dict[str, Any]) -> str:
-    if names := run.get("proved"):
-        return "Now fails when its behaviour breaks: " + "; ".join(names)
-    return ""
+    if not (names := run.get("proved")):
+        return ""
+    label = (
+        "Test that now fails when its behaviour breaks: "
+        if len(names) == 1
+        else "Tests that now fail when their behaviour breaks: "
+    )
+    return label + "; ".join(f'"{name}"' for name in names)
 
 
 def structure_lines(run: dict[str, Any]) -> list[str]:

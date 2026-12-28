@@ -195,7 +195,7 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
     assert (
         render_progress(data)
         .splitlines()
-        .count("  Now fails when its behaviour breaks: zoo <b>; alpha")
+        .count('  Tests that now fail when their behaviour breaks: "zoo <b>"; "alpha"')
         == 2
     )  # Both manual runs used this task.
     assert data["in_flight"] == [
@@ -207,6 +207,21 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
             "pending": "merge",
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        ([], ""),
+        (["dry run"], 'Test that now fails when its behaviour breaks: "dry run"'),
+        (
+            ["dry run", "error path"],
+            'Tests that now fail when their behaviour breaks: "dry run"; "error path"',
+        ),
+    ],
+)
+def test_proved_line_quotes_each_test_name(names: list[str], expected: str) -> None:
+    assert progress.proved_line({"proved": names}) == expected
 
 
 def test_progress_prefers_the_runs_own_proof_declaration(ledger: Ledger, tmp_project: Path) -> None:

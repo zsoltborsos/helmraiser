@@ -251,7 +251,7 @@ def test_progress_json_and_text(
     for fragment in (
         "[scout] Build the report",
         "[manual] Document the report",
-        "Now fails when its behaviour breaks: test report <b>",
+        'Test that now fails when its behaviour breaks: "test report <b>"',
         "[manual] Review the guide",
         "files changed: 1, +2/-1",
         "pending merge approval",
@@ -282,8 +282,10 @@ def test_progress_json_and_text(
     manual_fold, after = html.stdout.split("<span>Document the report</span>", 1)[1].split(
         "</details>", 1
     )
-    assert "Now fails when its behaviour breaks:" not in manual_fold
-    assert after.startswith("<p>Now fails when its behaviour breaks: test report &lt;b&gt;</p>")
+    assert "behaviour breaks:" not in manual_fold
+    assert after.startswith(
+        "<p>Test that now fails when its behaviour breaks: &quot;test report &lt;b&gt;&quot;</p>"
+    )
     assert "test report <b>" not in html.stdout
     for absent in ("<svg", "<table", "Weekly trend", '<details class="day">'):
         assert absent not in html.stdout

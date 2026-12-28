@@ -3213,8 +3213,8 @@ name in brackets (or `[unplaced]`), with up to five files per list followed by `
 If the comparison is unavailable, the report shows one `Structure unavailable: <reason>` line,
 muted in HTML. A null comparison adds no facts.
 
-A run is labelled `scout` if its task snapshot's `source` starts with `scout`; scout tasks
-are all queued by hand today. Other runs are labelled `manual`.
+A run is labelled `scout` if its task snapshot's `source` starts with `scout`, whether it
+was queued by hand or automatically. Other runs are labelled `manual`.
 
 The live JSON object has these fields:
 
@@ -3222,7 +3222,8 @@ The live JSON object has these fields:
 - `headline`: `drafts_proposed`, `drafts_queued_by_hand`, `drafts_reported`, `drafts_dropped`,
   `drafts_auto_closed`, `runs_landed`, `runs_in_flight`, `cost_by_source_usd` (`manual` and
   `scout`), `triage_sessions`, and `triage_cost_usd`. Draft counts use the stored creation,
-  queue, report and drop times. Drops marked `closed_by: helmraiser` count only toward
+  queue, report and drop times. Despite its name, `drafts_queued_by_hand` includes automatic
+  queues until progress reporting distinguishes them. Drops marked `closed_by: helmraiser` count only toward
   `drafts_auto_closed`, not `drafts_dropped`. Run spend includes failed and ongoing work
   and counts plan cost at run start, iteration cost at iteration end (or start), and
   remaining run cost at run end (or start), or at the start of the latest iteration if

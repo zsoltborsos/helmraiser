@@ -272,6 +272,7 @@ def assert_refused(c, reason, *, checks=()):
             for case in ("report", "drop", "no-verdict", "other-session", "session-failed")
         ),
         ("edited", "draft changed since triage started"),
+        ("edited-with-unfinished", "draft changed since triage started"),
         ("file-only", "draft file does not match the ledger snapshot"),
         ("source-link", "draft source is not a regular file"),
         ("gap", "test draft is not labelled False picture:"),
@@ -333,9 +334,11 @@ def test_cheap_draft_gates(eligible_draft, scenario, reason):
             c.vote(session="other")
         if scenario != "other-session":
             c.session = "other"
-    elif scenario == "edited":
+    elif scenario in {"edited", "edited-with-unfinished"}:
         c.clock.now = NOW
         c.amend(title="False picture: rewritten")
+        if scenario == "edited-with-unfinished":
+            history_task(c, "already-queued", status="queued")
     elif scenario == "file-only":
         c.path.write_text(c.row["snapshot"] + "file only\n")
     elif scenario == "source-link":
@@ -910,8 +913,10 @@ def test_rechecks_before_save(eligible_draft, monkeypatch, scenario, reason):
     assert (c.path.read_bytes(), c.row) == (owner_version or before)
 
 
-@pytest.mark.parametrize("scenario", ["cheap-refusal", "check-error", "interrupted"])
-def test_drafts_in_written_order(eligible_draft, scenario):
+@pytest.mark.parametrize(
+    "scenario", ["cheap-refusal", "check-error", "interrupted", "queued-before-interrupt"]
+)
+def test_drafts_in_written_order(eligible_draft, monkeypatch, scenario):
     c = eligible_draft
     first = c.new_draft("z-first")
     last = c.new_draft("a-last")
@@ -921,6 +926,15 @@ def test_drafts_in_written_order(eligible_draft, scenario):
         c.task_id = first
         c.amend(size="M")
         reason = "draft is not size S"
+    elif scenario == "queued-before-interrupt":
+        upsert = c.ledger.upsert_task
+
+        def stop_after_commit(spec, document):
+            upsert(spec, document)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(c.ledger, "upsert_task", stop_after_commit)
+        reason = "queued"
     else:
 
         def stop_first_check():
@@ -936,9 +950,10 @@ def test_drafts_in_written_order(eligible_draft, scenario):
             else ("could not complete automatic queueing")
         )
     results = c.auto_queue(first, last)
-    assert results[0] == {"task_id": first, "queued": False, "reason": reason}
-    assert c.ledger.get_task(first)["status"] == "draft"
-    if scenario == "interrupted":
+    queued = scenario == "queued-before-interrupt"
+    assert results[0] == {"task_id": first, "queued": queued, "reason": reason}
+    assert c.ledger.get_task(first)["status"] == ("queued" if queued else "draft")
+    if queued or scenario == "interrupted":
         assert len(results) == 1
         assert c.ledger.get_task(last)["status"] == "draft"
     else:

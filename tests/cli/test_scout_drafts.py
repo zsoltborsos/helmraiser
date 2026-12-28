@@ -1828,7 +1828,15 @@ class TestScoutCommand:
                 assert mode == "upgrade"
 
     @pytest.mark.parametrize(
-        "mode", ["json", "text", "action-error", "publish-error", "publish-interrupted"]
+        "mode",
+        [
+            "json",
+            "text",
+            "action-error",
+            "publish-error",
+            "publish-interrupted",
+            "save-interrupted",
+        ],
     )
     def test_auto_queue_after_successful_triage(
         self, tmp_project, tmp_path, cli_config, monkeypatch, fake_pi, scout_srt_log, mode
@@ -1907,6 +1915,16 @@ class TestScoutCommand:
                 raise RuntimeError(TRIAGE_REASON)
 
             monkeypatch.setattr(scout_auto, "auto_queue_drafts", fail)
+        if mode == "save-interrupted":
+            upsert = Ledger.upsert_task
+
+            def interrupt_after_commit(ledger, spec, document):
+                task_id = upsert(ledger, spec, document)
+                if task_id == ids[1] and spec.status == "queued":
+                    raise KeyboardInterrupt
+                return task_id
+
+            monkeypatch.setattr(Ledger, "upsert_task", interrupt_after_commit)
         publications = []
         write = scout_commands.write_status
 

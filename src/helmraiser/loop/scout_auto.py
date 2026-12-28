@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
@@ -61,6 +62,10 @@ _CHANGED_DRAFT = "draft changed since triage started"
 
 class _Ineligible(Exception):
     """A refusal safe to show to the person deciding on a draft."""
+
+
+class _QueuedBeforeInterrupt(KeyboardInterrupt):
+    """The task was saved, but no further drafts should be considered."""
 
 
 def _has_direction_heading(text: str) -> bool:
@@ -262,18 +267,23 @@ def _staleness_check(ledger: Ledger, draft: _Draft, base: str, paths: tuple[str,
         raise _Ineligible(_STALE)
 
 
+def _matching_triage_session(
+    ledger: Ledger, project: str, scout_id: str, session_id: str
+) -> dict[str, Any] | None:
+    session = ledger.get_triage_session(session_id)
+    if (
+        session is not None
+        and session["project"] == project
+        and session["scout_id"] == scout_id
+        and session["outcome"] == "succeeded"
+    ):
+        return session
+    return None
+
+
 def _triage_check(ledger: Ledger, draft: _Draft, scout_id: str, session_id: str) -> None:
     project = str(draft.spec.project)
-    session = ledger.get_triage_session(session_id)
-    if not session or (
-        session["project"] != project
-        or session["scout_id"] != scout_id
-        or session["outcome"] != "succeeded"
-    ):
-        raise _Ineligible("left for a person")
-    if draft.updated_at > session["started_at"]:
-        raise _Ineligible(_CHANGED_DRAFT)
-    if not any(
+    if _matching_triage_session(ledger, project, scout_id, session_id) is None or not any(
         row["task_id"] == draft.spec.task_id
         and row["session_id"] == session_id
         and row["decision"] == "queue"
@@ -487,6 +497,9 @@ def _queue_one(
     _size_risk_check(draft.spec)
     base = _base_commit(draft.spec)
     _staleness_check(ledger, draft, base, paths or ())
+    session = _matching_triage_session(ledger, str(repo), scout_id, session_id)
+    if session is not None and draft.updated_at > session["started_at"]:
+        raise _Ineligible(_CHANGED_DRAFT)
     _ledger_check(ledger, str(repo), data_dir, settings)
     if isinstance(prepared, Refused) or isinstance(scope, Refused):
         raise _Ineligible("draft does not have a valid acceptance block or declared paths")
@@ -532,9 +545,25 @@ def _queue_one(
             guard_reason = str(exc)
         return guard_reason
 
-    saved = queue(replace(prepared, check=checked), ledger, config=config, auto_queue_guard=guard)
-    if isinstance(saved, Refused):
-        raise _Ineligible(guard_reason or "intake could not save the draft")
+    try:
+        saved = queue(
+            replace(prepared, check=checked), ledger, config=config, auto_queue_guard=guard
+        )
+        if isinstance(saved, Refused):
+            raise _Ineligible(guard_reason or "intake could not save the draft")
+    except KeyboardInterrupt:
+        # Intake has already reconciled an interrupted save. Read the committed
+        # snapshot: a worker may have claimed the task since it was queued.
+        with suppress(Exception):
+            row = ledger.get_task(task_id)
+            if row is not None and row["queued_at"] is not None:
+                frontmatter = _snapshot_frontmatter(row["snapshot"])
+                if (
+                    frontmatter.get("status") == "queued"
+                    and frontmatter.get("queued_by") == "helmraiser"
+                ):
+                    raise _QueuedBeforeInterrupt from None
+        raise
 
 
 class AutoQueueResult(TypedDict):
@@ -551,9 +580,14 @@ def auto_queue_drafts(
     for task_id in outcome.written_task_ids:
         try:
             _queue_one(repo, ledger, data_dir, task_id, outcome.scout_id, session_id)
-        except KeyboardInterrupt:
+        except KeyboardInterrupt as exc:
+            queued = isinstance(exc, _QueuedBeforeInterrupt)
             results.append(
-                {"task_id": task_id, "queued": False, "reason": "automatic queueing interrupted"}
+                {
+                    "task_id": task_id,
+                    "queued": queued,
+                    "reason": "queued" if queued else "automatic queueing interrupted",
+                }
             )
             break
         except _Ineligible as exc:

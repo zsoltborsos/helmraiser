@@ -88,7 +88,7 @@ def git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def failing_sessions() -> ScriptedPiAdapter:
+def failing_sessions(cost: float = 0.0) -> ScriptedPiAdapter:
     """Every implement session changes the branch and leaves verify failing."""
     n = 0
 
@@ -97,7 +97,9 @@ def failing_sessions() -> ScriptedPiAdapter:
         n += 1
         (cwd / "broken.txt").write_text(f"attempt {n}\n")
 
-    return ScriptedPiAdapter({"implement": PiScript(action=touch), "review": REVIEW_PASS})
+    return ScriptedPiAdapter(
+        {"implement": PiScript(action=touch, usage=Usage(0, 0, cost)), "review": REVIEW_PASS}
+    )
 
 
 async def stopped_at_rework_allowance(make_task, make_run, ledger, resume):
@@ -109,7 +111,7 @@ async def stopped_at_rework_allowance(make_task, make_run, ledger, resume):
         ScriptedPiAdapter(
             {
                 "implement": [
-                    PiScript(files=[("a.txt", "1")]),
+                    PiScript(files=[("a.txt", "1")], usage=Usage(0, 0, 0.25)),
                     PiScript(files=[("a.txt", "2")]),
                     PiScript(files=[("a.txt", "3")]),
                     PiScript(files=[("done.txt", "done")]),
@@ -126,7 +128,7 @@ async def stopped_at_rework_allowance(make_task, make_run, ledger, resume):
     adapter = ScriptedPiAdapter(
         {
             "implement": [
-                PiScript(files=[("broken.txt", "x")]),
+                PiScript(files=[("broken.txt", "x")], usage=Usage(0, 0, 0.5)),
                 PiScript(action=lambda cwd: (cwd / "broken.txt").unlink()),
             ],
             "review": REVIEW_PASS,
@@ -136,7 +138,7 @@ async def stopped_at_rework_allowance(make_task, make_run, ledger, resume):
     assert len(ledger.iterations(run_id)) == 6
 
     hand_back_rework(ledger, run_id, task)
-    outcome = await resume(run_id, failing_sessions()).run()
+    outcome = await resume(run_id, failing_sessions(cost=0.125)).run()
     assert (outcome.status, outcome.failure_reason) == ("failed", "budget:iterations")
     return task, run_id, outcome
 
@@ -179,9 +181,7 @@ async def test_show_reports_the_limit_the_runner_stopped_at(
     )
     extras = ledger.reworks(run_id)
     assert task.budget.max_iterations == 9 and len(extras) == 2
-    assert limits["cost_usd"]["limit"] == pytest.approx(
-        task.budget.max_cost_usd + sum(r["extra_cost_usd"] for r in extras), abs=1e-3
-    )
+    assert limits["cost_usd"] == {"used": 1.0, "estimate": task.budget.max_cost_usd, "limit": 50.75}
     assert limits["minutes"]["limit"] == pytest.approx(
         task.budget.max_minutes + sum(r["extra_minutes"] for r in extras), abs=1e-2
     )
@@ -195,6 +195,8 @@ async def test_show_follows_the_limit_through_a_budget_retry(
     assert retry(run_id, "--implement").exit_code == 0
     handed_back = show(run_id)
     assert handed_back["status"] == "resuming"
+    cost = {"used": 1.0, "estimate": task.budget.max_cost_usd, "limit": 51.0}
+    assert handed_back["limits"]["cost_usd"] == cost
     assert handed_back["limits"]["iterations"] == {
         "used": 8,
         "limit": 9,
@@ -205,8 +207,10 @@ async def test_show_follows_the_limit_through_a_budget_retry(
 
     assert outcome.failure_reason == "budget:iterations"
     stop = budget_events(ledger, run_id)[-1]
+    limits = show(run_id)["limits"]
+    assert limits["cost_usd"] == cost
     assert (
-        show(run_id)["limits"]["iterations"]
+        limits["iterations"]
         == {
             "used": stop["iterations"],
             "limit": stop["limit"],

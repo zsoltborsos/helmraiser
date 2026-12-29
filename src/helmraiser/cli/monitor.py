@@ -32,7 +32,7 @@ from helmraiser.cli.commands import (
 )
 from helmraiser.cli.commands import _ledger as open_ledger
 from helmraiser.cli.worker_commands import exit_text
-from helmraiser.config import load_config, missing_models
+from helmraiser.config import DEFAULT_RUN_COST_CEILING_USD, load_config, missing_models
 from helmraiser.isolation import for_level
 from helmraiser.isolation.environment import stripped_names, stripped_path_entries
 from helmraiser.isolation.exposure import ExposureReport, run_exposure
@@ -54,7 +54,11 @@ from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import blinding, pairs
 from helmraiser.loop.batch import JOB_ID_PATTERN, batch_payload
 from helmraiser.loop.blinding import Blind
-from helmraiser.loop.budget import completed_active_minutes, iteration_limit
+from helmraiser.loop.budget import (
+    completed_active_minutes,
+    effective_run_cost_limit,
+    iteration_limit,
+)
 from helmraiser.loop.model_report import REPORT_GROUPINGS, build_model_report, render_models_section
 from helmraiser.loop.packet import DiffUnavailable, run_diff
 from helmraiser.loop.reconcile import find_phantom_runs, orphaned_services
@@ -1316,7 +1320,7 @@ def log(
 
 
 def _snapshot_budget(
-    ledger: Ledger, row: dict[str, Any], data_dir: Path
+    ledger: Ledger, row: dict[str, Any], data_dir: Path, config: dict[str, Any]
 ) -> tuple[Budget | None, str | None]:
     """The budget of the run's own task snapshot: its run directory's ``task.md``, else the
     ledger's copy. Never the source file, which may have changed since."""
@@ -1329,7 +1333,7 @@ def _snapshot_budget(
             return None, "task snapshot unreadable: the run's task is not in the ledger"
         text = str(task_row["snapshot"])
     try:
-        return parse_task(text, source, load_config()).budget, None
+        return parse_task(text, source, config).budget, None
     except (ValueError, OSError) as exc:
         return None, f"task snapshot unreadable: {exc}"
 
@@ -1387,10 +1391,9 @@ def build_show(
     *,
     host_text: bool = False,
 ) -> dict[str, Any]:
-    """One run's state, setup and limits, read only. The limits are what the runner
-    enforces: ``loop/budget.py`` decides the iteration limit, and the cost and time
-    limits are the snapshot's caps plus every rework's extras. ``blind`` hides the
-    setup of a run of an unpicked pair."""
+    """One run's state, setup and limits, read only. The cost estimate and the time and
+    iteration budgets come from the snapshot; the cost threshold is global, shifted
+    by the most recent retry or rework. ``blind`` hides the setup of an unpicked arm."""
     run_id = str(row["run_id"])
     setup = blinding.hidden_setup() if blind is not None else blinding.recorded_setup(ledger, row)
     paired = ledger.pair_for_run(run_id)
@@ -1401,7 +1404,16 @@ def build_show(
     )
     reworks = ledger.reworks(run_id)
     count = coordinator_reworks(reworks)
-    budget, warning = _snapshot_budget(ledger, row, data_dir)
+    budget = None
+    cost_limit = None
+    try:
+        config = load_config()
+    except (ValueError, OSError) as exc:
+        warning = f"global config unreadable: {exc}"
+    else:
+        budget, warning = _snapshot_budget(ledger, row, data_dir, config)
+        ceiling = float(config.get("run_cost_ceiling_usd", DEFAULT_RUN_COST_CEILING_USD))
+        cost_limit = round(effective_run_cost_limit(ledger, run_id, ceiling), 4)
 
     iterations_used = len(ledger.iterations(run_id))
     limit: int | None = None
@@ -1492,11 +1504,8 @@ def build_show(
             "iterations": {"used": iterations_used, "limit": limit, "limit_source": limit_source},
             "cost_usd": {
                 "used": round(float(row["cost_usd"] or 0.0), 4),
-                "limit": (
-                    round(budget.max_cost_usd + sum(r["extra_cost_usd"] for r in reworks), 4)
-                    if budget
-                    else None
-                ),
+                "estimate": budget.max_cost_usd if budget is not None else None,
+                "limit": cost_limit,
             },
             "minutes": {
                 "used": round(minutes_used, 2),
@@ -1590,7 +1599,10 @@ def _print_show(data: dict[str, Any]) -> None:
         f"iterations: {iterations['used']} of {_limit_text(iterations['limit'], 'd')}{source}"
     )
     cost = limits["cost_usd"]
-    typer.echo(f"cost_usd: {cost['used']:.4f} of {_limit_text(cost['limit'], '.4f')}")
+    typer.echo(
+        f"cost_usd: {cost['used']:.4f} (estimate {_limit_text(cost['estimate'], '.4f')}, "
+        f"stops at {_limit_text(cost['limit'], '.4f')})"
+    )
     minutes = limits["minutes"]
     typer.echo(f"minutes: {minutes['used']:.1f} of {_limit_text(minutes['limit'], '.1f')}")
     for warning in data["warnings"]:

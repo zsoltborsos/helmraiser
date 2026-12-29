@@ -224,7 +224,7 @@ def test_a_fresh_failed_run_reports_its_state_and_limits(
         "warnings": [],
         "limits": {
             "iterations": {"used": 3, "limit": 4, "limit_source": "max_iterations"},
-            "cost_usd": {"used": 1.25, "limit": 5.0},
+            "cost_usd": {"used": 1.25, "estimate": 5.0, "limit": 50.0},
             "minutes": {"used": 12.5, "limit": 90.0},
         },
     }
@@ -254,7 +254,7 @@ def test_text_output_is_short_labelled_lines(ledger: Ledger, data_dir: Path, tmp
     assert "failure_reason: budget:iterations" in lines
     assert f"worktree_path: {tmp_path / 'gone'} (missing)" in lines
     assert "iterations: 4 of 4 (max_iterations)" in lines
-    assert "cost_usd: 1.5000 of 5.0000" in lines
+    assert "cost_usd: 1.5000 (estimate 5.0000, stops at 50.0000)" in lines
     assert "minutes: 12.0 of 90.0" in lines
     assert not any(
         line.startswith(("pr:", "pr_url", "stage", "pending_approval")) for line in lines
@@ -464,7 +464,7 @@ def test_pr_link_is_first_in_human_output(ledger: Ledger, data_dir: Path, tmp_pa
     assert not any(line.startswith("pr_url:") for line in lines)
     assert "status: failed" in lines
     assert "iterations: 0 of 4 (max_iterations)" in lines
-    assert "cost_usd: 0.0000 of 5.0000" in lines
+    assert "cost_usd: 0.0000 (estimate 5.0000, stops at 50.0000)" in lines
     assert "minutes: 60.0 of 90.0" in lines
 
 
@@ -595,7 +595,7 @@ def test_the_limits_come_from_the_run_snapshot_not_the_task_file(
     limits = json.loads(show(RUN_ID, "--json", data_dir=data_dir).output)["limits"]
 
     assert limits["iterations"]["limit"] == 4
-    assert limits["cost_usd"]["limit"] == 5.0
+    assert limits["cost_usd"] == {"used": 0.0, "estimate": 5.0, "limit": 50.0}
 
 
 def test_without_a_run_directory_the_ledger_snapshot_is_used(
@@ -606,10 +606,11 @@ def test_without_a_run_directory_the_ledger_snapshot_is_used(
     payload = json.loads(show(RUN_ID, "--json", data_dir=data_dir).output)
 
     assert payload["limits"]["iterations"]["limit"] == 7
+    assert payload["limits"]["cost_usd"] == {"used": 0.0, "estimate": 5.0, "limit": 50.0}
     assert payload["warnings"] == []
 
 
-def test_an_unreadable_snapshot_leaves_the_limits_unknown_and_says_why(
+def test_an_unreadable_snapshot_does_not_hide_the_safety_limit(
     ledger: Ledger, data_dir: Path, tmp_path: Path
 ):
     seed(ledger, data_dir, tmp_path / "project")
@@ -622,18 +623,53 @@ def test_an_unreadable_snapshot_leaves_the_limits_unknown_and_says_why(
     payload = json.loads(result.output)
     assert payload["limits"] == {
         "iterations": {"used": 1, "limit": None, "limit_source": None},
-        "cost_usd": {"used": 0.0, "limit": None},
+        "cost_usd": {"used": 0.0, "estimate": None, "limit": 50.0},
         "minutes": {"used": 60.0, "limit": None},  # no run events: from started_at to ended_at
     }
     assert len(payload["warnings"]) == 1 and "no frontmatter" in payload["warnings"][0]
     text = show(RUN_ID, data_dir=data_dir).output
     assert "iterations: 1 of unknown" in text and "warning: " in text
+    assert "cost_usd: 0.0000 (estimate unknown, stops at 50.0000)" in text
 
 
-def test_a_rework_adds_its_extras_to_the_cost_and_minutes_limits(
-    ledger: Ledger, data_dir: Path, tmp_path: Path
+def test_invalid_global_config_leaves_the_limits_unknown_and_says_why(
+    ledger: Ledger, data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    seed(ledger, data_dir, tmp_path / "project")
+    ledger.update_run(RUN_ID, cost_usd=1.5)
+
+    def invalid_config():
+        raise ValueError("run_cost_ceiling_usd must be a finite positive number")
+
+    monkeypatch.setattr(monitor, "load_config", invalid_config)
+    result = show(RUN_ID, "--json", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["limits"] == {
+        "iterations": {"used": 0, "limit": None, "limit_source": None},
+        "cost_usd": {"used": 1.5, "estimate": None, "limit": None},
+        "minutes": {"used": 60.0, "limit": None},
+    }
+    assert payload["warnings"] == [
+        "global config unreadable: run_cost_ceiling_usd must be a finite positive number"
+    ]
+
+
+@pytest.mark.parametrize(("ceiling", "threshold"), [(None, 51.5), (10.25, 11.75)])
+def test_a_rework_shifts_the_safety_limit_and_adds_minutes(
+    ledger: Ledger,
+    data_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ceiling,
+    threshold,
+):
+    if ceiling is not None:
+        monkeypatch.setattr(
+            monitor, "load_config", lambda: {**DEFAULT_CONFIG, "run_cost_ceiling_usd": ceiling}
+        )
     seed(ledger, data_dir, tmp_path / "project", status="awaiting_approval", cost=4.0, minutes=40)
+    ledger.update_run(RUN_ID, cost_usd=1.5)
     ledger.record_approval(RUN_ID, "merge", "pending")
     for n in range(1, 5):
         ledger.start_iteration(RUN_ID, n, f"s{n}", "prov/impl")
@@ -645,7 +681,6 @@ def test_a_rework_adds_its_extras_to_the_cost_and_minutes_limits(
             "note": "again",
             "findings": [],
             "iteration_allowance": 2,
-            "extra_cost_usd": 2.0,
             "extra_minutes": 20.0,
         },
     )
@@ -655,7 +690,7 @@ def test_a_rework_adds_its_extras_to_the_cost_and_minutes_limits(
     assert payload["rework_rounds"] == 1 and payload["status"] == "resuming"
     assert payload["limits"] == {
         "iterations": {"used": 4, "limit": 6, "limit_source": "rework_allowance"},
-        "cost_usd": {"used": 0.0, "limit": 6.0},
+        "cost_usd": {"used": 1.5, "estimate": 4.0, "limit": threshold},
         "minutes": {"used": 0.0, "limit": 60.0},
     }
 

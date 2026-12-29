@@ -777,12 +777,19 @@ class GovernedRun:
         }
 
     def _record_run_start(self) -> None:
+        from helmraiser.loop.progress import _source
+
         task_names = {step.name for step in self.task.verify}
         self._event(
             "run_start",
             {
                 "task_id": self.task.task_id,
                 "pi_version": self.pi_version,
+                "estimate": {
+                    "cost_usd": self.task.budget.max_cost_usd,
+                    "size": self.task.extra.get("size"),
+                    "source": _source(self.task.extra),
+                },
                 "verify_steps": [
                     {"name": step.name, "source": "task" if step.name in task_names else "project"}
                     for step in self.verify_steps

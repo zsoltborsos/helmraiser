@@ -85,3 +85,19 @@ the held-out misses above. Reviewer `openai-codex/gpt-6.3-astra`, variant `v1-no
   and passed two of the five approved real defects. Not adopted.
 - The review prompt does not carry the task's `risk`, so a risk-dependent severity rule
   cannot work until it does.
+
+## Lost behaviour (2026-12-29)
+
+Question: does asking the reviewer what the base did help it notice behaviour that moved or
+rewritten code has lost? Reviewer `openai-codex/gpt-6.3-astra:xhigh`, `v1-noskills` against the same
+directive plus a short "Behaviour the base had" section, which also asks for each finding to be
+marked `regression` or `pre-existing`. The section was written after reading the run behind four of
+the cases; the other four came from older sets.
+
+- **Misses**, 8 labels and 2 of them repeated: 6 of 10 with the section, 3 of 10 without.
+- **The run's last review**, which had passed with two losses left: replayed three times each way, it
+  passed every time without the section, and with it reported a real loss every time.
+- **Clean cases**, 4: no severe finding with the section, one without, and no extra minor ones.
+- **Cost** per review: about a quarter more.
+- The sample is small, and 4 of the 10 were still missed. Adopted because the gain is where the live
+  review failed and the clean cases got no noisier.

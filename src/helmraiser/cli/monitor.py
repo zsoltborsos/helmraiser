@@ -61,6 +61,7 @@ from helmraiser.loop.budget import (
     recorded_run_estimate,
 )
 from helmraiser.loop.discarded_fixes import (
+    FIX_EVENTS,
     INSPECT_FIX_HINT,
     discarded_fixes,
     render_discarded_fixes,
@@ -1303,6 +1304,7 @@ def log(
 
     Until its pair is picked, a paired run's events show ``hidden`` for its arm,
     models and provider, and for everything a pi session recorded but the event's type.
+    Discarded-fix events hide their details apart from round numbers and nulls.
     """
     ledger = open_ledger(data_dir)
     row = _find_run(ledger, run, as_json=as_json)
@@ -1317,7 +1319,20 @@ def log(
         ):
             last = int(event["id"])
             if blind is not None:
-                event = blind.event(event)
+                if event["type"] in FIX_EVENTS:
+                    event = {
+                        **event,
+                        "payload": {
+                            key: (
+                                value
+                                if value is None or (key == "round" and type(value) is int)
+                                else blinding.HIDDEN
+                            )
+                            for key, value in event["payload"].items()
+                        },
+                    }
+                else:
+                    event = blind.event(event)
             typer.echo(json.dumps(event, default=str) if as_json else format_event(event))
         if not follow:
             return
@@ -1703,6 +1718,7 @@ def build_pair_show(
             **{key: data[key] for _name, key in PAIR_ROWS if key in data},
             "findings": len(review["findings"]) if review else None,
             "review": review,
+            "discarded_fixes": data["discarded_fixes"],
             "verify": _passed(
                 [result["passed"] for result in reported_verify_results(ledger, arm.run_id)]
             ),
@@ -1754,8 +1770,15 @@ def _print_pair_show(data: dict[str, Any]) -> None:
     typer.echo(f"{'':<12}{'X':<{width}}  Y")
     for name, (x, y) in cells.items():
         typer.echo(f"{name:<12}{x:<{width}}  {y}")
+    has_ref = False
     for label, setup in pair["reveal"].items():
         typer.echo(f"{label}: arm {_arm_text(setup['arm'], setup['overrides'])}")
+        fixes = pair[label.lower()]["discarded_fixes"]
+        for line in render_discarded_fixes(fixes):
+            typer.echo(f"{label}: {line}")
+        has_ref = has_ref or any(fix["ref"] for fix in fixes)
+    if has_ref:
+        typer.echo(INSPECT_FIX_HINT)
     if pair["awaiting_pick"]:
         typer.echo(f"next: {_pick_steps(data['task_id'])}")
 

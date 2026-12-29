@@ -57,6 +57,28 @@ def test_show_log_and_wait_hide_a_runs_setup_until_the_pick(
     x, y, _ = work(data_dir=data_dir)
     names = model_names(data_dir)
     assert {ARM_B, "arm-b", "other-provider", "openai-codex"} <= names
+    ref = f"refs/helmraiser/fixes/{x['run_id']}/round-1-test"
+    commit, step, error = "f" * 40, "private-check-name", "private-save-diagnostic"
+    saved = {
+        "round": 1,
+        "ref": ref,
+        "commit": commit,
+        "reason": "verify_exhausted",
+        "failed_steps": [step],
+    }
+    failed = {
+        "round": 2,
+        "save_error": error,
+        "ref": None,
+        "commit": None,
+        "reason": "budget:cost",
+        "failed_steps": [],
+    }
+    skipped = {"reason": "no iterations left"}
+    with open_ledger(data_dir) as ledger:
+        for entry in (saved, failed):
+            ledger.append_event(x["run_id"], "helmraiser", "review_round_abandoned", entry)
+        ledger.append_event(x["run_id"], "helmraiser", "review_round_skipped", skipped)
 
     for label, run in (("X", x), ("Y", y)):
         run_id = run["run_id"]
@@ -64,6 +86,7 @@ def test_show_log_and_wait_hide_a_runs_setup_until_the_pick(
         assert shown.exit_code == 0, shown.output
         payload = json.loads(shown.stdout)
         assert payload["models"] == HIDDEN_MODELS and payload["arm"] == HIDDEN_ARM
+        assert payload["discarded_fixes"] == []
         assert payload["pair"] == {
             "task_id": task_id,
             "label": label,
@@ -93,8 +116,26 @@ def test_show_log_and_wait_hide_a_runs_setup_until_the_pick(
 
         waited = invoke("wait", run_id, "--json", data_dir=data_dir)
         assert waited.exit_code == 0, waited.output
+        assert json.loads(waited.stdout)["discarded_fixes"] == []
         for text in (shown.stdout, human, json.dumps(events), timeline, waited.stdout):
-            assert not [name for name in names if name in text]
+            assert not [name for name in {*names, ref, commit, step, error} if name in text]
+        assert "discarded fix:" not in human and "git diff <reviewed commit> <ref>" not in human
+        if label == "X":
+            assert [e["payload"] for e in events if e["type"] == "review_round_abandoned"] == [
+                {**dict.fromkeys(saved, "hidden"), "round": 1},
+                {**dict.fromkeys(failed, "hidden"), "round": 2, "ref": None, "commit": None},
+            ]
+            assert by_type["review_round_skipped"]["payload"] == {"reason": "hidden"}
+            assert 'review_round_skipped   reason="hidden"' in timeline
+            assert 'round=1, ref="hidden"' in timeline
+
+    for command in ("show", "wait"):
+        result = invoke(command, task_id, "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        pair = json.loads(result.stdout)["pair"]
+        assert pair["x"]["discarded_fixes"] == pair["y"]["discarded_fixes"] == []
+    pair_text = invoke("show", task_id, data_dir=data_dir).stdout
+    assert "discarded fix:" not in pair_text and "git diff <reviewed commit> <ref>" not in pair_text
 
     # The status output, its file and the report name no model of arm B either.
     status = invoke("status", "--json", data_dir=data_dir)
@@ -133,6 +174,33 @@ def test_show_log_and_wait_hide_a_runs_setup_until_the_pick(
     assert isinstance(events["message_end"]["payload"]["message"], dict)
     other = json.loads(invoke("show", y["run_id"], "--json", data_dir=data_dir).stdout)
     assert other["arm"]["name"] == "A" and other["models"]["implement"] != "hidden"
+    visible = payload["discarded_fixes"]
+    assert len(visible) == 3
+    for projected, event_payload in zip(visible, (saved, failed, skipped), strict=True):
+        assert {key: projected[key] for key in event_payload} == event_payload
+    assert f"kept at {ref}" in human and f"save failed: {error}" in human
+    for command in ("show", "wait"):
+        result = invoke(command, task_id, "--json", data_dir=data_dir)
+        assert result.exit_code == 0, result.output
+        pair = json.loads(result.stdout)["pair"]
+        assert pair["x"]["discarded_fixes"] == visible and pair["y"]["discarded_fixes"] == []
+    assert (
+        json.loads(invoke("wait", x["run_id"], "--json", data_dir=data_dir).stdout)[
+            "discarded_fixes"
+        ]
+        == visible
+    )
+    pair_text = invoke("show", task_id, data_dir=data_dir).stdout
+    assert (
+        f"X: discarded fix: round 1, verify_exhausted (failed: {step}); kept at {ref}" in pair_text
+    )
+    assert pair_text.count("git diff <reviewed commit> <ref>") == 1
+    fixes = events_of(
+        x["run_id"], data_dir, "--type", "review_round_abandoned", "--type", "review_round_skipped"
+    )
+    assert [event["payload"] for event in fixes] == [saved, failed, skipped]
+    timeline = invoke("log", x["run_id"], data_dir=data_dir).stdout
+    assert ref in timeline and error in timeline and "no iterations left" in timeline
 
 
 def test_log_filter_keeps_unpicked_pair_blind(tmp_project, data_dir, pi, reading):  # noqa: F811
@@ -323,6 +391,7 @@ def test_show_of_a_task_puts_its_pair_side_by_side(
         "verdict": "pass",
         "findings": 0,
         "review": {"verdict": "pass", "findings": []},
+        "discarded_fixes": [],
         "verify": "pass",
         "evidence": None,
         "cost_usd": 0.07,

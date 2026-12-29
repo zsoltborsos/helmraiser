@@ -22,9 +22,20 @@ EXIT_BUSY = 4
 EXIT_INTERRUPTED = 130
 
 
-def _fail(message: str, *, as_json: bool, code: int) -> NoReturn:
+def fail_check(message: str, *, as_json: bool, code: int) -> NoReturn:
     typer.echo(json.dumps({"error": message}) if as_json else f"Error: {message}")
     raise typer.Exit(code=code)
+
+
+def collect_commands(run: list[str], command: list[str] | None, *, as_json: bool) -> list[str]:
+    commands = list(run)
+    if command:
+        commands.append(command[0] if len(command) == 1 else shlex.join(command))
+    if not commands:
+        fail_check(
+            "no command: pass --run <cmd> or -- <command…>", as_json=as_json, code=EXIT_VALIDATION
+        )
+    return commands
 
 
 def print_preflight_wait(notice: dict[str, Any]) -> None:
@@ -56,6 +67,13 @@ def format_check_host(host: dict[str, Any] | None) -> str | None:
     return f"ran on {host['name']} in {host['seconds']:.1f}s ({phases})"
 
 
+def print_check_detail(result: dict[str, Any], *, prefix: str = "  ") -> None:
+    for line in result["tail"].splitlines():
+        typer.echo(f"{prefix}| {line}")
+    for hint in result.get("hints", []):
+        typer.echo(f"{prefix}hint: {hint}")
+
+
 def _print(payload: dict[str, Any]) -> None:
     typer.echo(f"preflight {payload['repo']} at {payload['head'][:12]} in {payload['worktree']}")
     host = payload.get("host")
@@ -66,10 +84,7 @@ def _print(payload: dict[str, Any]) -> None:
         state = "ok" if setup["ok"] else f"exit {setup['exit_code']}"
         typer.echo(f"setup: {state} in {setup['seconds']}s")
         if not setup["ok"]:
-            for line in setup["tail"].splitlines():
-                typer.echo(f"  | {line}")
-            for hint in setup.get("hints", []):
-                typer.echo(f"  hint: {hint}")
+            print_check_detail(setup)
     for service in payload["services"]:
         provides = ", ".join(service["provides"])
         typer.echo(f"service: {service['name']} 127.0.0.1:{service['host_port']} ({provides})")
@@ -78,10 +93,7 @@ def _print(payload: dict[str, Any]) -> None:
         exit_code = command["exit_code"]
         state = "timed out" if exit_code is None else f"exit {exit_code}"
         typer.echo(f"  {state} in {command['seconds']}s ({command['sandbox']})")
-        for line in command["tail"].splitlines():
-            typer.echo(f"  | {line}")
-        for hint in command["hints"]:
-            typer.echo(f"  hint: {hint}")
+        print_check_detail(command)
     for warning in payload["warnings"]:
         typer.echo(f"[warn] {warning}")
     cleanup = ""
@@ -113,13 +125,7 @@ def preflight(
 ) -> None:
     """Run commands as verify would (setup, services, verify sandbox settings) in a throwaway
     worktree of HEAD, with hints for known sandbox failures. Writes nothing to the ledger."""
-    commands = list(run)
-    if command:
-        commands.append(command[0] if len(command) == 1 else shlex.join(command))
-    if not commands:
-        _fail(
-            "no command: pass --run <cmd> or -- <command…>", as_json=as_json, code=EXIT_VALIDATION
-        )
+    commands = collect_commands(run, command, as_json=as_json)
     base = data_dir.expanduser() if data_dir is not None else default_data_dir()
 
     def progress(message: str) -> None:
@@ -142,9 +148,9 @@ def preflight(
     except PreflightBusy as exc:
         fail_preflight_busy(exc, as_json=as_json)
     except PreflightError as exc:
-        _fail(str(exc), as_json=as_json, code=EXIT_ERROR)
+        fail_check(str(exc), as_json=as_json, code=EXIT_ERROR)
     except KeyboardInterrupt:
-        _fail("interrupted; cleaned up", as_json=as_json, code=EXIT_INTERRUPTED)
+        fail_check("interrupted; cleaned up", as_json=as_json, code=EXIT_INTERRUPTED)
     finally:
         signal.signal(signal.SIGTERM, previous)
     if as_json:

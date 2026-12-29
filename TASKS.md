@@ -74,7 +74,7 @@ week from 2026-12-07, then one of these is decided: batching several approved PR
 CI for docs-only base moves, or path leases at dispatch.
 
 ### T-84 Run one test on a run's base and head
-- Status: next
+- Status: doing
 - Updated: 2026-12-29
 - Summary: One command answers whether a failing test, or a review finding, is new in a run.
 
@@ -102,17 +102,6 @@ lease-based SIGTERM; under srt, pi exits 0 on SIGTERM, so the `state.db` abort r
 applies. In-run approval dialogs (`ask-owner-dialogs`) are worth building only if steered
 runs show approvals being missed; they would need a pi `tool_call` extension, which reverses
 today's `--no-extensions`.
-
-### T-85 A shorter `status`
-- Status: doing
-- Updated: 2026-12-29
-- Summary: The status command prints only what a reader needs, so that agents can read it often.
-
-**Evidence:** on a busy installation `status` printed about 50 KB and `status --json` about 104 KB,
-much of it full rework notes that `show` and `report` also give.
-
-**Acceptance:** `status` leaves rework notes to `show` and `report`; the widget and other readers of
-`status --json` keep working.
 
 ### T-12 Exercise the widget actions on real runs
 - Status: next

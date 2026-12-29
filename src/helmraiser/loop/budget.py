@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import time
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from helmraiser.config import DEFAULT_RUN_COST_CEILING_USD
 from helmraiser.task.model import Budget
@@ -78,6 +79,30 @@ def effective_run_cost_limit(ledger: Ledger, run_id: str, ceiling_usd: float) ->
         if event["source"] == "helmraiser":
             return float(event["payload"]["cost_before_usd"]) + ceiling_usd
     return ceiling_usd
+
+
+class RunEstimate(NamedTuple):
+    cost_usd: float
+    size: str | None
+    source: str
+
+
+def recorded_run_estimate(events: Sequence[dict[str, Any]]) -> RunEstimate | None:
+    """The estimate at the first start in ledger order, or none for an older run."""
+    start = min(
+        (event for event in events if event["type"] == "run_start"),
+        key=lambda event: event["id"],
+        default=None,
+    )
+    estimate = start["payload"].get("estimate") if start is not None else None
+    if not isinstance(estimate, dict):
+        return None
+    cost, size, source = (estimate.get(key) for key in ("cost_usd", "size", "source"))
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost):
+        return None
+    if source not in ("manual", "scout", "auto"):
+        return None
+    return RunEstimate(float(cost), None if size is None else str(size), source)
 
 
 def completed_active_minutes(

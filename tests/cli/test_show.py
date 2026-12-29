@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -589,6 +590,7 @@ def test_the_limits_come_from_the_run_snapshot_not_the_task_file(
 ):
     project = tmp_path / "project"
     seed(ledger, data_dir, project, iterations=4, cost=5.0)
+    ledger.append_event(RUN_ID, "helmraiser", "run_start", {"verify_steps": []})
     source = project / "topics" / "fix-widget.md"
     source.parent.mkdir(parents=True)
     source.write_text(
@@ -633,6 +635,29 @@ def test_an_unreadable_snapshot_does_not_hide_the_safety_limit(
     text = show(RUN_ID, data_dir=data_dir).output
     assert "iterations: 1 of unknown" in text and "warning: " in text
     assert "cost_usd: 0.0000 (estimate unknown, stops at 50.0000)" in text
+
+
+def test_show_uses_first_start_estimate_with_unreadable_snapshot(
+    ledger: Ledger, data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    seed(ledger, data_dir, tmp_path / "project")
+    RunDir(RUN_ID, data_dir).task_md.write_text("no front matter here")
+    with monkeypatch.context() as patch:
+        for ts, estimate in ((NOW, 0.0), (NOW - 10, 8.0)):
+            patch.setattr(time, "time", lambda ts=ts: ts)
+            ledger.append_event(
+                RUN_ID,
+                "helmraiser",
+                "run_start",
+                {"estimate": {"cost_usd": estimate, "size": None, "source": "manual"}},
+            )
+
+    result = show(RUN_ID, "--json", data_dir=data_dir)
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["limits"]["cost_usd"] == {"used": 0.0, "estimate": 0.0, "limit": 50.0}
+    assert len(payload["warnings"]) == 1 and "no frontmatter" in payload["warnings"][0]
 
 
 def test_invalid_global_config_leaves_the_limits_unknown_and_says_why(

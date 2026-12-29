@@ -58,6 +58,7 @@ from helmraiser.loop.budget import (
     completed_active_minutes,
     effective_run_cost_limit,
     iteration_limit,
+    recorded_run_estimate,
 )
 from helmraiser.loop.model_report import REPORT_GROUPINGS, build_model_report, render_models_section
 from helmraiser.loop.packet import DiffUnavailable, run_diff
@@ -1391,9 +1392,10 @@ def build_show(
     *,
     host_text: bool = False,
 ) -> dict[str, Any]:
-    """One run's state, setup and limits, read only. The cost estimate and the time and
-    iteration budgets come from the snapshot; the cost threshold is global, shifted
-    by the most recent retry or rework. ``blind`` hides the setup of an unpicked arm."""
+    """One run's state, setup and limits, read only. The cost estimate comes from the
+    first start, or the snapshot for older runs. The time and iteration budgets come
+    from the snapshot; the cost threshold is global, shifted by the most recent retry
+    or rework. ``blind`` hides the setup of an unpicked arm."""
     run_id = str(row["run_id"])
     setup = blinding.hidden_setup() if blind is not None else blinding.recorded_setup(ledger, row)
     paired = ledger.pair_for_run(run_id)
@@ -1429,6 +1431,10 @@ def build_show(
         limit, limit_source = iteration_limit(budget.max_iterations, reworks, resume_events)
 
     segments = ledger.events(run_id, types=("run_start", "run_resume", "run_end"))
+    recorded = recorded_run_estimate(segments)
+    cost_estimate = budget.max_cost_usd if budget is not None else None
+    if recorded is not None:
+        cost_estimate = recorded.cost_usd
     latest_start = next(
         (event for event in reversed(segments) if event["type"] == "run_start"), None
     )
@@ -1505,7 +1511,7 @@ def build_show(
             "iterations": {"used": iterations_used, "limit": limit, "limit_source": limit_source},
             "cost_usd": {
                 "used": round(float(row["cost_usd"] or 0.0), 4),
-                "estimate": budget.max_cost_usd if budget is not None else None,
+                "estimate": cost_estimate,
                 "limit": cost_limit,
             },
             "minutes": {

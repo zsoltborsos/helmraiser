@@ -1754,7 +1754,10 @@ hint: …` lines after its failure reason; `work` prints them under the step's l
   code. Select the project interpreter explicitly, for example `.venv/bin/python` or
   `export PATH="$PWD/.venv/bin:$PATH"` inside commands.
 
-Both then add the `HELMRAISER_*` variables and the task's `env` merged over the project's
+The output of verify and evidence steps goes to the coding and review models as written, so do not
+give those steps a real credential or the address of a remote database.
+
+Both environments then add the `HELMRAISER_*` variables and the task's `env` merged over the project's
 `[defaults.env]`. Naming a variable there is the opt-in for anything stripped or not on
 the list, for example `GH_TOKEN = "$GH_TOKEN"` or `JAVA_HOME = "$JAVA_HOME"` (values are
 expanded from the worker's full environment). Explicit `PATH` or `VIRTUAL_ENV` overrides

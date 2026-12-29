@@ -255,6 +255,11 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
 ## Known gaps
 
 - **Manual provider hold.** An unknown subscription name containing Rich markup (such as `[/]`) can raise a markup error instead of exiting 2 with the configured names.
+- **Test output reaches the models as written.** The output of verify and evidence steps goes to the
+  coding and review models without redaction. Decided on 2026-12-29 to leave it so: a search of about
+  8,500 recorded results and prompts and 6,000 evidence files, by common credential formats, found
+  only test values, placeholders and local addresses, and redaction could hide what a fix needs. Look
+  at it again if a project gives its tests a real credential or a remote database.
 - **Remote hosts.**
   - Per-run lock files under `<data dir>/hosts/<name>/` are never removed.
   - Two data dirs can share a host root, but each keeps its own slot locks, so together they can exceed the host's slots.

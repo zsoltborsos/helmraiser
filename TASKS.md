@@ -76,7 +76,7 @@ week from 2026-12-07, then one of these is decided: batching several approved PR
 CI for docs-only base moves, or path leases at dispatch.
 
 ### T-83 Review moved or replaced code against the base
-- Status: next
+- Status: doing
 - Updated: 2026-12-29
 - Summary: The reviewer checks that code which was moved or rewritten still does what it did before.
 
@@ -98,20 +98,6 @@ copies of the tree by hand for one run.
 
 **Acceptance:** a read-only command runs a chosen test file or command on a run's base and on its
 head, in the sandbox, and shows both results, also as `--json`.
-
-### T-10 Decide on redacting verify output sent to models
-- Status: next
-- Updated: 2026-12-16
-- Private: yes
-- Summary: Test output shown to the coding and review models may contain configuration secrets such as database addresses.
-
-**Evidence:** verify and evidence tails reach the implementer (`feedback_prompt` in
-`loop/prompts.py`, the iteration history) and the reviewer (`loop/review.py`) verbatim.
-Service-provided variables such as database URLs reach those models only through these tails.
-`loop/redact.py` already redacts the scout's intake retry feedback.
-
-**Acceptance:** a decision, and if yes, implementer and reviewer prompts carry redacted tails
-with tests.
 
 ## Runs and the widget
 

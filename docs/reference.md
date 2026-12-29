@@ -12,7 +12,7 @@ See also the [execution model](architecture/execution-model.md).
 - [Scout drafts](#scout-drafts), [batch jobs](#batch-jobs), [task files](#task-files), [project notes](#project-notes)
 - [Project configuration](#projecttoml), [models and budgets](#model-profiles-and-budgets), [stage skills](#stage-skill-folders)
 - [Policies and delivery](#policies), [isolation](#isolation), [services](#services-for-verify), [remote hosts](#remote-hosts)
-- [Sandbox preflight](#trying-commands-in-the-sandbox), [monitoring](#monitoring), [status contract](#status-contract)
+- [Sandbox preflight](#trying-commands-in-the-sandbox), [comparing a run's base and head](#comparing-a-runs-base-and-head), [monitoring](#monitoring), [status contract](#status-contract)
 - [Unattended operation](#running-unattended), [retries](#retrying-a-failed-run), [rework](#reworking-a-run-awaiting-merge-approval)
 - [Experiments](#experiments), [Leeboard](#leeboard-optional), [troubleshooting](#troubleshooting)
 
@@ -3022,6 +3022,68 @@ SIGTERM included; nothing is written to the ledger. Exit codes: 0 when every com
 passed, 1 for a failed command or preflight error, 2 without a command, 4 when busy with
 `--no-wait`, and 130 when interrupted. `--timeout` (600 s) applies per command.
 
+### Comparing a run's base and head
+
+Use `helmraiser probe <run> [--run CMD]… [--file PATH[=LOCAL]]… [-- CMD…]` to see
+whether a test or finding is new in a run. As with preflight, one argument after `--`
+is a shell command line; several are quoted and joined as argv. Probe accepts
+`--timeout` (600 seconds per command), `--tail` (40 lines), `--no-wait`, `--json`
+and `--data-dir`.
+
+```bash
+helmraiser probe <run> --run "npx vitest run test/releases.test.tsx"
+helmraiser probe <run> --file test/new.test.ts=/tmp/new.test.ts -- npx vitest run test/new.test.ts
+helmraiser probe <run> --file tests/test_added.py --run "pytest -q tests/test_added.py" --json
+```
+
+As with `show`, `<run>` can be a run ID, a unique run prefix, or a short or qualified
+task ID. A task ID selects its latest run (by start time, then run ID), not both runs
+of a pair. Probe uses the base and head commits recorded in the ledger, not the current
+branch tips or files in the run's worktree. It works while the run awaits approval and
+after it ends, provided both commits are still in the repository.
+
+Probe runs two separate preflight checks, base first, then head even if base setup
+failed. Each check takes its own slot under the preflight limits and uses the project's
+`.helmraiser/project.toml` setup, environment and services and the verify sandbox
+settings. A warning names any task `setup` or `env` overrides that were ignored. The
+project's verify host, when opted in, gets the same commits with any added files;
+preflight's usual local fallback still applies. Wait notices go to stderr, even in JSON mode.
+
+Use repeatable `--file` to put the same reproducer in both checkouts. `PATH` alone takes
+the regular file at that path from the recorded head. `PATH=LOCAL` takes a readable
+regular file, not a symlink, from the caller's filesystem (relative to the invocation
+directory unless absolute). The first `=` separates the names; spaces are preserved.
+`PATH` must be repository-relative. Probe refuses parents written as `..`, `.git`
+components, directory destinations, duplicate or overlapping destinations, and paths
+below a tracked non-directory on either side. The executable bit comes from the regular
+file on head, otherwise base, otherwise the added file is not executable. Probe does not
+write to the ledger or change local refs, indexes, or the existing project and run
+checkouts. Adding files creates Git objects without local refs; the objects are not
+removed immediately.
+
+Text output gives a result per command with both exit codes and durations, with
+side-labelled tails and hints for failures, and counts by result kind:
+
+| Base | Head | Result |
+|------|------|--------|
+| Passes | Passes | `passes` |
+| Passes | Fails | `regression` |
+| Fails | Passes | `fixed` |
+| Fails | Fails | `fails_on_both` |
+| Either side did not run, timed out or could not start | | `unknown` |
+
+**`fails_on_both` does not mean the same failure.** Compare the reported tails if the
+failure itself matters. `--json` returns `run_id`, `task_id`, `project`, `files`, `base`,
+`head`, `commands`, `warnings` and `ok`. `files` lists destination paths only;
+`base` and `head` report each side's original commit ID, setup, services, host, error
+and warnings. Each command has `command`, `result`, `base` and `head`; the latter two
+are preflight command results or `null` when the command did not run on that side.
+
+Exit 0 means every comparison was determinate and neither side had a check error:
+a regression can be a successful probe. Exit 1 means an `unknown` result or a check
+error, 2 means invalid input or an unprobeable run, 4 means a busy slot with `--no-wait`,
+and 130 means interruption.
+
 ## Remote hosts
 
 An opted-in project can run a governed run's verify and evidence batches on a remote
@@ -3156,8 +3218,8 @@ host the next time the updated local process syncs code for a batch or a drop.
 
 ### Preflight and acceptance checks
 
-`helmraiser preflight`, `intake --check` and the checks that prepare scout drafts use the
-project's **verify** opt-in. An evidence-only opt-in leaves them local. Acceptance checks
+`helmraiser preflight`, both checks in `probe`, `intake --check` and the checks that prepare
+scout drafts use the project's **verify** opt-in. An evidence-only opt-in leaves them local. Acceptance checks
 run verify steps followed by evidence steps as one verify batch, without collecting
 evidence artifacts. They use project setup, environment and services, not task overrides.
 
@@ -3192,6 +3254,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser structure-note <run> [--json] [--data-dir PATH]` | Writes a [structure note](#structure-notes) and before-and-after pictures for a qualifying landed run |
 | `helmraiser structure-note --pending [--project PATH]… [--json] [--data-dir PATH]` | Writes [missing structure notes](#structure-notes) for recent landings |
 | `helmraiser preflight <repo> [--no-wait] [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
+| `helmraiser probe <run> [--run CMD]… [--file PATH[=LOCAL]]… [-- CMD…]` | Compares commands on a run's recorded base and head (see [Comparing a run's base and head](#comparing-a-runs-base-and-head)) |
 | `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees and expires discarded review fix refs of old ended runs, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
 | `helmraiser ledger compact [--no-vacuum] [--no-run-files] [--json] [--data-dir PATH]` | Manually slims stored pi tool results and vacuums the ledger with the worker stopped (see [Compacting the ledger](#compacting-the-ledger)) |
 | `helmraiser compare <run-a> <run-b> [--json]` / `helmraiser compare --variant-of <task> [--project P] [--json]` | Judges two runs blind, then reveals their setups (see [Comparing runs](#comparing-runs)) |

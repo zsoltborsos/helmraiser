@@ -51,6 +51,7 @@ the `Next free ID` and raise that line. An issue has `Status`, `Severity`, `Disc
 | `leeboard.py` | Read-only Leeboard CLI hold checks and per-scheduling-pass caching |
 | `code_snapshot.py` | The background worker's snapshots of committed code (`<data_dir>/code/<commit>`): export, `PYTHONPATH` and markers, the import check, re-exec, pruning |
 | `cli/preflight_commands.py`, `loop/preflight.py` | `preflight`: commands in a throwaway worktree of the primary checkout's HEAD (a linked worktree is refused) under the verify sandbox settings, with sandbox hints |
+| `cli/probe_commands.py`, `loop/probe.py` | `probe`: compare commands on a run's recorded base and head using preflight checks |
 | `task/` | Task file model, loader/writer, validity rules, `project.toml` defaults, the intake structure-check heuristic (`structural.py`) |
 | `ledger/` | Central SQLite ledger (`~/.helmraiser/helmraiser.db`), run directories, `EventLogger` |
 | `loop/runner.py` | `GovernedRun`, the outer loop |

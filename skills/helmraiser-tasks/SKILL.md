@@ -168,6 +168,10 @@ step: approval is not a trial CI run. For merge approval, `approve` and `land` r
 if the last review has a severe finding unless you give `--note "<why>"`; the approval
 keeps the note and `stats` counts it.
 
+Before writing a rework note for a finding you can reproduce, run
+`helmraiser probe <run> --run "<reproducer>"` to check whether the finding is new.
+Use `--file` if the reproducer must be present on both base and head.
+
 Before requesting rework, check `discarded_fixes` in `helmraiser show <run> --json`
 (or `wait --json`). If a fix was kept, run `git diff <reviewed commit> <ref>` in the
 project; the snapshot's commit message records the reviewed commit. Decide whether

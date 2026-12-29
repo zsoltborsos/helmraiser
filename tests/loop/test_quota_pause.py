@@ -21,6 +21,7 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.loop.budget import PAUSE_SECONDS
 from helmraiser.loop.runner import GovernedRun
 from helmraiser.pi.adapter import session_id_for
+from helmraiser.pi.protocol import Usage
 from helmraiser.task.model import ModelSpec
 from tests.conftest import FakePi, configured_test_config
 from tests.loop.conftest import FakeClock
@@ -540,14 +541,18 @@ async def test_reviewer_park_resume_pool_feedback(
 
 
 async def test_reviewer_park_resume_spent_rework_allowance(
-    make_task, make_run, config, ledger, park_clock
+    make_task, make_run, config, ledger, park_clock, monkeypatch
 ):
     _set_review_pool(config)
+    config["run_cost_ceiling_usd"] = 1.0
+    monkeypatch.setattr(monitor, "load_config", lambda: config)
     task = make_task(max_iterations=1)
     adapter = ScriptedPiAdapter(
         {
             "implement": PiScript(
-                files=[("done.txt", "initial\n")], action=lambda _: park_clock.advance(60)
+                files=[("done.txt", "initial\n")],
+                action=lambda _: park_clock.advance(60),
+                usage=Usage(cost_usd=0.75),
             ),
             "review": PiScript(final_text=verdict_text("pass")),
         }
@@ -558,12 +563,15 @@ async def test_reviewer_park_resume_spent_rework_allowance(
     reworker = ScriptedPiAdapter(
         {
             "implement": PiScript(
-                files=[("done.txt", "reworked\n")], action=lambda _: park_clock.advance(120)
+                files=[("done.txt", "reworked\n")],
+                action=lambda _: park_clock.advance(120),
+                usage=Usage(cost_usd=0.75),
             ),
             "review": _review_quota(),
         }
     )
-    assert (await _resume(run, reworker, park_clock).run()).status == "resuming"
+    parked = await _resume(run, reworker, park_clock).run()
+    assert parked.status == "resuming" and parked.cost_usd == 1.5
     # A second quota response must not lose the recovered rework allowance or charge the wait.
     _expire_review_hold(run, park_clock)
     assert (await _resume(run, reworker, park_clock).run()).status == "resuming"
@@ -574,6 +582,7 @@ async def test_reviewer_park_resume_spent_rework_allowance(
 
     assert outcome.status == "awaiting_approval", outcome.failure_reason
     assert outcome.iterations == resumed.rework_ceiling == 2
+    assert resumed.guard.cost_limit_usd == 1.75
     assert outcome.review_rounds == 0 and outcome.minutes == 3.0
     (review,) = reviewer.calls
     assert review.stage == "review" and review.session_id == session_id_for(run.run_id, "review", 2)
@@ -586,7 +595,9 @@ async def test_reviewer_park_resume_spent_rework_allowance(
     ]
     shown = runner.invoke(app, ["show", run.run_id, "--json", "--data-dir", str(run.data_dir)])
     assert shown.exit_code == 0, shown.output
-    assert json.loads(shown.stdout)["limits"]["iterations"] == {
+    limits = json.loads(shown.stdout)["limits"]
+    assert limits["cost_usd"] == {"used": 1.5, "estimate": task.budget.max_cost_usd, "limit": 1.75}
+    assert limits["iterations"] == {
         "used": 2,
         "limit": 2,
         "limit_source": "rework_allowance",

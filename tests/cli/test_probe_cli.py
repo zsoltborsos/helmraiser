@@ -345,16 +345,25 @@ def test_reports_comparison(project, monkeypatch, machine, codes, outcome, exit_
 
 
 @pytest.mark.parametrize(
-    ("hosts", "comparable"),
+    ("hosts", "comparable", "failed_base_setup"),
     [
-        ((None, None), True),
-        (("lab", "lab"), True),
-        (("lab", None), False),
-        ((None, "lab"), False),
-        (("lab", "other-lab"), False),
+        ((None, None), True, False),
+        (("lab", "lab"), True, False),
+        (("lab", None), False, False),
+        ((None, "lab"), False, False),
+        (("lab", "other-lab"), False, False),
+        pytest.param((None, "lab"), False, True, id="local-fallback-setup-failed"),
     ],
 )
-def test_only_compares_checks_in_the_same_place(project, monkeypatch, hosts, comparable):
+def test_only_compares_checks_in_the_same_place(
+    project, monkeypatch, hosts, comparable, failed_base_setup
+):
+    if failed_base_setup:
+        project_toml(
+            project.repo,
+            "[defaults]\nrequire_approval = true\n"
+            "setup = 'test \"$(cat marker)\" != base'\n[setup]\nsandbox = 'host'\n",
+        )
     run = probe.run_preflight_steps
 
     def place(*args, ref, **kwargs):
@@ -387,6 +396,9 @@ def test_only_compares_checks_in_the_same_place(project, monkeypatch, hosts, com
         ["passes", "regression"] if comparable else ["unknown", "unknown"]
     )
     assert payload["commands"][1]["head"]["exit_code"] == 1
+    if failed_base_setup:
+        assert payload["base"]["error"] == "setup: exit 1"
+        assert all(row["base"] is None for row in payload["commands"])
     assert payload["ok"] is comparable
     if comparable:
         assert len(payload["warnings"]) == 1  # Ignored task env only.
@@ -477,8 +489,9 @@ def test_reports_failed_setup_and_unrun_command(project, machine):
     [
         ("echo a && echo b", "echo a && echo b"),
         (("sh", "-c", "printf '%s' 'a b'"), "sh -c 'printf '\"'\"'%s'\"'\"' '\"'\"'a b'\"'\"''"),
+        (("echo", "", "x"), "echo '' x"),
     ],
-    ids=["shell-string", "argv"],
+    ids=["shell-string", "argv", "empty-argv-value"],
 )
 def test_collects_commands_and_files_in_order(project, tmp_path, monkeypatch, trailing, joined):
     (tmp_path / "external").write_text("local content")
@@ -635,6 +648,8 @@ def assert_refused(project, args, expected):
         (("  ", "--run", "check"), "run reference must not be blank"),
         ((AWAITING, "--run", ""), "command must not be blank"),
         ((AWAITING, "--run", "check", "--", " \t "), "command must not be blank"),
+        ((AWAITING, "--", "", "tests/test_x.py"), "command must not be blank"),
+        ((AWAITING, "--", " \t ", "tests/test_x.py"), "command must not be blank"),
         ((AWAITING, "--stray", "--run", "check"), "'--stray'"),
         ((AWAITING, "extra", "--", "check"), "'extra'"),
         (("unrecognised", "--run", "check"), "unknown ref: unrecognised"),
@@ -731,6 +746,57 @@ def test_refuses_local_overlay_with_a_filter_in_either_commit(project, tmp_path,
         (AWAITING, "--run", "check", "--file", f"marker={source}"),
         f"'marker' has a Git filter on {side}",
     )
+
+
+@pytest.mark.parametrize(
+    ("rules", "data", "changed_side"),
+    [
+        ("recorded-head", b"reproducer\n", "head"),
+        ("ident", b"reproducer $Id$\n", "head"),
+        ("overlay", b"reproducer\n", "base"),
+        ("core.autocrlf", b"reproducer\n", "base"),
+        ("recorded-head", b"reproducer\r\n", None),
+    ],
+)
+def test_local_overlay_must_survive_checkout_unchanged(
+    project, tmp_path, monkeypatch, rules, data, changed_side
+):
+    source = tmp_path / "source"
+    source.write_bytes(data)
+    args = [AWAITING, "--run", "check", "--file", f"fixture.txt={source}"]
+    attributes = "fixture.txt text eol=crlf\n"
+    if rules in ("recorded-head", "ident"):
+        if rules == "ident":
+            attributes = "fixture.txt ident\n"
+        head = commit(project.repo, **{".gitattributes": attributes})
+        assert project.ledger.update_run(AWAITING, head_commit=head)
+        (project.repo / ".gitattributes").write_text("fixture.txt -text\n")
+    elif rules == "overlay":
+        attrs_source = tmp_path / "attrs"
+        attrs_source.write_text(attributes)
+        args.extend(("--file", f".gitattributes={attrs_source}"))
+    else:
+        git(project.repo, "config", "core.autocrlf", "true")
+
+    if changed_side:
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("created a worktree before refusing checkout conversion")
+
+        monkeypatch.setattr(preflight, "create_throwaway_worktree", unexpected)
+        assert_refused(
+            project, args, f"checkout would change --file 'fixture.txt' on {changed_side}"
+        )
+    else:
+
+        def run_step(step, cwd, *args):
+            assert (cwd / "fixture.txt").read_bytes() == data
+            return VerifyResult(step.name, True, 0, 0.1, "ok")
+
+        monkeypatch.setattr(preflight, "run_step", run_step)
+        result = invoke(project, *args, "--json")
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["commands"][0]["result"] == "passes"
 
 
 @pytest.mark.parametrize(("files", "expected"), INVALID_FILES)

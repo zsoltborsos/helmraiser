@@ -107,6 +107,7 @@ class _OverlayFile:
     path: str
     data: bytes
     mode: str
+    local: bool
 
 
 def _tree_entry(repo: Path, ref: str, path: str) -> tuple[str, str]:
@@ -137,6 +138,17 @@ def _read_local_file(source: str) -> bytes:
         raise ProbeValidationError(
             f"--file source {source!r} is not a readable regular file: {exc}"
         ) from exc
+
+
+def _require_unfiltered(
+    repo: Path, side: str, ref: str, name: str, *, env: dict[str, str] | None = None
+) -> None:
+    attr = _git(repo, "check-attr", "-z", f"--source={ref}", "filter", "--", name, env=env)
+    if attr.split(b"\0")[2] not in (b"unspecified", b"unset"):
+        raise ProbeValidationError(
+            f"--file destination {name!r} has a Git filter on {side}; "
+            "checkout may change the supplied file"
+        )
 
 
 def _prepare_files(repo: Path, base: str, head: str, files: Sequence[str]) -> list[_OverlayFile]:
@@ -199,21 +211,16 @@ def _prepare_files(repo: Path, base: str, head: str, files: Sequence[str]) -> li
                 data = _git(repo, "cat-file", "blob", oid)
             else:
                 for side, ref in (("base", base), ("head", head)):
-                    attr = _git(repo, "check-attr", "-z", f"--source={ref}", "filter", "--", name)
-                    if attr.split(b"\0")[2] not in (b"unspecified", b"unset"):
-                        raise ProbeValidationError(
-                            f"--file destination {name!r} has a Git filter on {side}; "
-                            "checkout may change the supplied file"
-                        )
+                    _require_unfiltered(repo, side, ref, name)
                 data = _read_local_file(source)
         except (_GitError, OSError) as exc:
             raise ProbeValidationError(f"could not read --file {name!r}: {exc}") from exc
         mode = next((mode for mode in (head_mode, base_mode) if mode in _REGULAR_MODES), "100644")
-        prepared.append(_OverlayFile(name, data, mode))
+        prepared.append(_OverlayFile(name, data, mode, local=source is not None))
     return prepared
 
 
-def _overlay_commit(repo: Path, ref: str, files: Sequence[_OverlayFile]) -> str:
+def _overlay_commit(repo: Path, side: str, ref: str, files: Sequence[_OverlayFile]) -> str:
     with tempfile.TemporaryDirectory(prefix="helmraiser-probe-index-") as temp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(temp) / "index")}
 
@@ -239,6 +246,21 @@ def _overlay_commit(repo: Path, ref: str, files: Sequence[_OverlayFile]) -> str:
             )
             git("update-index", "--add", "--cacheinfo", f"{file.mode},{oid},{file.path}")
         tree = git("write-tree").decode("ascii").strip()
+        for file in files:
+            if not file.local:
+                continue
+            try:
+                # The overlay itself may supply .gitattributes. Never run an external filter.
+                _require_unfiltered(repo, side, tree, file.path, env=env)
+                checkout = git(
+                    f"--attr-source={tree}", "cat-file", "--filters", f"{tree}:{file.path}"
+                )
+            except (_GitError, OSError) as exc:
+                raise ProbeValidationError(
+                    f"could not check checkout bytes for --file {file.path!r} on {side}: {exc}"
+                ) from exc
+            if checkout != file.data:
+                raise ProbeValidationError(f"checkout would change --file {file.path!r} on {side}")
         env.update(
             GIT_AUTHOR_NAME="Helmraiser",
             GIT_AUTHOR_EMAIL="helmraiser@localhost",
@@ -262,13 +284,24 @@ def _overlay_commit(repo: Path, ref: str, files: Sequence[_OverlayFile]) -> str:
         )
 
 
+def _prepare_ref(
+    repo: Path, side: str, ref: str, files: Sequence[_OverlayFile]
+) -> tuple[str, str | None]:
+    if not files:
+        return ref, None
+    try:
+        return _overlay_commit(repo, side, ref, files), None
+    except (_GitError, OSError) as exc:
+        return ref, f"could not build file overlay: {exc}"
+
+
 def _probe_side(
     repo: Path,
     steps: Sequence[VerifyStep],
     *,
     recorded: str,
     ref: str,
-    files: Sequence[_OverlayFile],
+    overlay_error: str | None,
     config: dict[str, Any],
     data_dir: Path,
     tail: int,
@@ -282,15 +315,12 @@ def _probe_side(
         "setup": None,
         "services": [],
         "host": None,
-        "error": None,
+        "error": overlay_error,
         "warnings": [],
     }
+    if overlay_error is not None:
+        return side, {}
     try:
-        if files:
-            try:
-                ref = _overlay_commit(repo, ref, files)
-            except (_GitError, OSError) as exc:
-                raise PreflightError(f"could not build file overlay: {exc}") from exc
         payload = run_preflight_steps(
             repo,
             steps,
@@ -354,15 +384,20 @@ def run_probe(
             f"Base..head includes other landed work ({shas}); differences may come from that work."
         )
     prepared = _prepare_files(repo, base_ref, head_ref, files)
+    # Validate both overlay trees before either check can create a worktree.
+    base_ref, base_error = _prepare_ref(repo, "base", base_ref, prepared)
+    head_ref, head_error = _prepare_ref(repo, "head", head_ref, prepared)
     steps = command_steps(commands, timeout)
 
-    def check(side: str, ref: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    def check(
+        side: str, ref: str, overlay_error: str | None
+    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         return _probe_side(
             repo,
             steps,
             recorded=row[f"{side}_commit"],
             ref=ref,
-            files=prepared,
+            overlay_error=overlay_error,
             config=config,
             data_dir=data_dir,
             tail=tail,
@@ -372,11 +407,15 @@ def run_probe(
             on_wait=on_wait,
         )
 
-    base, base_results = check("base", base_ref)
-    head, head_results = check("head", head_ref)
+    base, base_results = check("base", base_ref, base_error)
+    head, head_results = check("head", head_ref, head_error)
     base_host = (base["host"] or {}).get("name")
     head_host = (head["host"] or {}).get("name")
-    different_hosts = bool(base_results and head_results and base_host != head_host)
+    # A fallback names its placement even when setup stopped before the commands.
+    different_hosts = base_host != head_host and all(
+        side["host"] is not None or side["setup"] is not None or side["services"] or results
+        for side, results in ((base, base_results), (head, head_results))
+    )
     if different_hosts:
         notices.append(
             "Cannot compare checks run in different places: "

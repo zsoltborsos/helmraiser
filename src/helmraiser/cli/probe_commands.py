@@ -187,9 +187,9 @@ def probe(
         with interrupt_on_sigterm():
             if not ref.strip():
                 raise ProbeValidationError("run reference must not be blank")
-            commands = collect_commands(run, command, as_json=as_json)
-            if any(not command_line.strip() for command_line in commands):
+            if any(not line.strip() for line in run) or (command and not command[0].strip()):
                 raise ProbeValidationError("command must not be blank")
+            commands = collect_commands(run, command, as_json=as_json)
             try:
                 data_dir = data_dir.expanduser() if data_dir is not None else default_data_dir()
             except (OSError, RuntimeError) as exc:

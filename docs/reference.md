@@ -3067,10 +3067,11 @@ directory unless absolute). The first `=` separates the names; spaces are preser
 `PATH` must be repository-relative. Probe refuses parents written as `..`, `.git`
 components, directory destinations, duplicate or overlapping destinations, and paths
 below a tracked non-directory on either side. Sparse checkout is not supported with
-`--file`, since it can omit added files. `PATH=LOCAL` is refused if the path has a Git
-filter in either recorded commit, since checkout could change the supplied contents.
-The executable bit comes from the regular
-file on head, otherwise base, otherwise the added file is not executable. Probe does not
+`--file`, since it can omit added files. Probe refuses `PATH=LOCAL` if the path has a Git
+filter on either side or if Git would change the supplied bytes under the repository's
+checkout settings (for example, by converting line endings). This includes attributes
+supplied by the overlay itself. The executable bit comes from the regular file on head,
+otherwise base, otherwise the added file is not executable. Probe does not
 write to the ledger or change local refs, indexes, or the existing project and run
 checkouts. Adding files creates Git objects without local refs; the objects are not
 removed immediately.

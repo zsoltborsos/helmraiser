@@ -1,4 +1,4 @@
-"""Conservative cleanup of superseded and old failed run worktrees."""
+"""Conservative cleanup of run worktrees and discarded review fix refs."""
 
 from __future__ import annotations
 
@@ -7,7 +7,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
+from helmraiser.loop import blinding
+from helmraiser.loop.discarded_fixes import FIX_REF_NAMESPACE
+from helmraiser.pipeline.worktree import WorktreeManager
 from helmraiser.task.project import worktree_manager
 
 
@@ -106,6 +109,113 @@ def clean_worktrees(
                 {key: entry[key] for key in ("reason", "worktree_path", "branch_name")},
             )
     return sorted(results, key=lambda entry: (entry["project"], entry["run_id"]))
+
+
+def _fix_ref_git(manager: WorktreeManager, operation: str, *args: str) -> tuple[str, str | None]:
+    """Return output for internal use only; diagnostics never include Git's output or OIDs."""
+    try:
+        result = manager._git(
+            "-c", "core.hooksPath=/dev/null", operation, *args, timeout=60, check=False
+        )
+    except Exception as exc:
+        error = exc.__cause__ or exc
+        if isinstance(error, subprocess.TimeoutExpired):
+            return "", f"git {operation} timed out"
+        return "", f"git {operation} failed ({type(error).__name__})"
+    if result.returncode != 0:
+        return "", f"git {operation} exited with status {result.returncode}"
+    return result.stdout, None
+
+
+def clean_discarded_fixes(
+    ledger: Ledger,
+    *,
+    config: dict[str, Any],
+    project: Path | None = None,
+    dry_run: bool = False,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Expire local fix refs only for known terminal runs past the retention cutoff."""
+    days = config.get("cleanup", {}).get("failed_after_days", 7)
+    if days is None:
+        return []
+    cutoff = (time.time() if now is None else now) - days * 86400
+    selected = project.expanduser().resolve() if project is not None else None
+
+    def eligible(row: dict[str, Any]) -> bool:
+        return (
+            row["status"] in TERMINAL_RUN_STATUSES
+            and row["ended_at"] is not None
+            and row["ended_at"] < cutoff
+        )
+
+    groups: dict[str, set[str]] = {}
+    for row in ledger.list_runs():
+        if eligible(row):
+            path = Path(row["project"]).expanduser()
+            if selected is None or path.resolve() == selected:
+                groups.setdefault(row["project"], set()).add(row["run_id"])
+
+    results: list[dict[str, Any]] = []
+    prefix = f"{FIX_REF_NAMESPACE}/"
+    for project_name, run_ids in sorted(groups.items()):
+        try:
+            manager = WorktreeManager(Path(project_name).expanduser())
+        except (OSError, RuntimeError, ValueError) as exc:
+            error = f"project checkout unavailable ({type(exc).__name__})"
+        else:
+            root, error = _fix_ref_git(manager, "rev-parse", "--show-toplevel")
+            if error is None and Path(root.rstrip("\n")) != manager.codebase_dir:
+                # Git can discover an enclosing repository if the checkout disappeared.
+                error = "project is not the Git checkout root"
+            if error is None:
+                listing, error = _fix_ref_git(
+                    manager,
+                    "for-each-ref",
+                    "--format=%(refname)%00%(objectname)%00%(symref)",
+                    prefix,
+                )
+        if error is not None:
+            results.extend(
+                {"project": project_name, "run_id": run_id, "refs": [], "detail": error}
+                for run_id in sorted(run_ids)
+            )
+            continue
+
+        by_run: dict[str, list[dict[str, Any]]] = {}
+        hidden: dict[str, bool] = {}
+        for line in sorted(listing.split("\n")):
+            ref, sep, values = line.partition("\0")
+            if not sep or not ref.startswith(prefix):
+                continue
+            oid, sep, target = values.partition("\0")
+            run_id, _, name = ref.removeprefix(prefix).partition("/")
+            if not sep or not oid or target or run_id not in run_ids or not name or "/" in name:
+                continue
+            if run_id not in hidden:
+                hidden[run_id] = blinding.blinded(ledger, run_id)
+            entry = {
+                "ref": blinding.HIDDEN if hidden[run_id] else ref,
+                "action": "would_remove" if dry_run else "kept",
+                "detail": None,
+            }
+            by_run.setdefault(run_id, []).append(entry)
+            if dry_run:
+                continue
+            current = ledger.get_run(run_id)
+            if current is None or current["project"] != project_name or not eligible(current):
+                entry["detail"] = "run no longer eligible"
+                continue
+            _, error = _fix_ref_git(manager, "update-ref", "--no-deref", "-d", ref, oid)
+            if error is not None:
+                entry["detail"] = error
+            else:
+                entry["action"] = "removed"
+        results.extend(
+            {"project": project_name, "run_id": run_id, "refs": refs}
+            for run_id, refs in sorted(by_run.items())
+        )
+    return results
 
 
 def discard_landed_worktree(ledger: Ledger, row: dict[str, Any]) -> dict[str, Any]:

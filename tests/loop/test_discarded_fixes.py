@@ -2,12 +2,15 @@
 
 import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from typer.testing import CliRunner
 
-from helmraiser.cli import app
+from helmraiser.cli import app, clean_commands, commands
 from helmraiser.task.project import worktree_manager
+from tests.loop.test_cleanup import seed_run
 from tests.loop.test_cost_ceiling import paid
 from tests.loop.test_evidence_review_merge import _git, verdict_text
 from tests.loop.test_review_feedback import SEVERE
@@ -286,3 +289,115 @@ async def test_rework_keeps_both_refs_but_shows_only_its_own_fix(
         )
         assert first_ref not in text
         assert header.count("git diff <reviewed commit> <ref>") == 1
+
+
+async def test_clean_expires_only_old_ended_run_refs(
+    make_task, make_run, ledger, config, tmp_path, git_init, monkeypatch
+):
+    now = 1_800_000_000.0
+    cutoff = now - 7 * 86400
+    monkeypatch.setattr(clean_commands, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(commands, "load_config", lambda: config)
+    rows = {}
+    eligible = {}
+    for i, (status, ended_at) in enumerate(
+        [
+            ("landed", cutoff - 1),
+            ("failed", cutoff - 1),
+            ("aborted", cutoff - 1),
+            ("failed", cutoff),
+            ("aborted", None),
+            ("awaiting_approval", cutoff - 1),
+        ]
+    ):
+        task = make_task(VERIFY, task_id=f"cleanup-{i}", max_iterations=2)
+        run, _ = make_run(
+            task, adapter_for(PiScript(files=[("broken.txt", "attempt")], commit=True))
+        )
+        outcome = await run.run()
+        assert outcome.pending_approval == "merge"
+        (event,) = abandoned_events(ledger, run.run_id)
+        ref = event["payload"]["ref"]
+        if i == 0:
+            worktree_manager(task.project).remove(task.id, run.run_id)
+            assert not run.worktree.exists()
+        ledger.update_run(run.run_id, status=status, ended_at=ended_at)
+        rows[ref] = (run, outcome.branch_name, outcome.head_commit)
+        if i < 3:
+            eligible[run.run_id] = ref
+
+    project = task.project
+    other = tmp_path / "other"
+    other.mkdir()
+    git_init(other)
+    outside_run = seed_run(ledger, other, ended=cutoff - 1)
+    outside_ref = f"{FIXES}/{outside_run['run_id']}/snapshot"
+    _git(other, "update-ref", outside_ref, "HEAD")
+    copy = next(iter(eligible.values()))
+    _git(other, "update-ref", copy, "HEAD")
+    unknown = f"{FIXES}/{uuid4()}/snapshot"
+    unrelated = f"refs/helmraiser/other/{next(iter(eligible))}/snapshot"
+    nested = f"{FIXES}/{next(iter(eligible))}/unexpected/nested"
+    alias = f"{FIXES}/{next(iter(eligible))}/symref"
+    for ref in (unknown, unrelated, nested):
+        _git(project, "update-ref", ref, "HEAD")
+    _git(project, "symbolic-ref", alias, unknown)
+    # A second valid ref for an old run needs no corresponding event.
+    older = f"{FIXES}/{next(iter(eligible))}/another"
+    _git(project, "update-ref", older, "HEAD")
+
+    def clean(*args):
+        result = CliRunner().invoke(app, ["clean", "--data-dir", str(ledger.db_path.parent), *args])
+        assert result.exit_code == 0, result.output
+        return result.stdout
+
+    def refs(repo):
+        return set(_git(repo, "for-each-ref", "--format=%(refname)").splitlines())
+
+    def expected(action):
+        return [
+            {
+                "project": str(project),
+                "run_id": run_id,
+                "refs": [
+                    {"ref": name, "action": action, "detail": None}
+                    for name in sorted([ref, older] if ref == copy else [ref])
+                ],
+            }
+            for run_id, ref in sorted(eligible.items())
+        ]
+
+    before, other_before = refs(project), refs(other)
+    config["cleanup"] = {"failed_after_days": None}
+    assert json.loads(clean("--json")) == {"dry_run": False, "runs": [], "discarded_fixes": []}
+    assert refs(project) == before and refs(other) == other_before
+    config.pop("cleanup")
+
+    scope = ("--project", str(project))
+    dry_run = json.loads(clean(*scope, "--dry-run", "--json"))
+    assert dry_run["discarded_fixes"] == expected("would_remove")
+    assert refs(project) == before and refs(other) == other_before
+    text = clean(*scope, "--dry-run")
+    for run_id, ref in eligible.items():
+        assert f"would_remove {project} {run_id} {ref}" in text
+    assert text.endswith("0 removed, 2 would remove, 0 kept\n")
+
+    removed = json.loads(clean(*scope, "--json"))
+    assert removed["discarded_fixes"] == expected("removed")
+    assert refs(project) == before - (set(eligible.values()) | {older})
+    assert refs(other) == other_before
+    for ref, (run, branch, head) in rows.items():
+        assert _git(project, "rev-parse", f"refs/heads/{branch}") == head
+        # History reports the recorded ref even after cleanup.
+        assert json.loads(show(run, "--json"))["discarded_fixes"][0]["ref"] == ref
+
+    outside = json.loads(clean("--json"))
+    assert outside["discarded_fixes"] == [
+        {
+            "project": str(other),
+            "run_id": outside_run["run_id"],
+            "refs": [{"ref": outside_ref, "action": "removed", "detail": None}],
+        }
+    ]
+    assert refs(other) == other_before - {outside_ref}
+    assert json.loads(clean("--json")) == {"dry_run": False, "runs": [], "discarded_fixes": []}

@@ -8,7 +8,8 @@ from uuid import uuid4
 import pytest
 
 from helmraiser.ledger.db import Ledger
-from helmraiser.loop.cleanup import clean_worktrees
+from helmraiser.loop.cleanup import clean_discarded_fixes, clean_worktrees
+from helmraiser.loop.discarded_fixes import FIX_REF_NAMESPACE
 from helmraiser.pipeline.worktree import WorktreeManager
 from helmraiser.task.project import worktree_manager
 from tests.ledger.test_db import make_spec, run_row
@@ -165,6 +166,59 @@ def test_status_race(ledger, tmp_project, monkeypatch):
     result = sweep(ledger)
     assert result[0]["detail"] == "status changed: resuming"
     assert Path(row["worktree_path"]).exists()
+
+
+@pytest.mark.parametrize("changed", ["run status", "ref tip"])
+def test_fix_ref_sweep_keeps_a_run_or_ref_changed_since_listing(
+    ledger, tmp_project, monkeypatch, changed
+):
+    row = seed_run(ledger, tmp_project)
+    path = Path(row["worktree_path"])
+    (path / "changed.txt").write_text("replacement")
+    git(path, "add", "changed.txt")
+    git(path, "commit", "-m", "another tip")
+    ref = f"{FIX_REF_NAMESPACE}/{row['run_id']}/snapshot"
+    git(tmp_project, "update-ref", ref, "HEAD")
+    original = WorktreeManager._git
+
+    def list_then_change(manager, *args, **kwargs):
+        result = original(manager, *args, **kwargs)
+        if "for-each-ref" in args:
+            if changed == "run status":
+                ledger.update_run(row["run_id"], status="resuming")
+            else:
+                git(tmp_project, "update-ref", ref, row["branch_name"])
+        return result
+
+    monkeypatch.setattr(WorktreeManager, "_git", list_then_change)
+    (result,) = clean_discarded_fixes(ledger, config={}, now=NOW)
+    (entry,) = result["refs"]
+    assert entry["action"] == "kept" and entry["ref"] == ref
+    if changed == "run status":
+        assert entry["detail"] == "run no longer eligible"
+        assert git(tmp_project, "rev-parse", ref) == row["base_commit"]
+    else:
+        assert "git update-ref exited with status" in entry["detail"]
+        assert git(tmp_project, "rev-parse", ref) == git(
+            tmp_project, "rev-parse", row["branch_name"]
+        )
+
+
+def test_fix_ref_sweep_hides_blinded_ref_names_but_removes_them(ledger, tmp_project):
+    row = seed_run(ledger, tmp_project)
+    experiment = ledger.start_experiment("compare", {"A": {}, "B": {}}, quota_brake=0.85)
+    pair = ledger.create_pair(experiment, row["task_id"], "A", "B")
+    with ledger._write() as conn:
+        conn.execute("UPDATE pairs SET run_x = ? WHERE id = ?", (row["run_id"], pair))
+    ref = f"{FIX_REF_NAMESPACE}/{row['run_id']}/some-private-ref"
+    git(tmp_project, "update-ref", ref, "HEAD")
+
+    (planned,) = clean_discarded_fixes(ledger, config={}, now=NOW, dry_run=True)
+    assert planned["refs"] == [{"ref": "hidden", "action": "would_remove", "detail": None}]
+    assert git(tmp_project, "rev-parse", ref) == row["base_commit"]
+    (removed,) = clean_discarded_fixes(ledger, config={}, now=NOW)
+    assert removed["refs"] == [{"ref": "hidden", "action": "removed", "detail": None}]
+    assert git(tmp_project, "for-each-ref", ref) == ""
 
 
 def test_unregistered_skipped(ledger, tmp_project):

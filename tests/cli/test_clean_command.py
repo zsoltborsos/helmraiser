@@ -31,7 +31,7 @@ def invoke(ledger, *args):
 def test_empty_json(ledger):
     result = invoke(ledger, "--dry-run", "--json")
     assert result.exit_code == 0, result.output
-    assert json.loads(result.output) == {"dry_run": True, "runs": []}
+    assert json.loads(result.output) == {"dry_run": True, "runs": [], "discarded_fixes": []}
 
 
 @pytest.mark.parametrize("dry_run", [True, False])

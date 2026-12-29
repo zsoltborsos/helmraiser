@@ -36,7 +36,7 @@ BODY_NOTE = (
     f"body mentions files outside paths: {TEST_PATH} — add them to paths if the task edits them"
 )
 BUDGET_NOTE = (
-    "budget.max_cost_usd is $20; tasks budgeted at $20 or more often fail: "
+    "budget.max_cost_usd is $20; tasks estimated at $20 or more often fail: "
     "consider splitting this task into smaller tasks linked with depends_on"
 )
 RELATED_NOTE = (

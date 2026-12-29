@@ -161,12 +161,12 @@ def _command_reason(words: list[str]) -> str | None:
 
 
 def large_budget_warnings(task: TaskSpec) -> list[str]:
-    """Advise splitting tasks with large budgets, without changing validity."""
+    """Advise splitting tasks with high cost estimates, without changing validity."""
     cost = task.budget.max_cost_usd
     if cost < LARGE_BUDGET_WARN_USD:
         return []
     return [
-        f"budget.max_cost_usd is ${cost:g}; tasks budgeted at "
+        f"budget.max_cost_usd is ${cost:g}; tasks estimated at "
         f"${LARGE_BUDGET_WARN_USD:g} or more often fail: consider splitting this task "
         "into smaller tasks linked with depends_on"
     ]

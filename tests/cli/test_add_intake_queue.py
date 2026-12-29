@@ -810,7 +810,9 @@ class TestIntakeProportionateAcceptance:
             "budget: {max_cost_usd, max_minutes, max_iterations}, sized to the task: "
             "for size S propose max_cost_usd 3, max_minutes 60 and "
             "max_iterations 3; for M propose 6, 120 and 4; for L or unknown size, "
-            "size it to the work. Preserve an existing budget."
+            "size it to the work. Preserve an existing budget. "
+            "`max_cost_usd` is an estimate of the whole run, including reviews and fixes. "
+            "Going over it stops nothing."
         )
         for guidance in (checks, budget):
             assert guidance in prompt
@@ -2242,7 +2244,7 @@ Make the widget work.
             "and timeouts. Where they differ from the general rules below, follow these:"
         )
         old_introduction = "These are constraints on proposed verify and evidence commands:"
-        budget_guidance = "Preserve an existing budget. Project notes override this guidance."
+        budget_guidance = "Going over it stops nothing. Project notes override this guidance."
         prompt = build_intake_prompt(spec, {})
         assert notes_introduction not in prompt
         assert "## Owner-maintained project notes" not in prompt
@@ -2365,7 +2367,7 @@ class TestLargeBudgetWarnings:
         )
         assert result.exit_code == 0, result.output
         expected = (
-            f"budget.max_cost_usd is ${cost:g}; tasks budgeted at $20 or more often fail: "
+            f"budget.max_cost_usd is ${cost:g}; tasks estimated at $20 or more often fail: "
             "consider splitting this task into smaller tasks linked with depends_on"
         )
         if as_json:
@@ -2401,7 +2403,7 @@ class TestLargeBudgetWarnings:
         assert result.exit_code == 0, result.output
         payload = json.loads(result.output)
         assert [n for n in payload["notes"] if n.startswith("budget.max_cost_usd is ")] == [
-            "budget.max_cost_usd is $25; tasks budgeted at $20 or more often fail: "
+            "budget.max_cost_usd is $25; tasks estimated at $20 or more often fail: "
             "consider splitting this task into smaller tasks linked with depends_on"
         ]
         assert payload["status"] == "queued"
@@ -2433,7 +2435,7 @@ class TestLargeBudgetWarnings:
         notes = [n for n in outcome.notes if n.startswith("budget.max_cost_usd is ")]
         assert notes == (
             [
-                "budget.max_cost_usd is $25; tasks budgeted at $20 or more often fail: "
+                "budget.max_cost_usd is $25; tasks estimated at $20 or more often fail: "
                 "consider splitting this task into smaller tasks linked with depends_on"
             ]
             if collect_scope_warnings

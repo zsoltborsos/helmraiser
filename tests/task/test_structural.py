@@ -92,21 +92,21 @@ def test_behavioural_steps_are_not_flagged(run: str) -> None:
         (
             20.0,
             [
-                "budget.max_cost_usd is $20; tasks budgeted at $20 or more often fail: "
+                "budget.max_cost_usd is $20; tasks estimated at $20 or more often fail: "
                 "consider splitting this task into smaller tasks linked with depends_on"
             ],
         ),
         (
             25.0,
             [
-                "budget.max_cost_usd is $25; tasks budgeted at $20 or more often fail: "
+                "budget.max_cost_usd is $25; tasks estimated at $20 or more often fail: "
                 "consider splitting this task into smaller tasks linked with depends_on"
             ],
         ),
         (
             25.5,
             [
-                "budget.max_cost_usd is $25.5; tasks budgeted at $20 or more often fail: "
+                "budget.max_cost_usd is $25.5; tasks estimated at $20 or more often fail: "
                 "consider splitting this task into smaller tasks linked with depends_on"
             ],
         ),

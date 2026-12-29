@@ -43,6 +43,8 @@ test marked xfail on the base, select that one test and run it with `pytest
 Intake proposals can choose an environment variable a
 tool ignores or a type-check gate that already fails on the base. Broken
 acceptance wastes implementation runs.
+A test that a step excludes as already failing is a claim too: run it on the current base
+with `helmraiser preflight` before writing the exclusion or copying it from another task.
 
 `helmraiser preflight` tests the **primary checkout**'s committed HEAD. Both checks use
 project setup/environment, not task overrides. Account explicitly for task-only
@@ -157,7 +159,10 @@ See [Remote hosts](../../docs/reference.md#remote-hosts).
 
 Inspect the diff, verify/evidence results and independent review before approving
 **delivery**. Check the diff against the task file: does it do what the brief asked,
-within its paths? A spec-review skill (such as `/spec-review`, if installed) is one way. For `delivery: pr`, approve opens the PR and only then starts its PR
+within its paths? A spec-review skill (such as `/spec-review`, if installed) is one way. For a
+`risk: high` run, or one whose review has a severe finding, do that check when the run first
+comes back, and put every finding you confirm into the first rework note: each rework costs a
+full implement session. For `delivery: pr`, approve opens the PR and only then starts its PR
 CI. Every repository CI check applicable to touched files must already be a verify
 step: approval is not a trial CI run. For merge approval, `approve` and `land` refuse
 if the last review has a severe finding unless you give `--note "<why>"`; the approval

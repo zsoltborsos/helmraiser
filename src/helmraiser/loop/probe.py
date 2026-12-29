@@ -6,8 +6,9 @@ import os
 import stat
 import subprocess
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -27,6 +28,18 @@ class ProbeValidationError(Exception):
 class _GitError(Exception):
     """Git plumbing failed."""
 
+    def __init__(self, message: str, returncode: int | None = None):
+        super().__init__(message)
+        self.returncode = returncode
+
+
+class ProbeOutcome(StrEnum):
+    PASSES = "passes"
+    REGRESSION = "regression"
+    FIXED = "fixed"
+    FAILS_ON_BOTH = "fails_on_both"
+    UNKNOWN = "unknown"
+
 
 def _git(
     repo: Path, *args: str, env: dict[str, str] | None = None, data: bytes | None = None
@@ -36,7 +49,7 @@ def _git(
     )
     if result.returncode:
         detail = (result.stderr or result.stdout).decode(errors="replace").strip()
-        raise _GitError(detail or f"git exited {result.returncode}")
+        raise _GitError(detail or f"git exited {result.returncode}", result.returncode)
     return result.stdout
 
 
@@ -60,7 +73,29 @@ def _resolve_commits(repo: Path, row: dict[str, Any]) -> tuple[str, str]:
             ) from exc
         return sha.decode("ascii").strip()
 
-    return resolve("base"), resolve("head")
+    base, head = resolve("base"), resolve("head")
+    try:
+        _git(repo, "merge-base", "--is-ancestor", base, head)
+    except _GitError as exc:
+        if exc.returncode == 1:
+            raise ProbeValidationError(
+                f"base commit {base} is not an ancestor of head {head}; "
+                "the run is being reworked or its base has moved"
+            ) from exc
+        raise ProbeValidationError(f"could not check base/head ancestry: {exc}") from exc
+    return base, head
+
+
+def _other_landed_heads(
+    repo: Path, base: str, head: str, landed_heads: Collection[str]
+) -> list[str]:
+    if not landed_heads:
+        return []
+    try:
+        between = _git(repo, "rev-list", f"{base}..{head}").decode("ascii").splitlines()
+    except (_GitError, OSError) as exc:
+        raise ProbeValidationError(f"could not read base..head history: {exc}") from exc
+    return sorted(sha for sha in set(between).intersection(landed_heads) if sha != head)
 
 
 _REGULAR_MODES = ("100644", "100755")
@@ -255,19 +290,23 @@ def _probe_side(
     return side, {result["name"]: result for result in payload["commands"]}
 
 
-def _compare(base: dict[str, Any] | None, head: dict[str, Any] | None) -> str:
-    for result in (base, head):
-        if (
-            result is None
-            or result["timed_out"]
-            or result["error"] is not None
-            or result["exit_code"] is None
-        ):
-            return "unknown"
+def incomplete_reason(result: dict[str, Any] | None) -> str | None:
+    if result is None:
+        return "not run"
+    if result["timed_out"]:
+        return "timed out"
+    if result["error"] is not None or result["exit_code"] is None:
+        return "could not start"
+    return None
+
+
+def _compare(base: dict[str, Any] | None, head: dict[str, Any] | None) -> ProbeOutcome:
+    if incomplete_reason(base) or incomplete_reason(head):
+        return ProbeOutcome.UNKNOWN
     assert base is not None and head is not None
     if base["passed"]:
-        return "passes" if head["passed"] else "regression"
-    return "fixed" if head["passed"] else "fails_on_both"
+        return ProbeOutcome.PASSES if head["passed"] else ProbeOutcome.REGRESSION
+    return ProbeOutcome.FIXED if head["passed"] else ProbeOutcome.FAILS_ON_BOTH
 
 
 def run_probe(
@@ -284,9 +323,16 @@ def run_probe(
     progress: Callable[[str], None] = lambda _message: None,
     on_wait: Callable[[dict[str, Any]], None] | None = None,
     warnings: Sequence[str] = (),
+    landed_heads: Collection[str] = (),
 ) -> dict[str, Any]:
     """Run independent preflight checks, base first, and compare the numbered steps."""
     base_ref, head_ref = _resolve_commits(repo, row)
+    notices = list(warnings)
+    if other_heads := _other_landed_heads(repo, base_ref, head_ref, landed_heads):
+        shas = ", ".join(sha[:12] for sha in other_heads)
+        notices.append(
+            f"Base..head includes other landed work ({shas}); differences may come from that work."
+        )
     prepared = _prepare_files(repo, base_ref, head_ref, files)
     steps = command_steps(commands, timeout)
 
@@ -308,13 +354,22 @@ def run_probe(
 
     base, base_results = check("base", base_ref)
     head, head_results = check("head", head_ref)
+    base_host = (base["host"] or {}).get("name")
+    head_host = (head["host"] or {}).get("name")
+    different_hosts = bool(base_results and head_results and base_host != head_host)
+    if different_hosts:
+        notices.append(
+            "Cannot compare checks run in different places: "
+            f"base ran on {base_host or 'the local machine'}; "
+            f"head ran on {head_host or 'the local machine'}."
+        )
     comparisons = []
     for step in steps:
         left, right = base_results.get(step.name), head_results.get(step.name)
         comparisons.append(
             {
                 "command": step.run,
-                "result": _compare(left, right),
+                "result": ProbeOutcome.UNKNOWN if different_hosts else _compare(left, right),
                 "base": public_command_result(left) if left is not None else None,
                 "head": public_command_result(right) if right is not None else None,
             }
@@ -327,8 +382,8 @@ def run_probe(
         "base": base,
         "head": head,
         "commands": comparisons,
-        "warnings": list(warnings),
+        "warnings": notices,
         "ok": base["error"] is None
         and head["error"] is None
-        and all(command["result"] != "unknown" for command in comparisons),
+        and all(command["result"] != ProbeOutcome.UNKNOWN for command in comparisons),
     }

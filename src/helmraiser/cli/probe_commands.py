@@ -43,7 +43,7 @@ class _ProbeCommand(TyperCommand):
         return leftover
 
 
-def _read_run(ref: str, data_dir: Path) -> tuple[dict[str, Any], list[str]]:
+def _read_run(ref: str, data_dir: Path) -> tuple[dict[str, Any], list[str], set[str]]:
     from helmraiser.cli.monitor import _lookup_wait_ref, _WaitRefError
     from helmraiser.ledger.db import Ledger, default_db_path
     from helmraiser.ledger.rundir import RunDir
@@ -68,6 +68,11 @@ def _read_run(ref: str, data_dir: Path) -> tuple[dict[str, Any], list[str]]:
                 message = f"task {ref} has no runs" if kind == "task" else f"unknown run: {ref}"
                 raise ProbeValidationError(message)
 
+            landed_heads = {
+                str(other["head_commit"])
+                for other in ledger.list_runs(project=row["project"], status="landed")
+                if other["run_id"] != row["run_id"] and other["head_commit"]
+            }
             snapshot = None
             try:
                 text = RunDir(str(row["run_id"]), data_dir).task_md.read_text(encoding="utf-8")
@@ -86,24 +91,22 @@ def _read_run(ref: str, data_dir: Path) -> tuple[dict[str, Any], list[str]]:
     warnings = []
     if ignored:
         warnings.append(f"Task {' and '.join(ignored)} not used; probe uses only project.toml.")
-    return row, warnings
+    return row, warnings, landed_heads
 
 
-def _command_status(result: dict[str, Any] | None) -> str:
-    if result is None:
-        return "not run (exit -, -)"
-    code = result["exit_code"] if result["exit_code"] is not None else "-"
-    seconds = result["seconds"]
+def _command_status(result: dict[str, Any] | None, incomplete: str | None) -> str:
+    code = result["exit_code"] if result is not None else None
+    seconds = result["seconds"] if result is not None else None
+    exit_status = f"exit {code}" if code is not None else "exit -"
     duration = f"{seconds}s" if seconds is not None else "-"
-    if result["timed_out"]:
-        return f"timed out (exit {code}, {duration})"
-    if result["error"] is not None or result["exit_code"] is None:
-        return f"could not start (exit {code}, {duration})"
-    return f"exit {code} in {duration}"
+    if incomplete:
+        return f"{incomplete} ({exit_status}, {duration})"
+    return f"{exit_status} in {duration}"
 
 
 def _print_probe(payload: dict[str, Any]) -> None:
     from helmraiser.cli.preflight_commands import format_check_host, print_check_detail
+    from helmraiser.loop.probe import ProbeOutcome, incomplete_reason
 
     typer.echo(f"probe {payload['run_id']} ({payload['task_id']}) in {payload['project']}")
     for side in ("base", "head"):
@@ -118,27 +121,22 @@ def _print_probe(payload: dict[str, Any]) -> None:
             print_check_detail(setup, prefix=f"  {side} setup: ")
         for warning in result["warnings"]:
             typer.echo(f"{side}: [warn] {warning}")
-    counts = dict.fromkeys(("passes", "regression", "fixed", "fails_on_both", "unknown"), 0)
+    counts = dict.fromkeys(ProbeOutcome, 0)
     for command in payload["commands"]:
         outcome = command["result"]
         counts[outcome] += 1
         line = command["command"].replace("\r", r"\r").replace("\n", r"\n")
-        typer.echo(
-            f"$ {line}: {outcome} "
-            f"(base: {_command_status(command['base'])}; head: {_command_status(command['head'])})"
-        )
+        incomplete = {side: incomplete_reason(command[side]) for side in ("base", "head")}
+        base_status = _command_status(command["base"], incomplete["base"])
+        head_status = _command_status(command["head"], incomplete["head"])
+        typer.echo(f"$ {line}: {outcome} (base: {base_status}; head: {head_status})")
         for side in ("base", "head"):
             result = command[side]
             if result is None:
                 continue
             if result["error"] is not None:
                 typer.echo(f"  {side}: {result['error']}")
-            if (
-                not result["passed"]
-                or result["timed_out"]
-                or result["error"] is not None
-                or result["exit_code"] is None
-            ):
+            if not result["passed"] or incomplete[side]:
                 print_check_detail(result, prefix=f"  {side}: ")
     for warning in payload["warnings"]:
         typer.echo(f"[warn] {warning}")
@@ -196,7 +194,7 @@ def probe(
                 data_dir = data_dir.expanduser() if data_dir is not None else default_data_dir()
             except (OSError, RuntimeError) as exc:
                 raise ProbeValidationError(str(exc)) from exc
-            row, warnings = _read_run(ref, data_dir)
+            row, warnings, landed_heads = _read_run(ref, data_dir)
             with clean_check_environment(without_pythonpath=True):
                 payload = run_probe(
                     Path(row["project"]),
@@ -211,6 +209,7 @@ def probe(
                     progress=progress,
                     on_wait=print_preflight_wait,
                     warnings=warnings,
+                    landed_heads=landed_heads,
                 )
     except ProbeValidationError as exc:
         fail_check(str(exc), as_json=as_json, code=EXIT_VALIDATION)

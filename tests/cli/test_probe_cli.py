@@ -344,6 +344,108 @@ def test_reports_comparison(project, monkeypatch, machine, codes, outcome, exit_
         assert lines[-5:] == [f"{kind}: {int(kind == outcome)}" for kind in OUTCOMES]
 
 
+@pytest.mark.parametrize(
+    ("hosts", "comparable"),
+    [
+        ((None, None), True),
+        (("lab", "lab"), True),
+        (("lab", None), False),
+        ((None, "lab"), False),
+        (("lab", "other-lab"), False),
+    ],
+)
+def test_only_compares_checks_in_the_same_place(project, monkeypatch, hosts, comparable):
+    run = probe.run_preflight_steps
+
+    def place(*args, ref, **kwargs):
+        payload = run(*args, ref=ref, **kwargs)
+        index = 0 if ref == project.base else 1
+        name = hosts[index]
+        if name is None:
+            if any(hosts):
+                payload["host"] = {"name": None, "fallback": "no free host slot"}
+        else:
+            payload["host"] = {
+                "name": name,
+                "seconds": 1.0,
+                "timings": dict.fromkeys(("sync", "setup", "services", "steps"), 0.25),
+            }
+        payload["warnings"].append(f"side {index + 1} cleanup warning")
+        return payload
+
+    def run_step(step, cwd, *args):
+        code = int(step.run == "some check" and (cwd / "marker").read_text() == "head")
+        return VerifyResult(step.name, code == 0, code, 0.1, "ok")
+
+    monkeypatch.setattr(probe, "run_preflight_steps", place)
+    monkeypatch.setattr(preflight, "run_step", run_step)
+    args = (AWAITING, "--run", "true", "--run", "some check")
+    result = invoke(project, *args, "--json")
+    assert result.exit_code == (0 if comparable else 1), result.output
+    payload = json.loads(result.stdout)
+    assert [r["result"] for r in payload["commands"]] == (
+        ["passes", "regression"] if comparable else ["unknown", "unknown"]
+    )
+    assert payload["commands"][1]["head"]["exit_code"] == 1
+    assert payload["ok"] is comparable
+    if comparable:
+        assert len(payload["warnings"]) == 1  # Ignored task env only.
+    else:
+        base_place, head_place = [name or "the local machine" for name in hosts]
+        assert len(payload["warnings"]) == 2
+        assert f"base ran on {base_place}; head ran on {head_place}." in payload["warnings"][1]
+
+    if hosts == ("lab", None):
+        rundir = RunDir(AWAITING, project.data)
+        rundir.create()
+        rundir.task_md.write_text("---\nsetup: ignored-setup\nenv: {ENV: ignored-env}\n---\n")
+        text = invoke(project, *args)
+        assert text.exit_code == 1, text.output
+        assert "base: ran on lab in 1.0s" in text.stdout
+        assert "head: ran locally: no free host slot" in text.stdout
+        assert "base: [warn] side 1 cleanup warning" in text.stdout
+        assert "head: [warn] side 2 cleanup warning" in text.stdout
+        assert "[warn] Task setup and env not used; probe uses only project.toml." in text.stdout
+        assert "ignored-setup" not in text.stdout and "ignored-env" not in text.stdout
+        assert "base ran on lab; head ran on the local machine." in text.stdout
+        assert text.stdout.endswith("unknown: 2\n")
+
+
+@pytest.mark.parametrize("inside_run", ["landed", "awaiting_approval", "different_project"])
+def test_warns_about_other_landed_runs_strictly_inside_range(project, monkeypatch, inside_run):
+    template = project.ledger.get_run(LANDED)
+    assert template is not None
+    if inside_run == "different_project":
+        assert project.ledger.update_run(
+            AWAITING, status="landed", project=str(project.repo / "other")
+        )
+    else:
+        assert project.ledger.update_run(AWAITING, status=inside_run)
+    for id_, sha in (("at-base", project.base), ("at-head", project.landed)):
+        project.ledger.create_run({**template, "run_id": id_, "head_commit": sha})
+    actual_git = probe._git
+    rev_lists = []
+
+    def record(repo, *args, **kwargs):
+        if args[0] == "rev-list":
+            rev_lists.append(args[1:])
+        return actual_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(probe, "_git", record)
+    result = invoke(project, LANDED, "--run", "true", "--json")
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["commands"][0]["result"] == "passes"
+    warnings = [warning for warning in payload["warnings"] if "landed work" in warning]
+    if inside_run == "landed":
+        assert len(warnings) == 1
+        assert project.head[:12] in warnings[0]
+        assert project.base[:12] not in warnings[0] and project.landed[:12] not in warnings[0]
+    else:
+        assert warnings == []
+    assert rev_lists == [(f"{project.base}..{project.landed}",)]
+
+
 @pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
 def test_reports_failed_setup_and_unrun_command(project, machine):
     project_toml(
@@ -567,6 +669,29 @@ def test_refuses_unavailable_endpoints(project, changes, expected):
         changes = {"project": str(project.repo / changes["project"])}
     assert project.ledger.update_run(AWAITING, **changes)
     assert_refused(project, (AWAITING, "--run", "check"), expected)
+
+
+@pytest.mark.parametrize("diverged", [False, True])
+@pytest.mark.usefixtures("forbid_worktrees")
+def test_refuses_when_base_is_not_an_ancestor_of_head(project, diverged):
+    newer_base = project.landed
+    if diverged:
+        newer_base = git(
+            project.repo,
+            "commit-tree",
+            f"{project.base}^{{tree}}",
+            "-p",
+            project.base,
+            "-m",
+            "diverged",
+        )
+    assert project.ledger.update_run(AWAITING, base_commit=newer_base)
+    assert_refused(
+        project,
+        (AWAITING, "--run", "check"),
+        f"base commit {newer_base} is not an ancestor of head {project.head}; "
+        "the run is being reworked or its base has moved",
+    )
 
 
 @pytest.mark.usefixtures("forbid_worktrees")

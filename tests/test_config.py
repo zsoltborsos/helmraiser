@@ -73,6 +73,7 @@ class TestLoadConfig:
         assert config["profiles"] == isolated_config.DEFAULT_PROFILES
         written = json.loads(isolated_config.CONFIG_FILE.read_text())
         for value in (config, written):
+            assert value["run_cost_ceiling_usd"] == 50.0
             assert not any(p.get("model") for p in value["profiles"].values())
             assert value["routing"]["scout"]["model"] is None
             assert value["routing"]["scout"]["triage"] is False
@@ -107,6 +108,31 @@ class TestLoadConfig:
         assert isolated_config.CONFIG_FILE.exists()
         assert config["subscriptions"] == {}
         assert json.loads(isolated_config.CONFIG_FILE.read_text())["subscriptions"] == {}
+
+    @pytest.mark.parametrize(
+        "data, expected",
+        [({}, 50.0), ({"run_cost_ceiling_usd": 12}, 12), ({"run_cost_ceiling_usd": 0.25}, 0.25)],
+    )
+    def test_loads_run_cost_ceiling_without_rewriting_config(self, isolated_config, data, expected):
+        path = isolated_config.CONFIG_FILE
+        original = json.dumps(data)
+        path.write_text(original)
+        assert isolated_config.load_config()["run_cost_ceiling_usd"] == expected
+        assert path.read_text() == original
+
+    @pytest.mark.parametrize(
+        "invalid",
+        [0, -1, True, False, "50", None, float("nan"), float("inf"), -float("inf"), 10**400],
+    )
+    def test_refuses_invalid_run_cost_ceiling(self, isolated_config, invalid):
+        path = isolated_config.CONFIG_FILE
+        original = json.dumps({"run_cost_ceiling_usd": invalid})
+        path.write_text(original)
+        with pytest.raises(
+            ValueError, match=r"^run_cost_ceiling_usd must be a finite positive number$"
+        ):
+            isolated_config.load_config()
+        assert path.read_text() == original
 
     @pytest.mark.parametrize(
         "scout, expected", [({}, False), ({"triage": True}, True), ({"triage": False}, False)]

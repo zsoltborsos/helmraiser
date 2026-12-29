@@ -8,6 +8,7 @@ import json
 import math
 import os
 import stat
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,6 +35,8 @@ DEFAULT_BUDGET: dict[str, Any] = {
     "max_minutes": 90,
     "max_iterations": 4,
 }
+
+DEFAULT_RUN_COST_CEILING_USD = 50.0
 
 # OpenCode Go monthly dollar limits per model id (without provider or ``:thinking``).
 # ``deepseek-v4.1-flash`` was $60 during its promotion until 2026-09-27; the table
@@ -79,7 +82,7 @@ SUBSCRIPTION_TEMPLATES: dict[str, dict[str, Any]] = {
         "default_monthly_limit_usd": 15,
         "window_share": {"5h": 0.2, "week": 0.5, "month": 1.0},
         # Assumed Go spend of one run when deciding whether it may start (max_cost_usd
-        # covers the whole run, mostly codex review and fallback).
+        # estimates the whole run, including review and fallback).
         "projection_usd": 1.0,
         "week_reset": {"weekday": 0, "hour_utc": 0},
         "month_reset": {"day": 17, "hour_utc": 17},
@@ -137,6 +140,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Spec §0: model profiles, per-run budgets, pi invocation.
     "profiles": {name: dict(spec) for name, spec in DEFAULT_PROFILES.items()},
     "budget": dict(DEFAULT_BUDGET),
+    "run_cost_ceiling_usd": DEFAULT_RUN_COST_CEILING_USD,
     "subscriptions": {},
     "routing": copy.deepcopy(DEFAULT_ROUTING),
     "intake": {"avoid_models": []},
@@ -309,6 +313,13 @@ def load_config() -> dict[str, Any]:
 
     validate_run_limit(data["max_runs_per_project"])
     validate_run_limit(data["max_preflight_checks"], key="max_preflight_checks")
+    ceiling = data["run_cost_ceiling_usd"]
+    if (
+        isinstance(ceiling, bool)
+        or not isinstance(ceiling, (int, float))
+        or not 0 < ceiling <= sys.float_info.max
+    ):
+        raise ValueError("run_cost_ceiling_usd must be a finite positive number")
     return data
 
 

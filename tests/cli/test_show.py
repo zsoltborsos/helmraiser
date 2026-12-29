@@ -76,6 +76,7 @@ SHOW_KEYS = {
     "pending_approval",
     "approved_over_severe",
     "rework_rounds",
+    "reworks",
     "coordinator_reworks",
     "rethink_task",
     "landed_outside",
@@ -218,6 +219,7 @@ def test_a_fresh_failed_run_reports_its_state_and_limits(
         "pending_approval": None,
         "approved_over_severe": None,
         "rework_rounds": 0,
+        "reworks": [],
         "coordinator_reworks": 0,
         "rethink_task": False,
         "landed_outside": None,
@@ -310,6 +312,9 @@ def test_text_output_is_short_labelled_lines(ledger: Ledger, data_dir: Path, tmp
         line.startswith(("pr:", "pr_url", "stage", "pending_approval")) for line in lines
     )
     assert not any(line.startswith("hosts:") for line in lines)
+    assert not any(
+        line.startswith(("rework_rounds:", "coordinator_reworks:", "  round ")) for line in lines
+    )
     assert all(len(line) < 200 for line in lines)
 
 
@@ -409,6 +414,44 @@ def test_pair_show_reports_restored_verify_and_keeps_ordinary_failures(
 
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["pair"]["x"]["verify"] == "fail"
+
+
+def test_show_keeps_rework_notes_out_of_pair_view(ledger: Ledger, data_dir: Path, tmp_path: Path):
+    project = tmp_path / "project"
+    x, y = RUN_ID, "0123abcd-0000-4000-8000-000000000002"
+    task_id = seed(ledger, data_dir, project, run_id=x, status="awaiting_approval")
+    seed(ledger, data_dir, project, run_id=y)
+    experiment = ledger.start_experiment(
+        "e", {"A": {}, "B": {"models": {"implement": {"model": "prov/other"}}}}, quota_brake=0.85
+    )
+    pair_id = ledger.create_pair(experiment, task_id, "B", "A")
+    with ledger._write() as conn:
+        conn.execute("UPDATE pairs SET run_x = ?, run_y = ? WHERE id = ?", (x, y, pair_id))
+    ledger.set_pair_pick(pair_id, "X", decided_by="failure")
+    request = {
+        "round": 1,
+        "note": "Revisit the edge case from the first review.",
+        "findings": [],
+        "iterations_before": 1,
+        "iteration_allowance": 2,
+        "extra_minutes": 20.0,
+    }
+    ledger.append_event(x, "helmraiser", "rework_requested", request)
+
+    result = show(task_id, "--json", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    pair = payload["pair"]
+    assert all("reworks" not in row for row in (payload, pair, pair["x"], pair["y"]))
+
+    result = show(task_id, data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    assert "round 1 note:" not in result.output
+    assert request["note"] not in result.output
+
+    result = show(x, "--json", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["reworks"] == [request]
 
 
 def test_show_reports_host_events_in_order(ledger: Ledger, data_dir: Path, tmp_path: Path):
@@ -829,6 +872,40 @@ def test_rework_tripwire_show(ledger, data_dir, tmp_path, requests, pending, cou
     assert any(line.startswith("next: reworked 2 times with feedback:") for line in lines) == (
         rethink and pending == "merge"
     )
+
+
+@pytest.mark.parametrize("status", ["awaiting_approval", "failed"])
+def test_show_rework_notes_in_ledger_order(ledger, data_dir, tmp_path, status):
+    seed(ledger, data_dir, tmp_path / "project", status=status)
+    requests = [
+        {
+            "round": n,
+            "note": f"café {n}\n\n  [bold]literal[/bold] 終わり {n}",
+            "findings": [],
+            "iterations_before": n,
+            "iteration_allowance": 2,
+            "extra_minutes": 20.0,
+        }
+        for n in (1, 2)
+    ]
+    for request in requests:
+        ledger.append_event(RUN_ID, "helmraiser", "rework_requested", request)
+
+    result = show(RUN_ID, "--json", data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["reworks"] == requests
+
+    result = show(RUN_ID, data_dir=data_dir)
+    assert result.exit_code == 0, result.output
+    expected = (
+        "rework_rounds: 2\n"
+        "coordinator_reworks: 2\n"
+        "  round 1 note:\n"
+        "café 1\n\n  [bold]literal[/bold] 終わり 1\n"
+        "  round 2 note:\n"
+        "café 2\n\n  [bold]literal[/bold] 終わり 2\n"
+    )
+    assert expected in result.output
 
 
 def test_a_running_run_counts_its_current_segment_of_minutes(

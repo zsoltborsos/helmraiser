@@ -1516,6 +1516,7 @@ def build_show(
             else None
         ),
         "rework_rounds": len(reworks),
+        "reworks": reworks,
         "coordinator_reworks": count,
         "rethink_task": count >= REWORK_TRIPWIRE,
         "landed_outside": (
@@ -1610,6 +1611,8 @@ def _print_show(data: dict[str, Any]) -> None:
     if data["rework_rounds"]:
         typer.echo(f"rework_rounds: {data['rework_rounds']}")
         typer.echo(f"coordinator_reworks: {data['coordinator_reworks']}")
+        for request in data["reworks"]:
+            typer.echo(f"  round {request['round']} note:\n{request['note']}")
     fixes = data["discarded_fixes"]
     for line in render_discarded_fixes(fixes):
         typer.echo(line)

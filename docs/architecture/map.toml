@@ -93,6 +93,7 @@ files = [
   "src/helmraiser/loop/__init__.py",
   "src/helmraiser/loop/abort.py",
   "src/helmraiser/loop/budget.py",
+  "src/helmraiser/loop/discarded_fixes.py",
   "src/helmraiser/loop/evidence.py",
   "src/helmraiser/loop/excerpt.py",
   "src/helmraiser/loop/hints.py",

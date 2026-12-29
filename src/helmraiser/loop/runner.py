@@ -61,6 +61,7 @@ from helmraiser.loop.budget import (
     unconsumed_rework,
 )
 from helmraiser.loop.delivery import open_pull_request, pr_body
+from helmraiser.loop.discarded_fixes import FixSaveError, save_discarded_fix
 from helmraiser.loop.evidence import EvidenceResult, run_evidence
 from helmraiser.loop.excerpt import DEFAULT_EXCERPT_CHARS, DEFAULT_EXCERPT_LINES, FailureReport
 from helmraiser.loop.experiments import RunArm, RunPair, apply_arm, arm_routing
@@ -1578,6 +1579,20 @@ class GovernedRun:
         evidence: list[EvidenceResult],
     ) -> bool:
         assert self.worktree is not None
+        payload: dict[str, Any] = {
+            "round": self.review_rounds,
+            "reason": reason,
+            "ref": None,
+            "commit": None,
+        }
+        try:
+            payload["ref"], payload["commit"] = save_discarded_fix(
+                self._git, self.worktree, self.run_id, self.review_rounds, commit
+            )
+        except FixSaveError as exc:
+            payload["save_error"] = str(exc)
+        except Exception as exc:
+            payload["save_error"] = f"snapshot failed ({type(exc).__name__})"
         self._git("reset", "--hard", commit)
         self._git("clean", "-fd")
         self.head_commit = commit
@@ -1590,11 +1605,7 @@ class GovernedRun:
             # A streaming budget stop uses the abort machinery to terminate pi, but
             # abandoning this optional round must not turn the governed run into aborted.
             self.state.update_run_status(self.run_id, "running")
-        self._event(
-            "review_round_abandoned",
-            {"round": self.review_rounds, "reason": reason},
-            stage="implement",
-        )
+        self._event("review_round_abandoned", payload, stage="implement")
         return False
 
     # ── steps 0–4 ───────────────────────────────────────────────────────

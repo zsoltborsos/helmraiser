@@ -99,7 +99,10 @@ current. Tasks in [TASKS.md](../../TASKS.md) cite it.
 - **Budget per opted-in project:** at most 5 automatically queued tasks and $15 of run cost
   in a rolling 7 days. Run cost includes reworks and retries of those runs; triage and scout
   costs are reported but not counted; tasks a person queues never count. When the budget is
-  spent the project is report-only until the window moves on. Both numbers are configuration.
+  spent the project is report-only until the window moves on. The weekly cost decides only
+  whether another automatic task may be queued to start, not whether a running task continues.
+  One run is bounded by active time, iterations and the run cost safety limit. Both weekly
+  numbers are configurable.
 - **One at a time.** A project gets no new automatic task while an earlier one is queued,
   running or waiting for approval, and automatic tasks run at low priority: they must not hold
   the slots of work a person asked for.

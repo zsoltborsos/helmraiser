@@ -52,6 +52,8 @@ If the user has the matching subscriptions, offer
 `"subscriptions": {"opencode-go": {}, "openai-codex": {}}` (only the names they use).
 Named entries opt into Helmraiser's known templates. Preserve existing subscription
 settings; the example's custom thresholds are not defaults to copy automatically.
+`run_cost_ceiling_usd` is a separate global safety setting (finite and positive, $50 by
+default). A task's `budget.max_cost_usd` is an estimate, not a spending limit.
 
 ## Apply agreed changes
 
@@ -75,15 +77,16 @@ changing unrelated system settings. Finish with configured models, backup locati
 
 Offer this check; execute only on the user's request and explicit consent to spend.
 Explain first: one small run on their implement and review models consumes subscription
-allowance or billed usage, with possible retries/fallback. Give an estimate and agree a
-small budget using available pricing; disclose unknown pricing rather than inventing
-an exact charge. Keep the user's configured models.
+allowance or billed usage, with possible retries/fallback. Agree a small whole-run cost
+estimate using available pricing; disclose unknown pricing rather than inventing an exact
+charge. Going over the estimate does not stop the check. Keep the user's configured models.
 
 Use an agent-created scratch git repository with an initial commit and a tiny task,
 such as creating a one-line text file. Read the clone's task-format documentation to
 supply a complete deterministic acceptance block (verify the exact file content),
 explicit `plan: false`, `policy: review`, `delivery: merge`, narrowly declared paths,
-and the agreed small budget. Valid acceptance avoids an intake model call.
+and a budget with the agreed cost estimate and short time and iteration limits. Valid
+acceptance avoids an intake model call.
 
 Register with `helmraiser add`, queue with `helmraiser intake --yes`, then execute with
 `helmraiser work --once`. Use an isolated `--data-dir <scratch-data>` consistently on

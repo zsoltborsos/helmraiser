@@ -32,7 +32,8 @@ write a task → intake → queue → worktree → implement → verify → evid
   optional evidence commands. Intake validates it and can help propose it with a model.
   A complete hand-written block needs no intake-model call.
 - **Bounded implementation.** Failed checks go back to the implementer; a fallback
-  model can take over. Cost, active time and iterations have configurable budgets.
+  model can take over. The task budget limits active time and iterations and estimates
+  the cost of the whole run. A separate global cost safety limit defaults to $50.
 - **Owner-controlled delivery.** `review` waits for approval; `approve-plan-first`
   also waits before implementation. Opt-in `auto` requires process isolation,
   evidence and a passing review. A reviewer cannot grant merge authority by itself.

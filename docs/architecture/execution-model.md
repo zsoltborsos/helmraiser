@@ -97,10 +97,15 @@ branch, and marks the run failed.
 
 ## Failure handling inside a run
 
+`budget.max_cost_usd` estimates the whole run; it does not stop work. The separate
+[global safety limit](../reference.md#model-profiles-and-budgets) applies from the
+start or the latest retry or rework. Review sessions are exempt from cost stops,
+but their usage still counts.
+
 | Condition | Result |
 |-----------|--------|
 | verify still failing after all iterations (and escalation) | `failed`, `verify_exhausted` |
-| cost / time / iteration cap (checked before each spawn and at each streamed `message_end`) | `failed`, `budget:<kind>` |
+| run cost exceeds the safety threshold (also checked at streamed `message_end` in budget-enforced sessions), or the time or iteration limit stops implementation | `failed`, `budget:<cost\|time\|iterations>` |
 | provider or protocol error in an implement session | retried as the next iteration |
 | pi reports no readable usage on an assistant message (`contract`), in any stage | `failed`, `pi_contract: …` at once (no retry, iteration or escalation), and the queue pauses until `helmraiser queue resume` |
 | provider quota / rate error in implement | hold that provider for 30 min and immediately escalate to an unheld fallback on another provider; without one, run `failed` (`quota: …`) |
@@ -121,7 +126,7 @@ branch, and marks the run failed.
 | Parsed review with findings and at least one of: a severe finding, an `uncertain` or forced verdict, or an explicitly unmet evidence check | Send all findings to the current implement model unless the first pool fallback rule applies. Fix and verify; if verify passes, collect evidence and review again. `review_feedback_rounds` bounds these rounds (`0` disables feedback). |
 | First feedback round for a pool-selected run that has not escalated and has a different fallback | Use the fallback in a fresh session. The same round limit and parsed-review-with-findings requirement apply. The ordinary triggers still qualify, and `fix_minor` also lets minor-only findings qualify when enabled. Send all findings. |
 | Severe findings remain in a parsed review | With feedback enabled, a different fallback available, iterations left, no prior escalation, and no abandoned round, the run may escalate once to a fresh fallback round. |
-| review fix/fallback round cannot verify or exceeds budget | reset to the reviewed commit and decide policy using that review; run failure reason remains empty |
+| optional review fix/fallback round cannot verify or hits a budget stop (including the cost safety limit) | reset to the reviewed commit and decide policy using that review; run failure reason remains empty |
 | evidence check not met on a `pass` verdict | verdict downgraded to `concerns` |
 | local finalization refused (dirty / moved primary checkout) | `awaiting_approval`, `finalize_refused: …` |
 | PR delivery push or `gh pr create` failed | `awaiting_approval`, `finalize_refused: …` |
@@ -278,6 +283,6 @@ Steering is not yet available.
 `pi/events.py` classifies the session end (`quota`, `provider`,
 `protocol`, `contract`, `timeout`, `aborted`) and accumulates usage and cost. A session that would
 otherwise succeed fails as `contract` when any assistant message lacks readable usage
-(numeric `input`, `output` and `cost.total`), so budget caps never count unreadable usage
-as $0. Helmraiser runs whatever pi is installed, with no supported range; the pi version is
+(numeric `input`, `output` and `cost.total`), so cost accounting and the safety limit
+never count unreadable usage as $0. Helmraiser runs whatever pi is installed, with no supported range; the pi version is
 stored on every run.

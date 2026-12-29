@@ -245,8 +245,13 @@ profiles for that project's tasks, and a task's `models:` overrides both.
 _Avoid_: Model config, agent profile
 
 **Budget**:
-The limits on one run's cost, time and iterations.
+A whole-run cost estimate, including reviews and fixes, and limits on active time and
+iterations. The estimate is not the run cost safety limit.
 _Avoid_: Caps, quota
+
+**Run cost safety limit**:
+The global allowance for one run's cost since its start or latest retry or rework.
+_Avoid_: Cost estimate, task cost cap
 
 **Ledger**:
 The central record of every task, run and event, which all status and decisions are read

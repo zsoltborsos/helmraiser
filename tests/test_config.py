@@ -55,6 +55,7 @@ def test_example_config_loads_as_is(isolated_config):
     expected = json.loads(original)
     loaded = isolated_config.load_config()
     assert loaded["profiles"] == expected["profiles"]
+    assert loaded["run_cost_ceiling_usd"] == expected["run_cost_ceiling_usd"] == 50.0
     assert loaded["routing"]["scout"]["model"] == expected["routing"]["scout"]["model"]
     assert loaded["_comment"] == expected["_comment"]
     assert loaded["subscriptions"]["opencode-go"]["warn_at"] == 0.6

@@ -681,7 +681,7 @@ helmraiser approve <run> --decline --note "…"  # say no to the paths and resum
 helmraiser reject <run> --note "wrong approach"  # worktree + metadata removed; branch kept
 helmraiser rework <run> --note "fix the minor findings"  # same worktree, worker implements again
 helmraiser rework <run> --rebase  # the worker integrates the moved base and re-verifies
-helmraiser retry <run>       # fix the task file (or raise its budget), re-verify; without committed work, restart
+helmraiser retry <run>       # fix the task or leave it unchanged after a cost stop; re-verify or restart
 helmraiser retry <run> --implement  # …or implement from its last verify failure, or continue after a budget stop; same restart without work
 helmraiser retry <run> --adopt-base # record a host rebase onto the run's base branch, then retry
 helmraiser record-landed <run> --commit <rev> --note "…"  # a failed run whose branch was merged by hand: record it landed, release its dependents
@@ -765,7 +765,8 @@ When frontmatter supplies `size`, the task section shows `Task size: S` (or the 
 value) before the task body; without size, no line is added. Proposed budgets for size S
 should be $3, 60 minutes and 3 iterations; for M, $6, 120 minutes and
 4 iterations. For L or unknown size, size the budget to the work. Preserve an existing
-budget. These are instructions to the intake model, not validated limits.
+budget. `max_cost_usd` estimates the whole run, including reviews and fixes; going over it
+stops nothing. These figures are guidance for the intake model, not validated sizes.
 Owner-maintained project notes take precedence over this general guidance for verify and evidence steps, budgets and timeouts.
 
 The intake model's pi session (tools `read`, `grep`, `find`, `ls`, in the primary
@@ -1633,7 +1634,7 @@ punctuation-only input prints an empty line. Leave `test_slug.py` unchanged.
 | `verify` | to queue | List of `{name, run, timeout, sandbox, red_on_base, red_output}` (`red_on_base` is an optional boolean, default false; optional `red_output` must be a non-whitespace string and is allowed only with `red_on_base: true`; timeout defaults to 300 s); a bare string is also accepted. See [Project verify steps](#project-verify-steps) for additional steps. |
 | `evidence` | for `auto` | List of `{name, run, artifacts, criteria, timeout, sandbox, red_on_base, red_output}` (`red_on_base` is an optional boolean, default false; optional `red_output` must be a non-whitespace string and is allowed only with `red_on_base: true`; timeout defaults to 600 s); commands write into `$HELMRAISER_EVIDENCE_DIR`. Both red fields affect base acceptance checks only, never implementation-run success criteria (also true for verify) |
 | `models` | no | Per-task profile override, e.g. `implement: provider/id:thinking`; overrides the project's `[models]` and the config's `profiles` |
-| `budget` | no | Per-task override of `max_cost_usd`, `max_minutes`, `max_iterations` |
+| `budget` | no | Per-task override of the whole-run cost estimate (`max_cost_usd`) and active time and iteration limits (`max_minutes`, `max_iterations`) |
 | `setup` | no | Shell command run in the fresh worktree; a retry restart re-runs it unless the same command's latest attempt passed |
 | `env` | no | `KEY: value` for every pi session and verify/evidence command |
 | `tags` | no | Free-form |
@@ -1650,7 +1651,8 @@ Intake adds a note (`notes` in `--json`), never an error, for each existing proj
 file with an extension that a verify command names outside `paths`: `verify runs X,
 which is outside paths: add it if the change needs to edit it`.
 Intake also adds an advisory note (`notes` in `--json`), never an error, when
-`budget.max_cost_usd` is $20 or more, suggesting smaller tasks linked with `depends_on`.
+the cost estimate (`budget.max_cost_usd`) is $20 or more, suggesting smaller tasks linked
+with `depends_on`.
 Intake also adds one note listing tracked files and directories named in the body
 that `paths` does not cover. Fenced code blocks count; URLs do not. The appended
 `## Project notes (` section through EOF is excluded. A standalone `Evidence:` line
@@ -2008,6 +2010,7 @@ whole nested dictionaries.
   "budget": {
     "max_cost_usd": 5.0, "max_minutes": 90, "max_iterations": 4
   },
+  "run_cost_ceiling_usd": 50.0,
   "subscriptions": {
     "opencode-go": {},
     "openai-codex": {}
@@ -2151,14 +2154,27 @@ whole nested dictionaries.
   `helmraiser: iteration 2 of <task>` (also `review feedback …` and `partial work of …`).
   When most of the last 20 non-merge subjects at the run's base commit are Conventional
   Commits (`type(scope)!: subject`), the prefix is `chore(helmraiser): ` instead.
-- **Per-run caps.** Cost, wall time and iterations are checked before each spawn. Cost
-  is also checked while pi streams, at each `message_end`. A breach fails the run with
-  `budget:<cost|time|iterations>`; the `budget_exceeded` event of an iterations stop also
-  has `iterations` (used), `limit` and `limit_source`: `max_iterations`, or
-  `rework_allowance` when a rework's allowance ran out first (`helmraiser show <run>` reports
-  the same figures for any run, see [Showing one run](#showing-one-run)). Review sessions receive at least
-  `review_min_minutes` (10 by default), even when less run time remains; they may exceed
-  the run's wall-time cap by that allowance.
+- **Cost estimate.** `budget.max_cost_usd` estimates the entire run, including reviews
+  and fixes. Admission still uses it for the subscription projection below. Going over
+  the estimate never stops a run.
+- **Run cost safety limit.** `run_cost_ceiling_usd` defaults to $50 and must be a finite,
+  positive number. Set it at the top level of the global config only, not in a task or
+  `project.toml`. It counts spend since the start or the latest accepted `rework` or
+  `retry`. The hand-back records the baseline in the ledger without changing lifetime
+  cost or token totals. Plan and scope decisions and quota parks do not reset it.
+  Historical hand-backs without a recorded reset count from zero.
+- **Enforcement.** Cost, active time and iterations are checked in the implement loop.
+  Cost is also checked at each streamed `message_end` in budget-enforced sessions.
+  Exactly at the cost safety limit is allowed; going over stops the session and fails
+  the run with `budget:cost`. Uncommitted work is kept for retry. A cost stop during an
+  optional review fix instead rolls back that round and uses the existing review for
+  the policy decision. The reviewer itself is not stopped by the cost safety limit,
+  but its spend still counts. Review sessions receive at least `review_min_minutes`
+  (10 by default), even when less run time remains.
+  Time and iteration stops still use `budget:time` and `budget:iterations`. For an
+  iteration stop, `budget_exceeded` includes `iterations` (used), `limit` and
+  `limit_source`: `max_iterations`, or `rework_allowance` when a rework's allowance
+  ran out first. See [Showing one run](#showing-one-run) for these figures.
 - **Subscription usage.** Metering is opt-in: only providers named under
   `subscriptions` are metered or fetched live. Providers with a limits table are
   metered per window from the ledger; live-only subscriptions use live readings. Each model's spend counts against its own monthly limit, so
@@ -2171,7 +2187,7 @@ whole nested dictionaries.
   whose implement, fallback or review model is on that subscription when any window's
   usage plus the task's projected usage (`min(max_cost_usd, projection_usd) / (limit of
   its implement model * share)`; `projection_usd` defaults to $1, because `max_cost_usd`
-  caps the whole run, mostly codex review and fallback) would reach `stop_at`, and
+  estimates the whole run, including codex review and fallback) would reach `stop_at`, and
   continues with the next task. Such a task is held until the window resets. A task
   whose projected usage *alone* reaches `stop_at` in some window can never start: the
   skip reason is `never_startable:<provider>:<window>` and the log says `will never
@@ -3752,9 +3768,9 @@ run by start time, breaking ties by run ID, even when the task is queued again. 
 with no runs fails immediately. Unknown or ambiguous references fail with exit 1 and
 name the accepted forms; `--json` returns `{"error": "…"}`.
 
-`show` reads the ledger and the run's own task snapshot (`task.md` in its run directory,
-else the ledger's copy: never the task file, which may have changed) and writes nothing
-but the mark of `--reveal`.
+`show` reads global config, the ledger and the run's own task snapshot (`task.md` in its
+run directory, else the ledger's copy: never the task file, which may have changed).
+It writes nothing but the mark of `--reveal`.
 Human output begins with `pr: <url>` when available; JSON keeps the unchanged `pr_url`
 field. PR approval also ends its human output with the bare URL, so
 `helmraiser approve <run> | tail -1` returns it (approval JSON is unchanged).
@@ -3764,9 +3780,9 @@ when there is any rework history and a `next:` rethink hint when the run is at t
 tripwire and awaiting merge approval. The limits follow:
 
 ```
-iterations: 8 of 8 (rework_allowance)
-cost_usd: 1.5000 of 7.2222
-minutes: 12.0 of 53.3
+iterations: 3 of 4 (max_iterations)
+cost_usd: 4.1200 (estimate 3.0000, stops at 50.0000)
+minutes: 12.0 of 90.0
 ```
 
 `--json` prints one flat object. `worktree_exists` is true when `worktree_path` is a
@@ -3789,7 +3805,10 @@ latest rework: `{result, step, error, at}`, with `result` `merged`, `failed` or 
 `last_land: merged (<at>)` or `last_land: failed at sync: <error> (<at>)`.
 `review` is the run's last `review_verdict` event as `{verdict, findings}` (findings as the
 reviewer recorded them, `[]` when none), or null before a review; it is JSON only.
-`warnings` lists why a limit is unknown: an unreadable snapshot leaves each `limit` null.
+`warnings` explains unknown values. An unreadable task snapshot leaves the cost estimate
+and the time and iteration limits null, but the cost safety threshold is still known.
+An unreadable or invalid global config leaves the estimate and all limits null. Text
+shows `unknown` for those values.
 `hosts` reports [remote batches and local fallbacks](#batch-placement-and-results).
 `verify_steps` is the ordered list of `{name, source}` objects (`source` is `task` or
 `project`) recorded in the latest `run_start` event. It lists the steps selected at start,
@@ -3801,7 +3820,7 @@ The list is also visible in a blinded single-run view.
 | `limits` key | `used` | `limit` |
 |--------------|--------|---------|
 | `iterations` | Iterations recorded for the run | The ceiling the runner enforces on the run's latest segment, or on its next one after a hand-back, with `limit_source`: `rework_allowance` is a rework's `iterations_before` plus its allowance, from its hand-back to the end of the segment that took it up; anything else, a budget retry's cumulative count included, is `max_iterations` |
-| `cost_usd` | The run's cost, to four decimal places | `max_cost_usd` plus every rework's extra cost |
+| `cost_usd` | Lifetime cost, rounded to four decimal places | Current lifetime safety threshold: `run_cost_ceiling_usd` plus the cost recorded at the latest retry or rework, or plus zero without a reset; rounded to four decimal places. This object also has `estimate`: the snapshot's `max_cost_usd`. |
 | `minutes` | Completed active minutes, plus the current segment while the run is `running` | `max_minutes` plus every rework's extra minutes |
 
 The remaining fields are `run_id`, `task_id`, `project`, `status`, `stage`,
@@ -4639,7 +4658,7 @@ hold lasts until its deadline or until `helmraiser caps release <provider>` remo
 saved review inputs, or from verify if an evidence result is missing or duplicate step names
 make the saved results ambiguous. It also resumes from verify if the worktree's HEAD changed
 while parked or it has uncommitted changes. The time spent waiting does not count against the
-run's active budget.
+run's active budget, and resuming from a park does not reset the cost safety allowance.
 The parked run still occupies a project slot: with the default `max_runs_per_project: 1`
 the project's queue stays held until the run can continue.
 
@@ -4681,7 +4700,7 @@ step was wrong, while the implementation may be fine. It also takes a `budget:�
 `services: …` failure, which resumes at `verify` where the services start again when the
 run has commits. A `setup: …` failure is also
 retryable, but only when nothing was committed (see [Restarting without commits](#restarting-without-commits)).
-Fix the task file first; `retry` then:
+Fix the task file if needed; a cost stop alone does not require an edit. `retry` then:
 
 - refuses a run that is not `failed`, one that failed for another reason, one whose task
   has been queued or run again since (only the task's latest run, while the task is
@@ -4694,7 +4713,8 @@ Fix the task file first; `retry` then:
   with it, so a corrected `verify` or `evidence` block takes effect;
 - hands the run back to the worker at stage `verify`, except for a restart at `start`
   when there are no commits and the worktree is clean (or the failure was in setup or
-  starting the services).
+  starting the services). Either form of retry starts a fresh cost safety allowance;
+  cost and token totals continue to accumulate on the same run.
 
 For an ordinary retry, the worker then commits any uncommitted changes in the worktree
 (`helmraiser: uncommitted work of <id> (retry)`, with the `chore(helmraiser):` prefix
@@ -4724,10 +4744,9 @@ uncommitted changes kept:
   verify results as a normal failed iteration's feedback: each failed step's excerpt
   and the path of its full log;
 - iterations get a fresh budget: the implement model has the task's `max_iterations`
-  again (the ledger's iteration numbers carry on), and the time budget restarts, as
-  for any resumed run, which counts active time only. The cost cap does not restart:
-  the run's cost so far counts against `max_cost_usd`. A run that has had a budget retry
-  gets none of this: only what remains;
+  again (the ledger's iteration numbers carry on), and the active time budget restarts.
+  A run that has had a budget retry only gets the time and iterations that remain;
+  the cost safety allowance starts fresh either way;
 - the escalation ladder starts again: the implement model first, then the fallback
   with half the iterations, even when the failed run had already escalated;
 - evidence, the review, the review-feedback round and the merge decision follow as
@@ -4742,29 +4761,29 @@ tip that is not an ancestor of the worktree's `HEAD`, or an unchanged recorded b
 
 #### Retrying after a budget failure
 
-A `budget:cost`, `budget:time` or `budget:iterations` failure can be retried once the
-task file leaves room on all three caps, so that the retry cannot fail straight away on
-another one. A budget is cumulative across a budget retry, never refreshed:
-`max_iterations: 12` means 12 in all, not 12 more. `retry` compares the file with what
-the run has used and, without room, exits 2 before writing anything, naming what was
-used, the limit and the file to edit:
+A `budget:cost`, `budget:time` or `budget:iterations` failure can be retried if the task
+file leaves room for both iterations and active time. `max_iterations: 12` means 12 in
+all, not 12 more. `retry` compares the file with what the run has used and, without room,
+exits 2 before replacing its snapshot, naming what was used, the limit and the file to edit:
 
 - `max_iterations` must exceed the run's iterations so far;
-- `max_cost_usd`, plus the extra cost of its reworks, must exceed the run's cost so far;
 - `max_minutes`, plus the extra minutes of its reworks, must exceed its cumulative active
   minutes.
 
-The run then has what remains, from that retry on, in every later resume of the run
-(another retry, a plan or scope approval): its `run_resume` event records
-`"budget_retry": true`, and the implementer's directives state the remaining minutes and
-cost. Only a later rework has its own iteration allowance. The approval policy does not
+No cost edit is needed. The retry can spend the full global safety allowance again,
+regardless of the estimate or how much the run has already spent.
+
+Time and iterations remain cumulative in later resumes, including a plan or scope
+approval. The `run_resume` event records `"budget_retry": true`, and the implementer's
+directives state the remaining minutes and iterations. Only a later rework has its own
+iteration allowance. The approval policy does not
 change. The plain form verifies, collects evidence and reviews the branch without an
 implement session. Work the stopped session left uncommitted is committed first, in both
 forms (`… uncommitted work of <id> (retry)`), so the branch is what gets verified and
 reviewed. `--implement` needs no failed verify result: without one, the prompt asks the
 implementer to compare the branch with the task and finish what is missing, and if that
 first session changes nothing, Helmraiser verifies the branch as it stands. A run with no
-commits and a clean worktree restarts, with the budgets still cumulative.
+commits and a clean worktree restarts with time and iterations still cumulative.
 
 #### Restarting without commits
 
@@ -4796,9 +4815,9 @@ and ledger history at `start`, in this order:
 The worker does not repeat preflight, worktree creation, materialisation or base sync.
 The implement conversation stays in `<run-id>-implement`. Allowances are identical to
 `retry --implement`: fresh `max_iterations` on the implement model, continued ledger
-iteration numbers, restarted active time, cumulative cost against `max_cost_usd`, and
-a fresh escalation ladder even if the failed run had escalated. After a budget failure,
-iterations and active time stay cumulative too.
+iteration numbers, restarted active time, a fresh cost safety allowance, and a fresh
+escalation ladder even if the failed run had escalated. After a budget failure,
+iterations and active time stay cumulative.
 The `handed_back` and `run_resume` events include `"stage": "start"` and
 `"restarted_without_commits": true`; `run_resume` keeps `"from": "retry"`. Retry JSON
 includes that extra key only for this case. Text output also explains that the worker
@@ -4868,8 +4887,8 @@ One of
 ineligible states are refused (exit 2); missing
 worktree, branch or metadata is an operational error (exit 1). Valid notes are
 preserved verbatim. The request closes that approval as `rework` and atomically records
-`rework_requested` with the note, last review's findings, round and budget extension.
-It hands the same run back at `resuming` / `implement`, without spawning pi.
+`rework_requested` with the note, last review's findings, round and time and iteration
+allowances. It hands the same run back at `resuming` / `implement`, without spawning pi.
 
 At the second coordinator rework, Helmraiser advises rethinking the task at merge
 approval instead of recommending another rework: reject the run with a note, then
@@ -4958,13 +4977,13 @@ only a subsequent `approve` performs delivery. Failure follows the usual failure
 For original task iteration cap `N`, each accepted request grants `A = min(2, N)` new
 iterations beyond those already used. This is **one shared cap** across primary,
 fallback and in-run review fixes. Unused iterations from earlier rework
-requests do not carry forward. Each request adds `max_cost_usd × A/N` dollars and
-`max_minutes × A/N` minutes (fractional minutes are not rounded up). After `R` requests,
-cumulative cost/minute caps equal the original task caps multiplied by `1 + R × A/N`.
-Prior cost and completed active-run minutes count; approval and worker-queue waits do
-not. The reviewer retains its timeout floor and exemption from implement-budget
-termination, while its usage still accumulates. Later resumes retain these recorded
-extensions without granting another one.
+requests do not carry forward. Each request adds `max_minutes × A/N` minutes (fractional
+minutes are not rounded up). Completed active-run minutes count; approval and worker-queue
+waits do not. Each accepted rework starts a fresh global cost safety allowance at the
+recorded lifetime cost. New requests grant no extra dollars; any extra dollars recorded
+in historical requests are ignored. The reviewer retains its timeout floor and exemption
+from cost termination, while its usage still accumulates. Plan and scope decisions and
+quota resumes retain the recorded allowances without granting another one.
 
 `summary.md`, `report` and `status` show ordered rework rounds and full notes. Report
 JSON adds `rework_rounds` and `reworks` only for reworked entries. Reworked entries

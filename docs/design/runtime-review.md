@@ -39,8 +39,13 @@ tasks are in [TASKS.md](../../TASKS.md) and bugs in [known-issues.md](../known-i
 
 ### Budget and reworks
 
-- `budget.max_cost_usd` default raised from 5 to 15 (config, 2026-12-17). The cap still stops
-  a run; it is a backstop, and the spend is measured in `stats`.
+- **2026-12-17:** `budget.max_cost_usd` was raised from 5 to 15 in config. At the time,
+  the cap still stopped a run; it was a backstop, and spend was measured in `stats`.
+- **2026-12-29 (supersedes the cost cap):** `budget.max_cost_usd` estimates the whole run,
+  including reviews and fixes. It still feeds admission, but exceeding it stops nothing.
+  A global `run_cost_ceiling_usd` (default $50) stops runaway work, counting from the start
+  or latest retry or rework. Review remains exempt, and its cost still counts. Plan and
+  scope decisions and quota parks do not reset the allowance.
 - **Rework tripwire:** after a run's second coordinator rework (a rework with a note, not a
   rebase), the next step printed for it says to rethink or rewrite the task rather than rework
   again, and `stats` counts such runs.

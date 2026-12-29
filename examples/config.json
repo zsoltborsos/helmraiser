@@ -9,6 +9,7 @@
     "scout": {"model": "opencode-go/deepseek-v4.1-flash", "thinking": "high"},
     "judge": {"model": "openai-codex/gpt-6.3-astra", "thinking": "high"}
   },
+  "run_cost_ceiling_usd": 50.0,
   "routing": {
     "scout": {"model": "openai-codex/gpt-6.2-sol:high"}
   },

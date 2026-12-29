@@ -173,7 +173,9 @@ PR delivery removes the worktree and records delivery before the PR merges.
 While the PR remains OPEN, `helmraiser rework <run> --note '<feedback>'` restores
 its worktree and hands the same run back for implementation and governed checks;
 subsequent approval updates the original PR. Closed or merged PRs cannot be
-reworked. Plan/scope approvals instead resume work.
+reworked. Rework and retry start a fresh cost safety allowance without clearing recorded
+spend. Plan and scope approvals resume work without resetting it. After `budget:cost`,
+retry with the same estimate if active time and iterations still have room.
 When only the base moved, a PR run needs no rework first: `helmraiser land <run>` merges
 the moved base itself, also for a reworked run whose PR is still open (plain `approve`
 refuses that one). Use `helmraiser rework <run> --rebase` with no `--note` when `land`
@@ -230,6 +232,9 @@ See [Isolation](../../docs/reference.md#isolation),
   for attention by default; use `--until end` for terminal completion.
   See [Showing one run](../../docs/reference.md#showing-one-run) and
   [Waiting for a run](../../docs/reference.md#waiting-for-a-run).
+- In `show --json`, `limits.cost_usd` has `used` (lifetime spend), `estimate` (whole-run
+  task estimate), and `limit` (the lifetime threshold above which the safety stop fires).
+  A run can go over its estimate without stopping.
 - Read the PR URL from `helmraiser show <run> --json`, field `pr_url`, rather than
   scraping human output: JSON is the machine interface.
 - Before consuming `status --json`, read [Status contract](../../docs/reference.md#status-contract).
@@ -238,8 +243,8 @@ See [Isolation](../../docs/reference.md#isolation),
 
 ## 11. Keep tasks small
 
-If a task needs a budget of $20 or more, split it into smaller tasks linked with
-`depends_on`, each with its own acceptance block. Intake’s large-budget note is
+If a task is estimated at $20 or more, split it into smaller tasks linked with
+`depends_on`, each with its own acceptance block. Intake’s split advice is
 advisory, not a queueing error.
 
 How to split:

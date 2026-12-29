@@ -12,6 +12,7 @@ from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from helmraiser.loop.discarded_fixes import FIX_GIT_NO_HOOKS
 from helmraiser.loop.preflight import (
     PreflightError,
     command_steps,
@@ -139,6 +140,19 @@ def _read_local_file(source: str) -> bytes:
 
 
 def _prepare_files(repo: Path, base: str, head: str, files: Sequence[str]) -> list[_OverlayFile]:
+    if not files:
+        return []
+    try:
+        sparse = _git(
+            repo, "config", "--type=bool", "--default=false", "--get", "core.sparseCheckout"
+        )
+    except (_GitError, OSError) as exc:
+        raise ProbeValidationError(f"could not check sparse checkout for --file: {exc}") from exc
+    if sparse.strip() == b"true":
+        raise ProbeValidationError(
+            "--file is not supported with sparse checkout; added files may be omitted"
+        )
+
     sources: dict[PurePosixPath, str | None] = {}
     for raw in files:
         destination, equals, local = raw.partition("=")
@@ -184,6 +198,13 @@ def _prepare_files(repo: Path, base: str, head: str, files: Sequence[str]) -> li
                     raise ProbeValidationError(f"--file {name!r} is not a regular file on head")
                 data = _git(repo, "cat-file", "blob", oid)
             else:
+                for side, ref in (("base", base), ("head", head)):
+                    attr = _git(repo, "check-attr", "-z", f"--source={ref}", "filter", "--", name)
+                    if attr.split(b"\0")[2] not in (b"unspecified", b"unset"):
+                        raise ProbeValidationError(
+                            f"--file destination {name!r} has a Git filter on {side}; "
+                            "checkout may change the supplied file"
+                        )
                 data = _read_local_file(source)
         except (_GitError, OSError) as exc:
             raise ProbeValidationError(f"could not read --file {name!r}: {exc}") from exc
@@ -203,8 +224,7 @@ def _overlay_commit(repo: Path, ref: str, files: Sequence[_OverlayFile]) -> str:
                 "core.splitIndex=false",
                 "-c",
                 "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
+                *FIX_GIT_NO_HOOKS,
                 *args,
                 env=env,
                 data=data,

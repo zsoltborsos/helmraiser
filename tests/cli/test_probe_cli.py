@@ -703,6 +703,36 @@ def test_refuses_missing_ledger(project, tmp_path):
     assert not absent.exists()
 
 
+@pytest.mark.usefixtures("forbid_worktrees")
+def test_refuses_file_overlay_in_sparse_checkout(project):
+    git(project.repo, "sparse-checkout", "set", "--no-cone", "/marker")
+    assert_refused(
+        project,
+        (AWAITING, "--run", "check", "--file", "marker"),
+        "--file is not supported with sparse checkout",
+    )
+
+
+@pytest.mark.parametrize("side", ["base", "head"])
+@pytest.mark.usefixtures("forbid_worktrees")
+def test_refuses_local_overlay_with_a_filter_in_either_commit(project, tmp_path, side):
+    attribute = {".gitattributes": "marker filter=example\n"}
+    base = commit(project.repo, **(attribute if side == "base" else {"unrelated": "base"}))
+    head = commit(
+        project.repo, **(attribute if side == "head" else {".gitattributes": "marker -filter\n"})
+    )
+    # The current checkout disagrees with whichever recorded commit applied the filter.
+    (project.repo / ".gitattributes").write_text("marker -filter\n")
+    assert project.ledger.update_run(AWAITING, base_commit=base, head_commit=head)
+    source = tmp_path / "source"
+    source.write_text("local content")
+    assert_refused(
+        project,
+        (AWAITING, "--run", "check", "--file", f"marker={source}"),
+        f"'marker' has a Git filter on {side}",
+    )
+
+
 @pytest.mark.parametrize(("files", "expected"), INVALID_FILES)
 @pytest.mark.usefixtures("forbid_worktrees", "invalid_file_sources")
 def test_refuses_invalid_file_arguments(project, files, expected):

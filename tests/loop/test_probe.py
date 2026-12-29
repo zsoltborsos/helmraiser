@@ -1,7 +1,9 @@
 """Probe uses real detached Git worktrees and the preflight execution path."""
 
 import os
+import shlex
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -160,14 +162,43 @@ def test_overlays_both_commits(tmp_project, tmp_path, config, monkeypatch):
     fallback = "bin/old"
     (repo / "bin").mkdir()
     (repo / fallback).touch(mode=0o755)
-    base = commit(repo, **{"marker": "base", spaced: "base copy"})
+    (repo / "demoted").touch(mode=0o755)
+    base = commit(
+        repo,
+        **{"marker": "base", spaced: "base copy", ".gitattributes": "demoted filter=example\n"},
+    )
     (repo / fallback).unlink()
     (repo / spaced).chmod(0o755)
-    head = commit(repo, **{"marker": "head", spaced: "head copy", "tests/new": "old"})
+    (repo / "demoted").chmod(0o644)
+    head = commit(
+        repo, **{"marker": "head", spaced: "head copy", "tests/new": "old", "demoted": "head text"}
+    )
     git(repo, "config", "commit.gpgSign", "true")
+    git(repo, "config", "--unset", "user.name")
+    git(repo, "config", "--unset", "user.email")
+    git(repo, "config", "user.useConfigOnly", "true")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    ident = subprocess.run(
+        ["git", "config", "--get-regexp", r"^user\.(name|email)$"],
+        cwd=repo,
+        capture_output=True,
+        check=False,
+    )
+    assert ident.returncode == 1 and not ident.stdout
     hook = repo / ".git/hooks/pre-commit"
     hook.write_text("#!/bin/sh\nexit 89\n")
     hook.chmod(0o755)
+    sentinel = tmp_path / "overlay-index-hook-ran"
+    config_hook = tmp_path / "index-hook"
+    config_hook.write_text(
+        '#!/bin/sh\ncase "$GIT_INDEX_FILE" in\n'
+        f"  *helmraiser-probe-index-*) touch {shlex.quote(str(sentinel))} ;;\n"
+        "esac\n"
+    )
+    config_hook.chmod(0o755)
+    git(repo, "config", "hook.probe-test.event", "post-index-change")
+    git(repo, "config", "hook.probe-test.command", shlex.quote(str(config_hook)))
     (repo / "staged").write_text("already staged")
     git(repo, "add", "staged")
     (repo / spaced).write_text("dirty checkout copy")
@@ -195,6 +226,7 @@ def test_overlays_both_commits(tmp_project, tmp_path, config, monkeypatch):
             fallback: (b"probe\0\xff\r\n", "100755"),
             "tests/new": (b"probe\0\xff\r\n", "100644"),
             ":(top)new": (b"probe\0\xff\r\n", "100644"),
+            "demoted": (b"head text", "100644"),
         }
         for path, (data, mode) in expected.items():
             assert (cwd / path).read_bytes() == data
@@ -217,15 +249,17 @@ def test_overlays_both_commits(tmp_project, tmp_path, config, monkeypatch):
             spaced,
             f"{fallback}=binary=source",
             ":(top)new=binary=source",
+            "demoted",
         ],
     )
 
     assert payload["ok"] is True
-    assert payload["files"] == ["tests/new", spaced, fallback, ":(top)new"]
+    assert payload["files"] == ["tests/new", spaced, fallback, ":(top)new", "demoted"]
     assert payload["base"]["commit"] == base
     assert payload["head"]["commit"] == head
     assert seen == [(base, "base"), (head, "head")]
     assert state() == before
+    assert not sentinel.exists()
 
 
 INVALID_FILES = [
@@ -235,6 +269,7 @@ INVALID_FILES = [
     (["dst/=local"], "dst/"),
     (["a/../dst=local"], "a/../dst"),
     (["x/.GiT/config=local"], "x/.GiT/config"),
+    ([".git/config=local"], "'.git/config'"),
     (["new=local", "./new=local"], "duplicate --file destination 'new'"),
     (["new/child=local", "new=local"], "overlapping --file destinations 'new' and 'new/child'"),
     (["base-dir=local"], "directory on base"),

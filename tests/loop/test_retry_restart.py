@@ -62,6 +62,7 @@ def test_restart_prompt_prepends_the_initial_prompt(make_task, approved):
 async def test_restart_runs_a_first_iteration_with_the_retry_allowances(
     make_task, make_run, ledger, config, data_dir, fallback_cost
 ):
+    config["run_cost_ceiling_usd"] = 1.0
     task = make_task(
         max_iterations=2,
         max_cost_usd=1,
@@ -98,7 +99,9 @@ async def test_restart_runs_a_first_iteration_with_the_retry_allowances(
     previous_events = ledger.events(first.run_id)
     previous_iterations = ledger.iterations(first.run_id)
     clock.advance(100000)
+    # Legacy retry hand-back: no reset event, so the cost limit counts from zero.
     assert ledger.hand_back(first.run_id, "start")
+    assert ledger.events(first.run_id, types=("run_cost_reset",)) == []
     adapter = ScriptedPiAdapter(
         {
             "implement": [

@@ -8,7 +8,7 @@ from html import escape
 from typing import Any
 from urllib.parse import urlsplit
 
-from helmraiser.loop.progress import _SCOUT_SOURCES, proved_line, structure_lines
+from helmraiser.loop.progress import _SCOUT_SOURCES, landed_cost_text, proved_line, structure_lines
 
 _STYLE = """
   :root {
@@ -267,7 +267,7 @@ def landed_item(run: dict[str, Any], *, pictures: bool = True) -> str:
         if run["files_changed"] is not None
         else "diff unavailable"
     )
-    details = _text(f"${run['cost_usd']:.4f} · Review rounds: {run['review_rounds']} · {diff}")
+    details = _text(f"{landed_cost_text(run)} · Review rounds: {run['review_rounds']} · {diff}")
     reason = text_with_inline_code(run["why"])
     why = f"<p>Why: {reason}</p>" if reason else ""
     pr = f" · PR: {_pr_link(run['pr_url'])}" if run["pr_url"] else ""

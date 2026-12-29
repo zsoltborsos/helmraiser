@@ -249,6 +249,20 @@ def test_progress_html_sections_and_content(report: dict[str, Any]) -> None:
     assert "<svg" not in html and "<table" not in html and '<p class="key">' not in html
 
 
+def test_progress_html_shows_the_estimate_in_landing_details(report: dict[str, Any]) -> None:
+    report["landed"][0]["estimate_usd"] = 3.0
+    report["landed"][1]["estimate_usd"] = None
+
+    html = render_progress_html(report)
+
+    scout, manual, *_ = re.findall(
+        r'<details class="run"><summary>(.*?)</summary>(.*?)</details>', html, re.S
+    )
+    assert scout[0] == '<b class="tag s">scout</b><span>Build progress</span><em>$0.20</em>'
+    assert "$0.2000 (estimated $3.00) · Review rounds: 2" in scout[1]
+    assert "$0.1000 · Review rounds: 1" in manual[1]
+
+
 def test_progress_html_automatic_work(report: dict[str, Any]) -> None:
     report["landed"].append(
         {**report["landed"][0], "source": "auto", "title": "Repair a test", "cost_usd": 0.3}

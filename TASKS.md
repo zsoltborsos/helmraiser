@@ -33,17 +33,6 @@ reviewed and lands as the README says.
 
 ## Cost and review fixes
 
-### T-82 Keep and show a discarded review fix
-- Status: doing
-- Updated: 2026-12-29
-- Summary: When an automatic fix for review findings is thrown away, the reviewing session sees that, why, and where the fix is.
-
-**Evidence:** [KI-10](docs/known-issues.md).
-
-**Acceptance:** an abandoned round's work, committed or not, is kept under a ref that outlives the
-worktree; `show`, the summary and `wait --json` name the round, the reason, the failing step and
-the ref; a fix round that never starts is recorded too.
-
 ## Models and routing
 
 ### T-3 Turn on the implementer pool

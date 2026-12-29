@@ -121,7 +121,7 @@ that waits for the exit, then starts. A code change on main already restarts the
 itself.
 
 ## KI-10 — An abandoned review-fix round throws its fix away
-- **Status:** open
+- **Status:** fixed
 - **Severity:** medium
 - **Discovered:** 2026-12-11
 - **Updated:** 2026-12-29
@@ -139,10 +139,14 @@ abandoned round, its fix commit and the failing step; (b) keep the fix under a r
 
 Counted on 2026-12-29: 75 of 583 fix rounds since late September were abandoned, 65 of them after a
 severe finding, and in 44 cases the run was later reworked. 54 stopped on `budget:cost` with run time
-left, 37 of those within a minute; 19 failed verify; 11 had a commit that was discarded. No command
-or report shows `review_round_abandoned`. Since 2026-12-29 the cost estimate no longer stops a round;
-only the time and iteration limits, the high cost safety limit or a failed verify do. T-82 will keep
-the fix and show it.
+left, 37 of those within a minute; 19 failed verify; 11 had a commit that was discarded. Since
+2026-12-29 the cost estimate no longer stops a round; only the time and iteration limits, the high
+cost safety limit or a failed verify do.
+
+Fixed on 2026-12-29 (`a00e543`): the round's work is kept under `refs/helmraiser/fixes/<run-id>/`, and
+`show`, `wait --json` and the run summary name the round, the reason, the failed steps and the ref. A
+round that never starts is shown too. (a), running a failing step again, was not done. One gap is
+left: if `git clean` hangs after a successful reset, the run fails and the kept ref is not shown.
 
 
 ## KI-11 — `test_retry_uses_remaining_timeout` is timing-flaky

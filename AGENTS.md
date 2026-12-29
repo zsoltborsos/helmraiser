@@ -62,7 +62,8 @@ the `Next free ID` and raise that line. An issue has `Status`, `Severity`, `Disc
 | `loop/batch_run.py` | Batch job execution, resumable result rows and per-call spend |
 | `loop/{verify,evidence,review,merge,delivery,budget,prompts,status,report,shell,excerpt,redact}.py` | Loop pieces |
 | `loop/reconcile.py`, `loop/model_report.py` | Closing ledger runs whose worker died; `report --models` efficiency view |
-| `loop/cleanup.py` | Failed/aborted worktree eligibility, safe removal and cleanup events; shared by `clean` and the worker sweep. Also removes a clean worktree when `record-landed` lands a run |
+| `loop/cleanup.py` | Failed/aborted worktree eligibility, safe removal and cleanup events; shared by `clean` and the worker sweep. Also removes a clean worktree when `record-landed` lands a run, and expired discarded-fix refs |
+| `loop/discarded_fixes.py` | Keeping the work of a discarded review fix round under a local ref, and listing it |
 | `loop/abort.py` | `AbortCoordinator`, `AbortResult`, and `abort_run`: exact-run abort through the project's lease |
 | `loop/hints.py` | Hints for known sandbox and environment failure signatures, for preflight and for failed verify / evidence steps |
 | `loop/services.py` | Project services (`[[services]]`): `docker run` on the host, readiness, cleanup by the `helmraiser.run` label |

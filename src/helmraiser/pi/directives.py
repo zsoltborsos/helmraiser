@@ -84,7 +84,7 @@ Never edit, create or delete files or change git state.
 {path_scope}Judge the diff against the task and acceptance block, and evidence against its criteria.
 Answer with a fenced JSON block as the LAST thing in your message:
 {{"verdict": "pass" | "concerns" | "uncertain",
- "findings": [{{"severity": "severe"|"minor", "file": "...", "line": 0, "note": "..."}}],
+ "findings": [{{"severity": "severe"|"minor", "file": "...", "line": 0, "note": "...", "origin": "regression"|"pre-existing"}}],
  "evidence_checks": [{{"name": "...", "meets_criteria": true|false|null, "note": "..."}}]}}
 Rules: "pass" only if no severe findings and every evidence check meets its criteria.
 {severity_rule}
@@ -363,7 +363,7 @@ def render_review_directives(
     project_notes: str | None = None,
     paths: tuple[str, ...] | None = None,
 ) -> str:
-    return REVIEW_TEMPLATE.format(
+    directives = REVIEW_TEMPLATE.format(
         run_id=run_id,
         title=title,
         worktree=worktree,
@@ -371,6 +371,7 @@ def render_review_directives(
         path_scope=_render_path_scope(paths, review=True),
         severity_rule=REVIEW_SEVERITY_RULE,
     )
+    return directives + "\n" + REVIEW_BASE_BEHAVIOUR
 
 
 def render_plan_directives(

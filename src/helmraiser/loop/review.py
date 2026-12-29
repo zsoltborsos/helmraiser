@@ -36,7 +36,7 @@ VERDICT_INSTRUCTION = (
 Answer with a fenced JSON block as the LAST thing in your message:
 ```json
 {"verdict": "pass" | "concerns" | "uncertain",
- "findings": [{"severity": "severe"|"minor", "file": "...", "line": 0, "note": "..."}],
+ "findings": [{"severity": "severe"|"minor", "file": "...", "line": 0, "note": "...", "origin": "regression"|"pre-existing"}],
  "evidence_checks": [{"name": "...", "meets_criteria": true|false|null, "note": "..."}]}
 ```
 Rules: "pass" only if no severe findings and every evidence check meets its criteria.

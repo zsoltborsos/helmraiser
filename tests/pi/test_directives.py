@@ -28,6 +28,20 @@ from tests.mocks.scripted_pi_adapter import ScriptedPiAdapter
 
 WORKTREE = Path("/srv/projects/example/.helmraiser/worktrees/rm-heartbeat-injection")
 TASK_PATH = Path("/home/user/.helmraiser/runs/3f2c1a9e-6b7d-4c1e-9a2b-1f0e8d7c6b5a/task.md")
+BASE_BEHAVIOUR_SECTION = """
+## Behaviour the base had
+
+When the diff moves, replaces or removes code, do this before the verdict:
+1. Read the old code (the removed lines, and the code around them) and list what it did, including what its callers and users relied on without the task saying so.
+2. For each item, find where the new code still does it. Behaviour that is gone or changed, and that the task did not ask to change, is a finding.
+Mark every finding "origin": "regression" when the base did not have the defect, or "pre-existing" when it did.
+"""
+ORIGIN_FIELD = ', "origin": "regression"|"pre-existing"'
+FINDINGS_SCHEMA = (
+    '"findings": [{"severity": "severe"|"minor", "file": "...", "line": 0, "note": "..."'
+    + ORIGIN_FIELD
+    + "}]"
+)
 
 
 def _implement(
@@ -212,7 +226,7 @@ def test_state_files_scope_exception_in_stage_directives():
                 "f37d0c14934769f31c4bc10b745eb2afa520db586430ea77fc9b89614b9fd6f8",
                 "3ef1b3a0fdfb04cbe1fd0a240f35447e6e3d7cfc900624fed606fbc9b22a6419",
                 "591c76283b7e53e6b92dd357854223ecd95834d4158feec5f37345e65f87b871",
-                "dc07d4bf640a235d660c9c45345b803ccb397004230e6e60a18f38e62ade81c6",
+                "b0835345be9fd7498cdddcc0533cfef3db4bb22f22af7aa97d0e8255b38286ff",
             ),
         ),
         (
@@ -221,7 +235,7 @@ def test_state_files_scope_exception_in_stage_directives():
                 "9d98e50a8e7415eaae4bfb45bb53ed33b6506f6ca16aa1d9ab7108f45a3086bc",
                 "f73b63ec238bc0d33d4bde739c9f5303bdc97117abcfb3aabf38c15392bcf724",
                 "43d83f3182854371ccb2debd243055e2c0047e56d363cb042e350dfe0dfe3fb7",
-                "c98b5091582ef2f555cb37d22e540134120cc73b51f2eeaa3d8668597b41d703",
+                "ca812a5c7acdeeb822d5400d13f4784c6b38b799d8ceb5037e832cab29021b55",
             ),
         ),
     ],
@@ -334,7 +348,9 @@ class TestReviewDirectives:
         assert "LAST thing in your message" in text
         assert '"pass" only if no severe findings' in text
         assert "run r1" in text and 'task "T"' in text
-        assert len(text.encode()) < 1536
+        assert FINDINGS_SCHEMA in text
+        assert text.endswith("\n" + BASE_BEHAVIOUR_SECTION)
+        assert len(text.encode()) - len(BASE_BEHAVIOUR_SECTION.encode()) - len(ORIGIN_FIELD) < 1536
 
 
 def test_severity_rule_in_review_directive():
@@ -373,6 +389,7 @@ def test_severity_rule_in_verdict_instruction(tmp_project, tmp_path, configured_
     )
     assert prompt.endswith(VERDICT_INSTRUCTION)
     assert REVIEW_SEVERITY_RULE in prompt
+    assert FINDINGS_SCHEMA in VERDICT_INSTRUCTION
 
 
 class TestPlanDirectives:
@@ -483,6 +500,9 @@ def test_project_notes_are_in_implement_plan_and_review_directives():
     for text in (implement, plan, review):
         assert text.count("## Project notes (Helmraiser)") == 1
         assert text.count(notes) == 1
+    assert review.endswith(f"{notes}\n" + BASE_BEHAVIOUR_SECTION)
+    assert "## Behaviour the base had" not in implement
+    assert "## Behaviour the base had" not in plan
 
 
 def test_directives_without_project_notes_have_no_notes_section():

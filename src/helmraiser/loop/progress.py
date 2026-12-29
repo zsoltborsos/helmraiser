@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
 from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop.budget import recorded_run_estimate
 from helmraiser.loop.report import parse_since
 from helmraiser.pipeline.run_identity import resolve_run_id
 from helmraiser.utils.markdown import parse_frontmatter
@@ -757,7 +758,7 @@ def build_progress(
         event_types = (
             _LANDING_EVENTS
             if trend_only
-            else (*_LANDING_EVENTS, "review_feedback", "structure_note")
+            else (*_LANDING_EVENTS, "review_feedback", "structure_note", "run_start")
         )
         runs = ledger.list_runs(project=project_key)
         for run in sorted(runs, key=lambda r: (-r["started_at"], r["run_id"])):
@@ -791,11 +792,13 @@ def build_progress(
                 if not trend_only:
                     from helmraiser.loop.structure_note import latest_structure_note
 
+                    estimate = recorded_run_estimate(events)
                     entry.update(
                         task_id=task_id,
                         landed_at=_iso(timestamp),
                         why=task_data["why"],
                         cost_usd=round(float(run["cost_usd"] or 0.0), 4),
+                        estimate_usd=estimate.cost_usd if estimate is not None else None,
                         review_rounds=sum(e["type"] == "review_feedback" for e in events),
                         pr_url=run["pr_url"],
                         structure_note=latest_structure_note(events),
@@ -963,6 +966,12 @@ def structure_lines(run: dict[str, Any]) -> list[str]:
     return lines
 
 
+def landed_cost_text(run: dict[str, Any]) -> str:
+    cost = f"${run['cost_usd']:.4f}"
+    estimate = run.get("estimate_usd")
+    return cost if estimate is None else f"{cost} (estimated ${estimate:.2f})"
+
+
 def render_progress(data: dict[str, Any]) -> str:
     """Render the report without terminal markup or empty sections."""
     h = data["headline"]
@@ -987,7 +996,7 @@ def render_progress(data: dict[str, Any]) -> str:
             )
             lines.append(
                 f"- [{run['source']}] {run['title']} ({run['run_id']}) — "
-                f"${run['cost_usd']:.4f}, review rounds: {run['review_rounds']}, {diff}"
+                f"{landed_cost_text(run)}, review rounds: {run['review_rounds']}, {diff}"
             )
             if run["why"]:
                 lines.append(f"  Why: {run['why']}")

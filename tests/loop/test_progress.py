@@ -132,6 +132,14 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
     )
     _seed_run(ledger, tmp_project, "local", manual, ended_at=CUTOFF)
     _seed_run(ledger, tmp_project, "pr", scout, delivery="pr", pr_url=PR_URL, cost_usd=1.234567)
+    _append_event_at(ledger, "local", OLD, "run_start")
+    _append_event_at(
+        ledger,
+        "pr",
+        OLD,
+        "run_start",
+        estimate={"cost_usd": 3.0, "size": "S", "source": "scout"},
+    )
     _append_event_at(ledger, "pr", CUTOFF, "land", result="merged")
     _append_event_at(ledger, "pr", NOW, "land", result="merged")
     _append_event_at(ledger, "pr", OLD, "review_feedback")
@@ -178,6 +186,7 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
         "source": "scout",
         "why": "A reason wrapped across lines.…",
         "cost_usd": 1.2346,
+        "estimate_usd": 3.0,
         "review_rounds": 2,
         "pr_url": PR_URL,
         "files_changed": None,
@@ -192,10 +201,14 @@ def test_progress_window_and_runs(ledger: Ledger, tmp_project: Path, tmp_path: P
     assert data["landed"][-1]["source"] == "manual"
     assert data["landed"][-1]["why"] == ""
     assert data["landed"][-1]["proved"] == ["zoo <b>", "alpha"]
+    assert data["landed"][-1]["estimate_usd"] is None
+    text = render_progress(data)
+    assert "(pr) — $1.2346 (estimated $3.00), review rounds: 2" in text
+    assert "(local) — $0.0000, review rounds: 0" in text
     assert (
-        render_progress(data)
-        .splitlines()
-        .count('  Tests that now fail when their behaviour breaks: "zoo <b>"; "alpha"')
+        text.splitlines().count(
+            '  Tests that now fail when their behaviour breaks: "zoo <b>"; "alpha"'
+        )
         == 2
     )  # Both manual runs used this task.
     assert data["in_flight"] == [

@@ -39,8 +39,27 @@ class TestBudgetGuard:
         assert guard.exceeded() == "cost"
 
 
+async def test_cost_cap_checked_before_implementation(make_task, make_run, ledger, config):
+    config["run_cost_ceiling_usd"] = 1.0
+    task = make_task(plan=True)
+    adapter = ScriptedPiAdapter(
+        {"plan": PiScript(final_text="Create done.txt and verify it.", usage=Usage(10, 5, 1.25))}
+    )
+    run, _ = make_run(task, adapter)
+
+    outcome = await run.run()
+
+    # The advisory plan can settle over the limit, but implementation must not start.
+    assert (outcome.status, outcome.failure_reason) == ("failed", "budget:cost")
+    assert [req.stage for req in adapter.calls] == ["plan"]
+    assert ledger.iterations(run.run_id) == []
+    assert ledger.get_run(run.run_id)["cost_usd"] == outcome.cost_usd == 1.25
+
+
 @pytest.mark.parametrize("rpc", [False, True])
-async def test_cost_cap_checked_before_each_spawn(make_task, make_run, ledger, config, rpc):
+async def test_cost_cap_counts_settled_sessions_before_verify(
+    make_task, make_run, ledger, config, rpc
+):
     config["pi_rpc_implement"] = rpc
     config["run_cost_ceiling_usd"] = 1.0
     task = make_task(max_cost_usd=1.0, max_iterations=4)

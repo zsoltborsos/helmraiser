@@ -54,7 +54,7 @@ def _baseline_outputs():
 
 
 EXPECTED_SHA256 = {
-    "implement": "2454bf3e220cd7ec0755575966858c38f524b99a242691f3a02b6686e5857ebf",
+    "implement": "e324bda115efa46c792f1c4918b7977219b68ec63d08538b9f56d85ac209b1bc",
     "plan": "286e88fb166867cf05b1aa0fb229eeaf3a46e44bac89fe45dc5f8605fcdb8743",
     "plan_approval": "d9b057b06a3a0395566facec0853e02ee9659620db978629349def1a67510bd2",
     "review": "dedf0305cdd8575f0d772bb487e5676d44d169be12487573f624c25f087de345",

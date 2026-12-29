@@ -18,6 +18,7 @@ from helmraiser.loop.merge import MergeDecision, decide
 from helmraiser.loop.review import EVIDENCE_INLINE_LIMIT, build_review_prompt, parse_verdict
 from helmraiser.loop.verify import VerifyResult
 from helmraiser.task.model import EvidenceStep, TaskSpec
+from tests.loop.conftest import assistant_message_end
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 
@@ -1056,13 +1057,18 @@ async def test_review_cost_counts_but_does_not_kill_the_review(make_task, make_r
     adapter = ScriptedPiAdapter(
         {
             "implement": PiScript(files=[("done.txt", "")], usage=Usage(1, 1, 0.9)),
-            "review": PiScript(final_text=verdict_text("pass"), usage=Usage(1, 1, 0.5)),
+            "review": PiScript(
+                final_text=verdict_text("pass"),
+                usage=Usage(10, 5, 0.5),
+                events=[assistant_message_end(0.5)],
+            ),
         }
     )
     run, _ = make_run(task, adapter)
     outcome = await run.run()
     assert outcome.status == "awaiting_approval" and outcome.cost_usd == 1.4
     assert ledger.get_run(run.run_id)["cost_usd"] == 1.4
+    assert ledger.events(run.run_id, types=("budget_exceeded",)) == []
 
 
 # ── policy auto ──────────────────────────────────────────────────────

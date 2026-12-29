@@ -364,7 +364,7 @@ class TestDryRun:
         assert argv[-1] == f"@{plan['run_dir']}/prompt-implement-1.md"
         assert "Make the widget work." in plan["prompt"] and "`test -f done.txt`" in plan["prompt"]
         assert "governed implementation" in plan["directives"]
-        assert "3 verify iterations, 30 minutes, $2.00" in plan["directives"]
+        assert "Budget: 3 verify iterations, 30 minutes." in plan["directives"].splitlines()
         assert Path(plan["worktree"]) == worktree_manager(tmp_project).path_for(
             "fix-widget", plan["run_id"]
         )

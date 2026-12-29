@@ -168,6 +168,12 @@ step: approval is not a trial CI run. For merge approval, `approve` and `land` r
 if the last review has a severe finding unless you give `--note "<why>"`; the approval
 keeps the note and `stats` counts it.
 
+Before requesting rework, check `discarded_fixes` in `helmraiser show <run> --json`
+(or `wait --json`). If a fix was kept, run `git diff <reviewed commit> <ref>` in the
+project; the snapshot's commit message records the reviewed commit. Decide whether
+the fix is useful and name the ref in your rework note if the implementer should use
+it. Helmraiser does not add it to the rework prompt.
+
 While awaiting **merge** approval, fix with
 `helmraiser rework <run> --note "<feedback>"`, never by editing the run branch by
 hand. A note names the change and the output wanted; it never predicts a behaviour

@@ -53,6 +53,9 @@ tasks are in [TASKS.md](../../TASKS.md) and bugs in [known-issues.md](../known-i
 - **Rework tripwire:** after a run's second coordinator rework (a rework with a note, not a
   rebase), the next step printed for it says to rethink or rewrite the task rather than rework
   again, and `stats` counts such runs.
+- **Discarded review fixes:** a saved fix is inspectable separately from the reviewed
+  result, even after its worktree is gone, until age cleanup removes the local ref.
+  The reviewing session decides whether the attempted fix is worth using.
 
 ### Review calibration
 

@@ -366,6 +366,7 @@ the pair's runs (the task ran again without forking) is not blinded.
 | Where | What a blinded run shows |
 |-------|--------------------------|
 | `show <run>` | `models` is `{"plan": "hidden", "implement": "hidden", "fallback": "hidden", "review": "hidden"}` and `arm` is `{"name": "hidden", "overrides": "hidden", "replaced": "hidden"}` |
+| Discarded review fixes | `show` and `wait` return `discarded_fixes: []` for a blinded run, including each blinded label of a pair. Text and the run summary omit the lines. `log` keeps the event type, round number and any nulls for `review_round_abandoned` and `review_round_skipped`, but replaces other payload values with `hidden`. `clean` shows `hidden` instead of the ref name. |
 | `log <run>` | The `experiment_arm`, `routing` and `provider_held` events keep their keys, with every value `hidden`. An event recorded from a pi session (`source` is `pi`) keeps its `type`, with every other value `hidden`: its messages and tool calls name the model, show its thinking and read its skills. In Helmraiser's other events the keys `model`, `models`, `provider`, `skills` and `thinking` are `hidden` (the `model` of `iteration_start` and `escalated`) |
 | Failure reasons | In `show`, `wait`, the `failed` list of `status`, `report`, `compare` and the refusals of `pick`, `pick-packet` and `retry`, a model name reads `hidden`: each model of the pair's runs and of the experiment's arms, written as `provider/id:thinking`, as `provider/id`, as the bare id or as the provider. So does a path under the worker's skill folders (`skills/` and `skill-sets/`) |
 | `status`, `status.json`, `caps` | They name no model per run. `spend` counts the runs of a pair whose two runs differ in a provider under the provider `hidden`: a provider's sum would tell them apart by their cost |
@@ -415,13 +416,14 @@ run is one of a pair:
 
 The `--json` object has the fields of [Waiting for a run](#waiting-for-a-run) and a
 `pair` object. Without a pick, the run fields (`run_id`, `verdict`, `cost_usd`, …) are
-null and `status` is the task's status; with a pick they are the picked run's.
+null (`discarded_fixes` is `[]`) and `status` is the task's status; with a pick they
+are the picked run's.
 
 ```json
 {"state": "awaiting_pick", "picked": false, "pick": null, "decided_by": null,
  "x": {"run_id": "…", "status": "awaiting_approval", "pending": "merge", "verdict": "pass",
        "cost_usd": 0.7, "failure_reason": null, "branch_name": "…", "pr_url": null,
-       "stage": null, "started_at": "…", "ended_at": "…",
+       "stage": null, "started_at": "…", "ended_at": "…", "discarded_fixes": [],
        "coordinator_reworks": 0, "rethink_task": false},
  "y": {"…": "…"}}
 ```
@@ -434,7 +436,8 @@ null and `status` is the task's status; with a pick they are the picked run's.
 | `picked` | The pair has a pick; `pick` and `decided_by` say which | The picked run's: 0, or 1 when it failed |
 | `under_way` | Only with `timed_out`: an arm is still running or waits for the worker | 124 |
 
-`x` and `y` never carry an arm name or model. A label awaiting merge approval has
+`x` and `y` never carry an arm name or model. Each carries its run's `discarded_fixes`,
+empty while blinded. A label awaiting merge approval has
 `coordinator_reworks` and `rethink_task`; for an unpicked pair, the text gives the
 pair's next step rather than a rethink hint. `wait <run>` on a run of a pair waits
 for that run alone, with no `pair` object.
@@ -450,7 +453,7 @@ pair's runs side by side instead of one run. `--json`:
                      "Y": {"arm": "hidden", "overrides": "hidden"}},
           "x": {"run_id": "…", "status": "awaiting_approval", "stage": null,
                 "pending_approval": "merge", "failure_reason": null, "verdict": "pass",
-                "findings": 0, "review": {"verdict": "pass", "findings": []},
+                "findings": 0, "review": {"verdict": "pass", "findings": []}, "discarded_fixes": [],
                 "verify": "pass", "evidence": null, "cost_usd": 0.7,
                 "minutes": 12.5, "iterations": 2, "branch_name": "…", "pr_url": null},
           "y": {"…": "…"}}}
@@ -462,9 +465,11 @@ before a review); `review` is that review, as in [Showing one run](#showing-one-
 values of [Showing one run](#showing-one-run). A picked pair has `pick`, `decided_by`,
 `reason`, `judge`, `picked_at` and the `reveal` of `pick`; an unpicked pair's `reveal`
 is `hidden` unless `--reveal` is given. The text output is one row per field with a
-column per label, then one `X: arm …` and `Y: arm …` line. `show <run>` shows one run
-of a pair as any run, with a `pair` object: `{task_id, label, picked, awaiting_pick,
-unblinded}`.
+column per label, then one `X: arm …` and `Y: arm …` line. Visible discarded fixes
+appear under their labels, with one shared diff instruction if any ref was kept.
+In JSON each label has `discarded_fixes`, empty while blinded unless `--reveal` is given.
+`show <run>` shows one run of a pair as any run, with a `pair` object:
+`{task_id, label, picked, awaiting_pick, unblinded}`.
 
 **`helmraiser diff <task-or-run> [X|Y] [--json]`** prints a run's diff against its base
 commit: the `diff.patch` of its run directory (written before each review), or, when
@@ -3175,7 +3180,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser structure-note <run> [--json] [--data-dir PATH]` | Writes a [structure note](#structure-notes) and before-and-after pictures for a qualifying landed run |
 | `helmraiser structure-note --pending [--project PATH]… [--json] [--data-dir PATH]` | Writes [missing structure notes](#structure-notes) for recent landings |
 | `helmraiser preflight <repo> [--no-wait] [--run CMD]… [-- CMD…]` | Runs commands in a throwaway worktree of HEAD with the project's setup, services and the verify sandbox settings; prints each exit code, duration, output tail and hints for known sandbox failures. No ledger rows (see [Trying commands in the sandbox](#trying-commands-in-the-sandbox)) |
-| `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
+| `helmraiser clean [--project PATH] [--dry-run] [--json] [--data-dir PATH]` | Removes clean superseded or old failed/aborted worktrees and expires discarded review fix refs of old ended runs, keeping branches (see [Cleaning up failed runs’ worktrees](#cleaning-up-failed-runs-worktrees)) |
 | `helmraiser ledger compact [--no-vacuum] [--no-run-files] [--json] [--data-dir PATH]` | Manually slims stored pi tool results and vacuums the ledger with the worker stopped (see [Compacting the ledger](#compacting-the-ledger)) |
 | `helmraiser compare <run-a> <run-b> [--json]` / `helmraiser compare --variant-of <task> [--project P] [--json]` | Judges two runs blind, then reveals their setups (see [Comparing runs](#comparing-runs)) |
 | `helmraiser eval implement <experiment> --out DIR --name NAME [--task ID]… [--json]` | Queues a past experiment's tasks in an eval data dir, each on a branch at its recorded base (see [Implement replay](#implement-replay)) |
@@ -3187,9 +3192,9 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser drafts close-reported [--project P] [--dry-run] [--json]` | Closes reports past the configured age, or previews what would close |
 | `helmraiser drafts list --reported [--project P] [--json]` | Lists reported scout and manual tasks with their reasons and report times |
 | `helmraiser drafts request <repo>…` / `drafts request --cancel <repo>…` | Requests safe worker-driven scouts for chosen focus projects, or cancels pending requests |
-| `helmraiser wait <ref>` | Blocks silently until owner attention or completion; one result object with `--json` (see [Waiting for a run](#waiting-for-a-run)) |
+| `helmraiser wait <ref>` | Blocks silently until owner attention or completion; one result object with `--json`, including the current discarded review fixes for a run (see [Waiting for a run](#waiting-for-a-run)) |
 | `helmraiser log <run> [-f] [--since-id N] [--json] [--type T]… [--no-session] [--reveal]` | A run's ledger events as a timeline, or JSONL with `--json`. Repeat `--type` to match any of the exact types listed. `--no-session` drops events with source `pi`, not a list of event types. Both filters combine with `--since-id` in either format, including when following. No matches produce no output. `-f` follows until the run is terminal or awaiting approval (plan, scope or merge); invoke it again after resumption to continue following. A run of an unpicked pair hides its setup (see [Blind until the pick](#blind-until-the-pick)) |
-| `helmraiser show <ref> [--json] [--reveal]` | State, models and limits by run ID, short/full task ID, or unique run prefix (see [Showing one run](#showing-one-run)); a pair's two runs side by side for a task with a pair |
+| `helmraiser show <ref> [--json] [--reveal]` | State, models, limits and discarded review fixes by run ID, short/full task ID, or unique run prefix (see [Showing one run](#showing-one-run)); a pair's two runs side by side for a task with a pair |
 | `helmraiser diff <ref> [X\|Y] [--json]` | A run's diff against its base commit, by run or by task and pair label (see [`wait`, `show` and `diff` by task](#wait-show-and-diff-by-task)) |
 | `helmraiser pick-packet <task> [--out PATH] [--json]` | Writes the file a judge reads to pick between a pair's runs (see [The pick packet](#the-pick-packet)) |
 | `helmraiser attach <run> [--stage implement\|review\|plan] [--exec] [--reveal]` | Prints the `pi --session-dir … --session …` command that opens the run's pi session; `--exec` runs it. Refused for a run of an unpicked pair without `--reveal` |
@@ -3209,6 +3214,14 @@ result content, in the ledger's `run_events` table and `runs/<run>/events.jsonl`
 The `helmraiser log` timeline shows these counts for `toolResult` messages, and
 `--json` shows the stored summary. The full content stays in pi's session file
 under `runs/<run>/sessions/`. Existing events are not rewritten automatically.
+
+Review fix decisions record two Helmraiser events at stage `implement`:
+
+- `review_round_abandoned`: `round`, `reason`, `failed_steps` (names from the last
+  verify in that round, or `[]` if none ran), and `ref` and `commit` for the local
+  snapshot. Both snapshot fields are null when no work was saved; `save_error` is
+  present only if saving failed. Older events may have only `round` and `reason`.
+- `review_round_skipped`: `{"reason": "no iterations left"}`. No fix round started.
 
 ### Project progress
 
@@ -3710,13 +3723,15 @@ approve line. A human timeout notice goes to stderr.
 | `started_at` | ISO-8601 string (UTC) or null | Run start time |
 | `ended_at` | ISO-8601 string (UTC) or null | Run end time |
 | `timed_out` | boolean | Deadline elapsed before the condition was met |
+| `discarded_fixes` | array | Current [discarded review fixes](#discarded-review-fixes), empty without a run or while blinded |
 | `scope_request` | object, optional | Pending scope request `{paths, reason}`, when available |
 | `coordinator_reworks` | integer, optional | Feedback reworks, excluding rebase-only requests; present only when `pending` is `merge`, including zero |
 | `rethink_task` | boolean, optional | At least two coordinator reworks; present only when `pending` is `merge` |
 | `parked` | object, optional | `{provider, until}` for `resuming` at `review` while the reviewer's provider hold is active. `until` is epoch seconds and `provider` is `hidden` for a blinded run |
 
 A task timing out without an eligible new run keeps `task_id`, `status: "queued"`
-and `timed_out: true`; all other required fields are null. Optional fields are omitted.
+and `timed_out: true`. `discarded_fixes` is `[]`; all other required fields are null.
+Optional fields are omitted.
 
 A task whose latest run is one of a pair is waited for as the pair, and its object has
 one more field, `pair`: see [`wait`, `show` and `diff` by task](#wait-show-and-diff-by-task).
@@ -3847,6 +3862,27 @@ names no model, unless `--reveal` is given: see
 [Blind until the pick](#blind-until-the-pick). For a task whose latest run is one of a
 pair, `show <task>` prints the pair instead: see
 [`wait`, `show` and `diff` by task](#wait-show-and-diff-by-task).
+
+#### Discarded review fixes
+
+When Helmraiser abandons a review fix round, it tries to keep the round's changes as a
+local commit under `refs/helmraiser/fixes/<run-id>/<name>`. It then restores the reviewed
+commit and results, whether or not saving succeeded. The ref is not pushed.
+
+`show --json` and `wait --json` return `discarded_fixes` in ledger order, oldest first,
+since the latest rework request (including rebase-only requests), or from the start.
+Each entry is `{round, reason, failed_steps, ref, commit, save_error, at}`. `at` is the
+event time in ISO-8601 UTC. Older events default to `[]` for missing `failed_steps` and
+null for missing `ref`, `commit` and `save_error`. A skip has null `round`, `ref`, `commit`
+and `save_error`, and `failed_steps: []`. The list is `[]` when there are no entries or
+the run is blinded (`show --reveal` can display it).
+
+`show` text and the run's summary show one line per entry, for example
+`discarded fix: round 1, verify_exhausted (failed: full-suite); kept at <ref>`. If saving
+failed the line shows the diagnostic instead. When at least one entry has a ref, they
+print one inspection instruction: run `git diff <reviewed commit> <ref>` in the project.
+The snapshot's commit message records the reviewed commit. Removing the worktree does
+not remove the ref. A recorded ref may no longer exist after [age cleanup](#cleaning-up-failed-runs-worktrees).
 
 ### Models table
 
@@ -4684,7 +4720,7 @@ the project's queue stays held until the run can continue.
 
 ### Cleaning up failed runs’ worktrees
 
-Only `failed` and `aborted` runs qualify: either a later run of the same task
+For worktree removal, only `failed` and `aborted` runs qualify: either a later run of the same task
 landed (`superseded`), or the run ended more than seven days ago (`age`, by default).
 Dirty worktrees, including untracked files, are kept. Removal never uses force;
 branches and commits remain. Each removal records a `worktree_cleaned` ledger event.
@@ -4695,10 +4731,22 @@ helmraiser clean --project /path/to/repo --dry-run
 helmraiser clean --project /path/to/repo --json
 ```
 
+The same sweep removes refs under `refs/helmraiser/fixes/` for runs in the project's
+ledger that ended as `landed`, `failed` or `aborted` strictly more than seven days ago
+by default. It leaves refs of runs awaiting approval and of unknown runs alone. A fix
+ref does not require a worktree and is not deleted just because its worktree was removed.
+`--dry-run` reports eligible worktrees and refs without deleting either.
+
 Watch workers also sweep at most hourly, only while the queue is unpaused and only
 for projects in their scope with no running child (including scouts). Manual
-`clean` works even while paused. JSON returns `{"dry_run": false, "runs": [...]}`;
-text lists each result and final removed/would-remove/kept counts.
+`clean` works even while paused. JSON returns
+`{"dry_run": false, "runs": [...], "discarded_fixes": [...]}`. `runs` still lists only
+worktrees. `discarded_fixes` lists `{project, run_id, refs}` for each affected run, with
+`refs` entries `{ref, action, detail}` (`removed`, `would_remove` or `kept`). If the
+project cannot be inspected, the run entry has `refs: []` and a `detail` diagnostic.
+Text lists each action with its ref or worktree and any diagnostic, then prints the
+unchanged removed/would-remove/kept counts for worktrees. The watch worker reports ref
+removals separately under `cleaned_fixes`.
 
 Set `cleanup.failed_after_days` to a positive integer in `~/.helmraiser/config.json`,
 or disable age cleanup with:
@@ -4707,9 +4755,9 @@ or disable age cleanup with:
 {"cleanup": {"failed_after_days": null}}
 ```
 
-`null` disables **only age cleanup**; superseded runs still qualify. Once a run's
-worktree is cleaned, it cannot be retried: queue the task again instead. Ledger
-history and session transcripts remain.
+`null` keeps discarded fix refs and disables worktree cleanup by age; superseded worktrees
+still qualify. Once a run's worktree is cleaned, it cannot be retried: queue the task
+again instead. Ledger history and session transcripts remain.
 
 ### Retrying a failed run
 

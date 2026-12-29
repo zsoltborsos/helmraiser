@@ -127,7 +127,8 @@ implementation does not start.
 | Parsed review with findings and at least one of: a severe finding, an `uncertain` or forced verdict, or an explicitly unmet evidence check | Send all findings to the current implement model unless the first pool fallback rule applies. Fix and verify; if verify passes, collect evidence and review again. `review_feedback_rounds` bounds these rounds (`0` disables feedback). |
 | First feedback round for a pool-selected run that has not escalated and has a different fallback | Use the fallback in a fresh session. The same round limit and parsed-review-with-findings requirement apply. The ordinary triggers still qualify, and `fix_minor` also lets minor-only findings qualify when enabled. Send all findings. |
 | Severe findings remain in a parsed review | With feedback enabled, a different fallback available, iterations left, no prior escalation, and no abandoned round, the run may escalate once to a fresh fallback round. |
-| optional review fix/fallback round cannot verify or hits a budget stop (including the cost safety limit) | reset to the reviewed commit and decide policy using that review; run failure reason remains empty |
+| optional review fix/fallback round cannot verify or hits a budget stop (including the cost safety limit) | try to save the round's changes under a local fix ref; record `review_round_abandoned`. Reset to the reviewed commit and restore its results before deciding policy using that review; run failure reason remains empty. |
+| a requested review fix round has no iterations left | record `review_round_skipped`; start no fix round and decide policy using the existing review. |
 | evidence check not met on a `pass` verdict | verdict downgraded to `concerns` |
 | local finalization refused (dirty / moved primary checkout) | `awaiting_approval`, `finalize_refused: …` |
 | PR delivery push or `gh pr create` failed | `awaiting_approval`, `finalize_refused: …` |

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import signal
+import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import FrameType
 from typing import Any, NoReturn
@@ -49,6 +53,33 @@ def fail_preflight_busy(exc: PreflightBusy, *, as_json: bool) -> NoReturn:
         json.dumps({"error": message, "busy": exc.notice}) if as_json else f"Error: {message}"
     )
     raise typer.Exit(code=EXIT_BUSY)
+
+
+@contextmanager
+def clean_check_environment(*, without_pythonpath: bool = False) -> Iterator[None]:
+    """Keep a caller's Git hook or alias from redirecting worktree commands."""
+    try:
+        git = subprocess.run(
+            ["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True, check=True
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise PreflightError(
+            f"could not identify Git's repository-local environment: {exc}"
+        ) from exc
+    names = git.stdout.splitlines()
+    if without_pythonpath:
+        names.append("PYTHONPATH")
+    saved = {name: os.environ.get(name) for name in names}
+    try:
+        for name in saved:
+            os.environ.pop(name, None)
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def _interrupt(_signum: int, _frame: FrameType | None) -> None:
@@ -134,17 +165,18 @@ def preflight(
 
     previous = signal.signal(signal.SIGTERM, _interrupt)
     try:
-        payload = run_preflight(
-            repo.expanduser().resolve(),
-            commands,
-            config=load_config(),
-            data_dir=base,
-            timeout=timeout,
-            tail=tail,
-            progress=progress,
-            wait=not no_wait,
-            on_wait=print_preflight_wait,
-        )
+        with clean_check_environment():
+            payload = run_preflight(
+                repo.expanduser().resolve(),
+                commands,
+                config=load_config(),
+                data_dir=base,
+                timeout=timeout,
+                tail=tail,
+                progress=progress,
+                wait=not no_wait,
+                on_wait=print_preflight_wait,
+            )
     except PreflightBusy as exc:
         fail_preflight_busy(exc, as_json=as_json)
     except PreflightError as exc:

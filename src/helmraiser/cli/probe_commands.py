@@ -9,13 +9,25 @@ from pathlib import Path
 from typing import Any
 
 import typer
-from typer.core import TyperCommand
+from typer.core import TyperCommand, TyperOption
 
 
 class _ProbeCommand(TyperCommand):
     def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
-        end = args.index("--") if "--" in args else len(args)
-        suffix = args[end + 1 :]
+        value_options = {
+            name
+            for param in self.params
+            if isinstance(param, TyperOption) and not param.is_flag
+            for name in param.opts
+        }
+        suffix = []
+        tokens = iter(enumerate(args))
+        for index, token in tokens:
+            if token == "--":
+                suffix = args[index + 1 :]
+                break
+            if token in value_options:
+                next(tokens, None)  # A separate option value can itself be '--'.
         leftover = super().parse_args(ctx, args)
         parsed = list(ctx.params.get("command") or ())
         if parsed != suffix:
@@ -158,6 +170,7 @@ def probe(
         EXIT_ERROR,
         EXIT_INTERRUPTED,
         EXIT_VALIDATION,
+        clean_check_environment,
         collect_commands,
         fail_check,
         fail_preflight_busy,
@@ -174,26 +187,31 @@ def probe(
 
     try:
         with interrupt_on_sigterm():
+            if not ref.strip():
+                raise ProbeValidationError("run reference must not be blank")
             commands = collect_commands(run, command, as_json=as_json)
+            if any(not command_line.strip() for command_line in commands):
+                raise ProbeValidationError("command must not be blank")
             try:
-                base = data_dir.expanduser() if data_dir is not None else default_data_dir()
+                data_dir = data_dir.expanduser() if data_dir is not None else default_data_dir()
             except (OSError, RuntimeError) as exc:
                 raise ProbeValidationError(str(exc)) from exc
-            row, warnings = _read_run(ref, base)
-            payload = run_probe(
-                Path(row["project"]),
-                row,
-                commands,
-                files=file,
-                config=load_config(),
-                data_dir=base,
-                timeout=timeout,
-                tail=tail,
-                wait=not no_wait,
-                progress=progress,
-                on_wait=print_preflight_wait,
-                warnings=warnings,
-            )
+            row, warnings = _read_run(ref, data_dir)
+            with clean_check_environment(without_pythonpath=True):
+                payload = run_probe(
+                    Path(row["project"]),
+                    row,
+                    commands,
+                    files=file,
+                    config=load_config(),
+                    data_dir=data_dir,
+                    timeout=timeout,
+                    tail=tail,
+                    wait=not no_wait,
+                    progress=progress,
+                    on_wait=print_preflight_wait,
+                    warnings=warnings,
+                )
     except ProbeValidationError as exc:
         fail_check(str(exc), as_json=as_json, code=EXIT_VALIDATION)
     except PreflightBusy as exc:

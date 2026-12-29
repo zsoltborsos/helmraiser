@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import shlex
 import signal
+import sys
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -18,10 +22,11 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import preflight, preflight_slot, probe
 from helmraiser.loop.hints import SOCKET_HINT
-from helmraiser.loop.verify import VerifyResult
+from helmraiser.loop.verify import VerifyResult, run_step
 from helmraiser.task.loader import parse_task
 from helmraiser.utils.markdown import serialize_frontmatter
 from tests.loop.test_preflight import git, project_toml
+from tests.loop.test_preflight import srt_log as srt_log
 from tests.loop.test_probe import INVALID_FILES, commit
 from tests.loop.test_probe import invalid_file_sources as invalid_file_sources
 
@@ -185,6 +190,84 @@ def test_selects_run_and_uses_project_settings_without_ledger_writes(
     assert json.loads(result.stdout)["run_id"] == AWAITING
 
 
+@pytest.mark.parametrize("command", ["probe", "preflight"])
+@pytest.mark.usefixtures("srt_log")
+def test_checks_ignore_git_hook_environment(project, tmp_path, monkeypatch, command):
+    monkeypatch.setattr(preflight, "run_step", run_step)
+    (project.repo / "marker").write_text("caller edit")
+    git(project.repo, "add", "marker")
+    hook_index = tmp_path / "commit-index"
+    before = (project.repo / ".git/index").read_bytes()
+    hook_index.write_bytes(before)
+    hook_env = {
+        "GIT_DIR": str(project.repo / ".git"),
+        "GIT_WORK_TREE": str(project.repo),
+        "GIT_INDEX_FILE": str(hook_index),
+        "GIT_PREFIX": "",
+        "GIT_CONFIG_COUNT": "0",
+    }
+    for key, value in hook_env.items():
+        monkeypatch.setenv(key, value)
+    check = "git rev-parse HEAD && git rev-parse --show-toplevel && git show :marker"
+    if command == "probe":
+        result = invoke(project, AWAITING, "--json", "--run", check)
+    else:
+        result = CliRunner().invoke(
+            app,
+            [
+                "preflight",
+                str(project.repo),
+                "--data-dir",
+                str(project.data),
+                "--json",
+                "--run",
+                check,
+            ],
+        )
+    assert result.exit_code == 0, result.output
+    (report,) = json.loads(result.stdout)["commands"]
+    if command == "probe":
+        steps = [(report["base"], project.base, "base"), (report["head"], project.head, "head")]
+    else:
+        steps = [(report, project.landed, "landed")]
+    for step, expected_sha, expected_marker in steps:
+        sha, worktree, marker = step["tail"].splitlines()
+        assert (sha, marker) == (expected_sha, expected_marker)
+        assert Path(worktree) != project.repo and not Path(worktree).exists()
+    assert hook_index.read_bytes() == before
+    assert (project.repo / ".git/index").read_bytes() == before
+    assert {key: os.environ[key] for key in hook_env} == hook_env
+
+
+@pytest.mark.parametrize("project_override", [False, True])
+@pytest.mark.usefixtures("srt_log")
+def test_probe_ignores_caller_pythonpath_but_honors_project_env(
+    project, tmp_path, monkeypatch, project_override
+):
+    monkeypatch.setattr(preflight, "run_step", run_step)
+    caller = tmp_path / "caller-checkout"
+    caller.mkdir()
+    (caller / "probe_module.py").write_text("VALUE = 'base'\n")
+    monkeypatch.setenv("PYTHONPATH", str(caller))
+    base = commit(project.repo, **{"code/probe_module.py": "VALUE = 'base'\n"})
+    head = commit(project.repo, **{"code/probe_module.py": "VALUE = 'head'\n"})
+    assert project.ledger.update_run(AWAITING, base_commit=base, head_commit=head)
+    if project_override:
+        project_toml(project.repo, '[defaults.env]\nPYTHONPATH = "code"\n')
+        setup = 'test "$PYTHONPATH" = code && '
+    else:
+        setup = "PYTHONPATH=${PYTHONPATH:-code} "
+    script = "from probe_module import VALUE; print(VALUE); assert VALUE == 'base'"
+    check = f"{setup}{shlex.quote(sys.executable)} -P -c {shlex.quote(script)}"
+    result = invoke(project, AWAITING, "--json", "--run", check)
+    assert result.exit_code == 0, result.output
+    (report,) = json.loads(result.stdout)["commands"]
+    assert report["result"] == "regression"
+    assert report["base"]["tail"] == "base"
+    assert "head" in report["head"]["tail"].splitlines()
+    assert os.environ["PYTHONPATH"] == str(caller)
+
+
 @pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
 @pytest.mark.parametrize(
     ("codes", "outcome", "exit_status"),
@@ -330,6 +413,23 @@ def test_collects_commands_and_files_in_order(project, tmp_path, monkeypatch, tr
     assert payload["files"] == ["new", "marker"]
 
 
+def test_separator_as_file_option_value(project, monkeypatch):
+    head = commit(project.repo, **{"--": "from head"})
+    assert project.ledger.update_run(AWAITING, head_commit=head)
+
+    def run_step(step, cwd, *args):
+        assert step.run == "cat ./--"
+        return VerifyResult(step.name, True, 0, 0.1, (cwd / "--").read_text())
+
+    monkeypatch.setattr(preflight, "run_step", run_step)
+    result = invoke(project, AWAITING, "--json", "--file", "--", "--", "cat", "./--")
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["files"] == ["--"]
+    (command,) = payload["commands"]
+    assert command["base"]["tail"] == command["head"]["tail"] == "from head"
+
+
 @pytest.mark.parametrize("side", ["base", "head"])
 def test_no_wait_exits_busy_on_either_side(project, monkeypatch, side):
     completed = []
@@ -388,10 +488,13 @@ def test_wait_prints_on_stderr_and_then_runs(project, monkeypatch):
 def test_sigterm_cleans_up_and_restores_handler(project, monkeypatch):
     previous = signal.getsignal(signal.SIGTERM)
     before = git(project.repo, "worktree", "list", "--porcelain")
+    monkeypatch.setenv("GIT_PREFIX", "caller/")
+    monkeypatch.setenv("PYTHONPATH", "/caller/code")
     seen = []
 
     def interrupt(step, cwd, *args):
         assert cwd.is_dir()
+        assert "GIT_PREFIX" not in os.environ and "PYTHONPATH" not in os.environ
         seen.append((cwd / "marker").read_text())
         signal.raise_signal(signal.SIGTERM)
         pytest.fail("signal did not interrupt the check")
@@ -402,6 +505,8 @@ def test_sigterm_cleans_up_and_restores_handler(project, monkeypatch):
     assert json.loads(result.stdout) == {"error": "interrupted; cleaned up"}
     assert seen == ["base"]
     assert signal.getsignal(signal.SIGTERM) is previous
+    assert os.environ["GIT_PREFIX"] == "caller/"
+    assert os.environ["PYTHONPATH"] == "/caller/code"
     assert preflight_slot.active_checks(project.data) == []
     assert git(project.repo, "worktree", "list", "--porcelain") == before
 
@@ -424,6 +529,10 @@ def assert_refused(project, args, expected):
     ("args", "expected"),
     [
         ((AWAITING,), "no command"),
+        (("", "--run", "check"), "run reference must not be blank"),
+        (("  ", "--run", "check"), "run reference must not be blank"),
+        ((AWAITING, "--run", ""), "command must not be blank"),
+        ((AWAITING, "--run", "check", "--", " \t "), "command must not be blank"),
         ((AWAITING, "--stray", "--run", "check"), "'--stray'"),
         ((AWAITING, "extra", "--", "check"), "'extra'"),
         (("unrecognised", "--run", "check"), "unknown ref: unrecognised"),

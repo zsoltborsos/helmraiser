@@ -1517,12 +1517,14 @@ class GovernedRun:
             self._remaining_rework_iterations(),
         )
         if limit == 0:
+            self._event("review_round_skipped", {"reason": "no iterations left"}, stage="implement")
             return False
         reviewed_commit = self._git("rev-parse", "HEAD").stdout.strip()
         reviewed_verdict = self.verdict
         reviewed_text = self.rundir.review_md.read_text(encoding="utf-8")
         reviewed_results = self.last_results
         reviewed_evidence = self.evidence_results
+        failed_steps: list[str] = []
         self.review_rounds += 1
         self._event(
             "review_feedback",
@@ -1540,7 +1542,7 @@ class GovernedRun:
             ):
                 raise _RoundAbandoned(held)
             self._start_services()
-            commit = await self._iterate_review_fixes(prompt, limit)
+            commit = await self._iterate_review_fixes(prompt, limit, failed_steps)
         except (_RunFailed, _RoundAbandoned) as exc:
             if isinstance(exc, _RunFailed) and not exc.reason.startswith("budget:"):
                 raise
@@ -1551,6 +1553,7 @@ class GovernedRun:
                 reviewed_text,
                 reviewed_results,
                 reviewed_evidence,
+                failed_steps,
             )
         if commit is None:
             return self._abandon_review_round(
@@ -1560,6 +1563,7 @@ class GovernedRun:
                 reviewed_text,
                 reviewed_results,
                 reviewed_evidence,
+                failed_steps,
             )
         self.head_commit = commit
         self.run_evidence()
@@ -1577,6 +1581,7 @@ class GovernedRun:
         review_text: str,
         results: list[VerifyResult],
         evidence: list[EvidenceResult],
+        failed_steps: list[str],
     ) -> bool:
         assert self.worktree is not None
         payload: dict[str, Any] = {
@@ -1584,6 +1589,7 @@ class GovernedRun:
             "reason": reason,
             "ref": None,
             "commit": None,
+            "failed_steps": failed_steps,
         }
         try:
             payload["ref"], payload["commit"] = save_discarded_fix(
@@ -2510,8 +2516,10 @@ class GovernedRun:
             else self.task.budget.max_iterations
         )
 
-    async def _iterate_review_fixes(self, prompt: str, max_iterations: int) -> str | None:
-        """Iterate the current implement session until review fixes verify."""
+    async def _iterate_review_fixes(
+        self, prompt: str, max_iterations: int, failed_steps: list[str]
+    ) -> str | None:
+        """Iterate until fixes verify; retain the latest failed steps even on a budget stop."""
         assert self.worktree is not None
         model = self.implement_model
         session_id = self.implement_session_id
@@ -2572,6 +2580,7 @@ class GovernedRun:
             commit = self._git("rev-parse", "HEAD").stdout.strip()
             self.ledger.update_run(self.run_id, status="verifying")
             results = self._run_verify(session_id, n)
+            failed_steps[:] = [result.name for result in results if not result.passed]
             self.ledger.update_run(self.run_id, status="running")
             passed = all_passed(results)
             self.last_results = results

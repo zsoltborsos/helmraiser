@@ -6,6 +6,7 @@ from helmraiser.task.project import worktree_manager
 from tests.loop.test_cost_ceiling import paid
 from tests.loop.test_evidence_review_merge import _git, verdict_text
 from tests.loop.test_review_feedback import SEVERE
+from tests.loop.test_rework import hand_back_rework, resume_rework
 from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 FIXES = "refs/helmraiser/fixes"
@@ -53,6 +54,7 @@ async def test_failed_committed_fix_survives_rollback_and_worktree_removal(
     (event,) = abandoned_events(ledger, run.run_id)
     saved = event["payload"]
     assert saved["round"] == 1 and saved["reason"] == "verify_exhausted"
+    assert saved["failed_steps"] == ["full-suite"]
     assert "save_error" not in saved
     ref = saved["ref"]
     assert ref.startswith(f"{FIXES}/{run.run_id}/round-1-")
@@ -116,6 +118,7 @@ async def test_cost_stop_keeps_pending_work_without_hooks_or_placeholders(
     (event,) = abandoned_events(ledger, run.run_id)
     saved = event["payload"]
     assert saved["reason"] == "budget:cost" and "save_error" not in saved
+    assert saved["failed_steps"] == []
     ref = saved["ref"]
     assert _git(task.project, "rev-parse", f"{ref}^") == initial["commit_sha"]
     assert _git(task.project, "ls-tree", "--name-only", ref).splitlines() == [
@@ -141,6 +144,7 @@ async def test_unchanged_round_has_no_ref(make_task, make_run, ledger):
     assert event["payload"] == {
         "round": 1,
         "reason": "verify_exhausted",
+        "failed_steps": [],
         "ref": None,
         "commit": None,
     }
@@ -166,4 +170,53 @@ async def test_save_failure_is_recorded_and_still_restores_reviewed_work(
     saved = event["payload"]
     assert saved["reason"] == "verify_exhausted" and saved["round"] == 1
     assert saved["ref"] is None and saved["commit"] is None
+    assert saved["failed_steps"] == ["full-suite"]
     assert saved["save_error"] == "git update-ref exited with status 128"
+
+
+async def test_cost_stop_keeps_failed_step_names_from_previous_verify(
+    make_task, make_run, ledger, config
+):
+    config["run_cost_ceiling_usd"] = 1.0
+    task = make_task(VERIFY + [("success", "true"), ("other-suite", "test ! -f broken.txt")])
+    adapter = adapter_for(
+        PiScript(files=[("broken.txt", "failed verify")]),
+        paid(1.25, files=[("broken.txt", "stopped before verify")]),
+    )
+    run, _ = make_run(task, adapter)
+
+    outcome = await run.run()
+
+    assert outcome.pending_approval == "merge"
+    initial, tried, stopped = ledger.iterations(run.run_id)
+    assert initial["verify_passed"] and not tried["verify_passed"] and not stopped["verify_results"]
+    (event,) = abandoned_events(ledger, run.run_id)
+    assert event["payload"]["reason"] == "budget:cost"
+    assert event["payload"]["failed_steps"] == ["full-suite", "other-suite"]
+    ref = event["payload"]["ref"]
+    assert _git(task.project, "show", f"{ref}:broken.txt") == "stopped before verify"
+
+
+async def test_rework_without_an_iteration_left_records_skip(
+    make_task, make_run, ledger, config, data_dir
+):
+    task = make_task(VERIFY, max_iterations=1, fallback=False)
+    initial = adapter_for()
+    initial.scripts["review"] = PiScript(final_text=verdict_text("pass"))
+    run, _ = make_run(task, initial)
+    assert (await run.run()).pending_approval == "merge"
+    hand_back_rework(ledger, run.run_id, task)
+    adapter = adapter_for()
+    adapter.scripts["implement"] = PiScript(files=[("done.txt", "after rework")])
+
+    outcome = await resume_rework(run.run_id, adapter, config, ledger, data_dir).run()
+
+    assert outcome.pending_approval == "merge" and outcome.review_rounds == 0
+    assert outcome.verdict["verdict"] == "concerns"
+    assert len(adapter.calls_for("implement")) == len(adapter.calls_for("review")) == 1
+    (event,) = ledger.events(
+        run.run_id, types=("review_feedback", "review_round_abandoned", "review_round_skipped")
+    )
+    assert event["stage"] == "implement" and event["type"] == "review_round_skipped"
+    assert event["payload"] == {"reason": "no iterations left"}
+    assert _git(task.project, "for-each-ref", FIXES) == ""

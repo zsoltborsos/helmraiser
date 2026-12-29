@@ -41,6 +41,7 @@ def test_rework_refusal_is_atomic(tmp_path, status, kind, stale):
             ledger.approvals("run"),
         )
         assert ledger.reworks("run") == []
+        assert ledger.events("run", types=("run_cost_reset",)) == []
 
 
 def test_rework_rounds_atomic_claim_and_worker_selection(tmp_path):
@@ -50,6 +51,7 @@ def test_rework_rounds_atomic_claim_and_worker_selection(tmp_path):
         ledger.upsert_task(task, "snapshot")
         ledger.create_run(run_row("run", task.task_id, str(tmp_path), "awaiting_approval"))
         for round_n in (1, 2):
+            ledger.update_run("run", cost_usd=round_n * 1.25)
             approval = ledger.record_approval("run", "merge", "pending")
             payload = request(approval)
             assert ledger.hand_back("run", "implement", rework=payload)
@@ -62,10 +64,38 @@ def test_rework_rounds_atomic_claim_and_worker_selection(tmp_path):
                 "iterations_before": 0,
             }
             assert ledger.get_task(task.task_id)["status"] == "resuming"
-            assert ledger.next_resumable(config={})["run_id"] == "run"
+            assert other.next_resumable(config={})["run_id"] == "run"
+            resets = other.events("run", types=("run_cost_reset",))
+            assert [event["payload"] for event in resets] == [
+                {"cost_before_usd": n * 1.25} for n in range(1, round_n + 1)
+            ]
+            assert (resets[-1]["source"], resets[-1]["stage"]) == ("helmraiser", "implement")
             assert ledger.claim_resumable("run")
             assert not other.claim_resumable("run")
             ledger.finish_run("run", "awaiting_approval")
+
+
+def test_retry_snapshots_cost_only_on_successful_explicit_hand_back(tmp_path):
+    path = tmp_path / "db"
+    with Ledger(path) as ledger, Ledger(path) as other:
+        task = make_spec(tmp_path)
+        ledger.upsert_task(task, "snapshot")
+        ledger.create_run(run_row("run", task.task_id, str(tmp_path), "failed"))
+        ledger.update_run("run", cost_usd=1.5)
+        assert ledger.hand_back("run", "verify", retry=True)
+        assert other.get_run("run")["status"] == "resuming"
+        assert not other.hand_back("run", "implement", retry=True)
+        assert other.get_run("run")["stage"] == "verify"
+        (reset,) = other.events("run", types=("run_cost_reset",))
+        assert (reset["source"], reset["stage"], reset["payload"]) == (
+            "helmraiser",
+            "verify",
+            {"cost_before_usd": 1.5},
+        )
+        ledger.finish_run("run", "awaiting_approval")
+        ledger.update_run("run", cost_usd=2.0)
+        assert ledger.hand_back("run", "implement")
+        assert other.events("run", types=("run_cost_reset",)) == [reset]
 
 
 def reopen_metadata():

@@ -1687,8 +1687,11 @@ class Ledger:
         *,
         rework: dict[str, Any] | None = None,
         reopen_pr: dict[str, Any] | None = None,
+        retry: bool = False,
     ) -> bool:
         """Mark a run (and its task) ``resuming`` at ``stage`` for the worker to pick up."""
+        if retry and rework is not None:
+            return False
         if reopen_pr is not None and (rework is None or stage != "implement"):
             return False
         now = time.time()
@@ -1757,21 +1760,35 @@ class Ledger:
                     "VALUES (?, ?, 'helmraiser', 'implement', 'rework_requested', ?)",
                     (run_id, now, json.dumps(payload)),
                 )
-            cursor = conn.execute(
-                "UPDATE runs SET status = ?, stage = ? WHERE run_id = ?",
-                (RESUMING_RUN_STATUS, stage, run_id),
-            )
-            handed = conn.execute("SELECT task_id FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-            if handed is not None:
+            sql = "UPDATE runs SET status = ?, stage = ? WHERE run_id = ?"
+            if retry:
+                sql += " AND status = 'failed'"
+            cursor = conn.execute(sql, (RESUMING_RUN_STATUS, stage, run_id))
+            if cursor.rowcount != 1:
+                return False
+            handed = conn.execute(
+                "SELECT task_id, cost_usd FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if rework is not None or retry:
                 conn.execute(
-                    "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",
+                    "INSERT INTO run_events (run_id, ts, source, stage, type, payload) "
+                    "VALUES (?, ?, 'helmraiser', ?, 'run_cost_reset', ?)",
                     (
-                        self._task_status(conn, handed["task_id"], RESUMING_RUN_STATUS, run_id),
+                        run_id,
                         now,
-                        handed["task_id"],
+                        stage,
+                        json.dumps({"cost_before_usd": float(handed["cost_usd"] or 0.0)}),
                     ),
                 )
-            return cursor.rowcount == 1
+            conn.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",
+                (
+                    self._task_status(conn, handed["task_id"], RESUMING_RUN_STATUS, run_id),
+                    now,
+                    handed["task_id"],
+                ),
+            )
+            return True
 
     def next_resumable(
         self,

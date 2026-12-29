@@ -1945,23 +1945,28 @@ def _hand_back(
     reopen_pr: dict[str, Any] | None = None,
     scope: dict[str, Any] | None = None,
     restarted_without_commits: bool = False,
+    retry: bool = False,
     as_json: bool = False,
 ) -> dict[str, Any]:
     """Mark the run ``resuming`` at ``stage``; the next ``work`` loop resumes it.
     ``scope``: the scope decision and note, for the resumed run."""
-    if (
-        not ledger.hand_back(run_id, stage, rework=rework, reopen_pr=reopen_pr)
-        and rework is not None
-    ):
-        _fail(
-            (
-                f"run {run_id} is no longer eligible for PR reopening; rework refused"
-                if reopen_pr
-                else f"run {run_id} no longer has the pending merge approval; rework refused"
-            ),
-            as_json=as_json,
-            code=EXIT_VALIDATION,
-        )
+    if not ledger.hand_back(run_id, stage, rework=rework, reopen_pr=reopen_pr, retry=retry):
+        if retry:
+            _fail(
+                f"run {run_id} is no longer failed; retry refused",
+                as_json=as_json,
+                code=EXIT_VALIDATION,
+            )
+        if rework is not None:
+            _fail(
+                (
+                    f"run {run_id} is no longer eligible for PR reopening; rework refused"
+                    if reopen_pr
+                    else f"run {run_id} no longer has the pending merge approval; rework refused"
+                ),
+                as_json=as_json,
+                code=EXIT_VALIDATION,
+            )
     restart = {"restarted_without_commits": True} if restarted_without_commits else {}
     ledger.append_event(
         run_id,
@@ -3073,6 +3078,8 @@ def retry(
         "start" if restartable else "implement" if implement else "verify",
         data_dir,
         restarted_without_commits=restartable,
+        retry=True,
+        as_json=as_json,
     )
     if adopted_base:
         payload["adopted_base"] = adopted_base

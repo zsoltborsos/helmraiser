@@ -50,9 +50,11 @@ def test_vanished_sibling_rebuilds_settings_once(tmp_path, failures):
     if failures == 1:
         assert (cwd / "counter").read_text() == "once\n"
         assert result.output == "done\n"
+        assert result.error is None
     else:
         assert not (cwd / "counter").exists()
         assert str(sibling) in result.output
+        assert result.error == "the sandbox did not start"
     [event] = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
     assert event["event_type"] == "sandbox_retry"
     assert event["vanished_path"] == str(sibling)
@@ -62,9 +64,27 @@ def test_vanished_sibling_rebuilds_settings_once(tmp_path, failures):
         assert not Path(guarded[4]).exists()
 
 
+def test_sandbox_startup_failure_without_retry(tmp_path):
+    fake, isolation, cwd, run_dir, sibling = sandbox(tmp_path)
+    sibling.rmdir()  # No denied sibling in the settings, so retry is not justified.
+    result = run_shell(
+        "touch started",
+        cwd,
+        5,
+        dict(os.environ),
+        lambda argv: isolation.wrap_command(argv, cwd, run_dir, "verify"),
+    )
+    assert len(fake.calls()) == 1
+    assert not (cwd / "started").exists()
+    assert result.exit_code == 1 and not result.timed_out
+    assert result.output == f"bwrap: Can't create file {sibling}: Read-only file system\n"
+    assert result.error == "the sandbox did not start"
+
+
 @pytest.mark.parametrize("diagnostic", [False, True])
 @pytest.mark.parametrize("stdout", [False, True])
-def test_started_failure_never_retried(tmp_path, diagnostic, stdout):
+@pytest.mark.parametrize("exit_code", [1, 7])
+def test_started_failure_never_retried(tmp_path, diagnostic, stdout, exit_code):
     fake, isolation, cwd, run_dir, sibling = sandbox(tmp_path, 0)
     sibling.rmdir()
     output = (
@@ -75,7 +95,7 @@ def test_started_failure_never_retried(tmp_path, diagnostic, stdout):
     command = (
         f"echo once >> counter; printf '%s\\n' {shlex.quote(output)}"
         + ("" if stdout else " >&2")
-        + "; exit 7"
+        + f"; exit {exit_code}"
     )
     result = run_shell(
         command,
@@ -84,7 +104,8 @@ def test_started_failure_never_retried(tmp_path, diagnostic, stdout):
         dict(os.environ),
         lambda argv: isolation.wrap_command(argv, cwd, run_dir, "verify"),
     )
-    assert result.exit_code == 7
+    assert result.exit_code == exit_code
+    assert result.error is None
     assert len(fake.calls()) == 1
     assert (cwd / "counter").read_text() == "once\n"
     assert not (run_dir / "events.jsonl").exists()

@@ -208,10 +208,18 @@ def _run(
                 if path is not None:
                     launch.record_retry(path)
                     continue
+            error = None
+            if (
+                isinstance(launch, SandboxLaunch)
+                and proc.returncode != 0
+                and not launch.marker.exists()
+            ):
+                error = "the sandbox did not start"
             return ShellResult(
                 proc.returncode,
                 round(time.monotonic() - started, 3),
                 _strip_ansi(proc.stdout + proc.stderr),
+                error=error,
             )
         except subprocess.TimeoutExpired as exc:
             output = (exc.stdout or b"").decode("utf-8", errors="replace") if exc.stdout else ""

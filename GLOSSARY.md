@@ -283,6 +283,10 @@ Trying a project's setup and commands in the sandbox outside any run, to see whe
 work there.
 _Avoid_: Dry run, sandbox test
 
+**Probe**:
+A comparison of the same commands on a run's recorded base and head, under preflight settings.
+_Avoid_: Branch comparison, dry run
+
 ### Experiments
 
 **Experiment**:

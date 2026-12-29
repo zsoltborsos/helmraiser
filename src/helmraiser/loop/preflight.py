@@ -651,6 +651,14 @@ def _run_preflight_in_slot(
                 shutil.rmtree(rundir.path, ignore_errors=True)
 
 
+def command_steps(commands: Sequence[str], timeout: int) -> list[VerifyStep]:
+    return [VerifyStep(f"command-{n}", command, timeout) for n, command in enumerate(commands, 1)]
+
+
+def public_command_result(result: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in result.items() if key not in ("name", "output")}
+
+
 def run_preflight(
     repo: Path,
     commands: list[str],
@@ -666,10 +674,9 @@ def run_preflight(
 ) -> dict[str, Any]:
     """Run ``helmraiser preflight``'s command strings as numbered verify steps."""
     require_primary_checkout(repo)
-    steps = [VerifyStep(f"command-{n}", command, timeout) for n, command in enumerate(commands, 1)]
     payload = run_preflight_steps(
         repo,
-        steps,
+        command_steps(commands, timeout),
         config=config,
         data_dir=data_dir,
         tail=tail,
@@ -678,7 +685,5 @@ def run_preflight(
         wait=wait,
         on_wait=on_wait,
     )
-    for result in payload["commands"]:
-        result.pop("output", None)
-        result.pop("name", None)
+    payload["commands"] = [public_command_result(result) for result in payload["commands"]]
     return payload

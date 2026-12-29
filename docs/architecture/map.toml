@@ -81,6 +81,7 @@ files = [
   "src/helmraiser/loop/intake.py",
   "src/helmraiser/loop/preflight.py",
   "src/helmraiser/loop/preflight_slot.py",
+  "src/helmraiser/loop/probe.py",
   "src/helmraiser/task/cochange.py",
   "src/helmraiser/task/structural.py",
 ]

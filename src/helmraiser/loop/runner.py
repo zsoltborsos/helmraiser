@@ -16,7 +16,7 @@ run's branch with the last verify failure as its first prompt (``retry_implement
 a fresh iteration and time budget and the full escalation ladder. Without commits,
 retry can instead resume at ``start``: setup unless its latest attempt passed with the
 same command, a missing plan if needed, then the ordinary implement flow. The run identity and
-history are kept, with the same retry-implement allowances and cumulative cost cap.
+history are kept, with the same retry-implement allowances and a fresh cost safety allowance.
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Literal, NoReturn, cast
 
 from helmraiser.code_snapshot import without_snapshot
+from helmraiser.config import DEFAULT_RUN_COST_CEILING_USD
 from helmraiser.isolation import Isolation, ProcessIsolation, for_level
 from helmraiser.isolation.environment import command_environment
 from helmraiser.isolation.placeholders import PlaceholderCleanupError, remove_placeholders
@@ -55,6 +56,7 @@ from helmraiser.loop.budget import (
     PAUSE_SECONDS,
     BudgetGuard,
     completed_active_minutes,
+    effective_run_cost_limit,
     rework_iteration_ceiling,
     unconsumed_rework,
 )
@@ -506,7 +508,10 @@ class GovernedRun:
         self.adapter: PiAdapter = self.adapter_factory(self.state, self.isolation)
 
         self.started_at = 0.0
-        self.guard = BudgetGuard(task.budget, 0.0, clock)
+        self.run_cost_ceiling_usd = float(
+            config.get("run_cost_ceiling_usd", DEFAULT_RUN_COST_CEILING_USD)
+        )
+        self.guard = BudgetGuard(task.budget, 0.0, clock, cost_limit_usd=self.run_cost_ceiling_usd)
         self.worktree: Path | None = None
         self.base_commit: str | None = None
         self.conventional_commits: bool | None = None
@@ -722,7 +727,9 @@ class GovernedRun:
             return await self._run_resumed(self.resume_row)
         task = self.task
         self.started_at = self.clock()
-        self.guard = BudgetGuard(task.budget, self.started_at, self.clock)
+        self.guard = BudgetGuard(
+            task.budget, self.started_at, self.clock, cost_limit_usd=self.run_cost_ceiling_usd
+        )
         if not self._acquire_lock():
             raise TaskLocked(self.state.get_locked_run_id(self.lock_topic))
         self.locked = True
@@ -788,7 +795,9 @@ class GovernedRun:
         ``resuming`` at stage ``new``: a fresh pipeline run, not a resume."""
         task = self.task
         self.started_at = self.clock()
-        self.guard = BudgetGuard(task.budget, self.started_at, self.clock)
+        self.guard = BudgetGuard(
+            task.budget, self.started_at, self.clock, cost_limit_usd=self.run_cost_ceiling_usd
+        )
         try:
             self.ledger.update_run(
                 self.run_id,
@@ -916,7 +925,9 @@ class GovernedRun:
             self.started_at,
             self.clock,
             prior_minutes=prior_minutes,
-            extra_cost_usd=sum(r["extra_cost_usd"] for r in self.reworks),
+            cost_limit_usd=effective_run_cost_limit(
+                self.ledger, self.run_id, self.run_cost_ceiling_usd
+            ),
             extra_minutes=sum(r["extra_minutes"] for r in self.reworks),
         )
         self.usage = Usage(

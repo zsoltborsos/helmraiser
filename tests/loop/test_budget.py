@@ -15,7 +15,7 @@ from tests.mocks.scripted_pi_adapter import PiScript, ScriptedPiAdapter
 
 class TestBudgetGuard:
     def test_cost_cap(self):
-        guard = BudgetGuard(Budget(1.0, 60, 4), 0.0, clock=lambda: 0.0)
+        guard = BudgetGuard(Budget(0.25, 60, 4), 0.0, clock=lambda: 0.0, cost_limit_usd=1.0)
         assert guard.exceeded() is None
         guard.settle(0.6)
         assert guard.exceeded() is None
@@ -33,7 +33,7 @@ class TestBudgetGuard:
 
     def test_cost_wins_over_time(self):
         clock = FakeClock(0.0)
-        guard = BudgetGuard(Budget(1.0, 1, 4), 0.0, clock)
+        guard = BudgetGuard(Budget(1.0, 1, 4), 0.0, clock, cost_limit_usd=1.0)
         clock.advance(120)
         guard.settle(2.0)
         assert guard.exceeded() == "cost"
@@ -42,6 +42,7 @@ class TestBudgetGuard:
 @pytest.mark.parametrize("rpc", [False, True])
 async def test_cost_cap_checked_before_each_spawn(make_task, make_run, ledger, config, rpc):
     config["pi_rpc_implement"] = rpc
+    config["run_cost_ceiling_usd"] = 1.0
     task = make_task(max_cost_usd=1.0, max_iterations=4)
     adapter = ScriptedPiAdapter(
         {
@@ -68,6 +69,7 @@ async def test_cost_cap_mid_session_terminates_through_the_lease(
     make_task, make_run, ledger, tmp_project, config, rpc
 ):
     config["pi_rpc_implement"] = rpc
+    config["run_cost_ceiling_usd"] = 1.0
     task = make_task(max_cost_usd=1.0)
     terminated: list[ProcessIdentity] = []
 

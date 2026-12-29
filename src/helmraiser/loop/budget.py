@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from helmraiser.config import DEFAULT_RUN_COST_CEILING_USD
 from helmraiser.task.model import Budget
+
+if TYPE_CHECKING:
+    from helmraiser.ledger.db import Ledger
 
 PAUSE_SECONDS = 30 * 60
 
@@ -26,14 +30,14 @@ class BudgetGuard:
         clock: Callable[[], float] = time.time,
         *,
         prior_minutes: float = 0.0,
-        extra_cost_usd: float = 0.0,
+        cost_limit_usd: float = DEFAULT_RUN_COST_CEILING_USD,
         extra_minutes: float = 0.0,
     ) -> None:
         self.budget = budget
         self.started_at = started_at
         self.clock = clock
         self.prior_minutes = prior_minutes
-        self.max_cost_usd = budget.max_cost_usd + extra_cost_usd
+        self.cost_limit_usd = cost_limit_usd
         self.max_minutes = budget.max_minutes + extra_minutes
         self.settled_cost = 0.0
         self.streaming_cost = 0.0
@@ -56,7 +60,7 @@ class BudgetGuard:
 
     def exceeded(self) -> str | None:
         """``cost`` | ``time`` | ``iterations`` | None."""
-        if self.cost_usd > self.max_cost_usd:
+        if self.cost_usd > self.cost_limit_usd:
             return "cost"
         if self.minutes > self.max_minutes:
             return "time"
@@ -66,6 +70,13 @@ class BudgetGuard:
 
     def remaining_seconds(self) -> int:
         return max(0, int((self.max_minutes - self.minutes) * 60))
+
+
+def effective_run_cost_limit(ledger: Ledger, run_id: str, ceiling_usd: float) -> float:
+    """The lifetime cost threshold, starting at the latest retry or rework baseline."""
+    resets = ledger.events(run_id, types=("run_cost_reset",))
+    cost_before = float(resets[-1]["payload"]["cost_before_usd"]) if resets else 0.0
+    return cost_before + ceiling_usd
 
 
 def completed_active_minutes(

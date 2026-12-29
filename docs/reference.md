@@ -2538,7 +2538,9 @@ Everything else is `minor`, including cases that need a hand-edited or corrupted
 file or deliberate misuse. A `pass` requires no severe findings and every evidence check
 met; minor findings alone do not prevent a `pass`. A `pass` is downgraded when an evidence
 check is not met or not assessed. A missing or malformed verdict, a failed review session,
-or a failed evidence step forces `uncertain`.
+or a failed evidence step forces `uncertain`. The last `json` block in the review is the verdict; it
+counts without its closing fence if the JSON is complete, and a cut-off one is malformed even when an
+earlier block was whole.
 
 Before policy is decided, a parsed review with findings ordinarily triggers a
 fix/verify/evidence/review round only if there is a severe finding, an `uncertain` or forced

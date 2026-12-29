@@ -70,5 +70,6 @@ picks measure the setups. Arm A is the **control** (today's setup).
   commit, picked blind with `pick --no-deliver`. A (`gpt-6.2-sol:medium` implements) 12
   judged wins, B (`gpt-6.2-sol:high`) 18 plus 1 by failure (a quota artifact), 1 tie; sign
   test p = 0.36 on 30. Median cost per run A $2.46 against B $2.58; median time A 36 min
-  against B 57 min; review verdicts alike (pass 23 each). Live implement stays `:high` until
-  the owner decides (task in [TASKS.md](../../TASKS.md)).
+  against B 57 min; review verdicts alike (pass 23 each). The owner kept live implement at
+  `:high` (2026-12-29): the wins lean its way, though chance could explain them, and it costs
+  about 5% more.

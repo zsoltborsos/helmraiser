@@ -629,19 +629,42 @@ class TestParseVerdict:
         assert verdict.findings == findings
 
     @pytest.mark.parametrize(
-        "text",
+        ("text", "error"),
         [
-            '```json\n{"verdict": "pass"} ```',
-            '```json\n{"verdict": "pass"}\n``` trailing text',
-            'prefix ```json\n{"verdict": "pass"}\n```',
-            '```json extra\n{"verdict": "pass"}\n```',
-            '```json\n{"verdict": "pass"}\n',
+            ('```json\n{"verdict": "pass"} ```', "not valid JSON"),
+            ('```json\n{"verdict": "pass"}\n``` trailing text', "not valid JSON"),
+            ('prefix ```json\n{"verdict": "pass"}\n```', "no fenced json block"),
+            ('```json extra\n{"verdict": "pass"}\n```', "no fenced json block"),
         ],
     )
-    def test_only_line_delimited_fences_complete_a_block(self, text):
+    def test_only_line_delimited_fences_open_or_close_a_block(self, text, error):
         verdict = parse_verdict(text)
         assert not verdict.parsed and verdict.verdict == "uncertain"
-        assert "no fenced json block" in verdict.error
+        assert error in verdict.error
+
+    @pytest.mark.parametrize("ending", ["", "\n", "\r\n \t\n"])
+    def test_complete_final_block_needs_no_closing_fence(self, ending):
+        findings = [{"severity": "severe", "note": "drops rows"}]
+        text = '```json\n{"verdict": "pass"}\n```\nOn reflection:\n```json\n'
+        text += json.dumps({"verdict": "concerns", "findings": findings}, indent=2) + ending
+
+        verdict = parse_verdict(text)
+
+        assert verdict.parsed and verdict.verdict == "concerns"
+        assert verdict.findings == findings
+
+    @pytest.mark.parametrize(
+        "cut_off",
+        ["", "\n", '\n{"verdict": "concerns", "findings": [{"severity": "severe"'],
+    )
+    def test_cut_off_final_block_is_uncertain_despite_an_earlier_verdict(self, cut_off):
+        # Cut-off JSON never parses, so an unclosed block cannot hide missing findings.
+        text = '```json\n{"verdict": "pass"}\n```\nOn reflection:\n```json' + cut_off
+
+        verdict = parse_verdict(text)
+
+        assert not verdict.parsed and verdict.verdict == "uncertain"
+        assert "not valid JSON" in verdict.error
 
     def test_last_json_block_wins(self):
         text = (

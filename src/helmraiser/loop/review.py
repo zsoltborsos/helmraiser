@@ -46,8 +46,10 @@ Rules: "pass" only if no severe findings and every evidence check meets its crit
     "show the criteria are met. Never modify files."
 )
 
+# The final block may lack its closing line: cut-off JSON does not parse, so it is never mistaken
+# for a whole verdict.
 _JSON_FENCE = re.compile(
-    r"^[ \t]*```json[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*\r?$", re.DOTALL | re.MULTILINE
+    r"^[ \t]*```json[ \t]*(?:\r?\n|\Z)(.*?)(?:^[ \t]*```[ \t]*\r?$|\Z)", re.DOTALL | re.MULTILINE
 )
 _CONTROL_BYTES = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 

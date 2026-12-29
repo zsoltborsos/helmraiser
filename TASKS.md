@@ -48,17 +48,6 @@ before. Later, and not part of this task: let a Codex implementer or an escalati
 a provider hold too.
 
 
-### T-6 Decide the live implement effort
-- Status: waiting
-- Updated: 2026-12-16
-
-**Evidence:** the effort replay gave `sol:high` 18 judged wins to `sol:medium` 12
-(p = 0.36), for about 5% more cost and 20 more minutes per run
-([experiments](docs/design/experiments.md)). Live implement stays `:high` until the owner
-decides.
-
-**Acceptance:** the owner's decision is in the implement profile and in CURRENT_STATE.md.
-
 ### T-7 Decide how to roll out RPC implement sessions
 - Status: next
 - Updated: 2026-12-16
@@ -83,17 +72,6 @@ many parallel PR runs needed a rebase rework for most of its landings.
 **Acceptance:** `rework --rebase` rounds and approval-to-landed time are compared with the
 week from 2026-12-07, then one of these is decided: batching several approved PRs into one CI run, skipping
 CI for docs-only base moves, or path leases at dispatch.
-
-### T-9 Decide whether an unclosed final verdict fence should parse
-- Status: next
-- Updated: 2026-12-16
-
-**Evidence:** one reviewer ended its review with a valid `json` block but no closing fence,
-so `parse_verdict` (`loop/review.py`) recorded `uncertain` (`parsed=false`) for a pass.
-`test_only_line_delimited_fences_complete_a_block` requires that strictness today.
-
-**Acceptance:** either a final unclosed block whose JSON parses is accepted, with a test, or
-the strict rule stays and the reason is written beside that test.
 
 ### T-10 Decide on redacting verify output sent to models
 - Status: next

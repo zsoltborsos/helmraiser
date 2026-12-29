@@ -181,6 +181,23 @@ def _communicate(
             cancellation.check()
 
 
+def _wrap_step(argv: list[str], wrap: Wrap | None) -> tuple[list[str], SandboxLaunch | None]:
+    if wrap is None:
+        return argv, None
+    launch = wrap(argv)
+    if isinstance(launch, SandboxLaunch):
+        start = launch.index("--") + 1
+        if launch[start:] != argv:
+            # With services the sandbox starts the relay bootstrap, not the step.
+            # Put this guard around the step and wrap it again so the outer guard
+            # still protects mount retries. Neither exit 125 nor stderr proves
+            # whether the bootstrap reached the command.
+            launch[start:] = argv
+            guarded_step = launch.guarded_argv()[start:]
+            return wrap(guarded_step), launch
+    return launch, None
+
+
 def _run(
     argv: list[str],
     cwd: Path,
@@ -191,8 +208,9 @@ def _run(
 ) -> ShellResult:
     for attempt in range(2):
         launch: list[str] | None = None
+        step_guard: SandboxLaunch | None = None
         try:
-            launch = wrap(argv) if wrap is not None else argv
+            launch, step_guard = _wrap_step(argv, wrap)
             remaining = timeout if attempt == 0 else timeout - (time.monotonic() - started)
             if remaining <= 0:
                 return ShellResult(None, round(time.monotonic() - started, 3), "", timed_out=True)
@@ -209,12 +227,11 @@ def _run(
                     launch.record_retry(path)
                     continue
             error = None
-            if (
-                isinstance(launch, SandboxLaunch)
-                and proc.returncode != 0
-                and not launch.marker.exists()
-            ):
-                error = "the sandbox did not start"
+            if proc.returncode != 0:
+                if isinstance(launch, SandboxLaunch) and not launch.marker.exists():
+                    error = "the sandbox did not start"
+                elif step_guard is not None and not step_guard.marker.exists():
+                    error = "the service relay did not start"
             return ShellResult(
                 proc.returncode,
                 round(time.monotonic() - started, 3),
@@ -230,6 +247,8 @@ def _run(
         except OSError as exc:
             return ShellResult(None, round(time.monotonic() - started, 3), str(exc), error=str(exc))
         finally:
+            if step_guard is not None:
+                step_guard.cleanup()
             if isinstance(launch, SandboxLaunch):
                 launch.cleanup()
                 names = []

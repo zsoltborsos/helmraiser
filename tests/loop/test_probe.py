@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pytest
 
+from helmraiser.isolation import relay
 from helmraiser.isolation.process import ProcessIsolation
-from helmraiser.loop import preflight, probe
+from helmraiser.loop import preflight, probe, services
 from helmraiser.loop.verify import VerifyResult
 from tests.loop.test_preflight import (
+    SERVICE,
     _assert_remote_check_removed,
     _no_local_worktree,
     git,
@@ -21,6 +23,7 @@ from tests.loop.test_preflight import config as config
 from tests.loop.test_preflight import remote_check_config as remote_check_config
 from tests.loop.test_remote_steps import _fake_ssh_fixture, batch, ssh_log  # noqa: F401
 from tests.loop.test_remote_steps import remote_host as remote_host
+from tests.mocks.fake_srt import FakeSrt
 
 
 def commit(repo, **files):
@@ -126,6 +129,39 @@ def test_compares_numbered_commands(tmp_project, tmp_path, revisions, config, mo
     assert payload["commands"][5]["head"]["error"] == "could not start"
     assert payload["commands"][-1]["head"]["exit_code"] == 1
     assert payload["commands"][-1]["head"]["error"] == "the sandbox did not start"
+
+
+@pytest.mark.parametrize("listening", [False, True], ids=["relay-failed", "command-exited-125"])
+def test_relay_startup_and_command_can_fail_with_identical_output_and_status(
+    tmp_project, tmp_path, revisions, config, monkeypatch, fake_docker, listening
+):
+    project_toml(tmp_project, SERVICE + "host_port = 56379\n")
+    monkeypatch.setattr(services, "port_ready", lambda port: True)
+    monkeypatch.setattr(relay, "RELAY_WAIT_TRIES", 1)
+    # Run the real bootstrap without opening sockets. Fake its /proc/net/tcp check.
+    tools = tmp_path / "tools"
+    FakeSrt(tools, tmp_path / "unused", failures=0)
+    (tools / "socat").symlink_to("/bin/true")
+    (tools / "grep").symlink_to("/bin/true" if listening else "/bin/false")
+    monkeypatch.setenv("PATH", str(tools), prepend=os.pathsep)
+    monkeypatch.setenv("HTTP_PROXY", "http://user:token@localhost:3128")
+    config["isolation"] = {"tmpdir": str(tmp_path / "sandbox")}
+    message = "[helmraiser] service relay: relay for 127.0.0.1:56379 did not start"
+    started = tmp_path / "started"
+    command = f"echo ran >> {shlex.quote(str(started))}; echo {shlex.quote(message)} >&2; exit 125"
+
+    payload = probe.run_probe(tmp_project, revisions, [command], config=config, data_dir=tmp_path)
+
+    (comparison,) = payload["commands"]
+    assert comparison["result"] == ("fails_on_both" if listening else "unknown")
+    assert payload["ok"] is listening
+    for side in ("base", "head"):
+        result = comparison[side]
+        assert result["exit_code"] == 125 and result["tail"] == message
+        assert result["error"] == (None if listening else "the service relay did not start")
+    assert (started.read_text() if started.exists() else "") == ("ran\nran\n" if listening else "")
+    assert not list((tmp_path / "sandbox").glob("*.marker"))
+    assert fake_docker.containers() == {}
 
 
 @pytest.mark.parametrize("raised", [False, True])

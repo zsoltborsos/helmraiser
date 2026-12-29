@@ -45,13 +45,14 @@ REVIEW_PASS = '```json\n{"verdict": "pass", "findings": [], "evidence_checks": [
 
 
 @pytest.fixture(autouse=True)
-def cli_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def cli_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict:
     config = configured_test_config()
     monkeypatch.setattr(commands, "load_config", lambda: config)
     monkeypatch.setattr(commands, "get_intake_adapter", lambda config: None)
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    return config
 
 
 @pytest.fixture
@@ -988,11 +989,11 @@ def test_retry_hands_back_a_budget_failure_once_the_task_file_allows_more(
 
 
 def test_retry_implement_of_a_budget_failure_needs_no_failed_verify_result(
-    tmp_project, data_dir, fake_pi
+    tmp_project, data_dir, fake_pi, cli_env
 ):
     """Cut off in its first session, before any verify ran."""
+    cli_env["run_cost_ceiling_usd"] = 0.25
     path = write_task(tmp_project, FIXED_VERIFY)
-    path.write_text(path.read_text().replace("max_cost_usd: 2.0", "max_cost_usd: 0.1"))
     assert invoke("intake", str(path), "--yes", "--json", data_dir=data_dir).exit_code == 0
     fake_pi.write_script(
         {"sessions": {"*-implement": {"text": "Partly", "cost": 0.5, "files": [["done.txt", "x"]]}}}
@@ -1004,11 +1005,12 @@ def test_retry_implement_of_a_budget_failure_needs_no_failed_verify_result(
     assert not any(
         i["verify_results"] for i in Ledger(data_dir / "helmraiser.db").iterations(run_id)
     )
-    path.write_text(path.read_text().replace("max_cost_usd: 0.1", "max_cost_usd: 2.0"))
+    source = path.read_bytes()
 
     result = invoke("retry", run_id, "--implement", "--json", data_dir=data_dir)
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["stage"] == "implement"
+    assert path.read_bytes() == source
     fake_pi.write_script(
         {
             "sessions": {

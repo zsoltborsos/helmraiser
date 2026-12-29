@@ -1,5 +1,7 @@
 """Probe uses real detached Git worktrees and the preflight execution path."""
 
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -7,8 +9,16 @@ import pytest
 from helmraiser.isolation.process import ProcessIsolation
 from helmraiser.loop import preflight, probe
 from helmraiser.loop.verify import VerifyResult
+from tests.loop.test_preflight import (
+    _assert_remote_check_removed,
+    _no_local_worktree,
+    git,
+    project_toml,
+)
 from tests.loop.test_preflight import config as config
-from tests.loop.test_preflight import git, project_toml
+from tests.loop.test_preflight import remote_check_config as remote_check_config
+from tests.loop.test_remote_steps import _fake_ssh_fixture, batch, ssh_log  # noqa: F401
+from tests.loop.test_remote_steps import remote_host as remote_host
 
 
 def commit(repo, **files):
@@ -142,3 +152,208 @@ def test_head_runs_after_base_setup_error(
     assert payload["commands"][0]["result"] == "unknown"
     assert payload["commands"][0]["base"] is None
     assert payload["commands"][0]["head"]["tail"] == "head passed"
+
+
+def test_overlays_both_commits(tmp_project, tmp_path, config, monkeypatch):
+    repo = tmp_project
+    spaced = " :check [head] \t "
+    fallback = "bin/old"
+    (repo / "bin").mkdir()
+    (repo / fallback).touch(mode=0o755)
+    base = commit(repo, **{"marker": "base", spaced: "base copy"})
+    (repo / fallback).unlink()
+    (repo / spaced).chmod(0o755)
+    head = commit(repo, **{"marker": "head", spaced: "head copy", "tests/new": "old"})
+    git(repo, "config", "commit.gpgSign", "true")
+    hook = repo / ".git/hooks/pre-commit"
+    hook.write_text("#!/bin/sh\nexit 89\n")
+    hook.chmod(0o755)
+    (repo / "staged").write_text("already staged")
+    git(repo, "add", "staged")
+    (repo / spaced).write_text("dirty checkout copy")
+    (tmp_path / "binary=source").write_bytes(b"probe\0\xff\r\n")
+    (tmp_path / "binary=source").chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ProcessIsolation, "check_available", lambda self: None)
+
+    def state():
+        return (
+            git(repo, "show-ref"),
+            git(repo, "symbolic-ref", "HEAD"),
+            git(repo, "rev-parse", "HEAD"),
+            (repo / ".git/index").read_bytes(),
+            git(repo, "--no-optional-locks", "status", "--porcelain"),
+            git(repo, "worktree", "list", "--porcelain"),
+        )
+
+    before = state()
+    seen = []
+
+    def run_step(step, cwd, *args):
+        expected = {
+            spaced: (b"head copy", "100755"),
+            fallback: (b"probe\0\xff\r\n", "100755"),
+            "tests/new": (b"probe\0\xff\r\n", "100644"),
+        }
+        for path, (data, mode) in expected.items():
+            assert (cwd / path).read_bytes() == data
+            assert git(cwd, "--literal-pathspecs", "ls-tree", "HEAD", "--", path).split()[0] == mode
+            assert bool((cwd / path).stat().st_mode & stat.S_IXUSR) == (mode == "100755")
+        sha, parent = git(cwd, "rev-list", "--parents", "-1", "HEAD").split()
+        assert sha != parent
+        seen.append((parent, (cwd / "marker").read_text()))
+        return VerifyResult(step.name, True, 0, 0.1, "ok")
+
+    monkeypatch.setattr(preflight, "run_step", run_step)
+    payload = probe.run_probe(
+        repo,
+        run_row(repo, base, head),
+        ["check"],
+        config=config,
+        data_dir=tmp_path,
+        files=["./tests//new=binary=source", spaced, f"{fallback}=binary=source"],
+    )
+
+    assert payload["ok"] is True
+    assert payload["files"] == ["tests/new", spaced, fallback]
+    assert payload["base"]["commit"] == base
+    assert payload["head"]["commit"] == head
+    assert seen == [(base, "base"), (head, "head")]
+    assert state() == before
+
+
+@pytest.mark.parametrize(
+    ("files", "message"),
+    [
+        (["=local"], "invalid --file destination"),
+        ([".=local"], "invalid --file destination"),
+        (["/absolute=local"], "/absolute"),
+        (["dst/=local"], "dst/"),
+        (["a/../dst=local"], "a/../dst"),
+        (["x/.GiT/config=local"], "x/.GiT/config"),
+        (["new=local", "./new=local"], "duplicate --file destination 'new'"),
+        (["new/child=local", "new=local"], "overlapping --file destinations 'new' and 'new/child'"),
+        (["base-dir=local"], "directory on base"),
+        (["head-dir=local"], "directory on head"),
+        (["base-leaf/new=local"], "non-directory 'base-leaf' on base"),
+        (["link/new=local"], "non-directory 'link' on head"),
+        (["missing"], "'missing' is not a regular file on head"),
+        (["link"], "'link' is not a regular file on head"),
+        (["dst="], "--file source ''"),
+        (["dst=local-dir"], "source 'local-dir'"),
+        (["dst=missing-local"], "source 'missing-local'"),
+        (["dst=unreadable"], "source 'unreadable'"),
+        (["dst=local-fifo"], "source 'local-fifo'"),
+        (["dst=local-link"], "source 'local-link'"),
+    ],
+)
+def test_invalid_files_never_create_worktrees(
+    tmp_project, tmp_path, config, monkeypatch, files, message
+):
+    repo = tmp_project
+    base = commit(repo, **{"base-dir/file": "base", "base-leaf": "base"})
+    git(repo, "rm", "-r", "base-dir", "base-leaf")
+    (repo / "link").symlink_to("README.md")
+    head = commit(repo, **{"head-dir/file": "head"})
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "local").touch()
+    (tmp_path / "unreadable").touch()
+    (tmp_path / "local-dir").mkdir()
+    os.mkfifo(tmp_path / "local-fifo")
+    (tmp_path / "local-link").symlink_to("local")
+    actual_open = os.open
+
+    def deny_open(path, flags, *args, **kwargs):
+        if path == "unreadable":
+            raise PermissionError("test permission denied")
+        return actual_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_open)
+    monkeypatch.setattr(ProcessIsolation, "check_available", lambda self: None)
+    monkeypatch.setattr(preflight, "create_throwaway_worktree", _no_local_worktree)
+    with pytest.raises(probe.ProbeValidationError) as fail:
+        probe.run_probe(
+            repo,
+            run_row(repo, base, head),
+            ["check"],
+            config=config,
+            data_dir=tmp_path,
+            files=files,
+        )
+    assert message in str(fail.value)
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_overlay_index_cleanup(tmp_project, tmp_path, revisions, config, monkeypatch, interrupt):
+    actual_git = probe._git
+    indexes = []
+
+    def check_git(repo, *args, **kwargs):
+        if "read-tree" in args:
+            index = Path(kwargs["env"]["GIT_INDEX_FILE"])
+            assert not index.exists()
+            assert stat.S_IMODE(index.parent.stat().st_mode) == 0o700
+            indexes.append(index)
+        if "write-tree" in args and len(indexes) == 1:
+            assert indexes[0].is_file()
+            if interrupt:
+                raise KeyboardInterrupt
+            raise probe._GitError("test index failure")
+        return actual_git(repo, *args, **kwargs)
+
+    def run():
+        return probe.run_probe(
+            tmp_project,
+            revisions,
+            ["check"],
+            files=["marker"],
+            config=config,
+            data_dir=tmp_path,
+        )
+
+    monkeypatch.setattr(probe, "_git", check_git)
+    monkeypatch.setattr(
+        preflight,
+        "run_step",
+        lambda step, *args: VerifyResult(step.name, True, 0, 0.0, "head passed"),
+    )
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        assert len(indexes) == 1
+    else:
+        payload = run()
+        assert len(indexes) == 2
+        assert payload["base"]["error"] == "could not build file overlay: test index failure"
+        assert payload["commands"][0]["base"] is None
+        assert payload["commands"][0]["head"]["passed"] is True
+        assert not payload["ok"]
+    assert all(not index.parent.exists() for index in indexes)
+    assert os.environ.get("GIT_INDEX_FILE") not in {str(index) for index in indexes}
+
+
+def test_verify_host_receives_overlays(remote_host, remote_check_config, tmp_path, monkeypatch):
+    remote = remote_host
+    repo = remote.batch.project
+    base = commit(repo, marker="base")
+    head = commit(repo, marker="head", **{"head.txt": "from head"})
+    source = tmp_path / "local.txt"
+    source.write_text("from local")
+    monkeypatch.setattr(preflight, "create_throwaway_worktree", _no_local_worktree)
+    payload = probe.run_probe(
+        repo,
+        run_row(repo, base, head),
+        ['printf "%s\\n" "$HELMRAISER_WORKTREE"; paste -d : marker head.txt local.txt; echo'],
+        config=remote_check_config,
+        data_dir=remote.data_dir,
+        files=["head.txt", f"local.txt={source}"],
+    )
+
+    assert payload["ok"] is True
+    (command,) = payload["commands"]
+    for side in ("base", "head"):
+        assert payload[side]["host"]["name"] == "lab"
+        worktree, output = command[side]["tail"].splitlines()
+        assert output == f"{side}:from head:from local"
+        assert Path(worktree).is_relative_to(remote.host.root / "worktrees")
+        _assert_remote_check_removed(remote, remote_check_config, Path(worktree).name)

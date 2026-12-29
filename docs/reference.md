@@ -3866,8 +3866,16 @@ pair, `show <task>` prints the pair instead: see
 #### Discarded review fixes
 
 When Helmraiser abandons a review fix round, it tries to keep the round's changes as a
-local commit under `refs/helmraiser/fixes/<run-id>/<name>`. It then restores the reviewed
-commit and results, whether or not saving succeeded. The ref is not pushed.
+local commit under `refs/helmraiser/fixes/<run-id>/<name>`. It then tries to restore
+the reviewed commit and results, whether or not saving succeeded. If Git refuses the
+reset, the run fails with `review_round_reset_failed` instead of awaiting approval.
+Any saved ref is still recorded and shown. The ref is not pushed.
+
+If Helmraiser could not capture the worktree before the round, it still attempts to
+save the final state. The snapshot's message warns that it may include earlier changes.
+Snapshots do not hold the contents of submodules or nested Git repositories, untracked
+files ignored at snapshot time (including by rules the round added), or edits outside
+a sparse checkout's selected folders.
 
 `show --json` and `wait --json` return `discarded_fixes` in ledger order, oldest first,
 since the latest rework request (including rebase-only requests), or from the start.
@@ -4742,9 +4750,11 @@ for projects in their scope with no running child (including scouts). Manual
 `clean` works even while paused. JSON returns
 `{"dry_run": false, "runs": [...], "discarded_fixes": [...]}`. `runs` still lists only
 worktrees. `discarded_fixes` lists `{project, run_id, refs}` for each affected run, with
-`refs` entries `{ref, action, detail}` (`removed`, `would_remove` or `kept`). If the
-project cannot be inspected, the run entry has `refs: []` and a `detail` diagnostic.
-Text lists each action with its ref or worktree and any diagnostic, then prints the
+`refs` entries `{ref, action, detail}` (`removed`, `would_remove` or `kept`). Missing
+project folders are skipped silently. If an existing project cannot be inspected,
+`discarded_fixes` has one `{project, refs: [], detail}` entry for the project, no
+`run_id`; text shows the diagnostic once for that project. Text lists each action
+with its ref or worktree and any diagnostic, then prints the
 unchanged removed/would-remove/kept counts for worktrees. The watch worker reports ref
 removals separately under `cleaned_fixes`.
 

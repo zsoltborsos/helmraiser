@@ -9,7 +9,7 @@ from typing import Any
 
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
 from helmraiser.loop import blinding
-from helmraiser.loop.discarded_fixes import FIX_REF_NAMESPACE
+from helmraiser.loop.discarded_fixes import FIX_GIT_NO_HOOKS, FIX_REF_NAMESPACE
 from helmraiser.pipeline.worktree import WorktreeManager
 from helmraiser.task.project import worktree_manager
 
@@ -114,9 +114,7 @@ def clean_worktrees(
 def _fix_ref_git(manager: WorktreeManager, operation: str, *args: str) -> tuple[str, str | None]:
     """Return output for internal use only; diagnostics never include Git's output or OIDs."""
     try:
-        result = manager._git(
-            "-c", "core.hooksPath=/dev/null", operation, *args, timeout=60, check=False
-        )
+        result = manager._git(*FIX_GIT_NO_HOOKS, operation, *args, timeout=60, check=False)
     except Exception as exc:
         error = exc.__cause__ or exc
         if isinstance(error, subprocess.TimeoutExpired):
@@ -161,7 +159,11 @@ def clean_discarded_fixes(
     for project_name, run_ids in sorted(groups.items()):
         error: str | None
         try:
-            manager = WorktreeManager(Path(project_name).expanduser())
+            path = Path(project_name).expanduser()
+            path.stat()
+            manager = WorktreeManager(path)
+        except FileNotFoundError:
+            continue  # The ledger keeps runs after the project checkout is removed.
         except (OSError, RuntimeError, ValueError) as exc:
             error = f"project checkout unavailable ({type(exc).__name__})"
         else:
@@ -177,10 +179,7 @@ def clean_discarded_fixes(
                     prefix,
                 )
         if error is not None:
-            results.extend(
-                {"project": project_name, "run_id": run_id, "refs": [], "detail": error}
-                for run_id in sorted(run_ids)
-            )
+            results.append({"project": project_name, "refs": [], "detail": error})
             continue
 
         by_run: dict[str, list[dict[str, Any]]] = {}

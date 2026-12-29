@@ -1,6 +1,8 @@
 """Discarded review work is inspectable without becoming the governed result."""
 
 import json
+import os
+import shlex
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,6 +13,10 @@ import pytest
 from typer.testing import CliRunner
 
 from helmraiser.cli import app, clean_commands, commands
+from helmraiser.loop import runner as run_module
+from helmraiser.loop.cleanup import clean_discarded_fixes
+from helmraiser.loop.discarded_fixes import FixSaveError
+from helmraiser.loop.experiments import RunArm, RunPair
 from helmraiser.task.project import worktree_manager
 from tests.loop.test_cleanup import seed_run
 from tests.loop.test_cost_ceiling import paid
@@ -69,11 +75,18 @@ def assert_restored(run, outcome, ledger, reviewed):
     assert [(r["name"], r["passed"]) for r in outcome.verify_results] == [("full-suite", True)]
 
 
+@pytest.mark.parametrize("blinded", [False, True])
 async def test_failed_committed_fix_survives_rollback_and_worktree_removal(
-    make_task, make_run, ledger
+    make_task, make_run, ledger, blinded
 ):
     task = make_task(VERIFY, max_iterations=2)
-    run, _ = make_run(task, adapter_for(PiScript(files=[("broken.txt", "attempt")], commit=True)))
+    options = {}
+    if blinded:
+        experiment = ledger.start_experiment("compare", {"A": {}, "B": {}}, quota_brake=0.85)
+        options = {"arm": RunArm("A"), "pair": RunPair(experiment, RunArm("B"))}
+    run, _ = make_run(
+        task, adapter_for(PiScript(files=[("broken.txt", "attempt")], commit=True)), **options
+    )
 
     outcome = await run.run()
 
@@ -93,35 +106,61 @@ async def test_failed_committed_fix_survives_rollback_and_worktree_removal(
         task.project, "log", "-1", "--format=%B", ref
     )
     assert _git(task.project, "show", f"{ref}:broken.txt") == "attempt"
+    summary = run.rundir.summary_md.read_text()
+    if blinded:
+        assert ledger.pair_for_run(run.run_id)["pick"] is None
+        assert ref not in summary and "discarded fix:" not in summary
+        assert "git diff <reviewed commit> <ref>" not in summary
+    else:
+        assert (
+            f"discarded fix: round 1, verify_exhausted (failed: full-suite); kept at {ref}"
+            in summary
+        )
     worktree_manager(task.project).remove(task.id, run.run_id)
     assert not run.worktree.exists()
     assert _git(task.project, "show", f"{ref}:broken.txt") == "attempt"
 
 
-@pytest.mark.parametrize("failing_hook", [False, True])
+@pytest.mark.parametrize("hooks_kind", ["none", "files", "config"])
 async def test_cost_stop_keeps_pending_work_without_hooks_or_placeholders(
-    make_task, make_run, ledger, config, tmp_path, failing_hook
+    make_task, make_run, ledger, config, tmp_path, hooks_kind
 ):
     config["run_cost_ceiling_usd"] = 1.0
     task = make_task(VERIFY)
+    (task.project / ".mcp.json").write_text("{}\n")
+    _git(task.project, "add", ".mcp.json")
+    _git(task.project, "commit", "-qm", "Track a file with a placeholder name")
     hooks = tmp_path / "hooks"
     sentinel = tmp_path / "hook-ran"
+    quoted_sentinel = shlex.quote(str(sentinel))
 
     def set_up_review(cwd):
         exclude = _git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
         with open(exclude, "a", encoding="utf-8") as f:
             f.write("\nignored.txt\n")
-        if failing_hook:
+        # The existing reset also updates HEAD; reject only a snapshot ref in that hook.
+        guard_ref = f'grep -q "{FIXES}/" || exit 0\n'
+        if hooks_kind == "files":
             hooks.mkdir()
-            for name in ("pre-commit", "reference-transaction"):
+            for name, guard in (("pre-commit", ""), ("reference-transaction", guard_ref)):
                 hook = hooks / name
-                # The existing reset also updates HEAD; reject only a snapshot ref in that hook.
-                guard = (
-                    'grep -q "refs/helmraiser/fixes/" || exit 0\n' if name != "pre-commit" else ""
-                )
-                hook.write_text(f'#!/bin/sh\n{guard}touch "{sentinel}"\nexit 1\n')
+                hook.write_text(f"#!/bin/sh\n{guard}touch {quoted_sentinel}\nexit 1\n")
                 hook.chmod(0o755)
             _git(cwd, "config", "core.hooksPath", str(hooks))
+        elif hooks_kind == "config":
+            # Older Git ignores these config hooks. On Git 2.56+ they are active even
+            # with core.hooksPath disabled. Let reset write the live index normally.
+            index = _git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "index")
+            guard_index = f'[ -n "$GIT_INDEX_FILE" ] && [ "$GIT_INDEX_FILE" != {shlex.quote(index)} ] || exit 0\n'
+            for name, event, guard in (
+                ("test-ref", "reference-transaction", guard_ref),
+                ("test-index", "post-index-change", guard_index),
+            ):
+                hook = tmp_path / name
+                hook.write_text(f"#!/bin/sh\n{guard}touch {quoted_sentinel}\nexit 1\n")
+                hook.chmod(0o755)
+                _git(cwd, "config", f"hook.{name}.event", event)
+                _git(cwd, "config", f"hook.{name}.command", shlex.quote(str(hook)))
 
     def inspect_pending_work(cwd):
         (cwd / ".zshrc").symlink_to("done.txt")
@@ -133,6 +172,7 @@ async def test_cost_stop_keeps_pending_work_without_hooks_or_placeholders(
             ("new.txt", "untracked"),
             ("ignored.txt", "ignored"),
             (".gitconfig", ""),
+            (".mcp.json", ""),
             (".profile", "not a placeholder"),
         ],
         action=inspect_pending_work,
@@ -151,6 +191,7 @@ async def test_cost_stop_keeps_pending_work_without_hooks_or_placeholders(
     ref = saved["ref"]
     assert _git(task.project, "rev-parse", f"{ref}^") == initial["commit_sha"]
     assert _git(task.project, "ls-tree", "--name-only", ref).splitlines() == [
+        ".mcp.json",
         ".profile",
         ".zshrc",
         "README.md",
@@ -159,7 +200,48 @@ async def test_cost_stop_keeps_pending_work_without_hooks_or_placeholders(
     ]
     assert _git(task.project, "show", f"{ref}:done.txt") == "changed"
     assert _git(task.project, "show", f"{ref}:new.txt") == "untracked"
+    assert _git(task.project, "cat-file", "-s", f"{ref}:.mcp.json") == "0"
+    assert (run.worktree / ".mcp.json").read_text() == "{}\n"
     assert not sentinel.exists()
+
+    if hooks_kind == "config":
+        ledger.update_run(run.run_id, status="landed", ended_at=0)
+        (removed,) = clean_discarded_fixes(ledger, config=config, now=20 * 86400)
+        assert removed["refs"] == [{"ref": ref, "action": "removed", "detail": None}]
+        assert _git(task.project, "for-each-ref", ref) == ""
+        assert not sentinel.exists()
+
+
+async def test_cost_stop_keeps_same_size_edit_racy_with_live_index(
+    make_task, make_run, ledger, config
+):
+    config["run_cost_ceiling_usd"] = 1.0
+    task = make_task(VERIFY)
+    stamp = 1_600_000_000_000_000_000
+
+    def set_cached_file_time(cwd):
+        _git(cwd, "config", "core.trustctime", "false")
+        os.utime(cwd / "done.txt", ns=(stamp, stamp))
+
+    def match_file_and_index_times(cwd):
+        os.utime(cwd / "done.txt", ns=(stamp, stamp))
+        index = _git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "index")
+        os.utime(index, ns=(stamp, stamp))
+
+    adapter = adapter_for(
+        paid(1.25, files=[("done.txt", "changed!\n")], action=match_file_and_index_times)
+    )
+    adapter.scripts["implement"][0].action = set_cached_file_time
+    run, _ = make_run(task, adapter)
+
+    outcome = await run.run()
+
+    initial, _ = ledger.iterations(run.run_id)
+    assert_restored(run, outcome, ledger, initial["commit_sha"])
+    (event,) = abandoned_events(ledger, run.run_id)
+    saved = event["payload"]
+    assert saved["reason"] == "budget:cost" and "save_error" not in saved
+    assert _git(task.project, "show", f"{saved['ref']}:done.txt") == "changed!"
 
 
 @pytest.mark.parametrize("verify_artifact", [False, True])
@@ -255,35 +337,62 @@ async def test_failed_reset_does_not_offer_the_discarded_fix_for_approval(
         "review_round_reset_failed:"
     )
     assert ledger.pending_approval(run.run_id) is None
+    (event,) = abandoned_events(ledger, run.run_id)
+    saved = event["payload"]
+    ref = saved["ref"]
+    assert saved["reason"] == "verify_exhausted" and saved["failed_steps"] == ["full-suite"]
+    assert _git(task.project, "rev-parse", ref) == saved["commit"]
+    assert _git(task.project, "show", f"{ref}:broken.txt") == "attempt"
+    assert json.loads(show(run, "--json"))["discarded_fixes"] == [fix_entry(event, **saved)]
+    assert f"kept at {ref}" in run.rundir.summary_md.read_text()
 
 
+@pytest.mark.parametrize("baseline_fails", [False, True])
 async def test_cost_stop_keeps_edits_to_inherited_untracked_file(
-    make_task, make_run, ledger, config
+    make_task, make_run, ledger, config, monkeypatch, baseline_fails
 ):
     config["run_cost_ceiling_usd"] = 1.0
     task = make_task([("full-suite", "echo before > report.tmp")])
+    if baseline_fails:
+
+        def fail_baseline(*args):
+            raise FixSaveError("git add timed out")
+
+        monkeypatch.setattr(run_module, "review_fix_tree", fail_baseline)
     run, _ = make_run(task, adapter_for(paid(1.25, files=[("report.tmp", "edited\n")])))
 
     outcome = await run.run()
 
-    initial, _ = ledger.iterations(run.run_id)
+    initial, stopped = ledger.iterations(run.run_id)
+    assert stopped["commit_sha"] is None
     assert_restored(run, outcome, ledger, initial["commit_sha"])
     (event,) = abandoned_events(ledger, run.run_id)
     assert event["payload"]["reason"] == "budget:cost"
+    assert "save_error" not in event["payload"]
     ref = event["payload"]["ref"]
     assert _git(task.project, "show", f"{ref}:report.tmp") == "edited"
+    message = _git(task.project, "log", "-1", "--format=%B", ref)
+    assert ("may include changes that predate the round" in message) is baseline_fails
 
 
+@pytest.mark.parametrize("unexpected", [False, True])
 async def test_save_failure_is_recorded_and_still_restores_reviewed_work(
-    make_task, make_run, ledger
+    make_task, make_run, ledger, monkeypatch, unexpected
 ):
     task = make_task(VERIFY, max_iterations=2)
 
     def block_snapshot_creation(cwd):
         _git(cwd, "update-ref", f"{FIXES}/{run.run_id}", "HEAD")
 
+    if unexpected:
+
+        def fail_unexpectedly(*args):
+            raise RuntimeError("private exception text")
+
+        monkeypatch.setattr(run_module, "save_discarded_fix", fail_unexpectedly)
     fix = PiScript(files=[("broken.txt", "attempt")], commit=True)
-    run, _ = make_run(task, adapter_for(fix, review_action=block_snapshot_creation))
+    review_action = None if unexpected else block_snapshot_creation
+    run, _ = make_run(task, adapter_for(fix, review_action=review_action))
 
     outcome = await run.run()
 
@@ -294,7 +403,9 @@ async def test_save_failure_is_recorded_and_still_restores_reviewed_work(
     assert saved["reason"] == "verify_exhausted" and saved["round"] == 1
     assert saved["ref"] is None and saved["commit"] is None
     assert saved["failed_steps"] == ["full-suite"]
-    assert saved["save_error"] == "git update-ref exited with status 128"
+    assert saved["save_error"] == (
+        "snapshot failed (RuntimeError)" if unexpected else "git update-ref exited with status 128"
+    )
 
 
 async def test_cost_stop_keeps_failed_step_names_from_previous_verify(

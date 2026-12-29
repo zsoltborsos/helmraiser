@@ -3,6 +3,7 @@
 import json
 import re
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -70,6 +71,42 @@ def test_empty_text(ledger):
     result = invoke(ledger)
     assert result.exit_code == 0
     assert result.output == "0 removed, 0 would remove, 0 kept\n"
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_fix_ref_listing_diagnostic_is_per_project_or_silent_if_missing(
+    ledger, tmp_project, monkeypatch, missing
+):
+    for topic in ("first", "second"):
+        seed_run(ledger, tmp_project, topic=topic, status="landed")
+    if missing:
+        shutil.rmtree(tmp_project)
+    else:
+        git_call = WorktreeManager._git
+
+        def fail_listing(manager, *args, **kwargs):
+            if "for-each-ref" in args:
+                return subprocess.CompletedProcess(args, 128, "", "private Git diagnostics")
+            return git_call(manager, *args, **kwargs)
+
+        monkeypatch.setattr(WorktreeManager, "_git", fail_listing)
+
+    result = invoke(ledger, "--json")
+    assert result.exit_code == 0, result.output
+    detail = "git for-each-ref exited with status 128"
+    assert json.loads(result.output) == {
+        "dry_run": False,
+        "runs": [],
+        "discarded_fixes": (
+            [] if missing else [{"project": str(tmp_project), "refs": [], "detail": detail}]
+        ),
+    }
+    human = invoke(ledger)
+    assert human.exit_code == 0, human.output
+    assert human.output == (
+        ("" if missing else f"kept {tmp_project} discarded fix refs; {detail}\n")
+        + "0 removed, 0 would remove, 0 kept\n"
+    )
 
 
 def test_project_filter(ledger, tmp_project, tmp_path, git_init):

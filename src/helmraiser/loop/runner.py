@@ -1613,11 +1613,15 @@ class GovernedRun:
                 payload["save_error"] = str(exc)
             except Exception as exc:
                 payload["save_error"] = f"snapshot failed ({type(exc).__name__})"
-        reset = self._git("reset", "--hard", commit)
-        if reset.returncode != 0:
-            raise _RunFailed(
-                "failed", f"review_round_reset_failed: git reset exit {reset.returncode}"
-            )
+        try:
+            reset = self._git("reset", "--hard", commit)
+            if reset.returncode != 0:
+                raise _RunFailed(
+                    "failed", f"review_round_reset_failed: git reset exit {reset.returncode}"
+                )
+        except (_RunFailed, OSError, subprocess.SubprocessError):
+            self._event("review_round_abandoned", payload, stage="implement")
+            raise
         self._git("clean", "-fd")
         self.head_commit = commit
         self.verdict = verdict

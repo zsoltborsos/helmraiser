@@ -41,9 +41,10 @@ def clean(
             f"({row['reason']}) {row['worktree_path']}{detail}"
         )
     for row in fixes:
-        subject = f"{row['project']} {row['run_id']}"
         if row.get("detail"):
-            typer.echo(f"kept {subject} discarded fix refs; {row['detail']}")
+            typer.echo(f"kept {row['project']} discarded fix refs; {row['detail']}")
+            continue
+        subject = f"{row['project']} {row['run_id']}"
         for ref in row["refs"]:
             detail = f"; {ref['detail']}" if ref["detail"] else ""
             typer.echo(f"{ref['action']} {subject} {ref['ref']}{detail}")

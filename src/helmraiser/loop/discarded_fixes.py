@@ -19,6 +19,14 @@ if TYPE_CHECKING:
     from helmraiser.ledger.db import Ledger
 
 FIX_REF_NAMESPACE = "refs/helmraiser/fixes"
+FIX_GIT_NO_HOOKS = (
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "hook.reference-transaction.enabled=false",
+    "-c",
+    "hook.post-index-change.enabled=false",
+)
 FIX_EVENTS = ("review_round_abandoned", "review_round_skipped")
 INSPECT_FIX_HINT = (
     "inspect in the project: `git diff <reviewed commit> <ref>` "
@@ -37,7 +45,7 @@ def _checked_git(
     config: tuple[str, ...] = (),
 ) -> str:
     try:
-        result = git("-c", "core.hooksPath=/dev/null", *config, operation, *args)
+        result = git(*FIX_GIT_NO_HOOKS, *config, operation, *args)
     except subprocess.TimeoutExpired as exc:
         raise FixSaveError(f"git {operation} timed out") from exc
     except OSError as exc:
@@ -62,9 +70,10 @@ def review_fix_tree(git: Callable[..., subprocess.CompletedProcess[str]], worktr
 
     with interrupt_on_sigterm(), TemporaryDirectory(prefix="helmraiser-fix-index-") as directory:
         index = Path(directory) / "index"
-        # Seed from the live index so staged files (including indexed placeholders) stay tracked.
+        # Keep staged files tracked and preserve the index timestamp Git uses to
+        # recheck same-size edits made at the index's mtime.
         try:
-            shutil.copyfile(live_index, index)
+            shutil.copy2(live_index, index)
         except FileNotFoundError:
             pass  # Git can stage into a new index if the worktree has none.
         except OSError as exc:
@@ -110,12 +119,14 @@ def save_discarded_fix(
 ) -> tuple[str | None, str | None]:
     """Snapshot onto the current tip if the round changed the inherited work."""
     head = _checked_git(git, "rev-parse", "HEAD")
-    if head == reviewed_commit and isinstance(inherited_tree, FixSaveError):
-        # Without a new tip or a baseline tree we cannot attribute changes to the round.
-        raise inherited_tree
     tree = review_fix_tree(git, worktree)
     if head == reviewed_commit and tree == inherited_tree:
         return None, None
+    baseline_note = (
+        "Baseline unavailable; the snapshot may include changes that predate the round.\n\n"
+        if isinstance(inherited_tree, FixSaveError)
+        else ""
+    )
     commit = _checked_git(
         git,
         "commit-tree",
@@ -124,7 +135,7 @@ def save_discarded_fix(
         head,
         "-m",
         f"Helmraiser: discarded review fix (round {round_number})\n\n"
-        f"Reviewed-commit: {reviewed_commit}",
+        f"{baseline_note}Reviewed-commit: {reviewed_commit}",
         config=(
             "-c",
             "commit.gpgSign=false",

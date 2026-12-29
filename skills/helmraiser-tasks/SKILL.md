@@ -248,6 +248,8 @@ See [Isolation](../../docs/reference.md#isolation),
 
 ## 11. Keep tasks small
 
+Before choosing a cost estimate, check `helmraiser stats` for how estimates compared with landed-run costs.
+
 If a task is estimated at $20 or more, split it into smaller tasks linked with
 `depends_on`, each with its own acceptance block. Intake’s split advice is
 advisory, not a queueing error.

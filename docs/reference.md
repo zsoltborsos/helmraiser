@@ -3231,7 +3231,9 @@ and dropped (with reasons), then folded sections for other commits and triage ag
 Both text and project HTML list drafts still waiting after automatic queueing under “Left for a
 person”, with each draft's title and saved reason. The section is omitted when empty.
 Open a landed line for the run ID, exact spend, review rounds, diff size, reason (with inline
-code) and pull request. Open a reported draft's “Promote this draft” fold for its command.
+code) and pull request. Text and expanded HTML details show the recorded estimate beside the
+landed run's spend, for example `$1.0700 (estimated $3.00)`. A run without a recorded estimate
+shows only its spend. Open a reported draft's “Promote this draft” fold for its command.
 Issues show the first word of each status without Markdown marks, with the full text folded
 when there is more. HTML omits a reported or dropped draft if its task ID already appears in a
 landing in that window. The text report, JSON lists and headline decision counts are not filtered.
@@ -3273,15 +3275,16 @@ The live JSON object has these fields:
   it is unfinished. It excludes batch, triage and structure note spend. Triage sessions and their
   recorded cost are counted separately by session start time.
 - `landed`: newest landing first, with `{run_id, task_id, title, source, why, cost_usd,
-  review_rounds, pr_url, files_changed, insertions, deletions, landed_at, proved, structure,
-  structure_note}`.
+  estimate_usd, review_rounds, pr_url, files_changed, insertions, deletions, landed_at, proved,
+  structure, structure_note}`.
   `landed_at` is the
   landing time in UTC ISO 8601. A locally merged run uses its end time. A PR landing needs
   a current `landed` run and a successful latest `land`
   attempt not superseded by rework; it uses the merge event time, not delivery time.
   `record-landed` uses its `landed_outside` event time. `why` is the first paragraph of
   the task snapshot's `## Goal`. Longer paragraphs are cut at a word boundary at or
-  before 400 characters, with `…` appended. Cost is for the whole run.
+  before 400 characters, with `…` appended. Cost is for the whole run. `estimate_usd` is the
+  estimate recorded at the run's first start, or `null` if no estimate was recorded.
   Diff counts use the range from the merge base of `base_commit` and the most recent
   non-null iteration `commit_sha` (by iteration number) to that iteration commit. If no
   iteration commit is recorded or Git cannot find the merge base, the report falls back to
@@ -3807,10 +3810,11 @@ latest rework: `{result, step, error, at}`, with `result` `merged`, `failed` or 
 `last_land: merged (<at>)` or `last_land: failed at sync: <error> (<at>)`.
 `review` is the run's last `review_verdict` event as `{verdict, findings}` (findings as the
 reviewer recorded them, `[]` when none), or null before a review; it is JSON only.
-`warnings` explains unknown values. An unreadable task snapshot leaves the cost estimate
-and the time and iteration limits null, but the cost safety threshold is still known.
-An unreadable or invalid global config leaves the estimate and all limits null. Text
-shows `unknown` for those values.
+`warnings` explains unknown values. An unreadable task snapshot leaves the time and
+iteration limits null, but the cost safety threshold is still known. An unreadable or
+invalid global config leaves all limits null. Neither erases a recorded cost estimate;
+for older runs without one, the estimate falls back to the snapshot or is null if it
+cannot be read. Text shows `unknown` for null limits and estimates.
 `hosts` reports [remote batches and local fallbacks](#batch-placement-and-results).
 `verify_steps` is the ordered list of `{name, source}` objects (`source` is `task` or
 `project`) recorded in the latest `run_start` event. It lists the steps selected at start,
@@ -3822,7 +3826,7 @@ The list is also visible in a blinded single-run view.
 | `limits` key | `used` | `limit` |
 |--------------|--------|---------|
 | `iterations` | Iterations recorded for the run | The ceiling the runner enforces on the run's latest segment, or on its next one after a hand-back, with `limit_source`: `rework_allowance` is a rework's `iterations_before` plus its allowance, from its hand-back to the end of the segment that took it up; anything else, a budget retry's cumulative count included, is `max_iterations` |
-| `cost_usd` | Lifetime cost, rounded to four decimal places | Current lifetime safety threshold: `run_cost_ceiling_usd` plus the cost recorded at the latest retry or rework, or plus zero without a reset; rounded to four decimal places. This object also has `estimate`: the snapshot's `max_cost_usd`. |
+| `cost_usd` | Lifetime cost, rounded to four decimal places | Current lifetime safety threshold: `run_cost_ceiling_usd` plus the cost recorded at the latest retry or rework, or plus zero without a reset; rounded to four decimal places. This object also has `estimate`: the `max_cost_usd` recorded in the first `run_start` event, or the task snapshot's estimate if none was recorded. |
 | `minutes` | Completed active minutes, plus the current segment while the run is `running` | `max_minutes` plus every rework's extra minutes |
 
 The remaining fields are `run_id`, `task_id`, `project`, `status`, `stage`,
@@ -4079,10 +4083,13 @@ resolved and filter every section. SQLite may create WAL reader sidecars; no
 ledger rows are changed.
 
 Plain-text output covers every section: overall and per-project run counts, cost
-by stage, review and quality breakdowns, coordinator reworks, scope requests,
+by stage, estimates compared with landed-run costs, review and quality breakdowns,
+coordinator reworks, scope requests,
 remote-host usage, failure classes, latency, a weekly table, and a scout-cohort
 summary, with a `reported=N` line for each project/lens cohort with reported drafts.
 Rates print as whole percentages, money to cents, and unavailable values as `-`.
+`Estimates:` shows the overall comparison and the rows by size and source. If no landed
+run in the window recorded an estimate, it shows `Estimates: no recorded estimates (not recorded=N)`.
 After the scout lines, stats prints one `Triage:` line per project with selected triage
 sessions, followed by its disagreements:
 
@@ -4204,6 +4211,17 @@ places, or `null` for a zero denominator. Timestamps are UTC ISO strings.
   `other_usd` is the unattributed remainder (total minus plan, implement, and
   review, floored at zero). `per_landed_usd` is total cost divided by landed
   count, or `null`.
+- `estimates`: compares each landed run's first recorded estimate with its lifetime cost,
+  including retries and reworks of that run. It counts only landed runs that started in the
+  window, excluding rejected pair arms. Landed runs without a recorded estimate only count
+  in `not_recorded`.
+  - `overall`, `by_size`, and `by_source` give rows with `runs`, `estimated_usd` and `cost_usd`
+    (sums), `cost_to_estimate: {median, p90}`, and `over_estimate` (the number of runs whose
+    cost is strictly greater than their estimate). Group rows are keyed in sorted order by
+    size (`none` for no size) or source (`manual`, `scout`, `auto`) recorded at first start.
+  - Percentiles linearly interpolate at `(n - 1) × p` over per-run cost divided by estimate,
+    not over ratios of sums. A zero estimate counts in the sums and run counts but gives no
+    ratio sample. Both percentiles are `null` if the row has no samples.
 - `latency`: `active_minutes` and `approval_wait_minutes.{plan,scope,merge}` each
   contain `median` and `p90`, or null values without samples. Active samples sum
   numeric `run_end.active_minutes` per landed run, not wall-clock time; missing

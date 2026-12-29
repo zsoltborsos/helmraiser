@@ -46,6 +46,10 @@ tasks are in [TASKS.md](../../TASKS.md) and bugs in [known-issues.md](../known-i
   A global `run_cost_ceiling_usd` (default $50) stops runaway work, counting from the start
   or latest retry or rework. Review remains exempt, and its cost still counts. Plan and
   scope decisions and quota parks do not reset the allowance.
+  The first `run_start` records the estimate, task size and source so that retry or rework
+  can reread an edited task file without changing the original prediction. `stats` compares
+  it with lifetime cost only for landed runs: partial spend on failed or unfinished work
+  does not measure what it took to finish the task.
 - **Rework tripwire:** after a run's second coordinator rework (a rework with a note, not a
   rebase), the next step printed for it says to rethink or rewrite the task rather than rework
   again, and `stats` counts such runs.

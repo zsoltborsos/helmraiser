@@ -458,6 +458,11 @@ def _wait_run_row(
         task_id=run["task_id"] if run else task_id,
         status=run["status"] if run else task_status,
         cost_usd=round(float(run["cost_usd"] or 0.0), 4) if run else None,
+        discarded_fixes=(
+            discarded_fixes(ledger, str(run["run_id"]))
+            if run and not blinding.blinded(ledger, str(run["run_id"]))
+            else []
+        ),
         pending=None,
         timed_out=timed_out,
     )

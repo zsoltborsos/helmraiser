@@ -6,7 +6,7 @@ import copy
 import json
 import re
 import sqlite3
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 import typer
@@ -53,6 +53,7 @@ KEYS = {
     "started_at",
     "ended_at",
     "timed_out",
+    "discarded_fixes",
 }
 MERGE_KEYS = {"coordinator_reworks", "rethink_task"}
 APPROVAL_KEYS = {"plan": set(), "scope": {"scope_request"}, "merge": MERGE_KEYS}
@@ -304,7 +305,43 @@ def test_no_run_payload(ledger):
     assert row["task_id"] == "project:widget"
     assert row["status"] == "queued"
     assert row["timed_out"] is True
-    assert all(row[key] is None for key in KEYS - {"task_id", "status", "timed_out"})
+    assert row["discarded_fixes"] == []
+    assert all(
+        row[key] is None for key in KEYS - {"task_id", "status", "timed_out", "discarded_fixes"}
+    )
+
+
+def test_wait_reports_only_current_discarded_fixes_without_git(ledger, data_dir, tmp_path):
+    project = tmp_path / "absent-project"
+    task_id = seed_task(ledger, project)
+    run_id = seed_run(ledger, task_id, status="awaiting_approval", project=str(project))
+    ledger.record_approval(run_id, "merge", "pending")
+    ledger.append_event(
+        run_id, "helmraiser", "review_round_abandoned", {"round": 1, "reason": "old"}
+    )
+    ledger.append_event(run_id, "helmraiser", "rework_requested", {"round": 1, "note": "Fix it"})
+    ledger.append_event(
+        run_id, "helmraiser", "review_round_skipped", {"reason": "no iterations left"}
+    )
+    (skip,) = ledger.events(run_id, types=("review_round_skipped",))
+    assert not project.exists() and not RunDir(run_id, data_dir).path.exists()
+
+    result = invoke(run_id, data_dir)
+
+    assert result.exit_code == 0, result.output
+    row = json.loads(result.stdout)
+    assert row["status"] == "awaiting_approval" and row["pending"] == "merge"
+    assert row["discarded_fixes"] == [
+        {
+            "round": None,
+            "reason": "no iterations left",
+            "failed_steps": [],
+            "ref": None,
+            "commit": None,
+            "save_error": None,
+            "at": datetime.fromtimestamp(skip["ts"], UTC).isoformat(),
+        }
+    ]
 
 
 # Deliberately explicit: a new status requires a human decision for both modes.
@@ -441,7 +478,10 @@ def test_queued_task_timeout_ignores_history(ledger, data_dir, tmp_path, clock, 
     row = json.loads(result.stdout)
     assert row["run_id"] is None and row["status"] == "queued"
     assert row["task_id"] == task
-    assert all(row[key] is None for key in KEYS - {"task_id", "status", "timed_out"})
+    assert row["discarded_fixes"] == []
+    assert all(
+        row[key] is None for key in KEYS - {"task_id", "status", "timed_out", "discarded_fixes"}
+    )
     assert clock.sleeps == [1, 1]
 
 

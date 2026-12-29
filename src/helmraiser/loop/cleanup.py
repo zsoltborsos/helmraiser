@@ -159,6 +159,7 @@ def clean_discarded_fixes(
     results: list[dict[str, Any]] = []
     prefix = f"{FIX_REF_NAMESPACE}/"
     for project_name, run_ids in sorted(groups.items()):
+        error: str | None
         try:
             manager = WorktreeManager(Path(project_name).expanduser())
         except (OSError, RuntimeError, ValueError) as exc:

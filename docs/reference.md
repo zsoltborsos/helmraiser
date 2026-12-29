@@ -3806,10 +3806,12 @@ It writes nothing but the mark of `--reveal`.
 Human output begins with `pr: <url>` when available; JSON keeps the unchanged `pr_url`
 field. PR approval also ends its human output with the bare URL, so
 `helmraiser approve <run> | tail -1` returns it (approval JSON is unchanged).
-The text uses `label: value` lines (null fields and a zero `rework_rounds` are left out;
-`worktree_path` ends with `(exists)` or `(missing)`). It shows `coordinator_reworks`
-when there is any rework history and a `next:` rethink hint when the run is at the
-tripwire and awaiting merge approval. The limits follow:
+The text uses `label: value` lines (null fields are left out; `worktree_path` ends with
+`(exists)` or `(missing)`). For a reworked run, `rework_rounds` and `coordinator_reworks`
+are followed by one `  round <n> note:` block per request, in ledger order. Each note
+prints literally on the lines after its header, preserving line breaks. Without rework
+history, neither the counts nor the note blocks appear. A `next:` rethink hint appears
+when the run is at the tripwire and awaiting merge approval. The limits follow:
 
 ```
 iterations: 3 of 4 (max_iterations)
@@ -3829,7 +3831,10 @@ ISO-8601 UTC. This includes approvals made before notes were required. Text prin
 collapsing the note to one line, or `…, no note`; a null entry prints nothing.
 `rework_rounds` counts all rework requests; `coordinator_reworks`
 excludes rebase-only requests. `rethink_task` is true at two or more coordinator reworks,
-regardless of run status. All three fields are always present.
+regardless of run status. All three fields are always present. `reworks` is the complete
+list of rework requests in ledger order, in the same shape as the requests for active runs
+in `status --json`, or `[]` without rework history. These fields and note blocks belong
+to the single-run view, not the side-by-side pair view.
 `landed_outside` is `{commit, note}` for a run recorded with `record-landed`, otherwise null.
 `last_land` is the last `helmraiser land` attempt on a run whose PR is delivered, since its
 latest rework: `{result, step, error, at}`, with `result` `merged`, `failed` or `blocked`
@@ -4436,10 +4441,10 @@ The `status.json` object has these fields:
 | `queue_next` | list | The first five queued tasks in dispatch order, not just startable tasks: `task_id`, `id`, `title`, `priority`, `project`, `origin`, and `held_by`. `held_by` is `null` or a project/dependency hold payload. Project-run holds contain `{run_id, status, pending}` (`pending` is `plan`, `merge` or `scope` for a run awaiting approval, else `null`). Dependency holds contain `{reason: "depends_on", unmet: [{id, reason, text}]}`; combined holds retain both sets of fields. Other admission skips do not affect this list or its `held_by` values |
 | `held` | list | Ledger-based admission skips in queue order, reported even while paused, followed by the running worker's last surveyed Leeboard holds for tasks that are still queued and have no other `held` row. Every row has `task_id`, `id`, `title`, `project`, and `origin`. Project and dependency holds have the unchanged `queue_next[].held_by` payload and no `kind` or top-level `text`. Other reported skips carry their skip payload plus `kind` (`invalid`, `provider`, `caps`, `never_startable`, or `leeboard`) and `text`. Leeboard rows also carry `checked_at` |
 | `never_startable` | list | With caps enforced, every queued task whose pre-routing projection alone reaches `stop_at`: `task_id`, `id`, `title`, `project`, `reason` (`never_startable:<provider>:<window>`), `model` (whose monthly limit is used), `projected` (fraction of the window), `projection_usd`, `stop_at`, and `text` (what to change). Empty with caps off |
-| `running` | list | One object per run that is neither terminal, awaiting approval nor resuming: `run_id`, `task`, `project`, `id`, `title`, `stage`, `iteration` (count so far), `cost_usd`, `minutes` since start. `id` and `title` are the task's short id and title from the ledger, or `null` when the task row is missing |
-| `resuming` | list | One object per run handed back to the worker (see [Resuming runs](#resuming-runs)): `run_id`, `task`, `project`, `id`, `title`, and `stage`, where the worker resumes it (`start`, `implement`, `verify` or `review`; `new` for a pair's second run that has not started, see [Forking a task into a pair](#forking-a-task-into-a-pair)). `held_by` is `null` when no project-admission hold prevents resuming, otherwise the hold preventing this run from resuming now, using the same shape as `queue_next[].held_by` |
+| `running` | list | One object per run that is neither terminal, awaiting approval nor resuming: `run_id`, `task`, `project`, `id`, `title`, `stage`, `iteration` (count so far), `cost_usd`, `minutes` since start. `id` and `title` are the task's short id and title from the ledger, or `null` when the task row is missing. Rows with rework history include `rework_rounds`, but not the requests |
+| `resuming` | list | One object per run handed back to the worker (see [Resuming runs](#resuming-runs)): `run_id`, `task`, `project`, `id`, `title`, and `stage`, where the worker resumes it (`start`, `implement`, `verify` or `review`; `new` for a pair's second run that has not started, see [Forking a task into a pair](#forking-a-task-into-a-pair)). `held_by` is `null` when no project-admission hold prevents resuming, otherwise the hold preventing this run from resuming now, using the same shape as `queue_next[].held_by`. Rows with rework history include `rework_rounds`, but not the requests |
 | `resuming[].parked` | object, optional | `{provider, until}` only while the recorded reviewer's provider is held for a run resuming at `review`. `until` is epoch seconds; `provider` is `hidden` for a blinded run |
-| `reworks` | list | Reworked active/awaiting runs and terminal runs from the last 24h: `run_id`, `task`, `status`, `rework_rounds`, and ordered `reworks` requests with full notes. Reworked `running`/`resuming` rows also include `rework_rounds` and `reworks`; unrelated rows keep their shape |
+| `reworks` | list | Reworked active/awaiting runs and terminal runs from the last 24h: `run_id`, `task`, `status`, and `rework_rounds`. Only nonterminal runs include the `reworks` key with ordered requests and full notes. Terminal runs omit the key |
 | `awaiting_count` | integer | Count of runs waiting for `helmraiser approve`, `reject`, or merge `rework`; rows are in the CLI's `awaiting` list |
 | `awaiting_pick_count` | integer | Count of pairs that wait for `helmraiser pick`: no pick yet, both arms awaiting merge approval or over, and at least one awaiting merge approval. Both arms of such a pair are also counted in `awaiting_count` while they await approval |
 | `running[].pair`, `resuming[].pair`, `reworks[].pair` | object | Only on a paired run's row: `{task_id, label, picked, awaiting_pick}`. `label` is the run's blind label (`X` or `Y`), never its arm; `picked` says whether the pair has a pick; `awaiting_pick` is as counted by `awaiting_pick_count`. See [Pairs in the status output](#pairs-in-the-status-output) |
@@ -4522,6 +4527,10 @@ When idle scouting is enabled, human status prints one `Idle scout: <project> re
 Human status also prints one `Batch queued:`, `Batch running:`, or `Batch paused:`
 line per active batch job and does not print recent jobs. `Queue:` still counts only tasks.
 
+For each run in `reworks`, human status prints one summary line (`Rework:` or
+`Reworked (24h):`), without the notes. When there are any such runs, it prints
+`helmraiser show <run> has the notes.` once after the last summary line.
+
 ```bash
 helmraiser status --json | jq '{queued_count, awaiting_count, running: (.running | length), paused}'
 ```
@@ -4538,7 +4547,7 @@ helmraiser status --json | jq '{queued_count, awaiting_count, running: (.running
 Each row carries the same identity keys — `run_id`, `task`, `project`, `id` and `title` —
 plus its own fields. An `awaiting` row also names where to review the run: `worktree`,
 `branch` and `base_commit`. Awaiting rows with rework history carry `rework_rounds`,
-`reworks`, `coordinator_reworks` and `rethink_task`; the last two are the feedback rework
+`coordinator_reworks` and `rethink_task`; the last two are the feedback rework
 count and whether it has reached two. Human status gives a rethink hint for each
 merge-pending run at the tripwire, except arms of unpicked pairs. It offers `merge rework:`
 only if a merge-pending run that can be reworked is below the tripwire.
@@ -5077,13 +5086,13 @@ in historical requests are ignored. The reviewer retains its timeout floor and e
 from cost termination, while its usage still accumulates. Plan and scope decisions and
 quota resumes retain the recorded allowances without granting another one.
 
-`summary.md`, `report` and `status` show ordered rework rounds and full notes. Report
-JSON adds `rework_rounds` and `reworks` only for reworked entries. Reworked entries
+`summary.md`, `report` and single-run `show` show ordered rework rounds and full notes.
+Report JSON adds `rework_rounds` and `reworks` only for reworked entries. Reworked entries
 in its awaiting lane also include `coordinator_reworks` and `rethink_task`: the count
 excluding rebase-only requests and whether it has reached two. At the tripwire the
 report's merge-approval guidance replaces the rework offer with a rethink hint.
-Status JSON also exposes history for awaiting and recent terminal runs independently
-of summary files.
+Status text summarizes rework history. Status JSON reads it independently of summary
+files and includes full requests only for nonterminal runs.
 
 ### Running the queue
 

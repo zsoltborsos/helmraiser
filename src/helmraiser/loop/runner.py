@@ -67,6 +67,7 @@ from helmraiser.loop.discarded_fixes import (
     FixSaveError,
     discarded_fixes,
     render_discarded_fixes,
+    review_fix_tree,
     save_discarded_fix,
 )
 from helmraiser.loop.evidence import EvidenceResult, run_evidence
@@ -1531,6 +1532,7 @@ class GovernedRun:
         reviewed_text = self.rundir.review_md.read_text(encoding="utf-8")
         reviewed_results = self.last_results
         reviewed_evidence = self.evidence_results
+        inherited_tree: str | FixSaveError | None = None
         failed_steps: list[str] = []
         self.review_rounds += 1
         self._event(
@@ -1548,8 +1550,15 @@ class GovernedRun:
                 held := self._pool_fallback_hold(self.implement_model)
             ):
                 raise _RoundAbandoned(held)
+            try:
+                inherited_tree = review_fix_tree(self._git, self.worktree)
+            except Exception as exc:
+                detail = str(exc) if isinstance(exc, FixSaveError) else type(exc).__name__
+                inherited_tree = FixSaveError(f"cannot capture inherited state: {detail}")
             self._start_services()
             commit = await self._iterate_review_fixes(prompt, limit, failed_steps)
+            if commit is None:
+                raise _RoundAbandoned("verify_exhausted")
         except (_RunFailed, _RoundAbandoned) as exc:
             if isinstance(exc, _RunFailed) and not exc.reason.startswith("budget:"):
                 raise
@@ -1561,16 +1570,7 @@ class GovernedRun:
                 reviewed_results,
                 reviewed_evidence,
                 failed_steps,
-            )
-        if commit is None:
-            return self._abandon_review_round(
-                "verify_exhausted",
-                reviewed_commit,
-                reviewed_verdict,
-                reviewed_text,
-                reviewed_results,
-                reviewed_evidence,
-                failed_steps,
+                inherited_tree,
             )
         self.head_commit = commit
         self.run_evidence()
@@ -1589,6 +1589,7 @@ class GovernedRun:
         results: list[VerifyResult],
         evidence: list[EvidenceResult],
         failed_steps: list[str],
+        inherited_tree: str | FixSaveError | None,
     ) -> bool:
         assert self.worktree is not None
         payload: dict[str, Any] = {
@@ -1598,15 +1599,25 @@ class GovernedRun:
             "commit": None,
             "failed_steps": failed_steps,
         }
-        try:
-            payload["ref"], payload["commit"] = save_discarded_fix(
-                self._git, self.worktree, self.run_id, self.review_rounds, commit
+        if inherited_tree is not None:
+            try:
+                payload["ref"], payload["commit"] = save_discarded_fix(
+                    self._git,
+                    self.worktree,
+                    self.run_id,
+                    self.review_rounds,
+                    commit,
+                    inherited_tree,
+                )
+            except FixSaveError as exc:
+                payload["save_error"] = str(exc)
+            except Exception as exc:
+                payload["save_error"] = f"snapshot failed ({type(exc).__name__})"
+        reset = self._git("reset", "--hard", commit)
+        if reset.returncode != 0:
+            raise _RunFailed(
+                "failed", f"review_round_reset_failed: git reset exit {reset.returncode}"
             )
-        except FixSaveError as exc:
-            payload["save_error"] = str(exc)
-        except Exception as exc:
-            payload["save_error"] = f"snapshot failed ({type(exc).__name__})"
-        self._git("reset", "--hard", commit)
         self._git("clean", "-fd")
         self.head_commit = commit
         self.verdict = verdict
@@ -3275,7 +3286,9 @@ class GovernedRun:
             type, agent_id=session_id, source=source, stage=stage, payload=payload
         )
 
-    def _git(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def _git(
+        self, *args: str, env_overrides: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
         assert self.worktree is not None
         # Without the worker's code snapshot: the project's git hooks run its own code.
         return subprocess.run(
@@ -3285,7 +3298,7 @@ class GovernedRun:
             text=True,
             check=False,
             timeout=60,
-            env=without_snapshot(os.environ),
+            env={**without_snapshot(os.environ), **(env_overrides or {})},
         )
 
     def _git_state(self) -> tuple[str, str]:

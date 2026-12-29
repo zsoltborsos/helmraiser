@@ -609,12 +609,13 @@ async def test_reviewer_park_held_fallback_does_not_park(
     make_task, make_run, config, ledger, park_clock, feedback
 ):
     _set_review_pool(config)
-    task = make_task(max_iterations=1)
+    task = make_task([("marker", "test -f done.txt && echo report > report.tmp")], max_iterations=1)
     _set_pool_models(task)
     until = park_clock.now + 900
     reviewed = []
 
     def hold_fallback(path):
+        assert (path / "report.tmp").read_text() == "report\n"
         reviewed.append(
             subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
         )
@@ -640,7 +641,13 @@ async def test_reviewer_park_held_fallback_does_not_park(
         assert outcome.verdict["findings"] == SEVERE
         assert len(adapter.calls_for("review")) == 1
         (abandoned,) = ledger.events(run.run_id, types=("review_round_abandoned",))
-        assert abandoned["payload"] == {"round": 1, "reason": "quota: fallback unavailable"}
+        assert abandoned["payload"] == {
+            "round": 1,
+            "reason": "quota: fallback unavailable",
+            "ref": None,
+            "commit": None,
+            "failed_steps": [],
+        }
     else:
         assert (
             outcome.status == "failed" and outcome.failure_reason == "quota: fallback unavailable"

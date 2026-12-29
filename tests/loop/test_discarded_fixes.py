@@ -1,7 +1,9 @@
 """Discarded review work is inspectable without becoming the governed result."""
 
 import json
+import subprocess
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -160,9 +162,16 @@ async def test_cost_stop_keeps_pending_work_without_hooks_or_placeholders(
     assert not sentinel.exists()
 
 
-async def test_unchanged_round_has_no_ref(make_task, make_run, ledger):
-    task = make_task(VERIFY, max_iterations=2)
-    run, _ = make_run(task, adapter_for(PiScript()))
+@pytest.mark.parametrize("verify_artifact", [False, True])
+async def test_unchanged_round_has_no_ref(make_task, make_run, ledger, verify_artifact):
+    verify = [("full-suite", "echo report > report.tmp")] if verify_artifact else VERIFY
+    task = make_task(verify, max_iterations=2)
+
+    def check_inherited_work(cwd):
+        if verify_artifact:
+            assert (cwd / "report.tmp").read_text() == "report\n"
+
+    run, _ = make_run(task, adapter_for(PiScript(action=check_inherited_work)))
 
     outcome = await run.run()
 
@@ -176,6 +185,93 @@ async def test_unchanged_round_has_no_ref(make_task, make_run, ledger):
         "commit": None,
     }
     assert _git(task.project, "for-each-ref", FIXES) == ""
+
+
+async def test_stage_timeout_does_not_lock_the_index_needed_for_rollback(
+    make_task, make_run, ledger, monkeypatch
+):
+    task = make_task(
+        [("full-suite", "if test -f broken.txt; then echo output > fix-output.tmp; exit 1; fi")],
+        max_iterations=2,
+    )
+    fix = PiScript(files=[("broken.txt", "attempt")], commit=True)
+    run, _ = make_run(task, adapter_for(fix))
+    git = run._git
+    lock_paths = []
+
+    def time_out_staging(*args, **kwargs):
+        if "add" in args and "--" in args:
+            # Model Git being killed after it locks whichever index this add is using.
+            live_index = _git(
+                run.worktree, "rev-parse", "--path-format=absolute", "--git-path", "index"
+            )
+            index = (kwargs.get("env_overrides") or {}).get("GIT_INDEX_FILE", live_index)
+            lock = Path(f"{index}.lock")
+            lock.touch()
+            lock_paths.append(lock)
+            raise subprocess.TimeoutExpired(["git", *args], 60)
+        return git(*args, **kwargs)
+
+    monkeypatch.setattr(run, "_git", time_out_staging)
+    outcome = await run.run()
+
+    initial, failed_fix = ledger.iterations(run.run_id)
+    assert failed_fix["commit_sha"] != initial["commit_sha"] and not failed_fix["verify_passed"]
+    assert_restored(run, outcome, ledger, initial["commit_sha"])
+    (lock,) = lock_paths
+    assert not lock.parent.exists(), "the timed-out staging index and its lock must be removed"
+    (event,) = abandoned_events(ledger, run.run_id)
+    assert event["payload"] == {
+        "round": 1,
+        "reason": "verify_exhausted",
+        "ref": None,
+        "commit": None,
+        "failed_steps": ["full-suite"],
+        "save_error": "git add timed out",
+    }
+
+
+async def test_failed_reset_does_not_offer_the_discarded_fix_for_approval(
+    make_task, make_run, ledger
+):
+    task = make_task(
+        [
+            (
+                "full-suite",
+                'if test -f broken.txt; then touch "$(git rev-parse --git-path index).lock"; exit 1; fi',
+            )
+        ],
+        max_iterations=2,
+    )
+    fix = PiScript(files=[("broken.txt", "attempt")], commit=True)
+    run, _ = make_run(task, adapter_for(fix))
+
+    outcome = await run.run()
+
+    initial, failed_fix = ledger.iterations(run.run_id)
+    assert failed_fix["commit_sha"] != initial["commit_sha"] and not failed_fix["verify_passed"]
+    assert _git(run.worktree, "rev-parse", "HEAD") == failed_fix["commit_sha"]
+    assert outcome.status == "failed" and outcome.failure_reason.startswith(
+        "review_round_reset_failed:"
+    )
+    assert ledger.pending_approval(run.run_id) is None
+
+
+async def test_cost_stop_keeps_edits_to_inherited_untracked_file(
+    make_task, make_run, ledger, config
+):
+    config["run_cost_ceiling_usd"] = 1.0
+    task = make_task([("full-suite", "echo before > report.tmp")])
+    run, _ = make_run(task, adapter_for(paid(1.25, files=[("report.tmp", "edited\n")])))
+
+    outcome = await run.run()
+
+    initial, _ = ledger.iterations(run.run_id)
+    assert_restored(run, outcome, ledger, initial["commit_sha"])
+    (event,) = abandoned_events(ledger, run.run_id)
+    assert event["payload"]["reason"] == "budget:cost"
+    ref = event["payload"]["ref"]
+    assert _git(task.project, "show", f"{ref}:report.tmp") == "edited"
 
 
 async def test_save_failure_is_recorded_and_still_restores_reviewed_work(

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import shutil
 import stat
 import subprocess
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, TypedDict
 from uuid import uuid4
 
@@ -27,29 +30,59 @@ class FixSaveError(Exception):
     """A save diagnostic safe to include in the ledger (no raw command output)."""
 
 
-def save_discarded_fix(
+def _checked_git(
     git: Callable[..., subprocess.CompletedProcess[str]],
-    worktree: Path,
-    run_id: str,
-    round_number: int,
-    reviewed_commit: str,
-) -> tuple[str | None, str | None]:
-    """Snapshot onto the current tip, using the index the caller is about to reset."""
+    operation: str,
+    *args: str,
+    config: tuple[str, ...] = (),
+) -> str:
+    try:
+        result = git("-c", "core.hooksPath=/dev/null", *config, operation, *args)
+    except subprocess.TimeoutExpired as exc:
+        raise FixSaveError(f"git {operation} timed out") from exc
+    except OSError as exc:
+        raise FixSaveError(f"git {operation} failed ({type(exc).__name__})") from exc
+    if result.returncode != 0:
+        raise FixSaveError(f"git {operation} exited with status {result.returncode}")
+    return result.stdout.rstrip("\n")
 
-    def checked(operation: str, *args: str, config: tuple[str, ...] = ()) -> str:
+
+def review_fix_tree(git: Callable[..., subprocess.CompletedProcess[str]], worktree: Path) -> str:
+    """Capture the worktree without writing or locking the live index."""
+    if not _checked_git(
+        partial(git, env_overrides={"GIT_OPTIONAL_LOCKS": "0"}),
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ):
+        return _checked_git(git, "rev-parse", "HEAD^{tree}")
+    live_index = _checked_git(git, "rev-parse", "--path-format=absolute", "--git-path", "index")
+    from helmraiser.loop.preflight import interrupt_on_sigterm
+
+    with interrupt_on_sigterm(), TemporaryDirectory(prefix="helmraiser-fix-index-") as directory:
+        index = Path(directory) / "index"
+        # Seed from the live index so staged files (including indexed placeholders) stay tracked.
         try:
-            result = git("-c", "core.hooksPath=/dev/null", *config, operation, *args)
-        except subprocess.TimeoutExpired as exc:
-            raise FixSaveError(f"git {operation} timed out") from exc
+            shutil.copyfile(live_index, index)
+        except FileNotFoundError:
+            pass  # Git can stage into a new index if the worktree has none.
         except OSError as exc:
-            raise FixSaveError(f"git {operation} failed ({type(exc).__name__})") from exc
-        if result.returncode != 0:
-            raise FixSaveError(f"git {operation} exited with status {result.returncode}")
-        return result.stdout.strip()
+            raise FixSaveError(f"cannot copy the index ({type(exc).__name__})") from exc
+        staging_git = partial(
+            git, "-c", "core.splitIndex=false", env_overrides={"GIT_INDEX_FILE": str(index)}
+        )
+        return _stage_fix_tree(staging_git, worktree)
 
-    head = checked("rev-parse", "HEAD")
-    indexed = checked(
-        "ls-files", "--cached", "-z", "--", *(f":(top,literal){name}" for name in PLACEHOLDER_NAMES)
+
+def _stage_fix_tree(git: Callable[..., subprocess.CompletedProcess[str]], worktree: Path) -> str:
+    indexed = _checked_git(
+        git,
+        "ls-files",
+        "--cached",
+        "-z",
+        "--",
+        *(f":(top,literal){name}" for name in PLACEHOLDER_NAMES),
     ).split("\0")
     exclude = []
     for name in PLACEHOLDER_NAMES:
@@ -63,11 +96,28 @@ def save_discarded_fix(
             raise FixSaveError(f"cannot check sandbox placeholders ({type(exc).__name__})") from exc
         if stat.S_ISREG(info.st_mode) and info.st_size == 0:
             exclude.append(f":(top,exclude,literal){name}")
-    checked("add", "-A", "--", ".", *exclude)
-    tree = checked("write-tree")
-    if head == reviewed_commit and tree == checked("rev-parse", "HEAD^{tree}"):
+    _checked_git(git, "add", "-A", "--", ".", *exclude)
+    return _checked_git(git, "write-tree")
+
+
+def save_discarded_fix(
+    git: Callable[..., subprocess.CompletedProcess[str]],
+    worktree: Path,
+    run_id: str,
+    round_number: int,
+    reviewed_commit: str,
+    inherited_tree: str | FixSaveError,
+) -> tuple[str | None, str | None]:
+    """Snapshot onto the current tip if the round changed the inherited work."""
+    head = _checked_git(git, "rev-parse", "HEAD")
+    if head == reviewed_commit and isinstance(inherited_tree, FixSaveError):
+        # Without a new tip or a baseline tree we cannot attribute changes to the round.
+        raise inherited_tree
+    tree = review_fix_tree(git, worktree)
+    if head == reviewed_commit and tree == inherited_tree:
         return None, None
-    commit = checked(
+    commit = _checked_git(
+        git,
         "commit-tree",
         tree,
         "-p",
@@ -85,7 +135,7 @@ def save_discarded_fix(
         ),
     )
     ref = f"{FIX_REF_NAMESPACE}/{run_id}/round-{round_number}-{uuid4().hex}"
-    checked("update-ref", "--no-deref", ref, commit, "")
+    _checked_git(git, "update-ref", "--no-deref", ref, commit, "")
     return ref, commit
 
 

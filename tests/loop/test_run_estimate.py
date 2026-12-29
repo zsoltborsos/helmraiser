@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from helmraiser.loop.stats import render_stats
 from helmraiser.task.loader import render_task
 from tests.cli.test_status_report_log import seed_run
 from tests.loop.test_planned_runs import REVIEW
@@ -126,3 +127,10 @@ def test_stats_estimates_count_only_landed_runs_in_window(ledger, make_task):
         },
         "not_recorded": 1,
     }
+    lines = render_stats(data).splitlines()
+    assert "Estimates: (not recorded=1)" in lines
+    assert (
+        "    S: runs=3, estimated=$12.00, cost=$11.00, median 100% of estimate (p90 140%), over=1"
+        in lines
+    )
+    assert "    none: runs=1, estimated=$0.00, cost=$2.00, ratio unavailable, over=1" in lines

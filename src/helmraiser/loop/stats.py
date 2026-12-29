@@ -878,6 +878,34 @@ def _render_cost(cost: dict[str, Any]) -> list[str]:
     ]
 
 
+def _render_estimates(estimates: dict[str, Any]) -> list[str]:
+    overall = estimates["overall"]
+    missing = f"not recorded={estimates['not_recorded']}"
+    if not overall["runs"]:
+        return [f"Estimates: no recorded estimates ({missing})"]
+
+    def row(label: str, values: dict[str, Any]) -> str:
+        ratios = values["cost_to_estimate"]
+        ratio = (
+            f"median {_percent(ratios['median'])} of estimate (p90 {_percent(ratios['p90'])})"
+            if ratios["median"] is not None
+            else "ratio unavailable"
+        )
+        return (
+            f"{label}: runs={values['runs']}, estimated={_money(values['estimated_usd'])}, "
+            f"cost={_money(values['cost_usd'])}, {ratio}, over={values['over_estimate']}"
+        )
+
+    return [
+        f"Estimates: ({missing})",
+        "  " + row("Overall", overall),
+        "  By size:",
+        *("    " + row(label, values) for label, values in estimates["by_size"].items()),
+        "  By source:",
+        *("    " + row(label, values) for label, values in estimates["by_source"].items()),
+    ]
+
+
 def _render_review(review: dict[str, Any]) -> list[str]:
     reviewed, first = review["runs_reviewed"], review["first_pass"]
     rounds = review["rounds"]
@@ -1055,6 +1083,7 @@ def render_stats(data: dict[str, Any]) -> str:
             f"Stats ({data['window']['since']})",
             runs,
             *_render_cost(data["cost"]),
+            *_render_estimates(data["estimates"]),
             *projects,
             *_render_review(data["review"]),
             _render_severe_approvals(data["severe_approvals"]),

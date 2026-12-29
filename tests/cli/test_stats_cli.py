@@ -86,6 +86,7 @@ def test_stats_breakdown_cli_human_empty(tmp_path, monkeypatch):
     assert "landed=0" in result.output
     assert "pair_rejected=0" in result.output
     assert "Cost: $0.00" in result.output
+    assert "Estimates: no recorded estimates (not recorded=0)" in result.output.splitlines()
     assert "Review:" in result.output
     assert "Failures: none" in result.output
     assert "Scout cohorts:" in result.output

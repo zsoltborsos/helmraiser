@@ -569,6 +569,9 @@ def test_show_help_names_accepted_references(monkeypatch: pytest.MonkeyPatch):
     text = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", result.output).split())
     assert "Run id, task id (short id or <project-key>:<id>), or unique run prefix" in text
     assert "most recent run" in text
+    assert "the task's cost estimate" in text
+    assert "global safety allowance that starts fresh at each retry or rework" in text
+    assert "Reads the ledger, run snapshot and global config" in text
 
 
 def test_show_writes_nothing(tmp_path: Path):

@@ -99,8 +99,9 @@ branch, and marks the run failed.
 
 `budget.max_cost_usd` estimates the whole run; it does not stop work. The separate
 [global safety limit](../reference.md#model-profiles-and-budgets) applies from the
-start or the latest retry or rework. Review sessions are exempt from cost stops,
-but their usage still counts.
+start or the latest retry or rework. Review and advisory plan sessions are exempt from
+cost stops, but their usage still counts. If an advisory plan exceeds the limit,
+implementation does not start.
 
 | Condition | Result |
 |-----------|--------|

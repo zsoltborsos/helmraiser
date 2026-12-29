@@ -58,9 +58,9 @@ def test_restart_prompt_prepends_the_initial_prompt(make_task, approved):
     )
 
 
-@pytest.mark.parametrize("fallback_cost", [0.1, 0.6])
+@pytest.mark.parametrize("fallback_cost,passes", [(0.1, True), (0.6, True), (0.85, False)])
 async def test_restart_runs_a_first_iteration_with_the_retry_allowances(
-    make_task, make_run, ledger, config, data_dir, fallback_cost
+    make_task, make_run, ledger, config, data_dir, fallback_cost, passes
 ):
     config["run_cost_ceiling_usd"] = 1.0
     task = make_task(
@@ -99,9 +99,9 @@ async def test_restart_runs_a_first_iteration_with_the_retry_allowances(
     previous_events = ledger.events(first.run_id)
     previous_iterations = ledger.iterations(first.run_id)
     clock.advance(100000)
-    # Legacy retry hand-back: no reset event, so the cost limit counts from zero.
-    assert ledger.hand_back(first.run_id, "start")
-    assert ledger.events(first.run_id, types=("run_cost_reset",)) == []
+    assert ledger.hand_back(first.run_id, "start", retry=True)
+    (reset,) = ledger.events(first.run_id, types=("run_cost_reset",))
+    assert reset["payload"] == {"cost_before_usd": 0.4}
     adapter = ScriptedPiAdapter(
         {
             "implement": [
@@ -122,8 +122,9 @@ async def test_restart_runs_a_first_iteration_with_the_retry_allowances(
     )
     run = resume_restart(first.run_id, adapter, config, ledger, data_dir, clock=clock)
     outcome = await run.run()
-    assert outcome.status == ("awaiting_approval" if fallback_cost == 0.1 else "failed")
-    assert outcome.failure_reason == (None if fallback_cost == 0.1 else "budget:cost")
+    assert run.guard.cost_limit_usd == 1.4
+    assert outcome.status == ("awaiting_approval" if passes else "failed")
+    assert outcome.failure_reason == (None if passes else "budget:cost")
     assert outcome.cost_usd == pytest.approx(0.6 + fallback_cost)
     assert outcome.minutes == 1.5
     assert outcome.iterations == 6
@@ -138,8 +139,8 @@ async def test_restart_runs_a_first_iteration_with_the_retry_allowances(
         task, "blocked: wrong task", approved=False
     )
     assert task.body.strip() in calls[0].prompt and "Verify failed" not in calls[0].prompt
-    assert len(adapter.calls_for("review")) == (1 if fallback_cost == 0.1 else 0)
-    if fallback_cost == 0.1:
+    assert len(adapter.calls_for("review")) == (1 if passes else 0)
+    if passes:
         assert outcome.pending_approval == "merge" and outcome.verify_results[0]["passed"]
         assert outcome.verdict["verdict"] == "pass"
         assert [(r["name"], r["ok"]) for r in outcome.evidence_results] == [("proof", True)]
@@ -168,7 +169,7 @@ async def test_restart_runs_a_first_iteration_with_the_retry_allowances(
     assert len([e for e in events if e["type"] == "escalated"]) == 2
     resumed_events = events[len(previous_events) :]
     assert not any(e["type"] in ("worktree_created", "base_sync") for e in resumed_events)
-    if fallback_cost == 0.1:
+    if passes:
         types = [e["type"] for e in resumed_events]
         assert (
             types.index("verify_result")

@@ -1690,8 +1690,6 @@ class Ledger:
         retry: bool = False,
     ) -> bool:
         """Mark a run (and its task) ``resuming`` at ``stage`` for the worker to pick up."""
-        if retry and rework is not None:
-            return False
         if reopen_pr is not None and (rework is None or stage != "implement"):
             return False
         now = time.time()

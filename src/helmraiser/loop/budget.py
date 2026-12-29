@@ -74,9 +74,10 @@ class BudgetGuard:
 
 def effective_run_cost_limit(ledger: Ledger, run_id: str, ceiling_usd: float) -> float:
     """The lifetime cost threshold, starting at the latest retry or rework baseline."""
-    resets = ledger.events(run_id, types=("run_cost_reset",))
-    cost_before = float(resets[-1]["payload"]["cost_before_usd"]) if resets else 0.0
-    return cost_before + ceiling_usd
+    for event in reversed(ledger.events(run_id, types=("run_cost_reset",))):
+        if event["source"] == "helmraiser":
+            return float(event["payload"]["cost_before_usd"]) + ceiling_usd
+    return ceiling_usd
 
 
 def completed_active_minutes(

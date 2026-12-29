@@ -553,11 +553,11 @@ pairs.
 
 Helmraiser runs whatever pi is installed and has no supported version range: `work` runs `pi --version`
 before it starts, fails when pi is missing or prints no version, and records the version
-on every run. Budget caps depend on the usage pi reports, so an assistant message without
-readable usage (`input`, `output`, `cost.total`) fails the run at once with
-`pi_contract: …` and pauses the whole queue (see [Troubleshooting](#troubleshooting)). Other breaks in pi's
-JSON output show up as `protocol` errors. Each run also checks provider auth for the
-implement model first.
+on every run. Cost accounting and the safety limit depend on the usage pi reports, so an
+assistant message without readable usage (`input`, `output`, `cost.total`) fails the run at
+once with `pi_contract: …` and pauses the whole queue (see [Troubleshooting](#troubleshooting)).
+Other breaks in pi's JSON output show up as `protocol` errors. Each run also checks provider
+auth for the implement model first.
 
 ## Models setup
 
@@ -2168,9 +2168,10 @@ whole nested dictionaries.
   Exactly at the cost safety limit is allowed; going over stops the session and fails
   the run with `budget:cost`. Uncommitted work is kept for retry. A cost stop during an
   optional review fix instead rolls back that round and uses the existing review for
-  the policy decision. The reviewer itself is not stopped by the cost safety limit,
-  but its spend still counts. Review sessions receive at least `review_min_minutes`
-  (10 by default), even when less run time remains.
+  the policy decision. Review and advisory plan sessions run without cost stops, but
+  their spend still counts. If an advisory plan puts the run over the limit, implementation
+  does not start. Review sessions receive at least `review_min_minutes` (10 by default),
+  even when less run time remains, and can run past the time limit by that allowance.
   Time and iteration stops still use `budget:time` and `budget:iterations`. For an
   iteration stop, `budget_exceeded` includes `iterations` (used), `limit` and
   `limit_source`: `max_iterations`, or `rework_allowance` when a rework's allowance
@@ -2567,7 +2568,8 @@ finding, including minor ones, to the model fixing them. Findings from a review 
 not trigger a round, including a passing review, stay in the recorded verdict for the
 approver if the run awaits approval.
 `review_feedback_rounds` bounds the rounds; remaining severe findings may trigger the
-fallback. A round that cannot verify or exceeds the budget is rolled back to the reviewed commit.
+fallback. If a round cannot verify, runs out of time or iterations, or exceeds the cost
+safety limit, Helmraiser rolls it back to the reviewed commit.
 For findings that remain after the rounds, an uncertain verdict, or your own concerns, use
 `helmraiser rework <run> --note "<feedback>"` to hand a run awaiting merge approval back to the implementer
 rather than fixing it by hand or ending it with `reject`.
@@ -5390,11 +5392,11 @@ direct entry-file edits or deliberate `LEEBOARD_HARNESS` overrides. Explicit tas
 - **`auth: …` or a pi version error.** Log in with pi for the profile's provider, or
   make sure `pi --version` (the `pi_bin` setting) prints a version.
 - **`pi_contract: …` and `Queue paused: pi <version> broke the JSON usage contract`.**
-  The installed pi stopped reporting readable usage on assistant messages, so budget caps
-  cannot be enforced. In any stage (plan, implement, fallback, review fix, review), the
-  run fails at once with no retry, next iteration or escalation. Its branch and worktree
-  are kept and the usage recorded so far stays. The queue pauses for every project, so
-  the worker starts nothing else. Check pi's changelog against `pi/adapter.py` and
+  The installed pi stopped reporting readable usage on assistant messages. Cost accounting
+  and the safety limit depend on those reports. In any stage (plan, implement, fallback,
+  review fix, review), the run fails at once with no retry, next iteration or escalation.
+  Its branch and worktree are kept and the usage recorded so far stays. The queue pauses
+  for every project, so the worker starts nothing else. Check pi's changelog against `pi/adapter.py` and
   `pi/events.py`, fix Helmraiser, then run `helmraiser queue resume`. A `pi_contract`
   failure is not retryable: re-intake the task to queue a new run if needed. `intake` reports the same failure as
   `intake session failed (contract): …`.

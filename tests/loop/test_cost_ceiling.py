@@ -8,7 +8,7 @@ from typer.testing import CliRunner
 
 from helmraiser.cli import app, commands, monitor
 from helmraiser.loop.runner import GovernedRun
-from helmraiser.pi.protocol import Usage
+from helmraiser.pi.protocol import PiEvent, Usage
 from helmraiser.task.loader import parse_task
 from helmraiser.task.project import load_project_defaults
 from tests.loop.conftest import assistant_message_end
@@ -161,7 +161,7 @@ async def test_streaming_stop_then_retry_gets_a_full_new_allowance(
     assert streaming_stops() == [{"kind": "cost", "during": "session"}] * 2
 
 
-async def test_rework_resets_cost_but_scope_approval_does_not(
+async def test_rework_resets_cost_but_scope_approval_and_pi_events_do_not(
     make_task, make_run, ledger, invoke, resume
 ):
     task = make_task(paths=("done.txt",), max_cost_usd=0.25)
@@ -174,9 +174,11 @@ async def test_rework_resets_cost_but_scope_approval_does_not(
     assert invoke("rework", run, "--note", "Extend the fix")["status"] == "resuming"
 
     request = "SCOPE: extra.txt — completing the fix needs a second file"
-    reworker = ScriptedPiAdapter(
-        {"implement": paid(0.75, final_text=request, files=[("done.txt", "updated")])}
-    )
+    script = paid(0.75, final_text=request, files=[("done.txt", "updated")])
+    # The forwarded pi record has the latest ID but is not a hand-back.
+    pi_reset = {"type": "run_cost_reset", "cost_before_usd": 100.0}
+    script.events.append(PiEvent("run_cost_reset", pi_reset))
+    reworker = ScriptedPiAdapter({"implement": script})
     parked = await resume(run, reworker).run()
 
     assert (parked.status, parked.pending_approval) == ("awaiting_approval", "scope")
@@ -197,8 +199,11 @@ async def test_rework_resets_cost_but_scope_approval_does_not(
         "budget:cost",
         2.0,
     )
-    (reset,) = ledger.events(run.run_id, types=("run_cost_reset",))
-    assert reset["payload"] == {"cost_before_usd": 0.75}
+    resets = ledger.events(run.run_id, types=("run_cost_reset",))
+    assert [(event["source"], event["payload"]) for event in resets] == [
+        ("helmraiser", {"cost_before_usd": 0.75}),
+        ("pi", pi_reset),
+    ]
 
 
 async def test_plan_approval_does_not_reset_cost(make_task, make_run, ledger, invoke, resume):

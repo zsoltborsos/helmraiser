@@ -609,6 +609,38 @@ def test_retry_refuses_runs_that_are_not_blocked_or_verify_failures(
     assert error in json.loads(result.output)["error"]
 
 
+def test_retry_refuses_if_another_hand_back_wins(
+    tmp_project: Path, data_dir: Path, fake_pi: FakePi, monkeypatch: pytest.MonkeyPatch
+):
+    outcome = blocked_run(tmp_project, data_dir, fake_pi)
+    run_id, task_id = outcome["run_id"], outcome["task_id"]
+    hand_back = Ledger.hand_back
+    after_winner = None
+
+    def snapshot(ledger):
+        return ledger.get_run(run_id), ledger.get_task(task_id), ledger.events(run_id)
+
+    def race(ledger, target, stage, **kwargs):
+        nonlocal after_winner
+        assert target == run_id and stage == "verify"
+        with Ledger(data_dir / "helmraiser.db") as winner:
+            assert hand_back(winner, run_id, "implement", retry=True)
+            after_winner = snapshot(winner)
+        return hand_back(ledger, target, stage, **kwargs)
+
+    monkeypatch.setattr(Ledger, "hand_back", race)
+    result = invoke("retry", run_id, "--json", data_dir=data_dir)
+
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.output) == {
+        "error": f"run {run_id} is no longer failed; retry refused"
+    }
+    with Ledger(data_dir / "helmraiser.db") as ledger:
+        row = ledger.get_run(run_id)
+        assert (row["status"], row["stage"]) == ("resuming", "implement")
+        assert snapshot(ledger) == after_winner
+
+
 # ── retry --implement ─────────────────────────────────────────────────
 
 

@@ -1746,11 +1746,13 @@ def show(
     reveal: bool = typer.Option(False, "--reveal", help=REVEAL_HELP),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
-    """One run's state, setup and limits: status, branch, worktree, models, and
-    iterations, cost and minutes used against the limits its task snapshot and reworks
-    set. A task reference selects its most recent run; when that run is one of a pair,
-    it shows the pair's runs X and Y side by side. Until the pair is picked, the arm
-    and the models read ``hidden``. Reads the ledger only; ``--reveal`` writes one mark."""
+    """One run's state, setup and limits: status, branch, worktree, models, and time
+    and iterations used against their limits. Shows lifetime cost, the task's cost
+    estimate, and the threshold set by a global safety allowance that starts fresh at
+    each retry or rework. A task reference selects its most recent run; when that run is
+    one of a pair, it shows the pair's runs X and Y side by side. Until the pair is picked,
+    the arm and the models read ``hidden``. Reads the ledger, run snapshot and global
+    config; ``--reveal`` writes one mark."""
     try:
         ledger = open_ledger(data_dir, read_only=not reveal)
     except (OSError, sqlite3.Error, ValueError) as exc:

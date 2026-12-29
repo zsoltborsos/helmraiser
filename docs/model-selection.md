@@ -39,7 +39,8 @@ and independent checks of the result. A passing model review alone is weak evide
 The ledger records pi's reported cost, which may be an equivalent API-price estimate
 rather than money billed per run on a subscription. It measures Helmraiser's own
 sessions; nested survey calls and other tools' usage are not fully represented there.
-Per-run dollar budgets therefore bound reported usage, not your total provider bill.
+The task's cost estimate and the run's cost safety limit are expressed in reported
+usage, not in what the provider bills you.
 
 Subscription metering is opt-in. Fresh configurations contain `subscriptions: {}`.
 Known OpenCode Go and OpenAI Codex templates are applied only when explicitly named;

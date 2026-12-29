@@ -645,6 +645,7 @@ async def test_time_retry_is_refused_on_cumulative_minutes(make_task, make_run, 
     assert result.exit_code == 2, result.output
     error = json.loads(result.output)["error"]
     assert "time: 4.0 min used, limit 3.0 min (max_minutes)" in error
+    assert "max_iterations" not in error and "iterations:" not in error
     assert str(task.source_path) in error
 
 

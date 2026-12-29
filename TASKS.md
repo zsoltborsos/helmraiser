@@ -176,13 +176,3 @@ practice, architecture and dependency health are not looked at.
 **Acceptance:** lenses `verification` (optional generic web research for current best
 practices) and `architecture` (with an import-graph summary as scout input), and a scheduled
 package-health check outside the scout.
-
-### T-79 Keep and show why an automatic draft was left for a person
-- Status: doing
-- Updated: 2026-12-28
-- Summary: When a draft does not start by itself, the progress page says why, including a spent weekly limit or a pause after bad runs.
-
-**Evidence:** the scout command prints the reason, but the worker, which starts most scouts, drops it.
-
-**Acceptance:** the reason of each draft considered is kept with the scout and shown on the project
-page while the draft waits; no reason reveals more of triage's verdict than the command does today.

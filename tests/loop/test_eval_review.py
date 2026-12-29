@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +40,7 @@ from helmraiser.loop.eval_review import (
 )
 from helmraiser.loop.review import build_review_prompt
 from helmraiser.pi.adapter import PiJsonAdapter
-from helmraiser.pi.directives import render_review_directives
+from helmraiser.pi.directives import REVIEW_BASE_BEHAVIOUR, render_review_directives
 from helmraiser.task.loader import parse_task
 from helmraiser.task.model import ModelSpec
 from helmraiser.utils.markdown import serialize_frontmatter
@@ -553,8 +554,13 @@ def test_merge_tags_axes_keeps_order_and_takes_the_worse_verdict():
     assert merge_sessions([session("spec", "uncertain", [], False), standards])[2] is False
 
 
-def test_two_axis_sessions(fixture, tmp_path):
+@pytest.mark.parametrize("stored_base_behaviour", [False, True])
+def test_two_axis_sessions(fixture, tmp_path, stored_base_behaviour):
     replay = reconstruct(make_case(), fixture.ledger, fixture.data_dir / "runs")
+    suffix = "\n" + REVIEW_BASE_BEHAVIOUR
+    directives = replay.directives.removesuffix(suffix)
+    replay = replace(replay, directives=directives + (suffix if stored_base_behaviour else ""))
+    assert replay.notes_section == "## Project notes (Helmraiser)\n\nUse tabs."
     worktree = tmp_path / "replay-wt"
     plans = eval_review.variant_sessions(
         VARIANTS["v3-twoaxis"],
@@ -572,6 +578,8 @@ def test_two_axis_sessions(fixture, tmp_path):
     assert "Permission is hereby granted" in standards.directives
     assert "Refused Bequest" in standards.directives
     assert "## Project notes (Helmraiser)\n\nUse tabs." in standards.directives
+    assert (REVIEW_BASE_BEHAVIOUR in spec.directives) is stored_base_behaviour
+    assert "## Behaviour the base had" not in standards.directives
     assert spec.prompt == standards.prompt == "P"
 
 

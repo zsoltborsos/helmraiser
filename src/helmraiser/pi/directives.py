@@ -66,6 +66,15 @@ REVIEW_SEVERITY_RULE = (
     'local file, or deliberate misuse. Minor findings alone still give "pass".'
 )
 
+REVIEW_BASE_BEHAVIOUR = """\
+## Behaviour the base had
+
+When the diff moves, replaces or removes code, do this before the verdict:
+1. Read the old code (the removed lines, and the code around them) and list what it did, including what its callers and users relied on without the task saying so.
+2. For each item, find where the new code still does it. Behaviour that is gone or changed, and that the task did not ask to change, is a finding.
+Mark every finding "origin": "regression" when the base did not have the defect, or "pre-existing" when it did.
+"""
+
 REVIEW_TEMPLATE = """\
 # Helmraiser run {run_id} — independent review
 

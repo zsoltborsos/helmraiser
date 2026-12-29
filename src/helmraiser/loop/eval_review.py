@@ -38,6 +38,7 @@ from helmraiser.loop.preflight import remove_throwaway_worktree
 from helmraiser.loop.review import diff_block, parse_verdict
 from helmraiser.loop.runner import REVIEW_TOOLS
 from helmraiser.pi.adapter import PiJsonAdapter
+from helmraiser.pi.directives import REVIEW_BASE_BEHAVIOUR
 from helmraiser.pi.protocol import PiAdapter, PiEvent, PiRequest
 from helmraiser.pi.skills import project_skill_dirs, skill_args, skill_read_paths
 from helmraiser.task.model import ModelSpec
@@ -406,8 +407,9 @@ class Replay:
 
     @property
     def notes_section(self) -> str | None:
-        at = self.directives.find(NOTES_HEADING)
-        return self.directives[at:].strip() if at >= 0 else None
+        directives = self.directives.removesuffix("\n" + REVIEW_BASE_BEHAVIOUR)
+        at = directives.find(NOTES_HEADING)
+        return directives[at:].strip() if at >= 0 else None
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:

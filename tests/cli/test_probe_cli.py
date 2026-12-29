@@ -706,6 +706,22 @@ def test_refuses_unavailable_endpoints(project, changes, expected):
     assert_refused(project, (AWAITING, "--run", "check"), expected)
 
 
+@pytest.mark.usefixtures("forbid_worktrees")
+def test_refuses_a_linked_project_checkout_with_its_own_defaults(project, tmp_path):
+    linked = tmp_path / "linked-project"
+    git(project.repo, "worktree", "add", "--detach", str(linked), project.head)
+    project_toml(project.repo, '[defaults.env]\nCHECK_VALUE = "primary"\n')
+    project_toml(linked, '[defaults.env]\nCHECK_VALUE = "linked"\n')
+    assert project.ledger.update_run(AWAITING, project=str(linked))
+
+    result = invoke(project, AWAITING, "--run", 'test "$CHECK_VALUE" = primary', "--json")
+
+    assert result.exit_code == 2, result.output
+    error = json.loads(result.stdout)["error"]
+    assert "linked worktree" in error and str(linked) in error
+    assert "primary checkout" in error and str(project.repo.resolve()) in error
+
+
 @pytest.mark.parametrize("diverged", [False, True])
 @pytest.mark.usefixtures("forbid_worktrees")
 def test_refuses_when_base_is_not_an_ancestor_of_head(project, diverged):

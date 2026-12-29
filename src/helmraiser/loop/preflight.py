@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from threading import current_thread, main_thread
 from types import FrameType
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from helmraiser import hosts
 from helmraiser.isolation.process import ProcessIsolation, tracked_denial_warnings, tracked_denials
@@ -251,7 +251,9 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=False)
 
 
-def require_primary_checkout(repo: Path) -> None:
+def require_primary_checkout(
+    repo: Path, *, command: Literal["preflight", "probe"] = "preflight"
+) -> None:
     """Refuse a linked worktree: ``.helmraiser/project.toml`` is read from the primary checkout.
 
     A path that is not a repository passes; ``run_preflight_steps`` reports that.
@@ -268,6 +270,11 @@ def require_primary_checkout(repo: Path) -> None:
     )
     if primary is None:
         primary = str((repo / lines[1]).resolve().parent)
+    if command == "probe":
+        raise PreflightError(
+            f"{repo} is a linked worktree: probe requires the run's project to be the primary "
+            f"checkout {primary}, where .helmraiser/project.toml is read"
+        )
     raise PreflightError(
         f"{repo} is a linked worktree: preflight tries the primary checkout's HEAD and reads "
         f"its .helmraiser/project.toml, so run `helmraiser preflight {primary} --run <cmd>` instead"

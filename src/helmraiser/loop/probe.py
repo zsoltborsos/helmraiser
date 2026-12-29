@@ -17,6 +17,7 @@ from helmraiser.loop.preflight import (
     PreflightError,
     command_steps,
     public_command_result,
+    require_primary_checkout,
     run_preflight_steps,
 )
 from helmraiser.task.model import VerifyStep
@@ -61,6 +62,10 @@ def _resolve_commits(repo: Path, row: dict[str, Any]) -> tuple[str, str]:
         raise ProbeValidationError(f"project {repo} is not a Git checkout root: {exc}") from exc
     if Path(os.fsdecode(top.removesuffix(b"\n"))) != repo.resolve():
         raise ProbeValidationError(f"project {repo} is not a Git checkout root")
+    try:
+        require_primary_checkout(repo, command="probe")
+    except PreflightError as exc:
+        raise ProbeValidationError(str(exc)) from exc
 
     def resolve(side: str) -> str:
         recorded = row.get(f"{side}_commit")

@@ -362,6 +362,31 @@ class TestIntakeAcceptanceCheck:
             assert "timed out after" in step["tail"]
         assert step["hint"] == (NOT_PERMITTED_HINT if expected == "sandbox" else None)
 
+    @pytest.mark.usefixtures("srt_log")
+    def test_stdout_still_proves_the_step_started_after_its_marker_is_removed(
+        self, tmp_project, tmp_path, config
+    ):
+        sandbox_tmp = tmp_path / "sandbox"
+        config.setdefault("isolation", {})["tmpdir"] = str(sandbox_tmp)
+        command = (
+            f"set -- {shlex.quote(str(sandbox_tmp))}/helmraiser-start-*.marker; "
+            'test -f "$1" && rm -- "$1" || exit 99; echo real failure; exit 1'
+        )
+        spec = replace(
+            self.spec(tmp_project),
+            verify=(VerifyStep("check", command, red_on_base=True, red_output="real failure"),),
+            evidence=(),
+        )
+
+        checked = intake.run_acceptance_check(spec, config=config, data_dir=tmp_path / "data")
+
+        assert checked.payload is not None
+        (result,) = checked.payload["commands"]
+        assert result["exit_code"] == 1 and result["tail"] == "real failure"
+        assert result["error"] is None
+        assert checked.result["steps"][0]["class"] == "expected red"
+        assert checked.failed == []
+
     def test_duplicate_names_keep_markers(self, tmp_project, tmp_path, config, srt_log):
         payload = preflight.run_preflight_steps(
             tmp_project,

@@ -3044,12 +3044,14 @@ after it ends, provided both commits are still in the repository. Probe refuses 
 that is not an ancestor of head: the run may be undergoing rework or its base may have
 moved. If the range contains another landed run's head strictly between the recorded
 base and head, probe warns that the difference may come from that other work. It still
-runs the comparison.
+runs the comparison. That warning only knows about recorded runs, so commits made
+outside Helmraiser can be in the range without a warning.
 
 Probe runs two separate preflight checks, base first, then head even if base setup
 failed. Each check takes its own slot under the preflight limits and uses the project's
 `.helmraiser/project.toml` setup, environment and services and the verify sandbox
-settings. A warning names any task `setup` or `env` overrides that were ignored. The
+settings. The run's project must be the primary checkout; linked worktrees are refused.
+A warning names any task `setup` or `env` overrides that were ignored. The
 project's verify host, when opted in, gets the same commits with any added files;
 preflight's usual local fallback still applies. If the two checks run in different
 places (one local and one remote, or on two different hosts), probe warns where each
@@ -3061,9 +3063,11 @@ or index. Probe also ignores the caller's `PYTHONPATH`, so it does not accidenta
 an unrelated checkout; `PYTHONPATH` from the project's `[defaults.env]` still applies.
 
 Use repeatable `--file` to put the same reproducer in both checkouts. `PATH` alone takes
-the regular file at that path from the recorded head. `PATH=LOCAL` takes a readable
-regular file, not a symlink, from the caller's filesystem (relative to the invocation
-directory unless absolute). The first `=` separates the names; spaces are preserved.
+the regular file at that path from the recorded head, but follows each side's own
+`.gitattributes`, so attribute changes can make the checkouts differ. `PATH=LOCAL` takes a
+readable regular file, not a symlink, from the caller's filesystem (relative to the invocation
+directory unless absolute). It requires Git 2.43 or later for `check-attr --source` and
+`--attr-source`. The first `=` separates the names; spaces are preserved.
 `PATH` must be repository-relative. Probe refuses parents written as `..`, `.git`
 components, directory destinations, duplicate or overlapping destinations, and paths
 below a tracked non-directory on either side. Sparse checkout is not supported with
@@ -3086,6 +3090,8 @@ side-labelled tails and hints for failures, and counts by result kind:
 | Fails | Passes | `fixed` |
 | Fails | Fails | `fails_on_both` |
 | Either side did not run, timed out or could not start | | `unknown` |
+
+A service relay that does not start counts as a command failure, not `unknown`.
 
 **`fails_on_both` does not mean the same failure.** Compare the reported tails if the
 failure itself matters. `--json` returns `run_id`, `task_id`, `project`, `files`, `base`,

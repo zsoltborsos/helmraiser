@@ -52,6 +52,7 @@ from helmraiser.ledger.db import (
 from helmraiser.ledger.event_logger import EventLogger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.leeboard import BriefResult, fetch_brief
+from helmraiser.loop import blinding
 from helmraiser.loop.budget import (
     PAUSE_SECONDS,
     BudgetGuard,
@@ -61,7 +62,13 @@ from helmraiser.loop.budget import (
     unconsumed_rework,
 )
 from helmraiser.loop.delivery import open_pull_request, pr_body
-from helmraiser.loop.discarded_fixes import FixSaveError, save_discarded_fix
+from helmraiser.loop.discarded_fixes import (
+    INSPECT_FIX_HINT,
+    FixSaveError,
+    discarded_fixes,
+    render_discarded_fixes,
+    save_discarded_fix,
+)
 from helmraiser.loop.evidence import EvidenceResult, run_evidence
 from helmraiser.loop.excerpt import DEFAULT_EXCERPT_CHARS, DEFAULT_EXCERPT_LINES, FailureReport
 from helmraiser.loop.experiments import RunArm, RunPair, apply_arm, arm_routing
@@ -3158,6 +3165,11 @@ class GovernedRun:
             f"- cost: ${outcome.cost_usd:.4f}, {outcome.minutes:.1f} min",
         ]
         lines += render_reworks(self.ledger.reworks(self.run_id))
+        if not blinding.blinded(self.ledger, self.run_id):
+            fixes = discarded_fixes(self.ledger, self.run_id)
+            lines += [f"- {line}" for line in render_discarded_fixes(fixes)]
+            if any(fix["ref"] for fix in fixes):
+                lines.append(f"- {INSPECT_FIX_HINT}")
         scope_failures: list[dict[str, Any]] = []
         setup_failure: dict[str, Any] | None = None
         for event in self.ledger.events(

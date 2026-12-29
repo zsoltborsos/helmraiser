@@ -60,6 +60,11 @@ from helmraiser.loop.budget import (
     iteration_limit,
     recorded_run_estimate,
 )
+from helmraiser.loop.discarded_fixes import (
+    INSPECT_FIX_HINT,
+    discarded_fixes,
+    render_discarded_fixes,
+)
 from helmraiser.loop.model_report import REPORT_GROUPINGS, build_model_report, render_models_section
 from helmraiser.loop.packet import DiffUnavailable, run_diff
 from helmraiser.loop.reconcile import find_phantom_runs, orphaned_services
@@ -1476,6 +1481,7 @@ def build_show(
         "worktree_path": worktree,
         "worktree_exists": bool(worktree) and Path(str(worktree)).is_dir(),
         "hosts": _show_hosts(ledger, run_id, blind, host_text=host_text),
+        "discarded_fixes": discarded_fixes(ledger, run_id) if blind is None else [],
         "verify_steps": latest_start["payload"].get("verify_steps") if latest_start else None,
         "started_at": _iso(row["started_at"]),
         "ended_at": _iso(row["ended_at"]),
@@ -1584,6 +1590,11 @@ def _print_show(data: dict[str, Any]) -> None:
     if data["rework_rounds"]:
         typer.echo(f"rework_rounds: {data['rework_rounds']}")
         typer.echo(f"coordinator_reworks: {data['coordinator_reworks']}")
+    fixes = data["discarded_fixes"]
+    for line in render_discarded_fixes(fixes):
+        typer.echo(line)
+    if any(fix["ref"] for fix in fixes):
+        typer.echo(INSPECT_FIX_HINT)
     if data["pending_approval"] == "merge":
         hint = rethink_hint(data["run_id"], data["coordinator_reworks"])
         if hint is not None:

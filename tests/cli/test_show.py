@@ -50,6 +50,7 @@ RUN_ID = "0123abcd-0000-4000-8000-000000000001"
 NOW = 1_800_000_000.0
 SHOW_KEYS = {
     "last_land",
+    "discarded_fixes",
     "run_id",
     "task_id",
     "project",
@@ -222,6 +223,7 @@ def test_a_fresh_failed_run_reports_its_state_and_limits(
         "landed_outside": None,
         "last_land": None,
         "review": None,
+        "discarded_fixes": [],
         "warnings": [],
         "limits": {
             "iterations": {"used": 3, "limit": 4, "limit_source": "max_iterations"},
@@ -229,6 +231,53 @@ def test_a_fresh_failed_run_reports_its_state_and_limits(
             "minutes": {"used": 12.5, "limit": 90.0},
         },
     }
+
+
+def test_show_reads_legacy_discarded_fixes_in_ledger_order(ledger, data_dir, tmp_path):
+    seed(ledger, data_dir, tmp_path / "project")
+    event(ledger, RUN_ID, NOW, "review_round_abandoned", {"round": 1, "reason": "old"})
+    event(
+        ledger,
+        RUN_ID,
+        NOW,
+        "rework_requested",
+        {
+            **REBASE_ONLY,
+            "round": 1,
+            "extra_minutes": 10.0,
+            "iterations_before": 1,
+            "iteration_allowance": 2,
+        },
+    )
+    event(ledger, RUN_ID, NOW, "review_round_abandoned", {"round": 1, "reason": "verify_exhausted"})
+    ledger.append_event(RUN_ID, "pi", "review_round_abandoned", {"reason": "not a ledger decision"})
+    event(
+        ledger, RUN_ID, NOW - 3600, "review_round_abandoned", {"round": 2, "reason": "budget:cost"}
+    )
+
+    result = show(RUN_ID, "--json", data_dir=data_dir)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["discarded_fixes"] == [
+        {
+            "round": 1,
+            "reason": "verify_exhausted",
+            "failed_steps": [],
+            "ref": None,
+            "commit": None,
+            "save_error": None,
+            "at": "2027-01-15T08:00:00+00:00",
+        },
+        {
+            "round": 2,
+            "reason": "budget:cost",
+            "failed_steps": [],
+            "ref": None,
+            "commit": None,
+            "save_error": None,
+            "at": "2027-01-15T07:00:00+00:00",
+        },
+    ]
 
 
 def test_text_output_is_short_labelled_lines(ledger: Ledger, data_dir: Path, tmp_path: Path):

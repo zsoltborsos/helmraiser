@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-29 (main @ a00e543)
+As of: 2026-12-29 (main @ 6cd811f)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -154,6 +154,9 @@ Independent review receives all approved/declined scope decisions, their paths a
 A `delivery: pr` run is Landed once its PR is opened, so `land` records each attempt on such a run as a `land` event (merged, or failed or blocked with the step and error), and `show` reports the last one since the latest rework as `last_land`; an attempt refused before approval records nothing. `show` reads only the ledger: a PR merged on GitHub outside `land` still shows the last attempt.
 When the fetched `origin/<base>` is not an ancestor of the PR head (also for a reworked run whose PR is still open, which plain `approve` refuses), `land` integrates it (`loop/landing.py` `integrate`): with no file changed on both sides since their merge base (submodule pointers included) and a clean `git merge-tree --write-tree`, it builds a merge commit with Git plumbing (first parent the PR head), non-force pushes it to the PR branch, updates the local branch, records an `integrate` step, sets the run's `head_commit` and `base_commit` and appends a `rebased` event (`by: land`); CI then runs on the merge and it lands with no new review. It integrates before the first CI wait and again if the base moves during CI, at most 3 times per `land`; overlap, a conflict or a checked-out PR branch fails at `integrate` with the `rework --rebase` hint. Reopening the PR for rework keeps a recorded base newer than the local base (`restore_pr` `recorded_base`).
 `land A B C` (`cli/land_commands.py` `_land_series`) checks every run is eligible, distinct and shares a project and base, then lands them in order and stops at the first that does not merge. In a series, approval also refuses a run that changed a file the base changed (`GuardedApprovalWorktree`), where a single `land` of a run without a PR rebases it. It never reworks; rerunning the command skips merged PRs. A hand-edited invalid `worktree_root` in the global config can still end a series with a traceback instead of its summary.
+The review directive ends by asking what the base did wherever the diff moves, replaces or removes
+code, and each finding carries the reviewer's unchecked `origin` mark, `regression` or `pre-existing`
+([replay](docs/design/review-replay.md)).
 Both review prompts carry one severity rule (`REVIEW_SEVERITY_RULE`): severe means a stated requirement is missed or normal use reaches the defect; a case needing a hand-edited or corrupted local file, or deliberate misuse, is minor, and minor findings alone give `pass`. A parsed review gets a bounded in-run fix round (sending all its findings) only when a finding is severe, the verdict is `uncertain` or forced, or an evidence check is unmet; otherwise its minor findings are left for the approver, except that a pool-selected run sends minor-only findings to a distinct fallback in its first fix round (`routing.implement.pool.fix_minor`, on by default). With declared paths, the reviewer is told plan/status files are the queueing session's. Review-driven fallback escalation remains severe-only.
 A fix round that is discarded keeps its work under a local ref (`loop/discarded_fixes.py`), shown by
 `show`, `wait --json` and the run summary; `clean` and the worker's sweep delete the refs of ended runs

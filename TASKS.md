@@ -73,19 +73,6 @@ many parallel PR runs needed a rebase rework for most of its landings.
 week from 2026-12-07, then one of these is decided: batching several approved PRs into one CI run, skipping
 CI for docs-only base moves, or path leases at dispatch.
 
-### T-83 Review moved or replaced code against the base
-- Status: doing
-- Updated: 2026-12-29
-- Summary: The reviewer checks that code which was moved or rewritten still does what it did before.
-
-**Evidence:** the review directive asks only whether the diff meets the task. In one run that moved
-state into a new component, lost behaviour surfaced one or two items at a time over six reviews
-and two reworks, and two losses were still there when it merged after a clean review.
-
-**Acceptance:** for moved or replaced code the directive asks for the base's behaviour to be listed
-and checked, and each finding is marked `regression` or `pre-existing`. A review replay of that run
-shows whether it helps.
-
 ### T-84 Run one test on a run's base and head
 - Status: next
 - Updated: 2026-12-29

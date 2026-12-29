@@ -87,16 +87,27 @@ async def test_rework_severe_repairs_share_allowance(
     assert outcome.verdict["verdict"] == ("concerns" if limit == 1 else "pass")
 
 
-@pytest.mark.parametrize("cost,expected", [(0.4, "awaiting_approval"), (0.8, "failed")])
-async def test_rework_cumulative_cost_cap(
+@pytest.mark.parametrize(
+    "legacy,cost,threshold,expected",
+    [
+        (False, 0.8, 1.8, "awaiting_approval"),
+        (False, 1.2, 1.8, "failed"),
+        (True, 0.4, 1.0, "failed"),
+    ],
+    ids=["under-fresh-limit", "over-fresh-limit", "legacy-counts-from-zero"],
+)
+async def test_rework_safety_limit(
     make_task,
     make_run,
     ledger,
     data_dir,
     config,
+    legacy,
     cost,
+    threshold,
     expected,
 ):
+    config["run_cost_ceiling_usd"] = 1.0
     task = make_task(max_cost_usd=1)
     first, _ = make_run(
         task,
@@ -107,8 +118,23 @@ async def test_rework_cumulative_cost_cap(
             }
         ),
     )
-    await first.run()
-    hand_back_rework(ledger, first.run_id, task)
+    assert (await first.run()).status == "awaiting_approval"
+    if legacy:
+        historical = {
+            "round": 1,
+            "iterations_before": 1,
+            "iteration_allowance": 2,
+            "note": "legacy rework",
+            "findings": [],
+            "extra_minutes": 45.0,
+            "extra_cost_usd": 100.0,
+        }
+        ledger.append_event(first.run_id, "helmraiser", "rework_requested", historical)
+        assert ledger.hand_back(first.run_id, "implement")
+        assert ledger.reworks(first.run_id) == [historical]
+        assert ledger.events(first.run_id, types=("run_cost_reset",)) == []
+    else:
+        hand_back_rework(ledger, first.run_id, task)
     adapter = ScriptedPiAdapter(
         {
             "implement": PiScript(files=[("done.txt", "rework")], usage=Usage(1, 1, cost)),
@@ -119,7 +145,10 @@ async def test_rework_cumulative_cost_cap(
     outcome = await run.run()
     assert outcome.status == expected
     assert outcome.cost_usd == pytest.approx(0.8 + cost)
-    assert run.guard.max_cost_usd == 1.5
+    assert ledger.get_run(first.run_id)["cost_usd"] == pytest.approx(outcome.cost_usd)
+    assert run.guard.cost_limit_usd == threshold
+    if legacy:
+        assert run.guard.max_minutes == task.budget.max_minutes + 45.0
     if expected == "failed":
         assert outcome.failure_reason == "budget:cost"
 
@@ -165,7 +194,7 @@ async def test_rework_active_time_and_fractional_extensions(
         assert outcome.status == "awaiting_approval"
         assert outcome.minutes == (round_n + 1) * 2
         assert run.guard.max_minutes == 3 + round_n * 2
-        assert run.guard.max_cost_usd == pytest.approx(5 * (1 + round_n * 2 / 3))
+        assert run.guard.cost_limit_usd == 50.0
         clock.advance(100000)
     hand_back_rework(ledger, first.run_id, task)
     clock.advance(100000)
@@ -254,10 +283,10 @@ def test_rework_guard_defaults_and_prior_minutes():
         100,
         clock,
         prior_minutes=9,
-        extra_cost_usd=2,
+        cost_limit_usd=5,
         extra_minutes=10 * 2 / 3,
     )
-    assert guard.max_cost_usd == 5
+    assert guard.cost_limit_usd == 5
     assert guard.max_minutes == pytest.approx(50 / 3)
     assert guard.remaining_seconds() == 460
     clock.advance(60)

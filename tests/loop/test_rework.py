@@ -29,7 +29,6 @@ def hand_back_rework(
             "note": note,
             "findings": findings or [],
             "iteration_allowance": allowance,
-            "extra_cost_usd": task.budget.max_cost_usd * allowance / task.budget.max_iterations,
             "extra_minutes": task.budget.max_minutes * allowance / task.budget.max_iterations,
         },
     )

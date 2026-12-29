@@ -85,7 +85,9 @@ def test_open_pr_reopens_and_worker_recreates_setup(env, fake_pi):
     request = env.ledger.reworks(run_id)[0]
     assert request["approval_id"] is None and request["worktree_recreated"]
     assert request["note"] == note and request["iteration_allowance"] == 2
-    assert request["extra_cost_usd"] == pytest.approx(4 / 3)
+    assert "extra_cost_usd" not in request
+    (reset,) = env.ledger.events(run_id, types=("run_cost_reset",))
+    assert reset["payload"] == {"cost_before_usd": before["cost_usd"]}
     event = env.ledger.events(run_id, types=("rework_reopened",))[0]["payload"]
     assert event["pr_url"] == before["pr_url"]
     assert event["head_commit"] == before["head_commit"]

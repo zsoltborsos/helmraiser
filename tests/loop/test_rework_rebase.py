@@ -236,7 +236,6 @@ async def test_reopened_pr_rejects_rewritten_published_history_in_the_loop(
             "note": "Fix CI without rewriting published commits",
             "findings": [],
             "iteration_allowance": 2,
-            "extra_cost_usd": 2,
             "extra_minutes": 20,
             **({"rebase": True} if rebase else {}),
         },

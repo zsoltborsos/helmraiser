@@ -63,7 +63,9 @@ def test_rework_worker_pickup_and_json(tmp_project, data_dir, fake_pi, delivery)
     assert "rebase" not in request
     assert request["findings"] == findings and request["iteration_allowance"] == 2
     assert request["extra_minutes"] == 20
-    assert request["extra_cost_usd"] == pytest.approx(4 / 3)
+    assert "extra_cost_usd" not in request
+    (reset,) = ledger.events(run_id, types=("run_cost_reset",))
+    assert reset["payload"] == {"cost_before_usd": outcome["cost_usd"]}
     again = invoke("rework", run_id, "--note", "again", "--json", data_dir=data_dir)
     assert again.exit_code == 2
     fake_pi.write_script(

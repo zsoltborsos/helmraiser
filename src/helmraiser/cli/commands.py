@@ -2681,7 +2681,6 @@ def _rework_run(
             "note": note,
             "findings": findings,
             "iteration_allowance": allowance,
-            "extra_cost_usd": task.budget.max_cost_usd * share,
             "extra_minutes": task.budget.max_minutes * share,
         },
         reopen_pr=restored,

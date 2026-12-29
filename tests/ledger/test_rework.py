@@ -12,7 +12,6 @@ def request(approval_id):
         "note": " café\nfix this ",
         "findings": [],
         "iteration_allowance": 2,
-        "extra_cost_usd": 2.5,
         "extra_minutes": 45,
     }
 

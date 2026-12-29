@@ -797,7 +797,6 @@ def dry_run_plan(
         scout_model=scout.render() if scout else None,
         max_iterations=task.budget.max_iterations,
         max_minutes=task.budget.max_minutes,
-        max_cost_usd=task.budget.max_cost_usd,
         iteration=1,
         service_vars=tuple(key for spec in services for key in spec.provides),
         project_notes=project_notes_for_body(task.project, task.body),

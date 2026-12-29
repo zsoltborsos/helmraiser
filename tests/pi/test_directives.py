@@ -47,7 +47,6 @@ def _implement(
         scout_model="opencode-go/deepseek-v4.1-flash:high",
         max_iterations=4,
         max_minutes=90,
-        max_cost_usd=5.0,
         iteration=iteration,
         service_vars=service_vars,
         has_plan_approval_note=has_plan_approval_note,
@@ -210,7 +209,7 @@ def test_state_files_scope_exception_in_stage_directives():
         (
             ("src/", "*.md"),
             (
-                "03ab482b607eaf03bd327a64b6db3549f577dad26bb67bd89092b0ba317731bb",
+                "f37d0c14934769f31c4bc10b745eb2afa520db586430ea77fc9b89614b9fd6f8",
                 "3ef1b3a0fdfb04cbe1fd0a240f35447e6e3d7cfc900624fed606fbc9b22a6419",
                 "591c76283b7e53e6b92dd357854223ecd95834d4158feec5f37345e65f87b871",
                 "dc07d4bf640a235d660c9c45345b803ccb397004230e6e60a18f38e62ade81c6",
@@ -219,7 +218,7 @@ def test_state_files_scope_exception_in_stage_directives():
         (
             None,
             (
-                "d6eafea3c4f8d95a1fc05998855a25bff0123d3eb1e8a71a804645974a11dc58",
+                "9d98e50a8e7415eaae4bfb45bb53ed33b6506f6ca16aa1d9ab7108f45a3086bc",
                 "f73b63ec238bc0d33d4bde739c9f5303bdc97117abcfb3aabf38c15392bcf724",
                 "43d83f3182854371ccb2debd243055e2c0047e56d363cb042e350dfe0dfe3fb7",
                 "c98b5091582ef2f555cb37d22e540134120cc73b51f2eeaa3d8668597b41d703",
@@ -255,7 +254,7 @@ class TestImplementDirectives:
         assert "--model opencode-go/deepseek-v4.1-flash:high" in text
         assert ".helmraiser/context" not in text
         assert "plan.md" not in text
-        assert "Budget: 4 verify iterations, 90 minutes, $5.00." in text
+        assert "Budget: 4 verify iterations, 90 minutes." in text.splitlines()
         assert "This is iteration 3. Iteration 4 is the last one." in text
         assert "{" not in text and "}" not in text
 
@@ -466,7 +465,6 @@ def test_project_notes_are_in_implement_plan_and_review_directives():
         scout_model="provider/model",
         max_iterations=2,
         max_minutes=30,
-        max_cost_usd=1.0,
         iteration=1,
         project_notes=notes,
     )
@@ -497,7 +495,6 @@ def test_directives_without_project_notes_have_no_notes_section():
         scout_model="provider/model",
         max_iterations=2,
         max_minutes=30,
-        max_cost_usd=1.0,
         iteration=1,
     )
     plan = render_plan_directives(

@@ -568,7 +568,12 @@ async def test_a_raised_cost_cap_counts_what_the_run_already_spent(
     assert outcome.failure_reason == "budget:cost"
     assert outcome.cost_usd == pytest.approx(2.25)
     # The directive of that session named what was left, not the whole cap.
-    assert "$0.75." in run.rundir.directives_md.read_text()
+    budget_line = next(
+        line
+        for line in run.rundir.directives_md.read_text().splitlines()
+        if line.startswith("Budget:")
+    )
+    assert budget_line.endswith(" minutes.") and "$" not in budget_line
 
 
 async def test_cost_room_includes_the_extra_cost_of_reworks(make_task, make_run, ledger, retry):

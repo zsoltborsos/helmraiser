@@ -25,7 +25,6 @@ def implement(**kwargs):
         scout_model="p/m",
         max_iterations=2,
         max_minutes=30,
-        max_cost_usd=1.0,
         iteration=1,
         **kwargs,
     )

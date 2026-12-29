@@ -28,7 +28,7 @@ Do not run git push, open PRs or change branches. Other repos are unavailable.
 - Commit as you go; leave a clean tree.
 - Stop on verify pass or blocker; begin a blocker final with `BLOCKED:` and why.
 
-Budget: {max_iterations} verify iterations, {max_minutes} minutes, ${max_cost_usd}.
+Budget: {max_iterations} verify iterations, {max_minutes} minutes.
 This is iteration {iteration}. Iteration {max_iterations} is the last one.
 {project_notes}"""
 
@@ -232,7 +232,6 @@ def render_implement_directives(
     scout_model: str | None,
     max_iterations: int,
     max_minutes: float,
-    max_cost_usd: float,
     iteration: int,
     service_vars: tuple[str, ...] = (),
     project_notes: str | None = None,
@@ -257,7 +256,6 @@ def render_implement_directives(
         ),
         max_iterations=max_iterations,
         max_minutes=max_minutes,
-        max_cost_usd=f"{max_cost_usd:.2f}",
         iteration=iteration,
         services=services,
         approval_note=APPROVAL_NOTE if has_plan_approval_note else "",

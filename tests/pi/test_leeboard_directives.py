@@ -25,7 +25,6 @@ def implement(**kwargs):
         scout_model="opencode-go/deepseek-v4.1-flash:high",
         max_iterations=4,
         max_minutes=90,
-        max_cost_usd=5.0,
         iteration=1,
         **kwargs,
     )

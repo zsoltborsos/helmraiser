@@ -1686,11 +1686,6 @@ class GovernedRun:
                     if self.cumulative_budgets
                     else self.guard.max_minutes if self.reworks else self.task.budget.max_minutes
                 ),
-                max_cost_usd=(
-                    max(0.0, self.guard.max_cost_usd - self.guard.cost_usd)
-                    if self.cumulative_budgets
-                    else self.guard.max_cost_usd if self.reworks else self.task.budget.max_cost_usd
-                ),
                 iteration=iteration,
                 has_plan_approval_note=bool(self._plan_approval_note()),
                 paths=self.task.paths,

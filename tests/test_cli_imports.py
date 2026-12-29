@@ -43,6 +43,7 @@ def test_light_commands_do_not_load_heavy_modules(tmp_path, tmp_project):
         def assert_light(stage):
             heavy = (
                 "helmraiser.loop.runner",
+                "helmraiser.loop.probe",
                 "helmraiser.cli.supervisor",
                 "helmraiser.loop.scout",
                 "helmraiser.loop.scout_triage",
@@ -132,6 +133,10 @@ def test_light_commands_do_not_load_heavy_modules(tmp_path, tmp_project):
         help_result = runner.invoke(app, ["structure-note", "--help"], catch_exceptions=False)
         assert help_result.exit_code == 0, help_result.output
         assert_light("structure-note --help")
+
+        help_result = runner.invoke(app, ["probe", "--help"], catch_exceptions=False)
+        assert help_result.exit_code == 0, help_result.output
+        assert_light("probe --help")
 
         for flags in ([], ["--json"]):
             result = runner.invoke(

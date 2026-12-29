@@ -1406,6 +1406,7 @@ def build_show(
     count = coordinator_reworks(reworks)
     budget = None
     cost_limit = None
+    warning: str | None
     try:
         config = load_config()
     except (ValueError, OSError) as exc:

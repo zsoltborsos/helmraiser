@@ -124,8 +124,8 @@ itself.
 - **Status:** open
 - **Severity:** medium
 - **Discovered:** 2026-12-11
-- **Updated:** 2026-12-16
-- **Summary:** A good fix for review findings was discarded because an unrelated flaky test failed, and nothing said so.
+- **Updated:** 2026-12-29
+- **Summary:** An automatic fix for review findings can be stopped or discarded, most often for cost, and nothing tells the reviewer.
 
 The review found 1 severe and 2 minor issues; the fix commit was good, but the following
 verify failed on one load-flaky timing test in an untouched file. The round ended
@@ -136,6 +136,13 @@ order, not yet decided with the owner: (c) the approval summary and `show --json
 abandoned round, its fix commit and the failing step; (b) keep the fix under a ref
 (`refs/helmraiser/<run>/round-<n>`) so `rework` can name it; (a) maybe an opt-in per-step
 `retries: 1`, so a failing suite step runs once more before it counts.
+
+Counted on 2026-12-29: 75 of 583 fix rounds since late September were abandoned, 65 of them after a
+severe finding, and in 44 cases the run was later reworked. 54 stopped on `budget:cost` with run time
+left, 37 of those within a minute; 19 failed verify; 11 had a commit that was discarded. No command
+or report shows `review_round_abandoned`. Being fixed by T-80 (cost no longer stops a run) and T-82
+(the fix is kept and shown).
+
 
 ## KI-11 — `test_retry_uses_remaining_timeout` is timing-flaky
 - **Status:** open

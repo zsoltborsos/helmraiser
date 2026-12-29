@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-80
+Next free ID: T-83
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -30,6 +30,42 @@ models configured.
 
 **Acceptance:** on a clean machine with models configured, the quick start's task runs, is
 reviewed and lands as the README says.
+
+## Cost and review fixes
+
+### T-80 Make the cost budget an estimate, with a safety limit
+- Status: doing
+- Updated: 2026-12-29
+- Summary: A run no longer stops when it costs more than estimated; only a high safety limit stops it.
+
+**Evidence:** of 75 abandoned review-fix rounds, 54 stopped on `budget:cost`, all with run time
+left ([KI-10](docs/known-issues.md)). Over 45 days, half of 697 runs used about a quarter of
+their budget or less, 51 went over it, and the dearest cost $21.38.
+
+**Acceptance:** going over `budget.max_cost_usd` stops nothing. A run stops at the global
+`run_cost_ceiling_usd` (default $50, counted since a session last handed the run on), keeps its
+work, and `retry` continues it. The time and iteration limits are unchanged.
+
+### T-81 Compare estimated and actual run cost
+- Status: next
+- Updated: 2026-12-29
+- Summary: Statistics show how good the cost estimates are, so that they can be improved.
+
+**Evidence:** 304 of 697 runs had the flat $3 that intake proposes for a small task (T-80).
+
+**Acceptance:** each run records its first estimate; `show` and a landed run in the progress
+reports give both figures; `stats` compares them by task size and by who wrote the task.
+
+### T-82 Keep and show a discarded review fix
+- Status: next
+- Updated: 2026-12-29
+- Summary: When an automatic fix for review findings is thrown away, the reviewing session sees that, why, and where the fix is.
+
+**Evidence:** [KI-10](docs/known-issues.md).
+
+**Acceptance:** an abandoned round's work, committed or not, is kept under a ref that outlives the
+worktree; `show`, the summary and `wait --json` name the round, the reason, the failing step and
+the ref; a fix round that never starts is recorded too.
 
 ## Models and routing
 

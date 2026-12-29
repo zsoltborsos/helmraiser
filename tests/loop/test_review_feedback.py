@@ -59,6 +59,25 @@ def test_review_feedback_prompt_requires_every_finding(findings, sections):
     assert "optional" not in prompt
 
 
+def test_review_feedback_prompt_marks_only_recognized_origins():
+    findings = [
+        {**MINOR[0], "origin": "pre-existing"},
+        {**SEVERE[0], "origin": "regression"},
+        {"severity": "minor", "file": "a.py", "line": 3, "note": "clarify error"},
+        {"severity": "severe", "note": "drops rows", "origin": "unknown"},
+        {"severity": "minor", "file": "b.py", "line": 4, "note": "typo", "origin": ["regression"]},
+    ]
+    assert review_feedback_prompt(findings) == (
+        FEEDBACK_OPENING + "\n\n## Severe findings\n"
+        "- done.txt:1 (regression): race remains\n"
+        "- ?:?: drops rows\n\n"
+        "## Minor findings\n"
+        "- done.txt:2 (pre-existing): clarify output\n"
+        "- a.py:3: clarify error\n"
+        "- b.py:4: typo"
+    )
+
+
 def test_review_feedback_prompt_without_findings():
     assert review_feedback_prompt([]) == FEEDBACK_OPENING
 

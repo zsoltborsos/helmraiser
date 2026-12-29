@@ -330,6 +330,14 @@ def history_summary(iterations: list[dict[str, Any]]) -> str:
 
 def review_feedback_prompt(findings: list[dict[str, Any]], *, rework: bool = False) -> str:
     """Ask an implementer to address the actionable part of a review."""
+    from helmraiser.loop.review import finding_origin
+
+    def finding_line(finding: dict[str, Any]) -> str:
+        location = f"{finding.get('file', '?')}:{finding.get('line', '?')}"
+        origin = finding_origin(finding.get("origin"))
+        mark = f" ({origin})" if origin else ""
+        return f"- {location}{mark}: {finding.get('note', '')}"
+
     severe = [finding for finding in findings if finding.get("severity") == "severe"]
     minor = [finding for finding in findings if finding.get("severity") != "severe"]
     lines = [
@@ -345,18 +353,10 @@ def review_feedback_prompt(findings: list[dict[str, Any]], *, rework: bool = Fal
         lines += ["", "## Severe findings"]
     if rework and not findings:
         lines.append("No reviewer findings were recorded; address the approver's note.")
-    for finding in severe:
-        lines.append(
-            f"- {finding.get('file', '?')}:{finding.get('line', '?')}: "
-            f"{finding.get('note', '')}"
-        )
+    lines.extend(finding_line(finding) for finding in severe)
     if minor:
         lines += ["", "## Minor findings"]
-        for finding in minor:
-            lines.append(
-                f"- {finding.get('file', '?')}:{finding.get('line', '?')}: "
-                f"{finding.get('note', '')}"
-            )
+        lines.extend(finding_line(finding) for finding in minor)
     return "\n".join(lines)
 
 

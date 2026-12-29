@@ -458,6 +458,26 @@ def test_warns_about_other_landed_runs_strictly_inside_range(project, monkeypatc
     assert rev_lists == [(f"{project.base}..{project.landed}",)]
 
 
+def test_sandbox_preparation_error_is_reported_for_each_side(project, tmp_path, monkeypatch):
+    # This temporary root contains the Git common directory, so neither sandbox can start.
+    monkeypatch.setattr(config, "load_config", lambda: {"isolation": {"tmpdir": str(tmp_path)}})
+    monkeypatch.setattr(preflight, "run_step", run_step)
+    before = git(project.repo, "worktree", "list", "--porcelain")
+
+    result = invoke(project, AWAITING, "--run", "true", "--json")
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    error = f"isolation.tmpdir {tmp_path} contains git common directory {project.repo / '.git'}"
+    assert payload["base"]["error"] == payload["head"]["error"] == error
+    assert payload["commands"] == [
+        {"command": "true", "result": "unknown", "base": None, "head": None}
+    ]
+    assert preflight_slot.active_checks(project.data) == []
+    assert git(project.repo, "worktree", "list", "--porcelain") == before
+
+
 @pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
 def test_reports_failed_setup_and_unrun_command(project, machine):
     project_toml(

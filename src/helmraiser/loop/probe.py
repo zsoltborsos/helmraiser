@@ -333,7 +333,7 @@ def _probe_side(
             wait=wait,
             on_wait=on_wait,
         )
-    except (PreflightError, OSError) as exc:
+    except (PreflightError, OSError, RuntimeError) as exc:
         side["error"] = str(exc)
         return side, {}
     side.update({key: payload[key] for key in side if key != "commit"})

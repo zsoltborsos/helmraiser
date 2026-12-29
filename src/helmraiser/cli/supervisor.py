@@ -77,7 +77,7 @@ from helmraiser.ledger.db import (
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.loop import admission
 from helmraiser.loop.batch_run import BATCH_OUTCOME_KEYS
-from helmraiser.loop.cleanup import clean_worktrees
+from helmraiser.loop.cleanup import clean_discarded_fixes, clean_worktrees
 from helmraiser.loop.preflight_slot import active_checks
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile
 from helmraiser.loop.reworks import rethink_hint
@@ -876,13 +876,14 @@ class Supervisor:
         except Exception as exc:
             self._say({"cleanup_error": str(exc)}, f"worktree cleanup failed: {exc}")
             return
+        sweep_at = self.wall_clock()
         for project in projects:
             try:
                 entries = clean_worktrees(
                     self.ledger,
                     config=self.run_config,
                     project=Path(project),
-                    now=self.wall_clock(),
+                    now=sweep_at,
                 )
                 removed = [entry for entry in entries if entry["action"] == "removed"]
                 if removed:
@@ -898,6 +899,31 @@ class Supervisor:
                 self._say(
                     {"cleanup_error": str(exc), "project": project},
                     f"worktree cleanup failed for {project}: {exc}",
+                )
+
+            try:
+                fixes = clean_discarded_fixes(
+                    self.ledger, config=self.run_config, project=Path(project), now=sweep_at
+                )
+                cleaned_fixes = []
+                for row in fixes:
+                    removed_refs = [ref for ref in row["refs"] if ref["action"] == "removed"]
+                    if removed_refs:
+                        cleaned_fixes.append({**row, "refs": removed_refs})
+                if cleaned_fixes:
+                    self._say(
+                        {"cleaned_fixes": cleaned_fixes},
+                        "\n".join(
+                            f"cleaned discarded fix {row['run_id']} in {project}: {ref['ref']}"
+                            for row in cleaned_fixes
+                            for ref in row["refs"]
+                        ),
+                    )
+            except Exception as exc:
+                error = type(exc).__name__
+                self._say(
+                    {"fix_cleanup_error": error, "project": project},
+                    f"discarded fix cleanup failed for {project}: {error}",
                 )
 
             try:

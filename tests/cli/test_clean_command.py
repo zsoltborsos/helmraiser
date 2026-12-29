@@ -12,7 +12,9 @@ from typer.testing import CliRunner
 
 from helmraiser.cli import app, commands, supervisor
 from helmraiser.ledger.db import Ledger, ProjectScope
+from helmraiser.loop.discarded_fixes import FIX_REF_NAMESPACE
 from helmraiser.pipeline.worktree import WorktreeManager
+from helmraiser.task.project import worktree_manager
 from tests.cli.test_supervisor import walk
 from tests.loop.test_cleanup import git, seed_run
 
@@ -131,34 +133,40 @@ def test_sweep_throttled(worker, ledger, tmp_project, monkeypatch, maintenance):
     seed_run(ledger, tmp_project)
     instance, ticks = worker
     cleanup = Mock(return_value=[])
+    fixes = Mock(return_value=[])
     monkeypatch.setattr(supervisor, "clean_worktrees", cleanup)
+    monkeypatch.setattr(supervisor, "clean_discarded_fixes", fixes)
     instance._fill()
-    assert cleanup.call_count == 1
+    assert cleanup.call_count == fixes.call_count == 1
     maintenance.assert_called_once_with(tmp_project)
     ticks[0] = 3599.99
     instance._fill()
-    assert cleanup.call_count == 1
+    assert cleanup.call_count == fixes.call_count == 1
     assert maintenance.call_count == 1
     ticks[0] = 3600
     instance._fill()
-    assert cleanup.call_count == 2
+    assert cleanup.call_count == fixes.call_count == 2
     assert maintenance.call_count == 2
-    assert cleanup.call_args.kwargs["now"] == 20 * 86400
+    assert cleanup.call_args.kwargs["now"] == fixes.call_args.kwargs["now"] == 20 * 86400
 
 
 def test_sweep_paused(worker, ledger, tmp_project, monkeypatch, maintenance):
     seed_run(ledger, tmp_project)
     instance, ticks = worker
     cleanup = Mock(return_value=[])
+    fixes = Mock(return_value=[])
     monkeypatch.setattr(supervisor, "clean_worktrees", cleanup)
+    monkeypatch.setattr(supervisor, "clean_discarded_fixes", fixes)
     ledger.pause_queue("test")
     instance._fill()
     assert instance.last_worktree_sweep is None
     cleanup.assert_not_called()
+    fixes.assert_not_called()
     maintenance.assert_not_called()
     ledger.resume_queue()
     instance._fill()
     cleanup.assert_called_once()
+    fixes.assert_called_once()
     maintenance.assert_called_once_with(tmp_project)
 
 
@@ -189,10 +197,13 @@ def test_sweep_scope_and_busy_projects(
     instance.scope = ProjectScope.of([projects[0], projects[1], projects[3]], [projects[1]])
     instance.children = [SimpleNamespace(project=str(projects[3]), kind=kind)]
     cleanup = Mock(return_value=[])
+    fixes = Mock(return_value=[])
     monkeypatch.setattr(supervisor, "clean_worktrees", cleanup)
+    monkeypatch.setattr(supervisor, "clean_discarded_fixes", fixes)
     instance._sweep_worktrees()
     cleanup.assert_called_once()
-    assert cleanup.call_args.kwargs["project"] == tmp_project
+    fixes.assert_called_once()
+    assert cleanup.call_args.kwargs["project"] == fixes.call_args.kwargs["project"] == tmp_project
     maintenance.assert_called_once_with(tmp_project)
 
 
@@ -216,6 +227,38 @@ def test_sweep_removes_real_tree_and_reports(worker, ledger, tmp_project, capsys
     assert cleanup["cleaned"][0]["run_id"] == row["run_id"]
     assert not Path(row["worktree_path"]).exists()
     assert ledger.events(row["run_id"])[0]["type"] == "worktree_cleaned"
+
+
+def test_sweep_removes_old_fix_without_a_worktree_and_leaves_live_fix(
+    worker, ledger, tmp_project, capsys
+):
+    old = seed_run(ledger, tmp_project, status="landed")
+    worktree_manager(tmp_project).remove("t1", old["run_id"])
+    live = seed_run(ledger, tmp_project, status="awaiting_approval", started=2)
+    refs = {row["run_id"]: f"{FIX_REF_NAMESPACE}/{row['run_id']}/snapshot" for row in (old, live)}
+    for ref in refs.values():
+        git(tmp_project, "update-ref", ref, "HEAD")
+    instance, _ = worker
+
+    instance._fill()
+
+    overview, cleanup = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert overview == _overview_event(ledger)
+    assert cleanup == {
+        "cleaned_fixes": [
+            {
+                "project": str(tmp_project),
+                "run_id": old["run_id"],
+                "refs": [{"ref": refs[old["run_id"]], "action": "removed", "detail": None}],
+            }
+        ]
+    }
+    assert not Path(old["worktree_path"]).exists() and Path(live["worktree_path"]).exists()
+    assert (
+        git(tmp_project, "for-each-ref", "--format=%(refname)", FIX_REF_NAMESPACE)
+        == refs[live["run_id"]]
+    )
+    assert git(tmp_project, "rev-parse", old["branch_name"]) == old["base_commit"]
 
 
 def test_sweep_error_is_logged_throttled_and_isolated(

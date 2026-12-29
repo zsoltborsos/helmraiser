@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-29 (main @ 2a6875c)
+As of: 2026-12-29 (main @ 36d7b13)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -377,7 +377,9 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
   global `run_cost_ceiling_usd` (default $50) counts from the run's start or its latest retry or
   rework, not from a plan or scope approval. Going over it fails the run with `budget:cost`, keeps
   the work, and `retry` continues it with the task file unchanged. A running session keeps the
-  limit it started with if the setting is edited.
+  limit it started with if the setting is edited. Each run records its first estimate, task size
+  and who wrote the task; `stats` compares estimates with the cost of landed runs, and progress
+  reports show both. Runs started before 2026-12-29 have no recorded estimate.
 
 - **After a `budget:*` failure, time and iterations stay cumulative.**
   Raise them in the task file first: `max_iterations: 12` means 12 in all. Later retries and

@@ -33,20 +33,8 @@ reviewed and lands as the README says.
 
 ## Cost and review fixes
 
-### T-81 Compare estimated and actual run cost
-- Status: doing
-- Updated: 2026-12-29
-- Summary: Statistics show how good the cost estimates are, so that they can be improved.
-
-**Evidence:** the task's cost figure is now an estimate that stops nothing, but nothing measures it.
-By hand, over 45 days of landed runs, the typical small task cost 17% of its estimate when a scout
-wrote it and 32% when a session did; for medium tasks it was 18% and 60%.
-
-**Acceptance:** each run records its first estimate; `show` and a landed run in the progress
-reports give both figures; `stats` compares them by task size and by who wrote the task.
-
 ### T-82 Keep and show a discarded review fix
-- Status: next
+- Status: doing
 - Updated: 2026-12-29
 - Summary: When an automatic fix for review findings is thrown away, the reviewing session sees that, why, and where the fix is.
 

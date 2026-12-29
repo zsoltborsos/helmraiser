@@ -533,11 +533,10 @@ async def test_failed_review_fix_is_rolled_back(make_task, make_run, ledger, fin
 
 @pytest.mark.parametrize("cost_stop", [False, True], ids=["verify-failure", "cost-stop"])
 async def test_pool_review_fix_abandonment_restores_reviewed_state(
-    make_task, make_run, ledger, monkeypatch, cost_stop
+    make_task, make_run, ledger, monkeypatch, cost_stop, config
 ):
-    task = make_task(
-        verify=[("clean", "test ! -f broken.txt")], max_iterations=2, max_cost_usd=0.01
-    )
+    config["run_cost_ceiling_usd"] = 0.01
+    task = make_task(verify=[("clean", "test ! -f broken.txt")], max_iterations=2)
     first_review = verdict_text("concerns", SEVERE)
     adapter = ScriptedPiAdapter(
         {
@@ -629,8 +628,11 @@ async def test_review_fix_scope_feedback_and_rollback(
 
 
 @pytest.mark.parametrize("findings", [SEVERE, MINOR], ids=["severe", "minor"])
-async def test_budget_during_review_fix_is_rolled_back(make_task, make_run, ledger, findings):
-    task = make_task(max_cost_usd=0.01)
+async def test_budget_during_review_fix_is_rolled_back(
+    make_task, make_run, ledger, findings, config
+):
+    config["run_cost_ceiling_usd"] = 0.01
+    task = make_task()
     verdict = "uncertain" if findings == MINOR else "concerns"
     adapter = ScriptedPiAdapter(
         {

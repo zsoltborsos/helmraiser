@@ -327,6 +327,7 @@ class TestIntakeAcceptanceCheck:
             (ShellResult(None, 1, "partial output", timed_out=True), "fail"),
             (ShellResult(None, 0, "cannot launch", error="cannot launch"), "fail"),
             (ShellResult(1, 0, "regression"), "expected red"),
+            (ShellResult(1, 0, "regression", error="the sandbox did not start"), "fail"),
             (ShellResult(0, 0, ""), "fail"),
             (ShellResult(1, 0, "bwrap: Operation not permitted"), "sandbox"),
             (
@@ -470,25 +471,27 @@ class TestIntakeAcceptanceCheck:
         assert "refs/heads/feature/missing" in result["error"]
 
     @pytest.mark.parametrize(
-        ("paths", "body", "target", "classification"),
+        ("paths", "body", "target", "error", "classification"),
         [
-            (("tests/new.py",), "", "tests/new.py", "expected red"),
-            ((), "Create `./tests/new.py:12`.", "tests/new.py", "expected red"),
-            ((), "Create [tests/new.py::test_it](#test).", "tests/new.py", "expected red"),
-            ((), "", "tests/new.py", "fail"),
-            (("README.md",), "", "README.md", "fail"),
-            (("tests/", "tests/*.py"), "", "tests/new.py", "fail"),
+            (("tests/new.py",), "", "tests/new.py", None, "expected red"),
+            (("tests/new.py",), "", "tests/new.py", "the sandbox did not start", "fail"),
+            ((), "Create `./tests/new.py:12`.", "tests/new.py", None, "expected red"),
+            ((), "Create [tests/new.py::test_it](#test).", "tests/new.py", None, "expected red"),
+            ((), "", "tests/new.py", None, "fail"),
+            (("README.md",), "", "README.md", None, "fail"),
+            (("tests/", "tests/*.py"), "", "tests/new.py", None, "fail"),
             (
                 (),
                 "Avoid /tests/new.py https://host/tests/new.py ../tests/new.py "
                 "~/tests/new.py $ROOT/tests/new.py tests/*.py",
                 "tests/new.py",
+                None,
                 "fail",
             ),
         ],
     )
     def test_classification_uses_full_output_and_only_task_mentions(
-        self, tmp_project, tmp_path, monkeypatch, paths, body, target, classification
+        self, tmp_project, tmp_path, monkeypatch, paths, body, target, error, classification
     ):
         spec = self.spec(tmp_project, paths=paths, body=body)
         # A command target alone is not a task promise to create that file.
@@ -503,6 +506,7 @@ class TestIntakeAcceptanceCheck:
                         "exit_code": 1,
                         "seconds": 0.2,
                         "output": f"ERROR: file or directory not found: {target}\nlater output",
+                        "error": error,
                         "tail": "later output",
                         "hints": [],
                         "command": "private",

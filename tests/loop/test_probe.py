@@ -53,9 +53,19 @@ def revisions(tmp_project, monkeypatch):
 
 
 def test_compares_numbered_commands(tmp_project, tmp_path, revisions, config, monkeypatch):
-    commands = ["check", "regressed", "repaired", "broken", "slow", "launch", "lost", "check"]
-    base_codes = [0, 0, 3, 5, 0, 0, None, 2]
-    head_codes = [0, 1, 0, 6, None, -1, 0, 0]
+    commands = [
+        "check",
+        "regressed",
+        "repaired",
+        "broken",
+        "slow",
+        "launch",
+        "lost",
+        "check",
+        "unstarted",
+    ]
+    base_codes = [0, 0, 3, 5, 0, 0, None, 2, 0]
+    head_codes = [0, 1, 0, 6, None, -1, 0, 0, 1]
     seen = []
 
     def run_step(step, cwd, run_id, tail, env, wrap):
@@ -65,6 +75,9 @@ def test_compares_numbered_commands(tmp_project, tmp_path, revisions, config, mo
         seen.append((side, git(cwd, "rev-parse", "HEAD"), step.name))
         assert step.run == commands[index]
         assert step.timeout == 17
+        error = "could not start" if code == -1 else None
+        if side == "head" and step.run == "unstarted":
+            error = "the sandbox did not start"
         return VerifyResult(
             step.name,
             code == 0,
@@ -72,7 +85,7 @@ def test_compares_numbered_commands(tmp_project, tmp_path, revisions, config, mo
             0.25,
             f"hidden line\n{side} last line",
             timed_out=side == "head" and index == 4,
-            error="could not start" if code == -1 else None,
+            error=error,
         )
 
     monkeypatch.setattr(preflight, "run_step", run_step)
@@ -96,6 +109,7 @@ def test_compares_numbered_commands(tmp_project, tmp_path, revisions, config, mo
         "unknown",
         "unknown",
         "fixed",
+        "unknown",
     ]
     assert payload["commands"][0]["base"] == {
         "command": "check",
@@ -110,6 +124,8 @@ def test_compares_numbered_commands(tmp_project, tmp_path, revisions, config, mo
     }
     assert payload["commands"][4]["head"]["timed_out"] is True
     assert payload["commands"][5]["head"]["error"] == "could not start"
+    assert payload["commands"][-1]["head"]["exit_code"] == 1
+    assert payload["commands"][-1]["head"]["error"] == "the sandbox did not start"
 
 
 @pytest.mark.parametrize("raised", [False, True])

@@ -3040,14 +3040,25 @@ As with `show`, `<run>` can be a run ID, a unique run prefix, or a short or qual
 task ID. A task ID selects its latest run (by start time, then run ID), not both runs
 of a pair. Probe uses the base and head commits recorded in the ledger, not the current
 branch tips or files in the run's worktree. It works while the run awaits approval and
-after it ends, provided both commits are still in the repository.
+after it ends, provided both commits are still in the repository. Probe refuses a base
+that is not an ancestor of head: the run may be undergoing rework or its base may have
+moved. If the range contains another landed run's head strictly between the recorded
+base and head, probe warns that the difference may come from that other work. It still
+runs the comparison.
 
 Probe runs two separate preflight checks, base first, then head even if base setup
 failed. Each check takes its own slot under the preflight limits and uses the project's
 `.helmraiser/project.toml` setup, environment and services and the verify sandbox
 settings. A warning names any task `setup` or `env` overrides that were ignored. The
 project's verify host, when opted in, gets the same commits with any added files;
-preflight's usual local fallback still applies. Wait notices go to stderr, even in JSON mode.
+preflight's usual local fallback still applies. If the two checks run in different
+places (one local and one remote, or on two different hosts), probe warns where each
+ran and reports `unknown` for every comparison. Wait notices go to stderr, even in
+JSON mode.
+
+Probe and preflight ignore inherited Git variables that point at the caller's repository
+or index. Probe also ignores the caller's `PYTHONPATH`, so it does not accidentally test
+an unrelated checkout; `PYTHONPATH` from the project's `[defaults.env]` still applies.
 
 Use repeatable `--file` to put the same reproducer in both checkouts. `PATH` alone takes
 the regular file at that path from the recorded head. `PATH=LOCAL` takes a readable
@@ -3055,7 +3066,10 @@ regular file, not a symlink, from the caller's filesystem (relative to the invoc
 directory unless absolute). The first `=` separates the names; spaces are preserved.
 `PATH` must be repository-relative. Probe refuses parents written as `..`, `.git`
 components, directory destinations, duplicate or overlapping destinations, and paths
-below a tracked non-directory on either side. The executable bit comes from the regular
+below a tracked non-directory on either side. Sparse checkout is not supported with
+`--file`, since it can omit added files. `PATH=LOCAL` is refused if the path has a Git
+filter in either recorded commit, since checkout could change the supplied contents.
+The executable bit comes from the regular
 file on head, otherwise base, otherwise the added file is not executable. Probe does not
 write to the ledger or change local refs, indexes, or the existing project and run
 checkouts. Adding files creates Git objects without local refs; the objects are not

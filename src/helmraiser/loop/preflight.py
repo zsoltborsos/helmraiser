@@ -149,12 +149,10 @@ def classify_preflight_step(
         return "fail" if result.get("red_on_base") else "green"
     if result.get("hints"):
         return "sandbox"
+    if result.get("error") is not None:
+        return "fail"
     if result.get("red_on_base"):
-        if (
-            result.get("timed_out")
-            or result.get("error") is not None
-            or result.get("exit_code") is None
-        ):
+        if result.get("timed_out") or result.get("exit_code") is None:
             return "fail"
         marker = result.get("red_output")
         return (

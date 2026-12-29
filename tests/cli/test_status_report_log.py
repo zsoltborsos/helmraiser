@@ -100,6 +100,8 @@ def test_status_without_subscriptions(cli_env, monkeypatch, data_dir):
     assert payload["routing"]["headroom"] == {}
     assert "opencode-go" not in human.output
     assert "openai-codex" not in human.output
+    text = re.sub(r"\x1b\[[0-9;]*m", "", human.output)
+    assert "helmraiser show <run> has the notes." not in text
     written = json.loads((cli_env / "helmraiser" / "status.json").read_text())
     assert written["usage"] == {}
 
@@ -209,26 +211,43 @@ def test_rework_history_from_ledger_without_summary(ledger, data_dir, tmp_path, 
     result = invoke("status", "--json", data_dir=data_dir)
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
+    active = status in ("resuming", "running", "awaiting_approval")
     assert payload["reworks"] == [
         {
             "run_id": run_id,
             "task": task_id,
             "status": status,
             "rework_rounds": 2,
-            "reworks": requests,
+            **({"reworks": requests} if active else {}),
         }
     ]
-    if status in ("resuming", "running"):
-        assert payload[status][0]["reworks"] == requests
-    if status == "awaiting_approval":
-        assert payload["awaiting"][0]["reworks"] == requests
+    if active:
+        lane = "awaiting" if status == "awaiting_approval" else status
+        row = payload[lane][0]
+        assert row["run_id"] == run_id
+        assert row["rework_rounds"] == 2
+        assert "reworks" not in row
+        if lane == "awaiting":
+            assert row["coordinator_reworks"] == 2
+            assert row["rethink_task"] is True
     persisted = json.loads(Path(payload["status_path"]).read_text())
     assert persisted["reworks"] == payload["reworks"]
-    human = invoke("status", data_dir=data_dir).output
+    if status in ("resuming", "running"):
+        assert persisted[status][0] == payload[status][0]
+    for decoded in (payload, persisted):
+        serialized = json.dumps(decoded, ensure_ascii=False)
+        for request in requests:
+            assert serialized.count(request["note"].splitlines()[0]) == (1 if active else 0)
+
+    human = invoke("status", data_dir=data_dir)
+    assert human.exit_code == 0, human.output
+    text = re.sub(r"\x1b\[[0-9;]*m", "", human.output)
+    label = "Rework" if active else "Reworked (24h)"
+    summary = f"{label}: {run_id} {task_id} ({status}) — 2 round(s)"
+    assert f"\n{summary}\nhelmraiser show <run> has the notes.\n" in text
     for request in requests:
-        assert request["note"] in human
-    label = "Reworked (24h): " if status in ("failed", "landed") else "Rework: "
-    assert f"{label}{run_id} " in human
+        assert all(line not in text for line in request["note"].splitlines())
+        assert f"round {request['round']} note:" not in text
     if status in ("awaiting_approval", "failed", "landed"):
         # Stale summary headers cannot hide or duplicate ledger history.
         rundir = RunDir(run_id, data_dir)
@@ -288,10 +307,17 @@ def test_rework_tripwire_status(ledger, data_dir, tmp_path, mixed):
 
     human = invoke("status", data_dir=data_dir)
     assert human.exit_code == 0, human.output
-    rethink_lines = [line for line in human.output.splitlines() if line.startswith("  rethink ")]
+    text = re.sub(r"\x1b\[[0-9;]*m", "", human.output)
+    lines = text.splitlines()
+    hint = "helmraiser show <run> has the notes."
+    assert lines.count(hint) == 1
+    reworks = [i for i, line in enumerate(lines) if line.startswith("Rework:")]
+    assert len(reworks) == (3 if mixed else 2)
+    assert lines[reworks[-1] + 1] == hint
+    rethink_lines = [line for line in lines if line.startswith("  rethink ")]
     assert len(rethink_lines) == 1
     assert rethink_lines[0].startswith(f"  rethink {run_id}: reworked 2 times with feedback:")
-    assert ('  merge rework: helmraiser rework <run> --note "<feedback>"' in human.output) == mixed
+    assert ('  merge rework: helmraiser rework <run> --note "<feedback>"' in text) == mixed
 
 
 def test_rework_tripwire_report(ledger, data_dir, tmp_path):

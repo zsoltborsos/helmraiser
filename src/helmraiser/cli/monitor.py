@@ -567,7 +567,6 @@ def _awaiting_rows(ledger: Ledger, data_dir: Path) -> list[dict[str, Any]]:
             count = coordinator_reworks(reworks)
             history = {
                 "rework_rounds": len(reworks),
-                "reworks": reworks,
                 "coordinator_reworks": count,
                 "rethink_task": count >= REWORK_TRIPWIRE,
             }
@@ -833,10 +832,8 @@ def status(
             markup=False,
             soft_wrap=True,
         )
-        for request in item["reworks"]:
-            console.print(
-                f"  round {request['round']} note:\n{request['note']}", markup=False, soft_wrap=True
-            )
+    if payload["reworks"]:
+        console.print("helmraiser show <run> has the notes.", markup=False, soft_wrap=True)
     for row in ended["failed"]:
         console.print(
             f"[red]failed[/red] {str(row['run_id'])[:8]} {row['task']}: {row['reason']}",

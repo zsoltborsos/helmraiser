@@ -427,10 +427,10 @@ def build_status(
     reworked: list[dict[str, Any]] = []
     for run in ledger.list_runs():
         requests = ledger.reworks(str(run["run_id"]))
-        history = {"rework_rounds": len(requests), "reworks": requests} if requests else {}
+        ended = run["status"] in TERMINAL_RUN_STATUSES
+        history = {"rework_rounds": len(requests)} if requests else {}
         if requests and (
-            run["status"] not in TERMINAL_RUN_STATUSES
-            or float(run["ended_at"] or run["started_at"]) >= now - 24 * 3600
+            not ended or float(run["ended_at"] or run["started_at"]) >= now - 24 * 3600
         ):
             reworked.append(
                 {
@@ -438,6 +438,7 @@ def build_status(
                     "task": run["task_id"],
                     "status": run["status"],
                     **history,
+                    **({"reworks": requests} if not ended else {}),
                     **pair_field(ledger, str(run["run_id"])),
                 }
             )
@@ -460,7 +461,7 @@ def build_status(
                 }
             )
             continue
-        if run["status"] in TERMINAL_RUN_STATUSES or run["status"] in IDLE_RUN_STATUSES:
+        if ended or run["status"] in IDLE_RUN_STATUSES:
             continue
         task = ledger.get_task(run["task_id"])
         running.append(

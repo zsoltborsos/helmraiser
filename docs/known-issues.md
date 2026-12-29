@@ -140,8 +140,9 @@ abandoned round, its fix commit and the failing step; (b) keep the fix under a r
 Counted on 2026-12-29: 75 of 583 fix rounds since late September were abandoned, 65 of them after a
 severe finding, and in 44 cases the run was later reworked. 54 stopped on `budget:cost` with run time
 left, 37 of those within a minute; 19 failed verify; 11 had a commit that was discarded. No command
-or report shows `review_round_abandoned`. Being fixed by T-80 (cost no longer stops a run) and T-82
-(the fix is kept and shown).
+or report shows `review_round_abandoned`. Since 2026-12-29 the cost estimate no longer stops a round;
+only the time and iteration limits, the high cost safety limit or a failed verify do. T-82 will keep
+the fix and show it.
 
 
 ## KI-11 — `test_retry_uses_remaining_timeout` is timing-flaky

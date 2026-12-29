@@ -160,8 +160,8 @@ def model_limit(sub_config: dict[str, Any], model: str | None) -> float:
 def projected_spend(sub_config: dict[str, Any], max_cost_usd: float) -> float:
     """What one run is assumed to spend on this subscription before it starts.
 
-    ``max_cost_usd`` caps the whole run, mostly codex review and fallback, so it is capped
-    again by the subscription's ``projection_usd`` (default ``DEFAULT_PROJECTION_USD``):
+    ``max_cost_usd`` estimates the whole run, mostly codex review and fallback, so it is capped
+    by the subscription's ``projection_usd`` (default ``DEFAULT_PROJECTION_USD``):
     a cheap model with a small monthly limit would otherwise never start."""
     cap = float(sub_config.get("projection_usd", DEFAULT_PROJECTION_USD))
     return min(max_cost_usd, cap)

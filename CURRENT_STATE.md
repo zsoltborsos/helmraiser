@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-29 (main @ baa5bc0)
+As of: 2026-12-29 (main @ 2a6875c)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -114,7 +114,7 @@ After a review fix fails verify and its round is rolled back, the PR body, `show
 `drafts list`, `drafts promote` and `intake` show which files a scout draft cites or declares have changed since its scout's commit (`stale_files` in JSON; intake adds a note and still proceeds).
 The ledger is at schema version 14 (`triage_sessions`, `triage_decisions`). With `routing.scout.triage` on, a read-only review-model session after each successful scout judges its drafts `queue`, `report` or `drop` with a reason. Only automatic queueing acts on the decisions, and they are not shown in draft listings or scout reports so owner decisions stay independent. It is skipped while the review provider is held or at its `stop_at`. `helmraiser drafts triage <scout>` re-runs it and prints only counts.
 `helmraiser stats` reports, per project, how often triage agreed with the owner's later decision (rate, confusion table, `queue` on drafts dropped as `wrong`, and each disagreement with both reasons); this completes step 3 of docs/design/improvement-cycle.md.
-Automatic queueing (`loop/scout_auto.py`, `routing.scout.auto_queue`) is off until a project is listed. After triage it queues a scout draft only when it is a size S, normal-risk repair of a test that proves nothing, changes test files only, and its own check fails on the current base as declared; documents have their own switch, also off. Per project, one automatic task may be unfinished at a time. Over a rolling seven days, 5 queued tasks, $15 of run cost for those tasks, or 2 bad runs stop new automatic queueing (defaults); the cost is checked before queueing and does not cap a run already queued. The runs wait for merge approval; one that asks for more paths fails instead of waiting, and counts as a bad run. Progress reports label automatic work `auto`, with its own counts and cost, name the tests a landed run proved, and list each draft left for a person with the reason (`auto-queue.json` beside the scout report).
+Automatic queueing (`loop/scout_auto.py`, `routing.scout.auto_queue`) is off until a project is listed. After triage it queues a scout draft only when it is a size S, normal-risk repair of a test that proves nothing, changes test files only, and its own check fails on the current base as declared; documents have their own switch, also off. Per project, one automatic task may be unfinished at a time. Over a rolling seven days, 5 queued tasks, $15 of run cost for those tasks, or 2 bad runs stop new automatic queueing (defaults); the cost is checked before queueing and does not cap a run already queued, which is bounded by its time, its iterations and the cost safety limit. The runs wait for merge approval; one that asks for more paths fails instead of waiting, and counts as a bad run. Progress reports label automatic work `auto`, with its own counts and cost, name the tests a landed run proved, and list each draft left for a person with the reason (`auto-queue.json` beside the scout report).
 Triage judges drafts against the Direction section of the project's notes when there is one, may queue a fix to a test that proves nothing although the product works today, and reports a missing test unless it protects safety, privacy or loss of data; these rules override the pattern in recent owner decisions.
 The triage rubric requires naming who hits a problem in ordinary use today before `queue`; a draft the owner queued that triage reported because it is larger than `S` or high-risk counts as `gate_held`, outside the agreement rate.
 
@@ -364,7 +364,7 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
   bad verify/evidence block and use `helmraiser retry <run>` to re-verify and review
   without implementation. If code needs more work, fix the environment and use
   `helmraiser retry <run> --implement`: iteration and active-time allowances refresh,
-  but cost remains cumulative under the original cap. With no commits and a clean
+  and the cost safety limit starts again. With no commits and a clean
   worktree, either retry form restarts the run's work, keeping its history: setup only
   when needed, plan only when needed, then implementation and the normal gates.
   Commitless `setup:` and `services:` failures can also be retried, even with setup
@@ -373,8 +373,14 @@ enabled for the route in `SECURITY.md`. The remaining release item is in `TASKS.
   Exception: a clean new commit in a run with declared services can proceed to
   verify despite `BLOCKED:`, since only verify/evidence can access those services.
 
-- **A `budget:*` failure retries only with room on all three caps, and stays cumulative.**
-  Raise the task file first: `max_iterations: 12` means 12 in all. Later retries and
+- **`budget.max_cost_usd` is an estimate; only a high safety limit stops a run for cost.** The
+  global `run_cost_ceiling_usd` (default $50) counts from the run's start or its latest retry or
+  rework, not from a plan or scope approval. Going over it fails the run with `budget:cost`, keeps
+  the work, and `retry` continues it with the task file unchanged. A running session keeps the
+  limit it started with if the setting is edited.
+
+- **After a `budget:*` failure, time and iterations stay cumulative.**
+  Raise them in the task file first: `max_iterations: 12` means 12 in all. Later retries and
   approvals of that run keep counting from its start. `budget:iterations` often fires
   below `max_iterations`, because a rework has its own two-iteration allowance:
   `helmraiser log` shows `limit_source`.

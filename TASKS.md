@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-83
+Next free ID: T-86
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -33,25 +33,14 @@ reviewed and lands as the README says.
 
 ## Cost and review fixes
 
-### T-80 Make the cost budget an estimate, with a safety limit
-- Status: doing
-- Updated: 2026-12-29
-- Summary: A run no longer stops when it costs more than estimated; only a high safety limit stops it.
-
-**Evidence:** of 75 abandoned review-fix rounds, 54 stopped on `budget:cost`, all with run time
-left ([KI-10](docs/known-issues.md)). Over 45 days, half of 697 runs used about a quarter of
-their budget or less, 51 went over it, and the dearest cost $21.38.
-
-**Acceptance:** going over `budget.max_cost_usd` stops nothing. A run stops at the global
-`run_cost_ceiling_usd` (default $50, counted since a session last handed the run on), keeps its
-work, and `retry` continues it. The time and iteration limits are unchanged.
-
 ### T-81 Compare estimated and actual run cost
-- Status: next
+- Status: doing
 - Updated: 2026-12-29
 - Summary: Statistics show how good the cost estimates are, so that they can be improved.
 
-**Evidence:** 304 of 697 runs had the flat $3 that intake proposes for a small task (T-80).
+**Evidence:** the task's cost figure is now an estimate that stops nothing, but nothing measures it.
+By hand, over 45 days of landed runs, the typical small task cost 17% of its estimate when a scout
+wrote it and 32% when a session did; for medium tasks it was 18% and 60%.
 
 **Acceptance:** each run records its first estimate; `show` and a landed run in the progress
 reports give both figures; `stats` compares them by task size and by who wrote the task.
@@ -109,6 +98,30 @@ many parallel PR runs needed a rebase rework for most of its landings.
 week from 2026-12-07, then one of these is decided: batching several approved PRs into one CI run, skipping
 CI for docs-only base moves, or path leases at dispatch.
 
+### T-83 Review moved or replaced code against the base
+- Status: next
+- Updated: 2026-12-29
+- Summary: The reviewer checks that code which was moved or rewritten still does what it did before.
+
+**Evidence:** the review directive asks only whether the diff meets the task. In one run that moved
+state into a new component, lost behaviour surfaced one or two items at a time over six reviews
+and two reworks, and two losses were still there when it merged after a clean review.
+
+**Acceptance:** for moved or replaced code the directive asks for the base's behaviour to be listed
+and checked, and each finding is marked `regression` or `pre-existing`. A review replay of that run
+shows whether it helps.
+
+### T-84 Run one test on a run's base and head
+- Status: next
+- Updated: 2026-12-29
+- Summary: One command answers whether a failing test, or a review finding, is new in a run.
+
+**Evidence:** `preflight` tests only the primary checkout's commit, so a reviewing session made six
+copies of the tree by hand for one run.
+
+**Acceptance:** a read-only command runs a chosen test file or command on a run's base and on its
+head, in the sandbox, and shows both results, also as `--json`.
+
 ### T-10 Decide on redacting verify output sent to models
 - Status: next
 - Updated: 2026-12-16
@@ -141,6 +154,17 @@ lease-based SIGTERM; under srt, pi exits 0 on SIGTERM, so the `state.db` abort r
 applies. In-run approval dialogs (`ask-owner-dialogs`) are worth building only if steered
 runs show approvals being missed; they would need a pi `tool_call` extension, which reverses
 today's `--no-extensions`.
+
+### T-85 A shorter `status`
+- Status: next
+- Updated: 2026-12-29
+- Summary: The status command prints only what a reader needs, so that agents can read it often.
+
+**Evidence:** on a busy installation `status` printed about 50 KB and `status --json` about 104 KB,
+much of it full rework notes that `show` and `report` also give.
+
+**Acceptance:** `status` leaves rework notes to `show` and `report`; the widget and other readers of
+`status --json` keep working.
 
 ### T-12 Exercise the widget actions on real runs
 - Status: next

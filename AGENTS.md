@@ -129,7 +129,7 @@ The pre-commit hooks run black, `ruff --fix` and mypy on commit. Stage explicit 
   own validated lease.
 - Helmraiser runs whatever pi is installed. It has no supported range and records the pi
   version per run (the ledger does this already). An assistant message without readable
-  usage (budget caps rely on it) is a `contract` error: the run fails at once with
+  usage (cost accounting and the safety limit rely on it) is a `contract` error: the run fails at once with
   `pi_contract: …` in any stage and the whole queue pauses until `helmraiser queue resume`.
   Other breaks in pi's JSON output are `protocol` errors. When pi updates, check its
   changelog against `pi/adapter.py` and `pi/events.py`.

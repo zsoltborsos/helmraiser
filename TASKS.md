@@ -31,8 +31,6 @@ models configured.
 **Acceptance:** on a clean machine with models configured, the quick start's task runs, is
 reviewed and lands as the README says.
 
-## Cost and review fixes
-
 ## Models and routing
 
 ### T-3 Turn on the implementer pool

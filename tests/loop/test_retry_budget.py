@@ -1,4 +1,4 @@
-"""``helmraiser retry`` of a run that failed on a budget: the budgets stay cumulative."""
+"""Budget retries keep time and iterations cumulative but reset the cost allowance."""
 
 from __future__ import annotations
 
@@ -282,7 +282,10 @@ def test_log_keeps_other_budget_events_as_they_were(payload):
     )
 
 
-async def test_cost_and_time_stops_do_not_claim_an_iteration_limit(make_task, make_run, ledger):
+async def test_cost_and_time_stops_do_not_claim_an_iteration_limit(
+    make_task, make_run, ledger, config
+):
+    config["run_cost_ceiling_usd"] = 1.0
     task = make_task(HEALTHY, max_cost_usd=1)
     run, _ = make_run(task, ScriptedPiAdapter({"implement": PiScript(usage=Usage(1, 1, 1.5))}))
     assert (await run.run()).failure_reason == "budget:cost"
@@ -405,39 +408,49 @@ async def test_review_fixes_after_a_budget_retry_are_bounded_too(
     assert outcome.status == "awaiting_approval"
 
 
-# ── refused before anything is written ────────────────────────────────────
+# ── retry admission ──────────────────────────────────────────────────────
 
 
-async def test_retry_is_refused_when_the_budget_has_no_room(make_task, make_run, ledger, retry):
+async def test_retry_accepts_a_cost_stop_without_a_task_edit(
+    make_task, make_run, ledger, retry, config
+):
+    config["run_cost_ceiling_usd"] = 1.0
     task = make_task(HEALTHY, max_cost_usd=1, max_iterations=3)
     run, _ = make_run(task, ScriptedPiAdapter({"implement": PiScript(usage=Usage(1, 1, 1.25))}))
     assert (await run.run()).failure_reason == "budget:cost"
-    before = ledger.get_task(task.task_id)["snapshot"]
-    task_md = run.rundir.task_md.read_text()
-    # A raised file is not re-read when a cap stays out of reach.
-    raise_budget(task, max_iterations=9)
+    source = task.source_path.read_bytes()
+    snapshot = ledger.get_task(task.task_id)["snapshot"]
+    task_md = run.rundir.task_md.read_bytes()
 
     result = retry(run.run_id)
 
-    assert result.exit_code == 2, result.output
-    error = json.loads(result.output)
-    assert list(error) == ["error"]
-    assert "cost: $1.25 used, limit $1.00 (max_cost_usd)" in error["error"]
-    assert str(task.source_path) in error["error"]
-    assert "iterations" not in error["error"].split(str(task.source_path))[0]
-    assert ledger.get_task(task.task_id)["snapshot"] == before
-    assert run.rundir.task_md.read_text() == task_md
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert (payload["retried"], payload["status"], payload["stage"]) == (
+        "budget:cost",
+        "resuming",
+        "start",
+    )
+    assert task.source_path.read_bytes() == source
+    assert ledger.get_task(task.task_id)["snapshot"] == snapshot
+    assert run.rundir.task_md.read_bytes() == task_md
     row = ledger.get_run(run.run_id)
-    assert (row["status"], row["failure_reason"]) == ("failed", "budget:cost")
-    assert ledger.events(run.run_id, types=("handed_back",)) == []
+    assert (row["status"], row["stage"], row["failure_reason"]) == (
+        "resuming",
+        "start",
+        "budget:cost",
+    )
+    (reset,) = ledger.events(run.run_id, types=("run_cost_reset",))
+    assert reset["payload"] == {"cost_before_usd": 1.25}
 
 
 async def test_an_invalid_task_file_is_reported_once_and_not_as_a_budget_error(
-    make_task, make_run, retry
+    make_task, make_run, retry, config
 ):
+    config["run_cost_ceiling_usd"] = 1.0
     task = make_task(HEALTHY, max_cost_usd=1)
     run, _ = make_run(task, ScriptedPiAdapter({"implement": PiScript(usage=Usage(1, 1, 1.25))}))
-    await run.run()
+    assert (await run.run()).failure_reason == "budget:cost"
     task.source_path.write_text("not a task")
 
     result = retry(run.run_id)
@@ -449,8 +462,9 @@ async def test_an_invalid_task_file_is_reported_once_and_not_as_a_budget_error(
 # ── cost, and uncommitted work ────────────────────────────────────────────
 
 
-async def cost_stopped_with_uncommitted_work(make_task, make_run, **task_options):
-    """The session wrote ``done.txt`` and crossed the cost cap before it could commit."""
+async def cost_stopped_with_uncommitted_work(make_task, make_run, config, **task_options):
+    """The session wrote ``done.txt`` and crossed the cost limit before it could commit."""
+    config["run_cost_ceiling_usd"] = 1.0
     task = make_task(HEALTHY, max_cost_usd=1, **task_options)
     run, _ = make_run(
         task,
@@ -467,10 +481,11 @@ async def cost_stopped_with_uncommitted_work(make_task, make_run, **task_options
 
 
 async def test_plain_budget_retry_commits_uncommitted_work_and_reviews_that_commit(
-    make_task, make_run, ledger, resume, retry
+    make_task, make_run, ledger, resume, retry, config
 ):
-    task, first, stopped, worktree = await cost_stopped_with_uncommitted_work(make_task, make_run)
-    raise_budget(task, max_cost_usd=2)
+    _, first, stopped, worktree = await cost_stopped_with_uncommitted_work(
+        make_task, make_run, config
+    )
 
     result = retry(first.run_id)
     assert result.exit_code == 0, result.output
@@ -489,10 +504,10 @@ async def test_plain_budget_retry_commits_uncommitted_work_and_reviews_that_comm
 
 
 async def test_retry_implement_commits_uncommitted_work_before_the_first_session(
-    make_task, make_run, ledger, resume, retry
+    make_task, make_run, ledger, resume, retry, config
 ):
-    task, first, stopped, worktree = await cost_stopped_with_uncommitted_work(make_task, make_run)
-    raise_budget(task, max_cost_usd=2, verify="test -f more.txt")
+    task, first, _, _ = await cost_stopped_with_uncommitted_work(make_task, make_run, config)
+    raise_budget(task, verify="test -f more.txt")
     result = retry(first.run_id, "--implement")
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["stage"] == "implement"
@@ -520,10 +535,9 @@ async def test_retry_implement_commits_uncommitted_work_before_the_first_session
 
 
 async def test_retry_implement_with_nothing_left_to_do_verifies_the_branch_as_it_stands(
-    make_task, make_run, ledger, resume, retry
+    make_task, make_run, ledger, resume, retry, config
 ):
-    task, first, _, worktree = await cost_stopped_with_uncommitted_work(make_task, make_run)
-    raise_budget(task, max_cost_usd=2)
+    _, first, _, _ = await cost_stopped_with_uncommitted_work(make_task, make_run, config)
     assert retry(first.run_id, "--implement").exit_code == 0
 
     adapter = ScriptedPiAdapter({"implement": PiScript(), "review": REVIEW_PASS})
@@ -536,12 +550,11 @@ async def test_retry_implement_with_nothing_left_to_do_verifies_the_branch_as_it
 
 
 async def test_no_changes_after_the_first_session_of_a_budget_retry_is_still_no_progress(
-    make_task, make_run, ledger, resume, retry
+    make_task, make_run, ledger, resume, retry, config
 ):
-    task, first, _, _ = await cost_stopped_with_uncommitted_work(make_task, make_run)
+    task, first, _, _ = await cost_stopped_with_uncommitted_work(make_task, make_run, config)
     raise_budget(
         task,
-        max_cost_usd=2,
         max_iterations=3,
         verify="test -f never.txt",
     )
@@ -555,19 +568,19 @@ async def test_no_changes_after_the_first_session_of_a_budget_retry_is_still_no_
     assert len(ledger.events(first.run_id, types=("no_changes",))) == 1
 
 
-async def test_a_raised_cost_cap_counts_what_the_run_already_spent(
-    make_task, make_run, ledger, resume, retry
+async def test_retry_can_exhaust_its_fresh_safety_allowance(
+    make_task, make_run, ledger, resume, retry, config
 ):
-    task, first, _, _ = await cost_stopped_with_uncommitted_work(make_task, make_run)
-    raise_budget(task, max_cost_usd=2, verify="test -f more.txt")
+    _, first, _, _ = await cost_stopped_with_uncommitted_work(make_task, make_run, config)
     assert retry(first.run_id, "--implement").exit_code == 0
 
-    run = resume(first.run_id, ScriptedPiAdapter({"implement": PiScript(usage=Usage(1, 1, 1))}))
+    adapter = ScriptedPiAdapter({"implement": PiScript(usage=Usage(1, 1, 1.25))})
+    run = resume(first.run_id, adapter)
     outcome = await run.run()
 
     assert outcome.failure_reason == "budget:cost"
-    assert outcome.cost_usd == pytest.approx(2.25)
-    # The directive of that session named what was left, not the whole cap.
+    assert len(adapter.calls_for("implement")) == 1
+    assert outcome.cost_usd == ledger.get_run(first.run_id)["cost_usd"] == 2.50
     budget_line = next(
         line
         for line in run.rundir.directives_md.read_text().splitlines()
@@ -576,17 +589,20 @@ async def test_a_raised_cost_cap_counts_what_the_run_already_spent(
     assert budget_line.endswith(" minutes.") and "$" not in budget_line
 
 
-async def test_cost_room_includes_the_extra_cost_of_reworks(make_task, make_run, ledger, retry):
+async def test_old_rework_dollars_do_not_affect_retry_admission(
+    make_task, make_run, ledger, retry, config
+):
+    config["run_cost_ceiling_usd"] = 1.0
     task = make_task(HEALTHY, max_cost_usd=1, max_iterations=2)
     run, _ = make_run(task, ScriptedPiAdapter({"implement": PiScript(usage=Usage(1, 1, 1.25))}))
-    await run.run()
-    ledger.append_event(
-        run.run_id, "helmraiser", "rework_requested", {"extra_cost_usd": 1.0, "extra_minutes": 45.0}
-    )
+    assert (await run.run()).failure_reason == "budget:cost"
+    historical = {"extra_cost_usd": 0.1, "extra_minutes": 45.0}
+    ledger.append_event(run.run_id, "helmraiser", "rework_requested", historical)
 
     result = retry(run.run_id)
 
     assert result.exit_code == 0, result.output
+    assert ledger.reworks(run.run_id) == [historical]
 
 
 # ── time ──────────────────────────────────────────────────────────────────
@@ -684,13 +700,13 @@ async def test_plain_budget_retry_reports_cumulative_minutes(
 # ── restart without commits ───────────────────────────────────────────────
 
 
-async def test_restart_without_commits_keeps_the_budgets_cumulative(
-    make_task, make_run, ledger, resume, retry
+async def test_restart_without_commits_keeps_iterations_cumulative(
+    make_task, make_run, ledger, resume, retry, config
 ):
+    config["run_cost_ceiling_usd"] = 1.0
     task = make_task(HEALTHY, max_cost_usd=1, max_iterations=3)
     run, _ = make_run(task, ScriptedPiAdapter({"implement": PiScript(usage=Usage(1, 1, 1.25))}))
     assert (await run.run()).failure_reason == "budget:cost"
-    raise_budget(task, max_cost_usd=2)
 
     result = retry(run.run_id)
     assert result.exit_code == 0, result.output
@@ -712,13 +728,13 @@ async def test_restart_without_commits_keeps_the_budgets_cumulative(
     ("policy", "status"), [("auto", "landed"), ("review", "awaiting_approval")]
 )
 async def test_a_budget_retry_does_not_change_the_approval_policy(
-    make_task, make_run, ledger, resume, policy, status
+    make_task, make_run, ledger, resume, policy, status, config
 ):
     """Handed back directly: the CLI refuses ``policy: auto`` under ``isolation: none``."""
-    task, first, _, _ = await cost_stopped_with_uncommitted_work(make_task, make_run, policy=policy)
-    raised = raise_budget(task, max_cost_usd=2)
-    ledger.set_task_snapshot(task.task_id, raised.source_path.read_text())
-    assert ledger.hand_back(first.run_id, "verify")
+    _, first, _, _ = await cost_stopped_with_uncommitted_work(
+        make_task, make_run, config, policy=policy
+    )
+    assert ledger.hand_back(first.run_id, "verify", retry=True)
 
     outcome = await resume(first.run_id, ScriptedPiAdapter({"review": REVIEW_PASS})).run()
 

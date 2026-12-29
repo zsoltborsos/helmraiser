@@ -2749,8 +2749,7 @@ def _reread_task(
 
 
 def _exhausted_budgets(ledger: Ledger, row: dict[str, Any], budget: Budget) -> list[str]:
-    """Each cap a run out of budget has already reached. A budget stays cumulative across
-    a budget retry, so a run needs room on all three or it fails again straight away."""
+    """The cumulative time and iteration limits a budget retry has already reached."""
     run_id = str(row["run_id"])
     reworks = ledger.reworks(run_id)
     extras = " plus rework extras" if reworks else ""
@@ -2760,10 +2759,6 @@ def _exhausted_budgets(ledger: Ledger, row: dict[str, Any], budget: Budget) -> l
         exhausted.append(
             f"iterations: {iterations} used, limit {budget.max_iterations} (max_iterations)"
         )
-    cost = float(row["cost_usd"] or 0.0)
-    max_cost = budget.max_cost_usd + sum(r["extra_cost_usd"] for r in reworks)
-    if max_cost <= cost:
-        exhausted.append(f"cost: ${cost:.2f} used, limit ${max_cost:.2f} (max_cost_usd{extras})")
     minutes = completed_active_minutes(
         ledger.events(run_id, types=("run_start", "run_resume", "run_end")),
         started_at=float(row["started_at"]),
@@ -2859,9 +2854,10 @@ def retry(
     the last verify failure. With no commits and a clean worktree (or a setup or services
     failure), both forms restart at start: setup if needed, plan if needed, then
     implementation. Setup failures are retryable only without commits; the worktree must
-    still exist. A ``budget:*`` failure needs a task file with room on every cap: budgets
-    stay cumulative, so ``max_iterations: 12`` means 12 in all, not 12 more; with it,
-    ``--implement`` continues the work even without a failed verify result.
+    still exist. After a ``budget:*`` failure, time and iterations stay cumulative:
+    ``max_iterations: 12`` means 12 in all, not 12 more. Retry starts a fresh cost
+    safety allowance. With ``--implement``, it continues the work even without a
+    failed verify result.
 
     For the id of a task whose pair is unpicked and has both arms failed or aborted,
     queue the task again: the worker runs both arms anew, as the same pair. One arm
@@ -3045,7 +3041,8 @@ def retry(
         if exhausted:
             _fail(
                 f"run {run_id} has no budget left to retry ({reason}): "
-                f"{'; '.join(exhausted)}. Budgets stay cumulative: raise them in {source}",
+                f"{'; '.join(exhausted)}. Time and iterations stay cumulative: "
+                f"raise the exhausted limits in {source}. Retry starts a fresh cost safety allowance.",
                 as_json=as_json,
                 code=EXIT_VALIDATION,
             )

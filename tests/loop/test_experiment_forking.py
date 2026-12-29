@@ -212,6 +212,7 @@ async def test_pair_runs_two_fresh_pipelines_from_one_base(
     assert (waiting["status"], waiting["stage"]) == ("resuming", "new")
     # X is parked and Y has not started: the task is still to be worked on.
     assert ledger.get_task(task.task_id)["status"] == "resuming"
+    assert ledger.events(run_y_id, types=("run_start",)) == []
     main = commit_on_main(tmp_project)
 
     run_y = resume(run_y_id, pi_y, config, ledger, data_dir)
@@ -238,6 +239,13 @@ async def test_pair_runs_two_fresh_pipelines_from_one_base(
         "replaced": {},
     }
     assert ledger.events(run_x.run_id, types=("experiment_arm",))[0]["payload"]["name"] == "B"
+    for run_id in (run_x.run_id, run_y_id):
+        (start_event,) = ledger.events(run_id, types=("run_start",))
+        assert start_event["payload"]["estimate"] == {
+            "cost_usd": task.budget.max_cost_usd,
+            "size": None,
+            "source": "manual",
+        }
     assert ledger.get_run(run_y_id)["started_at"] >= ledger.get_run(run_x.run_id)["started_at"]
     assert run_y.rundir.task_md.read_text() == task.source_path.read_text()
     # Both arms start from identical code, although main has moved.

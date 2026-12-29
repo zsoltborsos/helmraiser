@@ -1,0 +1,476 @@
+"""Probe through the registered CLI with a real ledger and disposable Git checkouts."""
+
+from __future__ import annotations
+
+import copy
+import json
+import signal
+from contextlib import ExitStack
+from types import SimpleNamespace
+
+import pytest
+from typer.testing import CliRunner
+
+from helmraiser import config
+from helmraiser.cli.app import app
+from helmraiser.isolation.process import ProcessIsolation
+from helmraiser.ledger.db import Ledger
+from helmraiser.ledger.rundir import RunDir
+from helmraiser.loop import preflight, preflight_slot, probe
+from helmraiser.loop.hints import SOCKET_HINT
+from helmraiser.loop.verify import VerifyResult
+from helmraiser.task.loader import parse_task
+from helmraiser.utils.markdown import serialize_frontmatter
+from tests.loop.test_preflight import git, project_toml
+from tests.loop.test_probe import INVALID_FILES, commit
+from tests.loop.test_probe import invalid_file_sources as invalid_file_sources
+
+AWAITING = "0123abcd-0000-4000-8000-000000000001"
+LANDED = "0123fedc-0000-4000-8000-000000000002"
+OUTCOMES = ("passes", "regression", "fixed", "fails_on_both", "unknown")
+SIDE_KEYS = {"commit", "setup", "services", "host", "error", "warnings"}
+COMMAND_SIDE_KEYS = {
+    "command",
+    "exit_code",
+    "passed",
+    "timed_out",
+    "error",
+    "seconds",
+    "sandbox",
+    "tail",
+    "hints",
+}
+
+
+def seed_task(ledger, project, name, **overrides):
+    text = serialize_frontmatter({"id": name, "project": str(project), **overrides}, "A task.")
+    spec = parse_task(text, project / f"{name}.md", config.DEFAULT_CONFIG)
+    return ledger.upsert_task(spec, text)
+
+
+@pytest.fixture
+def project(tmp_project, tmp_path, monkeypatch):
+    repo = tmp_project
+    base = commit(
+        repo, **{"marker": "base", "base-dir/file": "base directory", "base-leaf": "base"}
+    )
+    git(repo, "rm", "-r", "base-dir", "base-leaf")
+    (repo / "link").symlink_to("README.md")
+    head = commit(repo, **{"marker": "head", "head-dir/file": "head directory"})
+    landed = commit(repo, marker="landed")
+    data = tmp_path / "data"
+    monkeypatch.setattr(config, "load_config", lambda: copy.deepcopy(config.DEFAULT_CONFIG))
+    monkeypatch.setattr(ProcessIsolation, "check_available", lambda self: None)
+    monkeypatch.setattr(
+        preflight, "run_step", lambda step, *args: VerifyResult(step.name, True, 0, 0.1, "ok")
+    )
+    with Ledger(data / "helmraiser.db") as ledger:
+        task = seed_task(ledger, repo, "fix-widget", env={"CHECK_VALUE": "ledger-secret"})
+        for run_id, status, sha in (
+            (AWAITING, "awaiting_approval", head),
+            (LANDED, "landed", landed),
+        ):
+            ledger.create_run(
+                {
+                    "run_id": run_id,
+                    "task_id": task,
+                    "project": str(repo),
+                    "base_commit": base,
+                    "head_commit": sha,
+                    "status": status,
+                    "started_at": 150.0,
+                    "policy": "review",
+                    "isolation": "process",
+                    "model_implement": "test/implement",
+                    "model_review": "test/review",
+                    "pi_version": "test",
+                }
+            )
+            ledger.append_event(run_id, "test", status, {})
+        yield SimpleNamespace(
+            repo=repo, data=data, ledger=ledger, task=task, base=base, head=head, landed=landed
+        )
+
+
+def invoke(project, *args):
+    return CliRunner().invoke(
+        app, ["probe", "--data-dir", str(project.data), *args], catch_exceptions=False
+    )
+
+
+def test_selects_run_and_uses_project_settings_without_ledger_writes(
+    project, tmp_path, monkeypatch
+):
+    active = tmp_path / "active-run-checkout"
+    git(project.repo, "worktree", "add", "--detach", str(active), project.head)
+    (active / "keep-me").write_text("run's untracked file")
+    assert project.ledger.update_run(AWAITING, worktree_path=str(active))
+    rundir = RunDir(AWAITING, project.data)
+    rundir.create()
+    rundir.task_md.write_text(
+        "---\nsetup: touch task-setup\nenv: {CHECK_VALUE: snapshot-secret}\n---\nA task\n"
+    )
+    (project.repo / "fix-widget.md").write_text("---\nsetup: touch source-setup\n---\n")
+    project_toml(
+        project.repo,
+        "[defaults]\nsetup = 'touch project-setup'\nrequire_approval = true\n"
+        "[defaults.env]\nCHECK_VALUE = 'project'\n[setup]\nsandbox = 'host'\n",
+    )
+    before_runs = project.ledger.list_runs()
+    before_tasks = project.ledger.list_tasks()
+    before_events = [project.ledger.events(run) for run in (AWAITING, LANDED)]
+    before_worktrees = git(project.repo, "worktree", "list", "--porcelain")
+
+    def run_step(step, cwd, run_id, tail, env, wrap):
+        assert (cwd / "project-setup").is_file()
+        assert not (cwd / "task-setup").exists()
+        assert not (cwd / "source-setup").exists()
+        assert env["CHECK_VALUE"] == "project"
+        return VerifyResult(step.name, True, 0, 0.25, (cwd / "marker").read_text(), sandbox="srt")
+
+    monkeypatch.setattr(preflight, "run_step", run_step)
+    assert project.task.startswith("-")
+    for ref, run_id, head, marker, ignored in (
+        (AWAITING, AWAITING, project.head, "head", "setup and env"),
+        (AWAITING[:8], AWAITING, project.head, "head", "setup and env"),
+        (LANDED, LANDED, project.landed, "landed", "env"),
+        (project.task, LANDED, project.landed, "landed", "env"),
+        ("fix-widget", LANDED, project.landed, "landed", "env"),
+    ):
+        result = invoke(project, ref, "--run", "check environment", "--json")
+        assert result.exit_code == 0, result.output
+        assert result.stderr == ""
+        payload = json.loads(result.stdout)
+        assert set(payload) == {
+            "run_id",
+            "task_id",
+            "project",
+            "files",
+            "base",
+            "head",
+            "commands",
+            "warnings",
+            "ok",
+        }
+        assert (payload["run_id"], payload["task_id"], payload["project"]) == (
+            run_id,
+            project.task,
+            str(project.repo),
+        )
+        assert payload["ok"] is True and payload["files"] == []
+        assert payload["warnings"] == [f"Task {ignored} not used; probe uses only project.toml."]
+        for side, sha in (("base", project.base), ("head", head)):
+            assert set(payload[side]) == SIDE_KEYS
+            assert payload[side]["commit"] == sha
+            assert payload[side]["setup"]["ok"] is True
+            assert payload[side]["setup"]["sandbox"] == "host"
+            assert payload[side]["error"] is None
+        (command,) = payload["commands"]
+        assert set(command) == {"command", "result", "base", "head"}
+        assert command["command"] == "check environment" and command["result"] == "passes"
+        assert set(command["base"]) == set(command["head"]) == COMMAND_SIDE_KEYS
+        assert command["base"]["tail"] == "base" and command["head"]["tail"] == marker
+        assert "snapshot-secret" not in result.stdout and "ledger-secret" not in result.stdout
+
+    assert project.ledger.list_runs() == before_runs
+    assert project.ledger.list_tasks() == before_tasks
+    assert [project.ledger.events(run) for run in (AWAITING, LANDED)] == before_events
+    assert git(project.repo, "worktree", "list", "--porcelain") == before_worktrees
+    assert (active / "keep-me").read_text() == "run's untracked file"
+
+    # A newer start wins even if its run ID sorts before the other one.
+    assert project.ledger.update_run(AWAITING, started_at=151.0)
+    result = invoke(project, project.task, "--run", "check environment", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["run_id"] == AWAITING
+
+
+@pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(
+    ("codes", "outcome", "exit_status"),
+    [
+        ((0, 0), "passes", 0),
+        ((0, 3), "regression", 0),
+        ((2, 0), "fixed", 0),
+        ((2, 3), "fails_on_both", 0),
+        ((0, None), "unknown", 1),
+        ((-1, 0), "unknown", 1),
+    ],
+    ids=[*OUTCOMES, "launch-error"],
+)
+def test_reports_comparison(project, monkeypatch, machine, codes, outcome, exit_status):
+    command_line = "first line\nsecond line"
+
+    def run_step(step, cwd, *args):
+        side = (cwd / "marker").read_text()
+        index = ("base", "head").index(side)
+        code = codes[index]
+        return VerifyResult(
+            step.name,
+            code == 0,
+            code,
+            0.25 + index,
+            f"hidden line\n{side}: listen EPERM /tmp/test.pipe",
+            sandbox="srt",
+            timed_out=code is None,
+            error="exec unavailable" if code == -1 else None,
+        )
+
+    monkeypatch.setattr(preflight, "run_step", run_step)
+    args = ["--json"] if machine else []
+    result = invoke(project, AWAITING, *args, "--tail", "1", "--run", command_line)
+    assert result.exit_code == exit_status, result.output
+    assert result.stderr == ""
+    if machine:
+        payload = json.loads(result.stdout)
+        assert payload["ok"] is (exit_status == 0)
+        (command,) = payload["commands"]
+        assert command["result"] == outcome and command["command"] == command_line
+        for index, side in enumerate(("base", "head")):
+            assert command[side] == {
+                "command": command_line,
+                "exit_code": codes[index],
+                "passed": codes[index] == 0,
+                "timed_out": codes[index] is None,
+                "error": "exec unavailable" if codes[index] == -1 else None,
+                "seconds": 0.25 + index,
+                "sandbox": "srt",
+                "tail": f"{side}: listen EPERM /tmp/test.pipe",
+                "hints": [SOCKET_HINT],
+            }
+    else:
+
+        def status(code, duration):
+            if code is None:
+                return f"timed out (exit -, {duration}s)"
+            if code == -1:
+                return f"could not start (exit -1, {duration}s)"
+            return f"exit {code} in {duration}s"
+
+        lines = result.stdout.splitlines()
+        assert lines[0].startswith(f"probe {AWAITING} ")
+        assert f"base {project.base}" in lines and f"head {project.head}" in lines
+        assert [line for line in lines if line.startswith("$ ")] == [
+            rf"$ first line\nsecond line: {outcome} (base: {status(codes[0], 0.25)}; head: {status(codes[1], 1.25)})"
+        ]
+        for code, side in zip(codes, ("base", "head"), strict=True):
+            assert (f"  {side}: | {side}: listen EPERM /tmp/test.pipe" in lines) is (code != 0)
+            assert (f"  {side}: hint: {SOCKET_HINT}" in lines) is (code != 0)
+            assert (f"  {side}: exec unavailable" in lines) is (code == -1)
+        assert "hidden line" not in result.stdout
+        assert lines[-5:] == [f"{kind}: {int(kind == outcome)}" for kind in OUTCOMES]
+
+
+@pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
+def test_reports_failed_setup_and_unrun_command(project, machine):
+    project_toml(
+        project.repo,
+        "[defaults]\nrequire_approval = true\n"
+        "setup = 'test \"$(cat marker)\" != base || { echo cannot-prepare-base; exit 97; }'\n"
+        "[setup]\nsandbox = 'host'\n",
+    )
+    args = ["--json"] if machine else []
+    result = invoke(project, AWAITING, *args, "--run", "check")
+    assert result.exit_code == 1, result.output
+    if machine:
+        payload = json.loads(result.stdout)
+        assert payload["ok"] is False
+        assert payload["base"]["error"] == "setup: exit 97"
+        assert payload["base"]["setup"]["tail"] == "cannot-prepare-base"
+        (command,) = payload["commands"]
+        assert command["result"] == "unknown" and command["base"] is None
+        assert command["head"]["passed"] is True
+    else:
+        assert "base: stopped: setup: exit 97\n" in result.stdout
+        assert "  base setup: | cannot-prepare-base\n" in result.stdout
+        assert "$ check: unknown (base: not run (exit -, -); head: exit 0 in 0.1s)" in result.stdout
+        assert result.stdout.endswith("unknown: 1\n")
+
+
+@pytest.mark.parametrize(
+    ("trailing", "joined"),
+    [
+        ("echo a && echo b", "echo a && echo b"),
+        (("sh", "-c", "printf '%s' 'a b'"), "sh -c 'printf '\"'\"'%s'\"'\"' '\"'\"'a b'\"'\"''"),
+    ],
+    ids=["shell-string", "argv"],
+)
+def test_collects_commands_and_files_in_order(project, tmp_path, monkeypatch, trailing, joined):
+    (tmp_path / "external").write_text("local content")
+    monkeypatch.chdir(tmp_path)
+
+    def run_step(step, cwd, *args):
+        assert step.timeout == 19
+        assert (cwd / "new").read_text() == "local content"
+        assert (cwd / "marker").read_text() == "head"
+        return VerifyResult(step.name, True, 0, 0.1, "ok")
+
+    monkeypatch.setattr(preflight, "run_step", run_step)
+    suffix = (trailing,) if isinstance(trailing, str) else trailing
+    result = invoke(
+        project,
+        AWAITING,
+        "--json",
+        "--timeout",
+        "19",
+        "--file",
+        "./new=external",
+        "--run",
+        "one",
+        "--file",
+        "marker",
+        "--run",
+        "two",
+        "--",
+        *suffix,
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert [row["command"] for row in payload["commands"]] == ["one", "two", joined]
+    assert payload["files"] == ["new", "marker"]
+
+
+@pytest.mark.parametrize("side", ["base", "head"])
+def test_no_wait_exits_busy_on_either_side(project, monkeypatch, side):
+    completed = []
+    run = probe.run_preflight_steps
+    with ExitStack() as holder:
+
+        def occupy():
+            holder.enter_context(
+                preflight_slot._check_slot(project.data, project.repo, max_checks=2, task="holding")
+            )
+
+        def run_and_occupy(*args, **kwargs):
+            payload = run(*args, **kwargs)
+            completed.append(kwargs["ref"])
+            occupy()
+            return payload
+
+        if side == "base":
+            occupy()
+        else:
+            monkeypatch.setattr(probe, "run_preflight_steps", run_and_occupy)
+        result = invoke(project, AWAITING, "--json", "--no-wait", "--run", "check")
+        assert len(preflight_slot.active_checks(project.data)) == 1
+    assert result.exit_code == 4, result.output
+    assert completed == ([project.base] if side == "head" else [])
+    payload = json.loads(result.stdout)
+    assert payload["busy"]["holder"]["task"] == "holding"
+    assert result.stderr == payload["busy"]["message"] + "\n"
+    assert payload["error"] in result.stderr
+    assert preflight_slot.active_checks(project.data) == []
+
+
+def test_wait_prints_on_stderr_and_then_runs(project, monkeypatch):
+    monkeypatch.setattr(preflight_slot, "CHECK_POLL_SECONDS", 0.01)
+    run = probe.run_preflight_steps
+    with ExitStack() as holder:
+        holder.enter_context(
+            preflight_slot._check_slot(project.data, project.repo, max_checks=2, task="holding")
+        )
+
+        def run_and_release(*args, on_wait, **kwargs):
+            def report(notice):
+                on_wait(notice)
+                holder.close()
+
+            return run(*args, on_wait=report, **kwargs)
+
+        monkeypatch.setattr(probe, "run_preflight_steps", run_and_release)
+        result = invoke(project, AWAITING, "--json", "--run", "check")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["commands"][0]["result"] == "passes"
+    (notice,) = result.stderr.splitlines()
+    assert "waiting for another preflight check" in notice and "task holding" in notice
+
+
+def test_sigterm_cleans_up_and_restores_handler(project, monkeypatch):
+    previous = signal.getsignal(signal.SIGTERM)
+    before = git(project.repo, "worktree", "list", "--porcelain")
+    seen = []
+
+    def interrupt(step, cwd, *args):
+        assert cwd.is_dir()
+        seen.append((cwd / "marker").read_text())
+        signal.raise_signal(signal.SIGTERM)
+        pytest.fail("signal did not interrupt the check")
+
+    monkeypatch.setattr(preflight, "run_step", interrupt)
+    result = invoke(project, AWAITING, "--run", "check", "--json")
+    assert result.exit_code == 130, result.output
+    assert json.loads(result.stdout) == {"error": "interrupted; cleaned up"}
+    assert seen == ["base"]
+    assert signal.getsignal(signal.SIGTERM) is previous
+    assert preflight_slot.active_checks(project.data) == []
+    assert git(project.repo, "worktree", "list", "--porcelain") == before
+
+
+@pytest.fixture
+def forbid_worktrees(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("created a worktree before refusing invalid input")
+
+    monkeypatch.setattr(preflight, "create_throwaway_worktree", unexpected)
+
+
+def assert_refused(project, args, expected):
+    result = invoke(project, "--json", *args)
+    assert result.exit_code == 2, result.output
+    assert expected in json.loads(result.stdout)["error"]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ((AWAITING,), "no command"),
+        ((AWAITING, "--stray", "--run", "check"), "'--stray'"),
+        ((AWAITING, "extra", "--", "check"), "'extra'"),
+        (("unrecognised", "--run", "check"), "unknown ref: unrecognised"),
+        (("0123", "--run", "check"), "ambiguous run prefix: 0123"),
+        (("empty", "--run", "check"), "task empty has no runs"),
+        (("fix-widget", "--run", "check"), "ambiguous task id: fix-widget"),
+    ],
+)
+@pytest.mark.usefixtures("forbid_worktrees")
+def test_refuses_bad_arguments_and_unknown_or_ambiguous_runs(project, tmp_path, args, expected):
+    seed_task(project.ledger, project.repo, "empty")
+    if args[0] == "fix-widget":
+        seed_task(project.ledger, tmp_path / "other-project", "fix-widget")
+    assert_refused(project, args, expected)
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({"base_commit": None}, "no recorded base commit"),
+        ({"head_commit": None}, "no recorded head commit"),
+        ({"base_commit": "a" * 40}, f"base commit {'a' * 40} is unavailable"),
+        ({"head_commit": "b" * 40}, f"head commit {'b' * 40} is unavailable"),
+        ({"project": "absent"}, "absent is not a Git checkout root"),
+        ({"project": "subdir"}, "subdir is not a Git checkout root"),
+    ],
+)
+@pytest.mark.usefixtures("forbid_worktrees")
+def test_refuses_unavailable_endpoints(project, changes, expected):
+    if "project" in changes:
+        (project.repo / "subdir").mkdir()
+        changes = {"project": str(project.repo / changes["project"])}
+    assert project.ledger.update_run(AWAITING, **changes)
+    assert_refused(project, (AWAITING, "--run", "check"), expected)
+
+
+@pytest.mark.usefixtures("forbid_worktrees")
+def test_refuses_missing_ledger(project, tmp_path):
+    absent = tmp_path / "no-data"
+    assert_refused(
+        project, (AWAITING, "--run", "check", "--data-dir", str(absent)), "cannot read ledger"
+    )
+    assert not absent.exists()
+
+
+@pytest.mark.parametrize(("files", "expected"), INVALID_FILES)
+@pytest.mark.usefixtures("forbid_worktrees", "invalid_file_sources")
+def test_refuses_invalid_file_arguments(project, files, expected):
+    file_options = [arg for path in files for arg in ("--file", path)]
+    assert_refused(project, (AWAITING, "--run", "check", *file_options), expected)

@@ -78,6 +78,7 @@ summary = "Prove the checks, then queue"
 at = [1, 1, 1]
 files = [
   "src/helmraiser/cli/preflight_commands.py",
+  "src/helmraiser/cli/probe_commands.py",
   "src/helmraiser/loop/intake.py",
   "src/helmraiser/loop/preflight.py",
   "src/helmraiser/loop/preflight_slot.py",

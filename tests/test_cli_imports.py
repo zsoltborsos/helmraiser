@@ -19,7 +19,7 @@ def test_root_help_lists_base_commands(monkeypatch):
     commands = set(re.findall(r"^│ (\S+)", commands_panel, re.MULTILINE))
     assert commands == set("""
         abort add approve architecture attach batch caps clean compare diff doctor drafts eval
-        experiment host host-exec intake land ledger log pick pick-packet preflight progress queue record-landed
+        experiment host host-exec intake land ledger log pick pick-packet preflight probe progress queue record-landed
         reject report retry rework scout show stats status structure-note version wait work worker
         """.split())
 

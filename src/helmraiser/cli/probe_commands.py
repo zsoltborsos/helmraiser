@@ -1,0 +1,211 @@
+"""``helmraiser probe``: compare commands on the recorded base and head of a run."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any
+
+import typer
+from typer.core import TyperCommand
+
+
+class _ProbeCommand(TyperCommand):
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        end = args.index("--") if "--" in args else len(args)
+        suffix = args[end + 1 :]
+        leftover = super().parse_args(ctx, args)
+        parsed = list(ctx.params.get("command") or ())
+        if parsed != suffix:
+            from helmraiser.cli.preflight_commands import EXIT_VALIDATION, fail_check
+
+            unexpected = parsed[: len(parsed) - len(suffix)] if len(parsed) > len(suffix) else []
+            detail = f": {unexpected[0]!r}" if unexpected else ""
+            fail_check(
+                f"unexpected command arguments before --{detail}; pass commands with --run or after --",
+                as_json=bool(ctx.params.get("as_json")),
+                code=EXIT_VALIDATION,
+            )
+        return leftover
+
+
+def _read_run(ref: str, data_dir: Path) -> tuple[dict[str, Any], list[str]]:
+    from helmraiser.cli.monitor import _lookup_wait_ref, _WaitRefError
+    from helmraiser.ledger.db import Ledger, default_db_path
+    from helmraiser.ledger.rundir import RunDir
+    from helmraiser.loop.probe import ProbeValidationError
+    from helmraiser.utils.markdown import parse_frontmatter
+
+    try:
+        with Ledger(default_db_path(data_dir), read_only=True) as ledger:
+            try:
+                kind, canonical_id = _lookup_wait_ref(ledger, ref)
+            except _WaitRefError as exc:
+                raise ProbeValidationError(str(exc)) from exc
+            if kind == "task":
+                row = max(
+                    ledger.list_runs(task_id=canonical_id),
+                    key=lambda row: (row["started_at"], row["run_id"]),
+                    default=None,
+                )
+            else:
+                row = ledger.get_run(canonical_id)
+            if row is None:
+                message = f"task {ref} has no runs" if kind == "task" else f"unknown run: {ref}"
+                raise ProbeValidationError(message)
+
+            snapshot = None
+            try:
+                text = RunDir(str(row["run_id"]), data_dir).task_md.read_text(encoding="utf-8")
+                parsed = parse_frontmatter(text)
+                if not parsed["error"]:
+                    snapshot = parsed["frontmatter"]
+            except (OSError, UnicodeError):
+                pass
+            if snapshot is None:
+                task = ledger.get_task(str(row["task_id"]))
+                snapshot = parse_frontmatter(str(task["snapshot"]))["frontmatter"] if task else {}
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise ProbeValidationError(f"cannot read ledger: {exc}") from exc
+
+    ignored = [field for field in ("setup", "env") if snapshot.get(field)]
+    warnings = []
+    if ignored:
+        warnings.append(f"Task {' and '.join(ignored)} not used; probe uses only project.toml.")
+    return row, warnings
+
+
+def _command_status(result: dict[str, Any] | None) -> str:
+    if result is None:
+        return "not run (exit -, -)"
+    code = result["exit_code"] if result["exit_code"] is not None else "-"
+    seconds = result["seconds"]
+    duration = f"{seconds}s" if seconds is not None else "-"
+    if result["timed_out"]:
+        return f"timed out (exit {code}, {duration})"
+    if result["error"] is not None or result["exit_code"] is None:
+        return f"could not start (exit {code}, {duration})"
+    return f"exit {code} in {duration}"
+
+
+def _print_probe(payload: dict[str, Any]) -> None:
+    from helmraiser.cli.preflight_commands import format_check_host, print_check_detail
+
+    typer.echo(f"probe {payload['run_id']} ({payload['task_id']}) in {payload['project']}")
+    for side in ("base", "head"):
+        result = payload[side]
+        typer.echo(f"{side} {result['commit']}")
+        if placement := format_check_host(result["host"]):
+            typer.echo(f"{side}: {placement}")
+        if result["error"] is not None:
+            typer.echo(f"{side}: stopped: {result['error']}")
+        setup = result["setup"]
+        if setup is not None and not setup["ok"]:
+            print_check_detail(setup, prefix=f"  {side} setup: ")
+        for warning in result["warnings"]:
+            typer.echo(f"{side}: [warn] {warning}")
+    counts = dict.fromkeys(("passes", "regression", "fixed", "fails_on_both", "unknown"), 0)
+    for command in payload["commands"]:
+        outcome = command["result"]
+        counts[outcome] += 1
+        line = command["command"].replace("\r", r"\r").replace("\n", r"\n")
+        typer.echo(
+            f"$ {line}: {outcome} "
+            f"(base: {_command_status(command['base'])}; head: {_command_status(command['head'])})"
+        )
+        for side in ("base", "head"):
+            result = command[side]
+            if result is None:
+                continue
+            if result["error"] is not None:
+                typer.echo(f"  {side}: {result['error']}")
+            if (
+                not result["passed"]
+                or result["timed_out"]
+                or result["error"] is not None
+                or result["exit_code"] is None
+            ):
+                print_check_detail(result, prefix=f"  {side}: ")
+    for warning in payload["warnings"]:
+        typer.echo(f"[warn] {warning}")
+    for outcome, count in counts.items():
+        typer.echo(f"{outcome}: {count}")
+
+
+def probe(
+    ref: str = typer.Argument(
+        ...,
+        metavar="RUN",
+        help="Run id, task id (short id or <project-key>:<id>), or unique run prefix",
+    ),
+    command: list[str] | None = typer.Argument(
+        None, help="After --: one command (a single argument is a shell command line)"
+    ),
+    run: list[str] = typer.Option([], "--run", help="A shell command to run; repeatable"),
+    file: list[str] = typer.Option(
+        [], "--file", metavar="PATH[=LOCAL]", help="Put a file on both sides; repeatable"
+    ),
+    timeout: int = typer.Option(600, "--timeout", help="Seconds per command"),
+    tail: int = typer.Option(40, "--tail", help="Output lines to show per command"),
+    no_wait: bool = typer.Option(False, "--no-wait", help="Exit 4 if a check slot is busy"),
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+    data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
+) -> None:
+    """Compare commands on a run's recorded base and head using preflight checks."""
+    from helmraiser.cli.preflight_commands import (
+        EXIT_ERROR,
+        EXIT_INTERRUPTED,
+        EXIT_VALIDATION,
+        collect_commands,
+        fail_check,
+        fail_preflight_busy,
+        print_preflight_wait,
+    )
+    from helmraiser.config import load_config
+    from helmraiser.ledger.db import default_data_dir
+    from helmraiser.loop.preflight import PreflightBusy, PreflightError, interrupt_on_sigterm
+    from helmraiser.loop.probe import ProbeValidationError, run_probe
+
+    def progress(message: str) -> None:
+        if not as_json and sys.stderr.isatty():
+            typer.echo(message, err=True)
+
+    try:
+        with interrupt_on_sigterm():
+            commands = collect_commands(run, command, as_json=as_json)
+            try:
+                base = data_dir.expanduser() if data_dir is not None else default_data_dir()
+            except (OSError, RuntimeError) as exc:
+                raise ProbeValidationError(str(exc)) from exc
+            row, warnings = _read_run(ref, base)
+            payload = run_probe(
+                Path(row["project"]),
+                row,
+                commands,
+                files=file,
+                config=load_config(),
+                data_dir=base,
+                timeout=timeout,
+                tail=tail,
+                wait=not no_wait,
+                progress=progress,
+                on_wait=print_preflight_wait,
+                warnings=warnings,
+            )
+    except ProbeValidationError as exc:
+        fail_check(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+    except PreflightBusy as exc:
+        fail_preflight_busy(exc, as_json=as_json)
+    except (PreflightError, OSError, ValueError) as exc:
+        fail_check(str(exc), as_json=as_json, code=EXIT_ERROR)
+    except KeyboardInterrupt:
+        fail_check("interrupted; cleaned up", as_json=as_json, code=EXIT_INTERRUPTED)
+
+    if as_json:
+        typer.echo(json.dumps(payload))
+    else:
+        _print_probe(payload)
+    if not payload["ok"]:
+        raise typer.Exit(code=EXIT_ERROR)

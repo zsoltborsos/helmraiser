@@ -194,6 +194,7 @@ def test_overlays_both_commits(tmp_project, tmp_path, config, monkeypatch):
             spaced: (b"head copy", "100755"),
             fallback: (b"probe\0\xff\r\n", "100755"),
             "tests/new": (b"probe\0\xff\r\n", "100644"),
+            ":(top)new": (b"probe\0\xff\r\n", "100644"),
         }
         for path, (data, mode) in expected.items():
             assert (cwd / path).read_bytes() == data
@@ -211,50 +212,48 @@ def test_overlays_both_commits(tmp_project, tmp_path, config, monkeypatch):
         ["check"],
         config=config,
         data_dir=tmp_path,
-        files=["./tests//new=binary=source", spaced, f"{fallback}=binary=source"],
+        files=[
+            "./tests//new=binary=source",
+            spaced,
+            f"{fallback}=binary=source",
+            ":(top)new=binary=source",
+        ],
     )
 
     assert payload["ok"] is True
-    assert payload["files"] == ["tests/new", spaced, fallback]
+    assert payload["files"] == ["tests/new", spaced, fallback, ":(top)new"]
     assert payload["base"]["commit"] == base
     assert payload["head"]["commit"] == head
     assert seen == [(base, "base"), (head, "head")]
     assert state() == before
 
 
-@pytest.mark.parametrize(
-    ("files", "message"),
-    [
-        (["=local"], "invalid --file destination"),
-        ([".=local"], "invalid --file destination"),
-        (["/absolute=local"], "/absolute"),
-        (["dst/=local"], "dst/"),
-        (["a/../dst=local"], "a/../dst"),
-        (["x/.GiT/config=local"], "x/.GiT/config"),
-        (["new=local", "./new=local"], "duplicate --file destination 'new'"),
-        (["new/child=local", "new=local"], "overlapping --file destinations 'new' and 'new/child'"),
-        (["base-dir=local"], "directory on base"),
-        (["head-dir=local"], "directory on head"),
-        (["base-leaf/new=local"], "non-directory 'base-leaf' on base"),
-        (["link/new=local"], "non-directory 'link' on head"),
-        (["missing"], "'missing' is not a regular file on head"),
-        (["link"], "'link' is not a regular file on head"),
-        (["dst="], "--file source ''"),
-        (["dst=local-dir"], "source 'local-dir'"),
-        (["dst=missing-local"], "source 'missing-local'"),
-        (["dst=unreadable"], "source 'unreadable'"),
-        (["dst=local-fifo"], "source 'local-fifo'"),
-        (["dst=local-link"], "source 'local-link'"),
-    ],
-)
-def test_invalid_files_never_create_worktrees(
-    tmp_project, tmp_path, config, monkeypatch, files, message
-):
-    repo = tmp_project
-    base = commit(repo, **{"base-dir/file": "base", "base-leaf": "base"})
-    git(repo, "rm", "-r", "base-dir", "base-leaf")
-    (repo / "link").symlink_to("README.md")
-    head = commit(repo, **{"head-dir/file": "head"})
+INVALID_FILES = [
+    (["=local"], "invalid --file destination"),
+    ([".=local"], "invalid --file destination"),
+    (["/absolute=local"], "/absolute"),
+    (["dst/=local"], "dst/"),
+    (["a/../dst=local"], "a/../dst"),
+    (["x/.GiT/config=local"], "x/.GiT/config"),
+    (["new=local", "./new=local"], "duplicate --file destination 'new'"),
+    (["new/child=local", "new=local"], "overlapping --file destinations 'new' and 'new/child'"),
+    (["base-dir=local"], "directory on base"),
+    (["head-dir=local"], "directory on head"),
+    (["base-leaf/new=local"], "non-directory 'base-leaf' on base"),
+    (["link/new=local"], "non-directory 'link' on head"),
+    (["valid=local", "missing"], "'missing' is not a regular file on head"),
+    (["link"], "'link' is not a regular file on head"),
+    (["dst="], "--file source ''"),
+    (["dst=local-dir"], "source 'local-dir'"),
+    (["dst=missing-local"], "source 'missing-local'"),
+    (["dst=unreadable"], "source 'unreadable'"),
+    (["dst=local-fifo"], "source 'local-fifo'"),
+    (["dst=local-link"], "source 'local-link'"),
+]
+
+
+@pytest.fixture
+def invalid_file_sources(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "local").touch()
     (tmp_path / "unreadable").touch()
@@ -269,6 +268,18 @@ def test_invalid_files_never_create_worktrees(
         return actual_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", deny_open)
+
+
+@pytest.mark.parametrize(("files", "message"), INVALID_FILES)
+@pytest.mark.usefixtures("invalid_file_sources")
+def test_invalid_files_never_create_worktrees(
+    tmp_project, tmp_path, config, monkeypatch, files, message
+):
+    repo = tmp_project
+    base = commit(repo, **{"base-dir/file": "base", "base-leaf": "base"})
+    git(repo, "rm", "-r", "base-dir", "base-leaf")
+    (repo / "link").symlink_to("README.md")
+    head = commit(repo, **{"head-dir/file": "head"})
     monkeypatch.setattr(ProcessIsolation, "check_available", lambda self: None)
     monkeypatch.setattr(preflight, "create_throwaway_worktree", _no_local_worktree)
     with pytest.raises(probe.ProbeValidationError) as fail:

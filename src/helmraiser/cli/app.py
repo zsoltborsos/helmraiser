@@ -7,12 +7,14 @@ import typer
 from helmraiser.cli.commands import register_commands
 from helmraiser.cli.host_exec_commands import host_exec_app
 from helmraiser.cli.monitor import doctor
+from helmraiser.cli.probe_commands import _ProbeCommand, probe
 
 app = typer.Typer(help="Helmraiser - governed, unattended task runner for pi")
 
 register_commands(app)
 app.add_typer(host_exec_app, name="host-exec")
 app.command("doctor")(doctor)
+app.command("probe", cls=_ProbeCommand, context_settings={"ignore_unknown_options": True})(probe)
 
 
 # A task id starts with the project key, which starts with a dash.

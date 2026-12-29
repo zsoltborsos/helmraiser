@@ -1048,10 +1048,11 @@ async def test_review_quota_holds_provider_without_pausing_queue(make_task, make
     assert "openai-codex" in ledger.provider_holds(run.clock())
 
 
-async def test_review_cost_counts_but_does_not_kill_the_review(make_task, make_run, ledger):
+async def test_review_cost_counts_but_does_not_kill_the_review(make_task, make_run, ledger, config):
     from helmraiser.pi.protocol import Usage
 
-    task = make_task(max_cost_usd=1.0)
+    config["run_cost_ceiling_usd"] = 1.0
+    task = make_task()
     adapter = ScriptedPiAdapter(
         {
             "implement": PiScript(files=[("done.txt", "")], usage=Usage(1, 1, 0.9)),

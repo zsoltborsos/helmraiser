@@ -1,11 +1,16 @@
 """Run estimates are fixed at first start and compared with landed-run costs."""
 
+import json
 from dataclasses import replace
 
 import pytest
+from typer.testing import CliRunner
 
-from helmraiser.loop.stats import render_stats
-from helmraiser.task.loader import render_task
+from helmraiser.cli import app, commands, monitor
+from helmraiser.loop import stats
+from helmraiser.loop.runner import GovernedRun
+from helmraiser.pi.protocol import Usage
+from helmraiser.task.loader import load_task, render_task
 from tests.cli.test_status_report_log import seed_run
 from tests.loop.test_planned_runs import REVIEW
 from tests.loop.test_stats import NOW, _pick_pair, build
@@ -18,10 +23,10 @@ def _save_task(task, ledger):
     ledger.upsert_task(task, text)
 
 
-def _passing_adapter(filename="done.txt"):
+def _passing_adapter(filename="done.txt", *, cost=0.0):
     return ScriptedPiAdapter(
         {
-            "implement": PiScript(files=[(filename, "ok\n")]),
+            "implement": PiScript(files=[(filename, "ok\n")], usage=Usage(cost_usd=cost)),
             "review": PiScript(final_text=REVIEW),
         }
     )
@@ -127,10 +132,72 @@ def test_stats_estimates_count_only_landed_runs_in_window(ledger, make_task):
         },
         "not_recorded": 1,
     }
-    lines = render_stats(data).splitlines()
+    lines = stats.render_stats(data).splitlines()
     assert "Estimates: (not recorded=1)" in lines
     assert (
         "    S: runs=3, estimated=$12.00, cost=$11.00, median 100% of estimate (p90 140%), over=1"
         in lines
     )
     assert "    none: runs=1, estimated=$0.00, cost=$2.00, ratio unavailable, over=1" in lines
+
+
+async def test_rework_keeps_first_estimate_in_show_and_stats(
+    make_task, make_run, ledger, data_dir, config, monkeypatch
+):
+    for module in (commands, monitor, stats):
+        monkeypatch.setattr(module, "load_config", lambda: config)
+    cli = CliRunner()
+
+    def invoke(*args):
+        result = cli.invoke(app, [*args, "--json", "--data-dir", str(data_dir)])
+        assert result.exit_code == 0, result.output
+        return json.loads(result.output)
+
+    task = replace(make_task(max_cost_usd=3.0, delivery="merge"), extra={"size": "S"})
+    _save_task(task, ledger)
+    run, _ = make_run(task, _passing_adapter(cost=0.50))
+    first = await run.run()
+    assert first.pending_approval == "merge" and first.cost_usd == 0.50
+    (start,) = ledger.events(run.run_id, types=("run_start",))
+
+    changed = replace(task, budget=replace(task.budget, max_cost_usd=9.0))
+    task.source_path.write_text(render_task(changed), encoding="utf-8")
+    rework = invoke("rework", run.run_id, "--note", "Add another file")
+    assert (rework["reworked"], rework["status"]) == ("merge", "resuming")
+    assert load_task(run.rundir.task_md, config).budget.max_cost_usd == 9.0
+
+    adapter = _passing_adapter("reworked.txt", cost=0.75)
+    resumed = GovernedRun.resume(
+        run.run_id,
+        config=config,
+        ledger=ledger,
+        data_dir=data_dir,
+        adapter_factory=lambda state, isolation: adapter,
+        pi_version="0.87.1",
+        auth_check=lambda model: None,
+    )
+    assert resumed.claim_resume()
+    second = await resumed.run()
+    assert second.status == "awaiting_approval", second.failure_reason
+    assert second.pending_approval == "merge"
+    assert invoke("approve", run.run_id)["status"] == "landed"
+    assert ledger.get_run(run.run_id)["status"] == "landed"
+    (resume,) = ledger.events(run.run_id, types=("run_resume",))
+    assert (resume["payload"]["from"], resume["payload"]["rework_round"]) == ("rework", 1)
+    assert ledger.events(run.run_id, types=("run_start",)) == [start]
+
+    cost = invoke("show", run.run_id)["limits"]["cost_usd"]
+    assert (cost["used"], cost["estimate"]) == (1.25, 3.0)
+    row = {
+        "runs": 1,
+        "estimated_usd": 3.0,
+        "cost_usd": 1.25,
+        "cost_to_estimate": {"median": 1.25 / 3.0, "p90": 1.25 / 3.0},
+        "over_estimate": 0,
+    }
+    assert invoke("stats", "--since", "all")["estimates"] == {
+        "overall": row,
+        "by_size": {"S": row},
+        "by_source": {"manual": row},
+        "not_recorded": 0,
+    }

@@ -104,7 +104,7 @@ runs show approvals being missed; they would need a pi `tool_call` extension, wh
 today's `--no-extensions`.
 
 ### T-85 A shorter `status`
-- Status: next
+- Status: doing
 - Updated: 2026-12-29
 - Summary: The status command prints only what a reader needs, so that agents can read it often.
 

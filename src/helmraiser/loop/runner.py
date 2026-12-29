@@ -106,7 +106,13 @@ from helmraiser.loop.report import (
     render_reworks,
     render_scope_request,
 )
-from helmraiser.loop.review import ScopeDecision, Verdict, build_review_prompt, parse_verdict
+from helmraiser.loop.review import (
+    ScopeDecision,
+    Verdict,
+    build_review_prompt,
+    finding_label,
+    parse_verdict,
+)
 from helmraiser.loop.reworks import coordinator_reworks, rethink_hint
 from helmraiser.loop.routing import format_dispatch_decision, pool_settings
 from helmraiser.loop.services import RunningService, ServiceError, start_service, stop_services
@@ -3253,7 +3259,8 @@ class GovernedRun:
                 lines.append(f"- parse: {v['error']}")
             for f in v.get("findings") or []:
                 where = f"{f.get('file', '?')}:{f.get('line', 0)}"
-                lines.append(f"- [{f.get('severity', '?')}] {where} — {f.get('note', '')}")
+                label = finding_label(f.get("severity", "?"), f.get("origin"))
+                lines.append(f"- [{label}] {where} — {f.get('note', '')}")
             for c in v.get("evidence_checks") or []:
                 lines.append(
                     f"- evidence {c.get('name', '?')}: meets_criteria={c.get('meets_criteria')}"

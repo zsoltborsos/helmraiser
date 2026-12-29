@@ -238,6 +238,17 @@ class Verdict:
         return asdict(self)
 
 
+def finding_origin(value: object) -> str | None:
+    if isinstance(value, str) and value in ("regression", "pre-existing"):
+        return value
+    return None
+
+
+def finding_label(severity: object, origin: object) -> str:
+    mark = finding_origin(origin)
+    return f"{severity}, {mark}" if mark else f"{severity}"
+
+
 def parse_verdict(text: str) -> Verdict:
     """The LAST fenced ```json block; missing or malformed → ``uncertain``."""
     blocks = _JSON_FENCE.findall(text)

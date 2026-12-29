@@ -84,6 +84,8 @@ def pr_body(
     cost_usd: float,
 ) -> str:
     """Render a concise (<100 line) governed-run summary for a pull request."""
+    from helmraiser.loop.review import finding_label
+
     verdict_name = _value(verdict, "verdict", verdict or "-")
     forced = _value(verdict, "forced", None)
     verdict_line = f"- Verdict: {verdict_name}"
@@ -107,11 +109,11 @@ def pr_body(
     findings = _value(verdict, "findings", []) or []
     if findings:
         for finding in findings:
-            severity = _value(finding, "severity", "?")
+            label = finding_label(_value(finding, "severity", "?"), _value(finding, "origin"))
             location = _value(finding, "file", "?")
             line = _value(finding, "line", 0)
             note = _value(finding, "note", "")
-            lines.append(f"- [{severity}] {location}:{line} — {note}")
+            lines.append(f"- [{label}] {location}:{line} — {note}")
     else:
         lines.append("- None")
 

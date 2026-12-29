@@ -16,7 +16,7 @@ from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
 from helmraiser.leeboard import run_entries
 from helmraiser.loop import blinding
-from helmraiser.loop.review import parse_verdict
+from helmraiser.loop.review import finding_label, parse_verdict
 from helmraiser.loop.reworks import REWORK_TRIPWIRE, coordinator_reworks, rethink_hint
 from helmraiser.loop.spend import (
     WINDOWS,
@@ -330,9 +330,9 @@ def render_report(report: dict[str, Any], since_label: str) -> str:
         elif entry["findings"]:
             out += ["", "### Reviewer findings", ""]
             for f in entry["findings"]:
+                label = finding_label(f.get("severity", "?"), f.get("origin"))
                 out.append(
-                    f"- [{f.get('severity', '?')}] {f.get('file', '?')}:{f.get('line', 0)} — "
-                    f"{f.get('note', '')}"
+                    f"- [{label}] {f.get('file', '?')}:{f.get('line', 0)} — {f.get('note', '')}"
                 )
         out += _render_leeboard_entries(entry)
         out.append("")

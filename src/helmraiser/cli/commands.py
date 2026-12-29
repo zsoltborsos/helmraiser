@@ -86,7 +86,7 @@ from helmraiser.loop.preflight_slot import PreflightBusy
 from helmraiser.loop.prompts import REBASE_NOTE, initial_prompt
 from helmraiser.loop.reconcile import find_phantom_runs, reconcile, remove_orphaned_services
 from helmraiser.loop.report import pending_scope_request
-from helmraiser.loop.review import parse_verdict
+from helmraiser.loop.review import finding_label, parse_verdict
 from helmraiser.loop.reworks import rethink_hint
 from helmraiser.loop.severe import last_review_severe
 from helmraiser.loop.spend import live_for, subscription_warnings, usage
@@ -868,9 +868,9 @@ def _print_outcome(outcome: RunOutcome, task: TaskSpec, data_dir: Path) -> None:
         verdict = outcome.verdict
         console.print(f"  review: {verdict['verdict']}", markup=False)
         for finding in verdict.get("findings") or []:
+            label = finding_label(finding.get("severity"), finding.get("origin"))
             console.print(
-                f"    [{finding.get('severity')}] {finding.get('file')}:{finding.get('line')} "
-                f"{finding.get('note')}",
+                f"    [{label}] {finding.get('file')}:{finding.get('line')} {finding.get('note')}",
                 markup=False,
             )
     if outcome.pending_approval:

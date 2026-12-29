@@ -191,6 +191,8 @@ def _arm_section(
 def _review(ledger: Ledger, run_id: str, data_dir: Path, clean: Callable[[Any], str]) -> list[str]:
     """The reviewer's summary (its review without the verdict block) and the verdict
     that Helmraiser recorded: findings and evidence checks."""
+    from helmraiser.loop.review import finding_label
+
     verdicts = ledger.events(run_id, types=("review_verdict",))
     if not verdicts:
         return ["(not reviewed)"]
@@ -207,10 +209,8 @@ def _review(ledger: Ledger, run_id: str, data_dir: Path, clean: Callable[[Any], 
         lines.append(f"- verdict not readable: {clean(verdict['error'])}")
     for finding in verdict.get("findings") or []:
         where = f"{finding.get('file', '?')}:{finding.get('line', 0)}"
-        lines.append(
-            f"- [{clean(finding.get('severity', '?'))}] {clean(where)} — "
-            f"{clean(finding.get('note', ''))}"
-        )
+        label = finding_label(finding.get("severity", "?"), finding.get("origin"))
+        lines.append(f"- [{clean(label)}] {clean(where)} — {clean(finding.get('note', ''))}")
     if not verdict.get("findings"):
         lines.append("- no findings")
     for check in verdict.get("evidence_checks") or []:

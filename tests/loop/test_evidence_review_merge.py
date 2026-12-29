@@ -7,14 +7,20 @@ import json
 import os
 import shutil
 import subprocess
+from io import StringIO
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 
+from helmraiser.cli import commands
 from helmraiser.ledger.db import Ledger
+from helmraiser.loop import packet
 from helmraiser.loop.abort import abort_run
+from helmraiser.loop.delivery import pr_body
 from helmraiser.loop.evidence import EvidenceResult, expand_artifacts, run_evidence
 from helmraiser.loop.merge import MergeDecision, decide
+from helmraiser.loop.report import build_report, render_report
 from helmraiser.loop.review import EVIDENCE_INLINE_LIMIT, build_review_prompt, parse_verdict
 from helmraiser.loop.verify import VerifyResult
 from helmraiser.task.model import EvidenceStep, TaskSpec
@@ -733,6 +739,15 @@ class TestParseVerdict:
         assert verdict.verdict == "concerns" and verdict.parsed and verdict.error is None
         assert verdict.findings == findings and verdict.evidence_checks == checks
 
+    def test_unrecognized_finding_origins_are_preserved(self):
+        severe = {"severity": "severe", "note": "drops rows", "origin": ["regression"]}
+        findings = [severe, {"severity": "minor", "note": "typo", "origin": "unknown"}]
+        verdict = parse_verdict(verdict_text("concerns", findings))
+
+        assert verdict.verdict == "concerns" and verdict.parsed and verdict.error is None
+        assert verdict.as_dict()["findings"] == findings
+        assert verdict.severe == [severe]
+
 
 class TestMergeTable:
     @pytest.mark.parametrize(
@@ -771,18 +786,49 @@ class TestMergeTable:
 
 
 async def test_evidence_and_review_flow(
-    make_task, make_run, ledger: Ledger, data_dir: Path, config
+    make_task, make_run, ledger: Ledger, data_dir: Path, config, monkeypatch
 ):
     # Check one evidence/review/merge sequence, independently of automatic feedback.
     config["review_feedback_rounds"] = 0
     task: TaskSpec = make_task(evidence=EVIDENCE)
+    findings = [
+        {"severity": "minor", "file": "done.txt", "line": 1, "note": "no newline"},
+        {
+            "severity": "severe",
+            "file": "done.txt",
+            "line": 2,
+            "note": "drops TOKEN",
+            "origin": "regression",
+        },
+        {
+            "severity": "minor",
+            "file": "done.txt",
+            "line": 3,
+            "note": "bad spelling",
+            "origin": "pre-existing",
+        },
+        {
+            "severity": "minor",
+            "file": "done.txt",
+            "line": 4,
+            "note": "indentation",
+            "origin": "unknown",
+        },
+        {
+            "severity": "severe",
+            "file": "done.txt",
+            "line": 5,
+            "note": "invalid result",
+            "origin": ["regression"],
+        },
+    ]
     adapter = ScriptedPiAdapter(
         {
             "implement": PiScript(files=[("done.txt", "ok\n")]),
             "review": PiScript(
                 final_text=verdict_text(
                     "concerns",
-                    [{"severity": "minor", "file": "done.txt", "line": 1, "note": "no newline"}],
+                    findings,
                     evidence_checks=[{"name": "shots", "meets_criteria": True}],
                 )
             ),
@@ -842,6 +888,49 @@ async def test_evidence_and_review_flow(
         e["payload"]["stage"] for e in ledger.events(run.run_id) if e["type"] == "stage_start"
     ]
     assert stage_events[:3] == ["implement", "review", "merge"]
+    assert (
+        outcome.verdict["findings"] == events["review_verdict"]["payload"]["findings"] == findings
+    )
+
+    body = pr_body(
+        task,
+        run.run_id,
+        outcome.verdict,
+        outcome.verify_results,
+        outcome.evidence_results,
+        outcome.cost_usd,
+    )
+    report_data = build_report(ledger, data_dir, 86400, config=config)
+    (entry,) = report_data["awaiting"]
+    entry["fragment"] = None  # Exercise the report's own rendering, not the summary.
+    report = render_report(report_data, "24h")
+    packet_lines = packet._review(
+        ledger, run.run_id, data_dir, lambda value: str(value).replace("TOKEN", "[hidden]")
+    )
+    output = StringIO()
+    monkeypatch.setattr(commands, "console", Console(file=output, width=120))
+    commands._print_outcome(outcome, task, data_dir)
+
+    expected_rows = [
+        ("minor", "done.txt:1", "no newline"),
+        ("severe, regression", "done.txt:2", "drops TOKEN"),
+        ("minor, pre-existing", "done.txt:3", "bad spelling"),
+        ("minor", "done.txt:4", "indentation"),
+        ("severe", "done.txt:5", "invalid result"),
+    ]
+    for name, lines in {
+        "summary": summary.splitlines(),
+        "PR body": body.splitlines(),
+        "report": report.splitlines(),
+        "packet": packet_lines,
+        "CLI": output.getvalue().splitlines(),
+    }.items():
+        prefix, separator = ("    ", " ") if name == "CLI" else ("- ", " — ")
+        assert [line for line in lines if line.startswith(prefix + "[")] == [
+            f"{prefix}[{label}] {location}{separator}"
+            + (note.replace("TOKEN", "[hidden]") if name == "packet" else note)
+            for label, location, note in expected_rows
+        ], name
 
 
 async def test_failed_evidence_forces_uncertain_but_review_still_runs(

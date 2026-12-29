@@ -40,6 +40,7 @@ helmraiser work
          evidence    evidence commands → $HELMRAISER_EVIDENCE_DIR, diff.patch
          review      different model, read-only tools, no context files,
                      at least `review_min_minutes` session time
+                     checks for lost base behaviour and marks finding origin
                      → pass | concerns | uncertain (review.md)
          [feedback]  within the configured round limit, ordinary feedback needs a parsed
                      review with findings and at least one trigger: a severe finding,

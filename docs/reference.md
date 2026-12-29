@@ -2567,6 +2567,15 @@ or a failed evidence step forces `uncertain`. The last `json` block in the revie
 counts without its closing fence if the JSON is complete, and a cut-off one is malformed even when an
 earlier block was whole.
 
+When the diff moves, replaces or removes code, the reviewer is asked to read the old code
+and its callers, list the behaviour they relied on, and check where the new code preserves
+it. A change or loss the task did not ask for is a finding. The reviewer marks each finding
+with an `origin`: `regression` if the base did not have the defect, or `pre-existing` if it
+already did. This is the reviewer's own claim; Helmraiser does not check it, and it does not
+affect verdicts, fix rounds or approvals. Text finding labels include recognized marks, for
+example `[severe, regression]` or `[minor, pre-existing]`. Fix prompts put the mark after the
+location, for example `file:line (regression): note`.
+
 Before policy is decided, a parsed review with findings ordinarily triggers a
 fix/verify/evidence/review round only if there is a severe finding, an `uncertain` or forced
 verdict, or an explicitly unmet evidence check. The first fallback round for a pool run can
@@ -3826,8 +3835,10 @@ regardless of run status. All three fields are always present.
 latest rework: `{result, step, error, at}`, with `result` `merged`, `failed` or `blocked`
 (`step` and `error` are null when merged), otherwise null. Text:
 `last_land: merged (<at>)` or `last_land: failed at sync: <error> (<at>)`.
-`review` is the run's last `review_verdict` event as `{verdict, findings}` (findings as the
-reviewer recorded them, `[]` when none), or null before a review; it is JSON only.
+`review` is the run's last `review_verdict` event as `{verdict, findings}` (`[]` for findings
+when none), or null before a review; it is JSON only. Findings may include `origin`. JSON
+preserves findings as the reviewer recorded them, and a missing or unrecognized `origin`
+does not change behaviour.
 `warnings` explains unknown values. An unreadable task snapshot leaves the time and
 iteration limits null, but the cost safety threshold is still known. An unreadable or
 invalid global config leaves all limits null. Neither erases a recorded cost estimate;

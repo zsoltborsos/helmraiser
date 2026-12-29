@@ -39,6 +39,7 @@ def test_json_read_only(tmp_path, monkeypatch):
             "remote_hosts",
             "failures",
             "cost",
+            "estimates",
             "latency",
             "scouts",
             "triage",
@@ -46,6 +47,18 @@ def test_json_read_only(tmp_path, monkeypatch):
             "weekly",
         }
         assert data["runs"]["overall"]["landed"] == 0
+        assert data["estimates"] == {
+            "overall": {
+                "runs": 0,
+                "estimated_usd": 0.0,
+                "cost_usd": 0.0,
+                "cost_to_estimate": {"median": None, "p90": None},
+                "over_estimate": 0,
+            },
+            "by_size": {},
+            "by_source": {},
+            "not_recorded": 0,
+        }
         assert data["window"]["since"] == ("all" if "all" in args else "7d")
         if "--project" in args:
             assert data["window"]["project"] == str((tmp_path / "missing").resolve())

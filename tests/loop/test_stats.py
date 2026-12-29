@@ -127,6 +127,7 @@ def test_empty(ledger):
         "remote_hosts",
         "failures",
         "cost",
+        "estimates",
         "latency",
         "scouts",
         "triage",
@@ -137,6 +138,18 @@ def test_empty(ledger):
     assert data["quality"]["rework_rate"] is None
     assert data["quality"]["scope_request_rate"] is None
     assert data["cost"]["per_landed_usd"] is None
+    assert data["estimates"] == {
+        "overall": {
+            "runs": 0,
+            "estimated_usd": 0.0,
+            "cost_usd": 0.0,
+            "cost_to_estimate": {"median": None, "p90": None},
+            "over_estimate": 0,
+        },
+        "by_size": {},
+        "by_source": {},
+        "not_recorded": 0,
+    }
     assert data["latency"]["active_minutes"] == {"median": None, "p90": None}
     assert data["triage"] == []
     assert len(data["weekly"]) == 2

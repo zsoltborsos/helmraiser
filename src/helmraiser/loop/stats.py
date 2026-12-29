@@ -11,6 +11,7 @@ from typing import Any, NamedTuple, TypedDict
 
 from helmraiser.config import load_config
 from helmraiser.ledger.db import Ledger, pair_loser
+from helmraiser.loop.budget import recorded_run_estimate
 from helmraiser.loop.reworks import REWORK_TRIPWIRE, coordinator_reworks, is_rebase_only
 from helmraiser.loop.scout import (
     DROP_CLASSES,
@@ -381,6 +382,43 @@ def _triage_summary(
     for summary in by_project.values():
         summary["agreement_rate"] = _rate(summary["agreed"], summary["decided"])
     return [by_project[proj] for proj in sorted(by_project)]
+
+
+def _estimates_summary(
+    runs: list[dict[str, Any]], events: dict[str, list[dict[str, Any]]]
+) -> dict[str, Any]:
+    def row(samples: list[tuple[float, float]]) -> dict[str, Any]:
+        return {
+            "runs": len(samples),
+            "estimated_usd": sum((estimate for estimate, _ in samples), 0.0),
+            "cost_usd": sum((cost for _, cost in samples), 0.0),
+            "cost_to_estimate": _distribution(
+                [cost / estimate for estimate, cost in samples if estimate]
+            ),
+            "over_estimate": sum(cost > estimate for estimate, cost in samples),
+        }
+
+    overall: list[tuple[float, float]] = []
+    by_size: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    by_source: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    not_recorded = 0
+    for run in runs:
+        if run["status"] != "landed":
+            continue
+        estimate = recorded_run_estimate(events[run["run_id"]])
+        if estimate is None:
+            not_recorded += 1
+            continue
+        sample = (estimate.cost_usd, run["cost_usd"])
+        overall.append(sample)
+        by_size[estimate.size if estimate.size is not None else "none"].append(sample)
+        by_source[estimate.source].append(sample)
+    return {
+        "overall": row(overall),
+        "by_size": {size: row(by_size[size]) for size in sorted(by_size)},
+        "by_source": {source: row(by_source[source]) for source in sorted(by_source)},
+        "not_recorded": not_recorded,
+    }
 
 
 def build_stats(
@@ -789,6 +827,7 @@ def build_stats(
             "per_landed_usd": total / counts["landed"] if counts["landed"] else None,
             "pair_rejected_usd": rejected_cost,
         },
+        "estimates": _estimates_summary(runs, events),
         "latency": {
             "active_minutes": _distribution(active),
             "approval_wait_minutes": {k: _distribution(v) for k, v in waits.items()},

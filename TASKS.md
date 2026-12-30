@@ -73,17 +73,6 @@ many parallel PR runs needed a rebase rework for most of its landings.
 week from 2026-12-07, then one of these is decided: batching several approved PRs into one CI run, skipping
 CI for docs-only base moves, or path leases at dispatch.
 
-### T-84 Run one test on a run's base and head
-- Status: doing
-- Updated: 2026-12-29
-- Summary: One command answers whether a failing test, or a review finding, is new in a run.
-
-**Evidence:** `preflight` tests only the primary checkout's commit, so a reviewing session made six
-copies of the tree by hand for one run.
-
-**Acceptance:** a read-only command runs a chosen test file or command on a run's base and on its
-head, in the sandbox, and shows both results, also as `--json`.
-
 ## Runs and the widget
 
 ### T-11 Steer live runs (`steer-live-runs`)

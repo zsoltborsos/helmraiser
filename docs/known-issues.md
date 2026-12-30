@@ -510,3 +510,15 @@ element after a quoted attribute that spans lines (`<Icon title="one⏎two" src=
 used as the divisor after `++` or `--` (`i++ / require("./scale").value`). Later imports in the file are still found.
 Compared with the TypeScript compiler on 29,337 imports in 6,203 files, nothing was missed or made up, so it was accepted at
 landing (c2f33d4) instead of adding more special cases to the scanner.
+
+## KI-37 — Checks started from a Git hook can write to the caller's index
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-30
+- **Updated:** 2026-12-30
+- **Summary:** if a check is started from inside a Git hook, it can put the wrong files into the commit being made.
+
+Git gives a hook `GIT_DIR` and `GIT_INDEX_FILE`, and `git worktree add` then works on the caller's index. Reproduced with
+`probe` in a `pre-commit` hook: the commit got the files of the checked commit. `probe` and `preflight` drop those variables
+since T-84 (`clean_check_environment` in `cli/preflight_commands.py`). `intake --check` and scout preparation use the same
+check without that step; this was read in the code, not reproduced. Neither is meant to run from a hook.

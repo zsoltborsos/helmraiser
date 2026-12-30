@@ -1,6 +1,6 @@
 # Helmraiser — Current State
 <!-- state-files: 1 -->
-As of: 2026-12-29 (main @ e65a4ab)
+As of: 2026-12-30 (main @ 50f8cf3)
 
 What is built and true now. Planned work is in [TASKS.md](TASKS.md), bugs in
 [docs/known-issues.md](docs/known-issues.md), and designs and measurements in
@@ -205,7 +205,11 @@ approval, `show` reports `approved_over_severe`, and `stats` counts approvals ov
 findings with and without a note, including those made before this rule (24 in the 30 days to
 2026-12-18, 18 without a note).
 
-Preflight checks (`preflight`, `intake --check`, scout preparation) take a per-project lock and
+`helmraiser probe <run>` (`cli/probe_commands.py`, `loop/probe.py`) runs the same commands on a run's
+recorded base and head through two preflight checks and labels each `passes`, `regression`,
+`fixed`, `fails_on_both` or `unknown`; `--file` puts a test file on both sides.
+
+Preflight checks (`preflight`, `intake --check`, scout preparation, `probe`) take a per-project lock and
 then a machine-wide cap, `max_preflight_checks` (default 2); the worker counts each running
 check as one slot. A waiting check prints who it waits for (project, task, start time), also in
 `--json`, and `--no-wait` exits 4 with that notice instead of waiting.

@@ -3453,6 +3453,29 @@ class TestDraftCommands:
         }
         assert signal.getsignal(signal.SIGTERM) == previous
 
+    def test_auto_queue_cli_rejects_parent_data_dir_before_opening_ledger(
+        self, tmp_path, tmp_project, monkeypatch
+    ):
+        default = tmp_path / "default"
+        alternate = tmp_path / "alternate"
+        monkeypatch.setenv("HELMRAISER_DATA_DIR", str(default))
+        with Ledger(default / "helmraiser.db") as ledger:
+            task_id = seed_draft(ledger, tmp_project)
+            before = ledger.get_task(task_id)
+        open_ledger = Mock(wraps=Ledger)
+        monkeypatch.setattr(scout_commands, "Ledger", open_ledger)
+
+        result = runner.invoke(
+            app, ["drafts", "--data-dir", str(alternate), "auto-queue", str(tmp_project), "--json"]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert json.loads(result.stdout) == {"error": "put --data-dir after drafts auto-queue"}
+        open_ledger.assert_not_called()
+        assert not alternate.exists()
+        with Ledger(default / "helmraiser.db", read_only=True) as ledger:
+            assert ledger.get_task(task_id) == before
+
     def test_auto_queue_cli_errors_exit_one(self, tmp_path, tmp_project):
         invalid = tmp_path / "missing"
         result = run_drafts_auto_queue(invalid, tmp_path / "data", "--json")

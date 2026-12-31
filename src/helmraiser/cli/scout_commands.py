@@ -280,11 +280,18 @@ def drafts_list(
 
 @drafts_app.command("auto-queue")
 def drafts_auto_queue(
+    ctx: typer.Context,
     repo: Path = typer.Argument(..., help="Repository whose waiting drafts to consider"),
     as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
 ) -> None:
     """Consider waiting scout drafts and automatically queue at most one."""
+    if ctx.parent is not None and ctx.parent.params.get("data_dir") is not None:
+        _fail(
+            "put --data-dir after drafts auto-queue",
+            as_json=as_json or bool(ctx.parent.params.get("as_json")),
+        )
+
     from helmraiser.loop.preflight import interrupt_on_sigterm
     from helmraiser.loop.scout_auto import auto_queue_waiting_drafts
 

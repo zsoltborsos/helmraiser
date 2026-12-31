@@ -1239,7 +1239,8 @@ contention records that reason for its written drafts.
 `--json` returns `{project, reason, results}`: the repository root, the pass-level reason or
 `null`, and `{task_id, queued, reason}` for each draft reached. Text prints one line per result,
 the pass-level reason, or `No scout draft is waiting for automatic queueing.` Refusals exit 0;
-errors such as an invalid repository exit 1.
+errors such as an invalid repository exit 1. Put `--data-dir` after `auto-queue`; placing it on
+the `drafts` group is an error and opens no ledger.
 
 Use `helmraiser drafts [--project P] [--all] [--json]` (or `drafts list`) to list project, ID, title, size, source,
 age, kind, and the human preflight summary. Only scout drafts are listed by default;
@@ -1321,9 +1322,11 @@ exits 0. JSON gives `session_id`, `outcome`, `cost_usd`, and `counts` for `queue
 and `drop`; a skip has a null session ID, zero cost and counts, and `outcome: "skipped"`.
 Human output shows the same totals. A failed session exits 1. Manual triage never queues a draft.
 
-Draft commands and the scout report do not show individual triage judgments or reasons.
-Scout output does not show them directly; see the [automatic queueing output](#automatic-queueing-of-proved-drafts)
-for what opted-in projects can infer.
+Draft commands and the scout report do not print individual triage judgments or reasons.
+However, every task ID returned by `drafts auto-queue` identifies a draft selected for its
+`queue` verdict, even if a factual gate then refuses it. The result gives the reason for the
+automatic queueing outcome, not triage's reason. See the [automatic queueing output](#automatic-queueing-of-proved-drafts)
+for what opted-in projects can infer from `scout` output.
 
 ### Idle-time maintenance
 

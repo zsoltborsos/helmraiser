@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
+import stat
 import subprocess
+from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
+from hashlib import sha256
 from math import isfinite
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from time import time
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
 
 from helmraiser.config import load_config, scout_auto_queue_enabled
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
@@ -488,8 +492,29 @@ def _subscription_check(ledger: Ledger, config: dict[str, Any], spec: TaskSpec) 
         raise _Ineligible("task cannot start under enforced subscription caps")
 
 
+class _ProofRefusal(TypedDict):
+    base_commit: str
+    draft_sha256: str
+    reason: str
+    checked_at: float
+    incomplete: bool
+
+
+@dataclass
+class _ProofAttempt:
+    identity: tuple[str, str] | None = None
+    incomplete: bool = False
+
+
 def _queue_one(
-    repo: Path, ledger: Ledger, data_dir: Path, task_id: str, scout_id: str, session_id: str
+    repo: Path,
+    ledger: Ledger,
+    data_dir: Path,
+    task_id: str,
+    scout_id: str,
+    session_id: str,
+    attempt: _ProofAttempt,
+    remembered: _ProofRefusal | None,
 ) -> None:
     config = _fresh_config()
     settings = _project_check(repo, ledger, config)
@@ -525,7 +550,17 @@ def _queue_one(
         raise _Ineligible("base moved before the acceptance check")
     # No cheap factual refusal depends on what the judge said.
     _triage_check(ledger, draft, scout_id, session_id)
+    digest = sha256(draft.text.encode("utf-8")).hexdigest()
+    if (
+        remembered is not None
+        and remembered["base_commit"] == base
+        and remembered["draft_sha256"] == digest
+        and (not remembered["incomplete"] or 0 <= time() - remembered["checked_at"] < 86_400)
+    ):
+        raise _Ineligible(remembered["reason"])
+    attempt.identity = base, digest
     checked = check_acceptance(prepared.spec, config=config, data_dir=data_dir)
+    attempt.incomplete = checked.get("error") is not None
     if _base_commit(prepared.spec) != base:
         raise _Ineligible("base moved during the acceptance check")
     _proof_check(checked, steps, indexes, base)
@@ -583,48 +618,184 @@ class AutoQueueResult(TypedDict):
     reason: str
 
 
-def auto_queue_drafts(
-    repo: Path, ledger: Ledger, data_dir: Path, outcome: ScoutOutcome, session_id: str
-) -> list[AutoQueueResult]:
-    """Consider only this scout's drafts, in the order they were written."""
-    results: list[AutoQueueResult] = []
-    for task_id in outcome.written_task_ids:
+class _AutoQueueRecord(AutoQueueResult):
+    proof_refusal: NotRequired[_ProofRefusal]
+
+
+def _record_path(data_dir: Path, scout_id: str) -> Path | None:
+    if scout_id in ("", ".", "..") or "\0" in scout_id or Path(scout_id).name != scout_id:
+        return None
+    return RunDir(scout_id, data_dir).path / "auto-queue.json"
+
+
+def _utf8_string(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _valid_proof_refusal(memo: object) -> bool:
+    if not isinstance(memo, dict):
+        return False
+    base, digest, stamp = memo.get("base_commit"), memo.get("draft_sha256"), memo.get("checked_at")
+    if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
+        return False
+    try:
+        if not isfinite(stamp) or stamp < 0:
+            return False
+    except OverflowError:
+        return False
+    return (
+        isinstance(base, str)
+        and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base) is not None
+        and isinstance(digest, str)
+        and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+        and _utf8_string(memo.get("reason"))
+        and isinstance(memo.get("incomplete"), bool)
+    )
+
+
+def read_auto_queue_record(data_dir: Path, scout_id: str) -> list[_AutoQueueRecord]:
+    record = _record_path(data_dir, scout_id)
+    if record is None:
+        return []
+    try:
+        if record.parent.is_symlink() or not stat.S_ISREG(record.lstat().st_mode):
+            return []
+        items = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return []
+    if not isinstance(items, list):
+        return []
+    rows = []
+    for item in items:
+        if (
+            not isinstance(item, dict)
+            or not _utf8_string(item.get("task_id"))
+            or not isinstance(item.get("queued"), bool)
+            or not _utf8_string(item.get("reason"))
+        ):
+            continue
+        if not _valid_proof_refusal(item.get("proof_refusal")):
+            item.pop("proof_refusal", None)
+        rows.append(cast(_AutoQueueRecord, item))
+    return rows
+
+
+def _merge_auto_queue_record(
+    data_dir: Path, scout_id: str, updates: list[_AutoQueueRecord]
+) -> None:
+    record = _record_path(data_dir, scout_id)
+    if record is None:
+        return
+    # A busy scout can still record its refusals while the project pass checks a draft.
+    with suppress(OSError, ValueError, RecursionError, KeyboardInterrupt):
+        fd = os.open(record.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        temp_path = None
         try:
-            _queue_one(repo, ledger, data_dir, task_id, outcome.scout_id, session_id)
-        except KeyboardInterrupt as exc:
-            queued = isinstance(exc, _QueuedBeforeInterrupt)
-            results.append(
-                {
-                    "task_id": task_id,
-                    "queued": queued,
-                    "reason": "queued" if queued else "automatic queueing interrupted",
-                }
-            )
-            break
-        except _Ineligible as exc:
-            results.append({"task_id": task_id, "queued": False, "reason": str(exc)})
-        except Exception:
-            # A failed check or save must never change the scout/triage outcome or leak output.
-            results.append(
-                {
-                    "task_id": task_id,
-                    "queued": False,
-                    "reason": "could not complete automatic queueing",
-                }
-            )
-        else:
-            results.append({"task_id": task_id, "queued": True, "reason": "queued"})
-    if results:
-        record = RunDir(outcome.scout_id, data_dir).path / "auto-queue.json"
-        with suppress(OSError, KeyboardInterrupt):
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            rows = read_auto_queue_record(data_dir, scout_id)
+            positions: dict[str, int] = {}
+            for i, row in enumerate(rows):
+                positions.setdefault(row["task_id"], i)
+            for update in updates:
+                i = positions.setdefault(update["task_id"], len(rows))
+                if i == len(rows):
+                    rows.append(update)
+                else:
+                    rows[i].update(update)
+                if update["queued"]:
+                    rows[i].pop("proof_refusal", None)
             with NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
                 prefix=".auto-queue-",
                 dir=record.parent,
-                delete_on_close=False,
+                delete=False,
             ) as temp:
-                json.dump(results, temp)
-                temp.close()
-                Path(temp.name).replace(record)
+                temp_path = Path(temp.name)
+                json.dump(rows, temp)
+            temp_path.replace(record)
+            temp_path = None
+        finally:
+            try:
+                if temp_path is not None:
+                    temp_path.unlink(missing_ok=True)
+            finally:
+                os.close(fd)
+
+
+def _consider_drafts(
+    repo: Path,
+    ledger: Ledger,
+    data_dir: Path,
+    drafts: Iterable[tuple[str, str, str]],
+) -> list[AutoQueueResult]:
+    results: list[AutoQueueResult] = []
+    updates: dict[str, list[_AutoQueueRecord]] = {}
+    records: dict[str, dict[str, _ProofRefusal | None]] = {}
+    try:
+        for task_id, scout_id, session_id in drafts:
+            attempt = _ProofAttempt()
+            queued = interrupted = False
+            try:
+                if scout_id not in records:
+                    memos = records[scout_id] = {}
+                    for row in read_auto_queue_record(data_dir, scout_id):
+                        memos.setdefault(row["task_id"], row.get("proof_refusal"))
+                _queue_one(
+                    repo,
+                    ledger,
+                    data_dir,
+                    task_id,
+                    scout_id,
+                    session_id,
+                    attempt,
+                    records[scout_id].get(task_id),
+                )
+            except KeyboardInterrupt as exc:
+                interrupted = attempt.incomplete = True
+                queued = isinstance(exc, _QueuedBeforeInterrupt)
+                reason = "queued" if queued else "automatic queueing interrupted"
+            except _Ineligible as exc:
+                reason = str(exc)
+            except Exception:
+                # Never change the scout/triage outcome or leak output from a failed check.
+                attempt.incomplete = True
+                reason = "could not complete automatic queueing"
+            else:
+                queued = True
+                reason = "queued"
+            results.append({"task_id": task_id, "queued": queued, "reason": reason})
+            update: _AutoQueueRecord = {"task_id": task_id, "queued": queued, "reason": reason}
+            if not queued and attempt.identity is not None:
+                base, digest = attempt.identity
+                update["proof_refusal"] = {
+                    "base_commit": base,
+                    "draft_sha256": digest,
+                    "reason": reason,
+                    "checked_at": time(),
+                    "incomplete": attempt.incomplete,
+                }
+            updates.setdefault(scout_id, []).append(update)
+            if interrupted:
+                break
+    except KeyboardInterrupt:
+        if not results:
+            raise
+    finally:
+        for scout_id, rows in updates.items():
+            _merge_auto_queue_record(data_dir, scout_id, rows)
     return results
+
+
+def auto_queue_drafts(
+    repo: Path, ledger: Ledger, data_dir: Path, outcome: ScoutOutcome, session_id: str
+) -> list[AutoQueueResult]:
+    """Consider only this scout's drafts, in the order they were written."""
+    drafts = ((task_id, outcome.scout_id, session_id) for task_id in outcome.written_task_ids)
+    return _consider_drafts(repo, ledger, data_dir, drafts)

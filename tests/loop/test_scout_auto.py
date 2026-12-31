@@ -3,6 +3,7 @@ import json
 import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -99,6 +100,13 @@ class Case:
     def row(self):
         return self.ledger.get_task(self.task_id)
 
+    @property
+    def record(self):
+        return RunDir(self.scout, self.data_dir).path / "auto-queue.json"
+
+    def saved_results(self):
+        return json.loads(self.record.read_text(encoding="utf-8"))
+
     def new_draft(self, slug, lens="tests"):
         test = lens != "docs"
         path = self.repo / "drafts" / f"{slug}.md"
@@ -137,7 +145,7 @@ class Case:
         path.write_text(text)
         self.ledger.upsert_task(parse_task(text, path, self.config), text)
 
-    def start_session(self, *, session=None, outcome="succeeded"):
+    def start_session(self, *, session=None, outcome="succeeded", started_at=NOW - 1):
         self.ledger.create_triage_session(
             {
                 "id": session or self.session,
@@ -145,7 +153,7 @@ class Case:
                 "project": str(self.repo),
                 "model": "p/review",
                 "outcome": outcome,
-                "started_at": NOW - 1,
+                "started_at": started_at,
             }
         )
 
@@ -941,6 +949,95 @@ def test_rechecks_before_save(eligible_draft, monkeypatch, scenario, reason):
     assert c.auto_queue() == [{"task_id": c.task_id, "queued": False, "reason": reason}]
     assert c.checks == ["HEAD"]
     assert (c.path.read_bytes(), c.row) == (owner_version or before)
+    (row,) = c.saved_results()
+    assert row["proof_refusal"] == {
+        "base_commit": c.commit,
+        "draft_sha256": sha256(before[0]).hexdigest(),
+        "reason": reason,
+        "checked_at": NOW,
+        "incomplete": False,
+    }
+
+
+@pytest.mark.parametrize("change", ["base", "draft"])
+def test_completed_proof_refusal_is_reused_until_inputs_change(eligible_draft, monkeypatch, change):
+    c = eligible_draft
+    calls = []
+    check = scout_auto.check_acceptance
+
+    def count_check(*args, **kwargs):
+        calls.append(True)
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(scout_auto, "check_acceptance", count_check)
+    c.command_results["mutant"] = {"output": "private check error"}
+    reason = "acceptance check did not pass"
+    first = assert_refused(c, reason, checks=("HEAD",))
+    (saved,) = c.saved_results()
+    assert saved["proof_refusal"]["incomplete"] is False
+
+    c.settings["projects"] = []
+    cheap = assert_refused(c, "project is not enabled", checks=("HEAD",))
+    assert c.saved_results() == [{**saved, **cheap}]
+    c.settings["projects"] = [str(c.repo)]
+    monkeypatch.setattr(scout_auto, "time", lambda: NOW + 2 * 86_400)
+    assert assert_refused(c, reason, checks=("HEAD",)) == first
+    assert c.saved_results() == [saved]
+    assert len(calls) == 1
+
+    if change == "base":
+        c.commit_change(CITED)
+    else:
+        c.clock.now = NOW
+        c.amend(title="False picture: revised")
+        c.session = "after-edit"
+        c.start_session(started_at=NOW + 1)
+        c.vote()
+    c.command_results.clear()
+    assert c.auto_queue() == [{"task_id": c.task_id, "queued": True, "reason": "queued"}]
+    assert len(calls) == 2
+    assert c.saved_results() == [{"task_id": c.task_id, "queued": True, "reason": "queued"}]
+
+
+@pytest.mark.parametrize("error", ["returned", "raised"])
+def test_incomplete_proof_refusal_expires_after_one_day(eligible_draft, monkeypatch, error):
+    c = eligible_draft
+    c.clock.now = NOW
+    monkeypatch.setattr(scout_auto, "time", lambda: c.clock.now)
+    calls = []
+
+    def unfinished(*args, **kwargs):
+        calls.append(c.clock.now)
+        if error == "raised":
+            raise RuntimeError("private check error")
+        return {"error": "private check error"}
+
+    monkeypatch.setattr(scout_auto, "check_acceptance", unfinished)
+    reason = (
+        "acceptance check did not pass"
+        if error == "returned"
+        else "could not complete automatic queueing"
+    )
+    first = assert_refused(c, reason)
+    (saved,) = c.saved_results()
+    assert saved == {
+        **first,
+        "proof_refusal": {
+            "base_commit": c.commit,
+            "draft_sha256": sha256(c.path.read_bytes()).hexdigest(),
+            "reason": reason,
+            "checked_at": NOW,
+            "incomplete": True,
+        },
+    }
+    c.clock.now = NOW + 86_400 - 1
+    assert assert_refused(c, reason) == first
+    assert calls == [NOW]
+    assert c.saved_results() == [saved]
+    c.clock.now += 1
+    assert assert_refused(c, reason) == first
+    assert calls == [NOW, NOW + 86_400]
+    assert c.saved_results()[0]["proof_refusal"]["checked_at"] == NOW + 86_400
 
 
 @pytest.mark.parametrize(
@@ -989,8 +1086,14 @@ def test_drafts_in_written_order(eligible_draft, monkeypatch, scenario):
     else:
         assert results[1:] == [{"task_id": last, "queued": True, "reason": "queued"}]
         assert c.ledger.get_task(last)["status"] == "queued"
-    record = RunDir(c.scout, c.data_dir).path / "auto-queue.json"
-    assert json.loads(record.read_text(encoding="utf-8")) == results
+    saved = c.saved_results()
+    assert [
+        {key: value for key, value in row.items() if key != "proof_refusal"} for row in saved
+    ] == results
+    if scenario in {"interrupted", "check-error"}:
+        assert saved[0]["proof_refusal"]["incomplete"] is True
+    else:
+        assert "proof_refusal" not in saved[0]
 
 
 def test_auto_queue_record_write_error_keeps_results(eligible_draft, monkeypatch):

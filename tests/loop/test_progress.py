@@ -9,8 +9,9 @@ import pytest
 
 from helmraiser.ledger.db import Ledger
 from helmraiser.ledger.rundir import RunDir
-from helmraiser.loop import progress
+from helmraiser.loop import progress, structure_note
 from helmraiser.loop.progress import ProgressProjectError, _goal, build_progress, render_progress
+from helmraiser.loop.verify import VerifyResult
 from helmraiser.task.loader import parse_task
 from helmraiser.utils.markdown import serialize_frontmatter
 
@@ -1169,6 +1170,83 @@ def test_progress_diff_stats(ledger: Ledger, tmp_project: Path) -> None:
         1,
     )
     assert data["landed"][0]["source"] == "manual"
+
+
+@pytest.mark.parametrize("moved_base", [False, True], ids=["direct", "moved-base"])
+def test_progress_discarded_review_fix(ledger: Ledger, tmp_project: Path, moved_base: bool) -> None:
+    map_dir = tmp_project / "docs/architecture"
+    map_dir.mkdir(parents=True)
+    (map_dir / "map.toml").write_text(
+        '[parts.work]\nname = "Work"\nsummary = "Fixture"\nat = [0, 0, 1]\n'
+        'files = ["accepted.py", "discarded_one.py", "discarded_two.py"]\n'
+    )
+    base = _commit_at(tmp_project, "Base", OLD, amend=True)
+    _git(tmp_project, "checkout", "-b", "reviewed")
+    (tmp_project / "accepted.py").write_text("pass\n")
+    reviewed = _commit_at(tmp_project, "Reviewed change", NOW - 5)
+    (tmp_project / "discarded_one.py").write_text("pass\n")
+    fix_one = _commit_at(tmp_project, "First failed review fix", NOW - 4)
+    (tmp_project / "discarded_two.py").write_text("pass\n")
+    fix_two = _commit_at(tmp_project, "Second failed review fix", NOW - 3)
+    _git(tmp_project, "reset", "--hard", reviewed)
+    _git(tmp_project, "checkout", "main")
+    if moved_base:
+        (tmp_project / "coordinator.txt").write_text("Independent change\n")
+        coordinator = _commit_at(tmp_project, "Coordinator change", NOW - 2)
+        _git(tmp_project, "cherry-pick", reviewed, GIT_COMMITTER_DATE=f"@{int(NOW - 1)} +0000")
+        head = _git(tmp_project, "rev-parse", "HEAD")
+        assert head != reviewed
+        other_commits = [coordinator]
+    else:
+        _git(tmp_project, "merge", "--ff-only", "reviewed")
+        head = reviewed
+        other_commits = []
+
+    task = _seed_task(ledger, tmp_project, "work", status="landed")
+    run = _seed_run(
+        ledger, tmp_project, "run", task, base_commit=base, head_commit=head, ended_at=NOW
+    )
+    failed = [VerifyResult("full-suite", False, 1, 0.1, "A test failed").as_dict()]
+    for n, commit in enumerate((reviewed, fix_one, fix_two), start=1):
+        if n == 2:
+            ledger.append_event(run, "helmraiser", "review_feedback", {"round": 1})
+        passed = n == 1
+        results = [VerifyResult("full-suite", True, 0, 0.1, "").as_dict()] if passed else failed
+        ledger.start_iteration(run, n, "session", "test/implement")
+        ledger.append_event(
+            run, "helmraiser", "verify_result", {"n": n, "passed": passed, "results": results}
+        )
+        ledger.finish_iteration(
+            run, n, agent_ok=True, commit_sha=commit, verify_passed=passed, verify_results=results
+        )
+        if n == 1:
+            ledger.append_event(run, "helmraiser", "review_verdict", {"verdict": "concerns"})
+    diagnostics = {"round": 1, "reason": "verify_exhausted", "failed_steps": ["full-suite"]}
+    ledger.append_event(run, "helmraiser", "review_round_abandoned", diagnostics)
+
+    data = build_progress(ledger, tmp_project, now=NOW)
+    (row,) = data["landed"]
+    assert (row["files_changed"], row["insertions"], row["deletions"]) == (1, 1, 0)
+    assert row["structure"] == {
+        "files_added": [{"path": "accepted.py", "part": {"id": "work", "name": "Work"}}],
+        "files_removed": [],
+        "links_added": [],
+        "links_removed": [],
+        "dependencies_added": [],
+    }
+    eligible = structure_note._eligible_change(ledger, run)
+    assert eligible is not None
+    assert eligible.endpoints == (base, reviewed)
+    assert eligible.structure == row["structure"]
+    assert [commit["sha"] for commit in data["other_commits"]] == other_commits
+
+    assert [
+        (iteration["commit_sha"], iteration["verify_passed"], iteration["verify_results"])
+        for iteration in ledger.iterations(run)
+        if iteration["n"] > 1
+    ] == [(fix_one, 0, failed), (fix_two, 0, failed)]
+    (abandoned,) = ledger.events(run, types=("review_round_abandoned",))
+    assert abandoned["payload"] == diagnostics
 
 
 @pytest.mark.parametrize("base_updated", [False, True])

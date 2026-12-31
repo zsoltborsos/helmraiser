@@ -403,17 +403,49 @@ def _oid(value: object) -> str | None:
     return value.lower() if isinstance(value, str) and _OID.fullmatch(value) else None
 
 
+def _discarded_iteration_numbers(ledger: Ledger, run_id: str) -> set[int]:
+    """Find iterations whose commits were rolled back with an abandoned review round."""
+    open_round: int | None = None
+    pending: set[int] = set()
+    discarded: set[int] = set()
+    for event in ledger.events(
+        run_id,
+        types=("review_feedback", "verify_result", "review_verdict", "review_round_abandoned"),
+    ):
+        if event["source"] != "helmraiser":
+            continue
+        kind, payload = event["type"], event["payload"]
+        if kind == "review_feedback":
+            number = payload.get("round")
+            open_round = number if type(number) is int else None
+            pending.clear()
+        elif kind == "verify_result":
+            n = payload.get("n")
+            if type(n) is int:
+                # A retry can record verify again for the same iteration row.
+                discarded.discard(n)
+                if open_round is not None:
+                    pending.add(n)
+        elif kind == "review_round_abandoned":
+            number = payload.get("round")
+            if type(number) is int and number == open_round:
+                discarded.update(pending)
+                open_round = None
+                pending.clear()
+        elif kind == "review_verdict":
+            open_round = None
+            pending.clear()
+    return discarded
+
+
 def _last_iteration_commit(ledger: Ledger, run_id: str) -> str | None:
-    row = (
-        ledger._get_conn()
-        .execute(
-            "SELECT commit_sha FROM iterations WHERE run_id = ? AND commit_sha IS NOT NULL "
-            "ORDER BY n DESC LIMIT 1",
-            (run_id,),
-        )
-        .fetchone()
+    discarded = _discarded_iteration_numbers(ledger, run_id)
+    rows = ledger._get_conn().execute(
+        "SELECT n, commit_sha FROM iterations WHERE run_id = ? AND commit_sha IS NOT NULL "
+        "ORDER BY n DESC",
+        (run_id,),
     )
-    return _oid(row[0]) if row is not None else None
+    return next((_oid(sha) for n, sha in rows if n not in discarded), None)
 
 
 def _recorded_run_commits(ledger: Ledger, run: dict[str, Any]) -> _RunCommits:

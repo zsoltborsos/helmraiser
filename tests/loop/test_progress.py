@@ -805,6 +805,7 @@ def test_progress_partitions_automatic_queue_refusals(
     a = draft("a")
     older = draft("older")
     busy = draft("busy")
+    interrupted = draft("interrupted")
     retriaged = draft("retriaged")
     no_verdict = draft("no-verdict")
     boundary = draft("boundary")
@@ -825,6 +826,7 @@ def test_progress_partitions_automatic_queue_refusals(
     malformed = draft("malformed")
     weekly_limit = "weekly task limit reached (1 of 1)"
     pass_busy = "another automatic queueing pass is running"
+    interruption = "automatic queueing interrupted"
     scout("newer-end", NOW - 2).write_text(
         json.dumps(
             [
@@ -836,6 +838,7 @@ def test_progress_partitions_automatic_queue_refusals(
                 result(malformed, "\ud800"),
                 {**result(a, "Project is paused"), "proof_refusal": "malformed memo"},
                 result(busy, pass_busy),
+                result(interrupted, interruption),
                 result(dropped),
                 result(hand_queued),
                 {**result(queued), "queued": True},
@@ -859,7 +862,11 @@ def test_progress_partitions_automatic_queue_refusals(
     )
     if triaged:
         _record_scout_decisions(
-            ledger, tmp_project, "newer-end", {z: "queue", busy: "queue", a: "queue"}, at=NOW - 3
+            ledger,
+            tmp_project,
+            "newer-end",
+            dict.fromkeys([z, busy, interrupted, a], "queue"),
+            at=NOW - 3,
         )
         _record_scout_decisions(
             ledger,
@@ -897,6 +904,7 @@ def test_progress_partitions_automatic_queue_refusals(
     waiting = [
         {"task_id": z, "title": "Current title", "reason": weekly_limit},
         {"task_id": busy, "title": "busy", "reason": pass_busy},
+        {"task_id": interrupted, "title": "interrupted", "reason": interruption},
     ]
     left = [
         {"task_id": a, "title": "a", "reason": "Project is paused"},
@@ -907,7 +915,7 @@ def test_progress_partitions_automatic_queue_refusals(
     ]
     if not triaged:
         # Legacy records can have refusals even though the project has no triage verdicts.
-        left = [waiting[0], left[0], waiting[1], *left[1:]]
+        left = [waiting[0], left[0], *waiting[1:], *left[1:]]
         waiting = []
     live = build_progress(ledger, tmp_project, now=NOW)
     assert live["drafts"]["waiting_for_a_turn"] == waiting
@@ -922,7 +930,7 @@ def test_progress_partitions_automatic_queue_refusals(
     if triaged:
         assert (
             f"\nWaiting for its turn\n- Current title — {weekly_limit}\n- busy — {pass_busy}\n"
-            in text
+            f"- interrupted — {interruption}\n" in text
         )
         assert (
             "\nLeft for a person\n- boundary — Other refusal\n- a — Project is paused\n- older — Other refusal"
@@ -933,7 +941,7 @@ def test_progress_partitions_automatic_queue_refusals(
         assert (
             "\nLeft for a person\n- boundary — Other refusal\n"
             f"- Current title — {weekly_limit}\n- a — Project is paused\n- busy — {pass_busy}\n"
-            "- older — Other refusal\n" in text
+            f"- interrupted — {interruption}\n- older — Other refusal\n" in text
         )
 
     def no_record_read(path: Path, *args: Any, **kwargs: Any) -> str:

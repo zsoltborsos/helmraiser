@@ -522,3 +522,16 @@ Git gives a hook `GIT_DIR` and `GIT_INDEX_FILE`, and `git worktree add` then wor
 `probe` in a `pre-commit` hook: the commit got the files of the checked commit. `probe` and `preflight` drop those variables
 since T-84 (`clean_check_environment` in `cli/preflight_commands.py`). `intake --check` and scout preparation use the same
 check without that step; this was read in the code, not reproduced. Neither is meant to run from a hook.
+
+## KI-38 — A test of a paused queue failed once in a full suite
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-31
+- **Updated:** 2026-12-31
+- **Summary:** one test failed in one full run and not again, so a check can occasionally be refused for no real reason.
+
+`test_held_pr_foreground_failure_preserves_hold[paused-True]` (`tests/cli/test_work.py`) failed in the full-suite step of
+an `intake --check`, with other checks running on the machine. The next full suite on the same package code passed, and so
+did 63 runs of the test by itself, 60 of them in six parallel loops. The cause is not known: `intake --check` without
+`--json` shows only the end of the output, and the logs are deleted with the check. If it happens again, keep the assertion
+message: the test expects exit code 3 and "paused", and no `base_sync` line.

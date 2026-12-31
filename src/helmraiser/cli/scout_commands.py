@@ -293,14 +293,14 @@ def drafts_auto_queue(
         )
 
     from helmraiser.loop.preflight import interrupt_on_sigterm
-    from helmraiser.loop.scout_auto import auto_queue_waiting_drafts
+    from helmraiser.loop.scout_auto import AUTO_QUEUE_INTERRUPTED, auto_queue_waiting_drafts
 
     try:
         root = _git_root(repo)
         base = data_dir.expanduser() if data_dir is not None else default_data_dir()
         payload: AutoQueuePass = {
             "project": str(root),
-            "reason": "automatic queueing interrupted",
+            "reason": AUTO_QUEUE_INTERRUPTED,
             "results": [],
         }
         with (

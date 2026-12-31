@@ -65,6 +65,16 @@ _STALE = "draft files changed since the scout"
 _UNKNOWN_BASE = "could not verify files at the scout commit and current base"
 _CHANGED_DRAFT = "draft changed since triage started"
 _PASS_BUSY = "another automatic queueing pass is running"
+_SCOUTING_PAUSED = "project scouting is paused"
+_QUEUE_PAUSED = "queue is paused"
+_ACTIVE_EXPERIMENT = "an experiment is active"
+_UNFINISHED_TASK = "another automatic task is unfinished"
+_WEEKLY_TASK_LIMIT = "weekly task limit reached ("
+_WEEKLY_COST_LIMIT = "weekly run cost limit reached ("
+_WEEKLY_BAD_RUN_LIMIT = "weekly bad run limit reached ("
+_BASE_MOVED_BEFORE = "base moved before the acceptance check"
+_BASE_MOVED_DURING = "base moved during the acceptance check"
+AUTO_QUEUE_INTERRUPTED = "automatic queueing interrupted"
 _PROOF_FAILED = "acceptance check did not pass"
 _RETRY_SECONDS = 86_400
 
@@ -107,9 +117,9 @@ def _project_check(repo: Path, ledger: Ledger, config: dict[str, Any]) -> dict[s
     if repo not in configured_focus_projects(config):
         raise _Ineligible("project is not a focus project")
     if repo in configured_paused_projects(config):
-        raise _Ineligible("project scouting is paused")
+        raise _Ineligible(_SCOUTING_PAUSED)
     if ledger.is_paused() is not None:
-        raise _Ineligible("queue is paused")
+        raise _Ineligible(_QUEUE_PAUSED)
     notes = read_project_notes(repo)
     if notes is not None and not notes.truncated and _has_direction_heading(notes.text):
         return settings
@@ -393,7 +403,7 @@ def _ledger_check(ledger: Ledger, project: str, data_dir: Path, settings: dict[s
     oldest = now - WEEK_SECONDS
     with ledger.read_snapshot():
         if ledger.active_experiment() is not None:
-            raise _Ineligible("an experiment is active")
+            raise _Ineligible(_ACTIVE_EXPERIMENT)
         tasks = ledger.list_tasks(project=project)
         automatic_tasks: dict[str, set[float]] = {}
         for task in tasks:
@@ -407,7 +417,7 @@ def _ledger_check(ledger: Ledger, project: str, data_dir: Path, settings: dict[s
         }
         # A worker can mark a task running before it writes the run's snapshot.
         if not unfinished_task_ids.isdisjoint(automatic_tasks):
-            raise _Ineligible("another automatic task is unfinished")
+            raise _Ineligible(_UNFINISHED_TASK)
         runs = ledger.list_runs(project=project)
         automatic_runs = []
         for run in runs:
@@ -421,10 +431,10 @@ def _ledger_check(ledger: Ledger, project: str, data_dir: Path, settings: dict[s
                 continue
             if _record_automatic_queue(automatic_tasks, run["task_id"], frontmatter):
                 if not terminal:
-                    raise _Ineligible("another automatic task is unfinished")
+                    raise _Ineligible(_UNFINISHED_TASK)
                 automatic_runs.append(run_id)
         if not unfinished_task_ids.isdisjoint(automatic_tasks):
-            raise _Ineligible("another automatic task is unfinished")
+            raise _Ineligible(_UNFINISHED_TASK)
         marked_tasks = [task for task in tasks if task["task_id"] in automatic_tasks]
         weekly_tasks = set()
         for task in marked_tasks:
@@ -441,7 +451,7 @@ def _ledger_check(ledger: Ledger, project: str, data_dir: Path, settings: dict[s
                 weekly_tasks.add(task_id)
         limit = settings["max_per_week"]
         if len(weekly_tasks) >= limit:
-            raise _Ineligible(f"weekly task limit reached ({len(weekly_tasks)} of {limit})")
+            raise _Ineligible(f"{_WEEKLY_TASK_LIMIT}{len(weekly_tasks)} of {limit})")
         costs = [run["cost_usd"] for run in runs if run["task_id"] in weekly_tasks]
         if any(
             not isinstance(cost, (int, float)) or not 0 <= cost < float("inf") for cost in costs
@@ -452,12 +462,12 @@ def _ledger_check(ledger: Ledger, project: str, data_dir: Path, settings: dict[s
         cost_limit = Decimal(str(settings["max_cost_usd_per_week"]))
         if cost >= cost_limit:
             raise _Ineligible(
-                f"weekly run cost limit reached (${cost.normalize():f} of ${cost_limit.normalize():f})"
+                f"{_WEEKLY_COST_LIMIT}${cost.normalize():f} of ${cost_limit.normalize():f})"
             )
         bad = sum(_bad_run(ledger, run_id, oldest, now) for run_id in automatic_runs)
         limit = settings["max_bad_runs_per_week"]
         if bad >= limit:
-            raise _Ineligible(f"weekly bad run limit reached ({bad} of {limit})")
+            raise _Ineligible(f"{_WEEKLY_BAD_RUN_LIMIT}{bad} of {limit})")
 
 
 def _fresh_config() -> dict[str, Any]:
@@ -471,17 +481,14 @@ def is_temporary_auto_queue_refusal(reason: str) -> bool:
     """Does this saved reason hold a draft until the project's next turn?"""
     return reason in {
         _PASS_BUSY,
-        "project scouting is paused",
-        "queue is paused",
-        "an experiment is active",
-        "another automatic task is unfinished",
-    } or reason.startswith(
-        (
-            "weekly task limit reached (",
-            "weekly run cost limit reached (",
-            "weekly bad run limit reached (",
-        )
-    )
+        _SCOUTING_PAUSED,
+        _QUEUE_PAUSED,
+        _ACTIVE_EXPERIMENT,
+        _UNFINISHED_TASK,
+        _BASE_MOVED_BEFORE,
+        _BASE_MOVED_DURING,
+        AUTO_QUEUE_INTERRUPTED,
+    } or reason.startswith((_WEEKLY_TASK_LIMIT, _WEEKLY_COST_LIMIT, _WEEKLY_BAD_RUN_LIMIT))
 
 
 def _proof_indexes(spec: TaskSpec, lens: str) -> list[int]:
@@ -500,7 +507,9 @@ def _proof_indexes(spec: TaskSpec, lens: str) -> list[int]:
     return indexes
 
 
-def _proof_check(checked: dict[str, Any], steps: list[VerifyStep], indexes: list[int]) -> None:
+def _proof_check(
+    checked: dict[str, Any], steps: list[VerifyStep], indexes: list[int], lens: str
+) -> None:
     results = checked.get("steps")
     if (
         checked.get("error") is not None
@@ -526,7 +535,11 @@ def _proof_check(checked: dict[str, Any], steps: list[VerifyStep], indexes: list
         elif i in indexes and classification == "expected red":
             proved = True
     if unexpected_green:
-        raise _ProofCameBackGreen(_PROOF_FAILED)
+        raise _ProofCameBackGreen(
+            "the test already catches the fault"
+            if lens == "tests"
+            else "the check no longer finds the fault"
+        )
     if not proved:
         raise _ProofCameBackGreen("declared verify step did not come back expected red")
 
@@ -610,7 +623,7 @@ def _queue_one(
     steps = _acceptance_steps(prepared.spec, defaults)
 
     if _base_commit(prepared.spec) != base:
-        raise _Ineligible("base moved before the acceptance check")
+        raise _Ineligible(_BASE_MOVED_BEFORE)
     # No cheap factual refusal depends on what the judge said.
     _triage_check(ledger, draft, scout_id, session_id)
     digest = sha256(draft.text.encode("utf-8")).hexdigest()
@@ -621,16 +634,16 @@ def _queue_one(
         checked = check_acceptance(prepared.spec, config=config, data_dir=data_dir)
     except Exception:
         if _base_commit(prepared.spec) != base:
-            raise _Ineligible("base moved during the acceptance check") from None
+            raise _Ineligible(_BASE_MOVED_DURING) from None
         attempt.retry = "after_day"
         raise
     if _base_commit(prepared.spec) != base:
-        raise _Ineligible("base moved during the acceptance check")
+        raise _Ineligible(_BASE_MOVED_DURING)
     reused = checked.get("reused")
     if reused is not None and (not isinstance(reused, dict) or reused.get("commit") != base):
         raise _Ineligible("acceptance check was for a different base")
     try:
-        _proof_check(checked, steps, indexes)
+        _proof_check(checked, steps, indexes, draft.lens)
     except _ProofCameBackGreen:
         attempt.retry = "when_files_change"
         raise
@@ -657,7 +670,7 @@ def _queue_one(
         nonlocal guard_reason
         try:
             if _base_commit(final_spec) != base:
-                raise _Ineligible("base moved during the acceptance check")
+                raise _Ineligible(_BASE_MOVED_DURING)
             _path_check(repo, current.lens, current.commit, final_spec.paths)
             _staleness_check(ledger, current, base, final_spec.paths or ())
         except _Ineligible as exc:
@@ -740,7 +753,6 @@ def _valid_proof_refusal(memo: object) -> bool:
         and isinstance(digest, str)
         and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
         and _utf8_string(memo.get("reason"))
-        # The old incomplete flag cannot distinguish passed proofs held by a gate.
         and memo.get("retry") in ("when_files_change", "after_day")
     )
 
@@ -841,7 +853,7 @@ def _consider_drafts(
             except KeyboardInterrupt as exc:
                 interrupted = True
                 queued = isinstance(exc, _QueuedBeforeInterrupt)
-                reason = "queued" if queued else "automatic queueing interrupted"
+                reason = "queued" if queued else AUTO_QUEUE_INTERRUPTED
             except _Ineligible as exc:
                 reason = str(exc)
             except Exception:

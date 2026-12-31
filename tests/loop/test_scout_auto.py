@@ -804,7 +804,6 @@ def test_auto_queue_proved_draft(eligible_draft):
         ("invalid-own-block", "does not have a valid acceptance block", False),
         ("evidence-only", "no verify step declares red on base", False),
         ("default-only", "no verify step declares red on base", False),
-        ("green-declared-red", "acceptance check did not pass", True),
         ("different-output", "acceptance check did not pass", True),
         ("unrelated-fails", "acceptance check did not pass", True),
         ("red-in-wrong-position", "declared verify step did not come back expected red", True),
@@ -828,8 +827,6 @@ def test_auto_queue_refusals(eligible_draft, scenario, reason, ran):
         c.notes.with_name("project.toml").write_text(
             '[[verify]]\nname = "mutant"\nrun = "./check-mutant"\n'
         )
-    elif scenario == "green-declared-red":
-        c.command_results["mutant"] = {"passed": True, "exit_code": 0}
     elif scenario == "different-output":
         c.command_results["mutant"] = {"output": "private check error"}
     else:
@@ -849,6 +846,35 @@ def test_auto_queue_refusals(eligible_draft, scenario, reason, ran):
             c.command_results["mutant"] = {"name": "unrelated"}
             c.command_results["unrelated"] = {"name": "mutant"}
     assert_refused(c, reason, checks=("HEAD",) if ran else ())
+
+
+@pytest.mark.parametrize(
+    "eligible_draft, reason",
+    [
+        ("tests", "the test already catches the fault"),
+        ("docs", "the check no longer finds the fault"),
+    ],
+    indirect=["eligible_draft"],
+)
+def test_declared_red_step_returns_green(eligible_draft, reason):
+    c = eligible_draft
+    c.command_results["mutant"] = {"passed": True, "exit_code": 0}
+    result = assert_refused(c, reason, checks=("HEAD",))
+    assert result["reason"] == reason
+    (saved,) = c.saved_results()
+    assert saved["reason"] == saved["proof_refusal"]["reason"] == reason
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "automatic queueing interrupted",
+        "base moved before the acceptance check",
+        "base moved during the acceptance check",
+    ],
+)
+def test_acceptance_interruptions_are_temporary(reason):
+    assert scout_auto.is_temporary_auto_queue_refusal(reason)
 
 
 @pytest.mark.parametrize("gate", ["size", "subscription-cap"])
@@ -1063,7 +1089,7 @@ def test_green_proof_refusal_is_reused_until_its_inputs_change(
 
     monkeypatch.setattr(scout_auto, "check_acceptance", count_check)
     c.command_results["mutant"] = {"passed": True, "exit_code": 0}
-    reason = "acceptance check did not pass"
+    reason = "the test already catches the fault"
     first = assert_refused(c, reason, checks=("HEAD",))
     (saved,) = c.saved_results()
     assert saved == {
@@ -1106,7 +1132,7 @@ def test_green_proof_refusal_is_reused_until_its_inputs_change(
 def test_waiting_pass_ignores_invalid_refusal_metadata(eligible_draft, record_kind):
     c = eligible_draft
     c.command_results["mutant"] = {"passed": True, "exit_code": 0}
-    assert_refused(c, "acceptance check did not pass", checks=("HEAD",))
+    assert_refused(c, "the test already catches the fault", checks=("HEAD",))
     (saved,) = c.saved_results()
     assert saved["proof_refusal"]["retry"] == "when_files_change"
     if record_kind == "queued":

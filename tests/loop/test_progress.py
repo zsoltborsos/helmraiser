@@ -754,10 +754,11 @@ def test_progress_draft_transitions_and_triage(
             },
         ],
         "left_for_a_person": [],
+        "waiting_for_a_turn": [],
     }
 
 
-def test_progress_left_for_a_person(
+def test_progress_partitions_automatic_queue_refusals(
     ledger: Ledger, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def draft(slug: str, **fields: Any) -> str:
@@ -774,12 +775,14 @@ def test_progress_left_for_a_person(
     z = draft("z", title="Current title")
     a = draft("a")
     older = draft("older")
+    busy = draft("busy")
     boundary = draft("boundary")
     dropped = draft("dropped", status="dropped")
     hand_queued = draft("hand-queued", status="queued", queued_at=NOW - 1)
     queued = draft("queued-item")  # Keep it a draft to test the flag separately from status.
     malformed = draft("malformed")
     weekly_limit = "weekly task limit reached (1 of 1)"
+    pass_busy = "another automatic queueing pass is running"
     scout("newer-end", NOW - 2).write_text(
         json.dumps(
             [
@@ -789,7 +792,8 @@ def test_progress_left_for_a_person(
                 result(z, "Duplicate in the same file"),
                 {**result(malformed), "queued": 0},
                 result(malformed, "\ud800"),
-                result(a, "Project is paused"),
+                {**result(a, "Project is paused"), "proof_refusal": "malformed memo"},
+                result(busy, pass_busy),
                 result(dropped),
                 result(hand_queued),
                 {**result(queued), "queued": True},
@@ -799,7 +803,10 @@ def test_progress_left_for_a_person(
         encoding="utf-8",
     )
     scout("older-end", CUTOFF, start=OLD + 0.5).write_text(
-        json.dumps([result(z, "Duplicate from an older scout"), result(older)]), encoding="utf-8"
+        json.dumps(
+            [result(z, "Duplicate from an older scout"), result(a, pass_busy), result(older)]
+        ),
+        encoding="utf-8",
     )
     scout("live-boundary", NOW).write_text(json.dumps([result(boundary)]), encoding="utf-8")
     for scout_id, end, project in (
@@ -826,18 +833,31 @@ def test_progress_left_for_a_person(
         return read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read_except_unreadable)
-    expected = [
+    waiting = [
         {"task_id": z, "title": "Current title", "reason": weekly_limit},
+        {"task_id": busy, "title": "busy", "reason": pass_busy},
+    ]
+    left = [
         {"task_id": a, "title": "a", "reason": "Project is paused"},
         {"task_id": older, "title": "older", "reason": "Other refusal"},
     ]
     live = build_progress(ledger, tmp_project, now=NOW)
+    assert live["drafts"]["waiting_for_a_turn"] == waiting
     assert live["drafts"]["left_for_a_person"] == [
         {"task_id": boundary, "title": "boundary", "reason": "Other refusal"},
-        *expected,
+        *left,
     ]
     historical = build_progress(ledger, tmp_project, now=NOW, live=False)
-    assert historical["drafts"]["left_for_a_person"] == expected
+    assert historical["drafts"]["waiting_for_a_turn"] == waiting
+    assert historical["drafts"]["left_for_a_person"] == left
+    text = render_progress(live)
+    assert (
+        f"\nWaiting for its turn\n- Current title — {weekly_limit}\n- busy — {pass_busy}\n" in text
+    )
+    assert (
+        "\nLeft for a person\n- boundary — Other refusal\n- a — Project is paused\n- older — Other refusal"
+        in text
+    )
 
     def no_record_read(path: Path, *args: Any, **kwargs: Any) -> str:
         assert path.name != "auto-queue.json", "trend rows must not read auto queue results"

@@ -204,6 +204,7 @@ def write_progress_reports(
                         drafts["reported"],
                         drafts["dropped"],
                         drafts["left_for_a_person"],
+                        drafts["waiting_for_a_turn"],
                         data["plan"],
                         data["other_commits"],
                     )

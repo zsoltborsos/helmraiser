@@ -452,6 +452,33 @@ def _fresh_config() -> dict[str, Any]:
         raise _Ineligible("could not read automatic queue settings") from exc
 
 
+def is_project_auto_queue_refusal(reason: str) -> bool:
+    """Does this saved reason hold the project rather than a particular draft?"""
+    return reason in {
+        _PASS_BUSY,
+        "could not read automatic queue settings",
+        "project is not enabled for automatic queueing",
+        "triage is off",
+        "project is not a focus project",
+        "project scouting is paused",
+        "queue is paused",
+        "project notes have no readable Direction heading",
+        "an experiment is active",
+        "another automatic task is unfinished",
+        "could not read task history for weekly limits",
+        "could not read run task snapshot for weekly limits",
+        "could not read run outcomes for weekly limits",
+        "could not establish automatic task queue date",
+        "could not read run costs for weekly limits",
+    } or reason.startswith(
+        (
+            "weekly task limit reached (",
+            "weekly run cost limit reached (",
+            "weekly bad run limit reached (",
+        )
+    )
+
+
 def _proof_indexes(spec: TaskSpec, lens: str) -> list[int]:
     indexes = [
         i

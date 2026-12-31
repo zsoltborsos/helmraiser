@@ -226,6 +226,7 @@ def test_progress_json_and_text(
             },
         ],
         "left_for_a_person": [],
+        "waiting_for_a_turn": [],
     }
     assert [commit["sha"] for commit in data["other_commits"]] == [independent]
     assert data["plan"] == {
@@ -381,7 +382,7 @@ def test_progress_empty_sections(tmp_project: Path, tmp_path: Path) -> None:
     assert data["headline"]["drafts_auto_closed"] == 0
 
 
-def test_progress_prints_drafts_left_for_a_person(tmp_project: Path, tmp_path: Path) -> None:
+def test_progress_prints_drafts_waiting_for_a_turn(tmp_project: Path, tmp_path: Path) -> None:
     data_dir = tmp_path / "selected-data"
     ended_at = time.time() - 60
     title = "Improve the report"
@@ -395,9 +396,17 @@ def test_progress_prints_drafts_left_for_a_person(tmp_project: Path, tmp_path: P
             json.dumps([{"task_id": task_id, "queued": False, "reason": reason}]), encoding="utf-8"
         )
 
-    result = runner.invoke(app, ["progress", str(tmp_project), "--data-dir", str(data_dir)])
+    args = ["progress", str(tmp_project), "--data-dir", str(data_dir)]
+    result = runner.invoke(app, args)
     assert result.exit_code == 0, result.output
-    assert f"\nLeft for a person\n- {title} — {reason}\n" in result.stdout
+    assert f"\nWaiting for its turn\n- {title} — {reason}\n" in result.stdout
+    assert "Left for a person" not in result.stdout
+
+    result = runner.invoke(app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    drafts = json.loads(result.stdout)["drafts"]
+    assert drafts["waiting_for_a_turn"] == [{"task_id": task_id, "title": title, "reason": reason}]
+    assert drafts["left_for_a_person"] == []
 
 
 def test_progress_rejects_html_and_json_together(tmp_path: Path, monkeypatch) -> None:

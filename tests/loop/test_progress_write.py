@@ -651,7 +651,12 @@ def test_previous_iso_week_with_daily_trend(
                 "triage_cost_usd": 0.0,
             },
             "landed": landed,
-            "drafts": {"dropped": [], "reported": [], "left_for_a_person": []},
+            "drafts": {
+                "dropped": [],
+                "reported": [],
+                "left_for_a_person": [],
+                "waiting_for_a_turn": [],
+            },
             "other_commits": (
                 []
                 if trend_only
@@ -919,9 +924,21 @@ def test_draft_or_plan_change_alone_is_enough_to_publish(
     assert not daily.exists()
 
 
-@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize(
+    "queued, reason, heading",
+    [
+        (True, "queued", None),
+        (False, "weekly task limit reached (1 of 1)", "Waiting for its turn"),
+        (False, "acceptance check did not pass", "Left for a person"),
+    ],
+)
 def test_automatic_queue_result_alone_publishes_only_for_refusals(
-    ledger: Ledger, data_dir: Path, tmp_project: Path, queued: bool
+    ledger: Ledger,
+    data_dir: Path,
+    tmp_project: Path,
+    queued: bool,
+    reason: str,
+    heading: str | None,
 ) -> None:
     _commit_at(tmp_project, "Old baseline", (MONDAY - timedelta(days=8)).timestamp(), amend=True)
     task_id = _seed_project(ledger, tmp_project, "recent-draft", source="scout tests")
@@ -929,7 +946,6 @@ def test_automatic_queue_result_alone_publishes_only_for_refusals(
     record = _seed_scout_result_path(
         ledger, tmp_project, "sunday-scout", started_at=ended_at - 60, ended_at=ended_at
     )
-    reason = "queued" if queued else "weekly task limit reached (1 of 1)"
     record.write_text(
         json.dumps([{"task_id": task_id, "queued": queued, "reason": reason}]), encoding="utf-8"
     )
@@ -951,7 +967,11 @@ def test_automatic_queue_result_alone_publishes_only_for_refusals(
             assert not page.exists()
         else:
             html = page.read_text(encoding="utf-8")
-            assert "<h2>Left for a person</h2>" in html
+            assert f"<h2>{heading}</h2>" in html
+            other = (
+                "Left for a person" if heading == "Waiting for its turn" else "Waiting for its turn"
+            )
+            assert f"<h2>{other}</h2>" not in html
             assert f"<li><strong>recent-draft</strong> — {reason}</li>" in html
 
 

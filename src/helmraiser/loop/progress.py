@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import re
@@ -302,37 +301,27 @@ def _draft_summary(
     return counts, drafts
 
 
-def _left_for_a_person(
+def _auto_queue_refusals(
     scout_ids: Iterable[str], tasks: Mapping[str, dict[str, Any]], data_dir: Path
-) -> list[dict[str, str]]:
-    rows = []
+) -> dict[str, list[dict[str, str]]]:
+    from helmraiser.loop.scout_auto import is_project_auto_queue_refusal, read_auto_queue_record
+
+    rows: dict[str, list[dict[str, str]]] = {"left_for_a_person": [], "waiting_for_a_turn": []}
     seen: set[str] = set()
     for scout_id in scout_ids:
-        if scout_id in ("", ".", "..") or "\0" in scout_id or Path(scout_id).name != scout_id:
-            continue
-        record = RunDir(scout_id, data_dir).path / "auto-queue.json"
-        try:
-            if not stat.S_ISREG(record.lstat().st_mode):
-                continue
-            items = json.loads(record.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):
-            continue
-        if not isinstance(items, list):
-            continue
-        for item in items:
-            if not isinstance(item, dict) or item.get("queued") is not False:
-                continue
-            task_id, reason = item.get("task_id"), item.get("reason")
-            if not isinstance(task_id, str) or not isinstance(reason, str) or task_id in seen:
+        for item in read_auto_queue_record(data_dir, scout_id):
+            task_id, reason = item["task_id"], item["reason"]
+            if item["queued"] or task_id in seen:
                 continue
             task = tasks.get(task_id)
             if task is None or task["status"] != "draft":
                 continue
-            try:
-                reason.encode("utf-8")
-            except UnicodeEncodeError:
-                continue
-            rows.append({"task_id": task_id, "title": task["title"], "reason": reason})
+            key = (
+                "waiting_for_a_turn"
+                if is_project_auto_queue_refusal(reason)
+                else "left_for_a_person"
+            )
+            rows[key].append({"task_id": task_id, "title": task["title"], "reason": reason})
             seen.add(task_id)
     return rows
 
@@ -876,8 +865,8 @@ def build_progress(
     }
     if primary is None:
         return {"headline": headline, "landed": [entry for _, entry in landed]}
-    drafts["left_for_a_person"] = _left_for_a_person(
-        (scout_id for (scout_id,) in scouts), tasks, ledger.db_path.parent
+    drafts.update(
+        _auto_queue_refusals((scout_id for (scout_id,) in scouts), tasks, ledger.db_path.parent)
     )
 
     # Git reads also happen outside the ledger snapshot.
@@ -1057,9 +1046,13 @@ def render_progress(data: dict[str, Any]) -> str:
             if draft["auto_closed"]:
                 label += " (closed automatically)"
             lines.append(f"- {draft['title']}{label} — {draft['reason']}")
-    if left := data["drafts"]["left_for_a_person"]:
-        lines += ["", "Left for a person"]
-        lines.extend(f"- {draft['title']} — {draft['reason']}" for draft in left)
+    for key, heading in (
+        ("waiting_for_a_turn", "Waiting for its turn"),
+        ("left_for_a_person", "Left for a person"),
+    ):
+        if rows := data["drafts"][key]:
+            lines += ["", heading]
+            lines.extend(f"- {draft['title']} — {draft['reason']}" for draft in rows)
     if data["other_commits"]:
         lines += ["", "Other commits"]
         lines.extend(

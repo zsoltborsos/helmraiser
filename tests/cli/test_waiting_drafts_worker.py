@@ -9,7 +9,7 @@ import pytest
 from helmraiser.cli import supervisor, worker_commands
 from helmraiser.cli.commands import WorkerTerminated
 from helmraiser.ledger.db import Ledger
-from tests.cli.test_supervisor import FakeChild, Harness, events, make_supervisor
+from tests.cli.test_supervisor import NEW, OLD, Execed, FakeChild, Harness, events, make_supervisor
 
 
 class DraftsHarness(Harness):
@@ -205,3 +205,97 @@ def test_drafts_start_propagates_worker_termination(harness, tmp_path, capsys):
     assert worker.children == alerts == []
     assert capsys.readouterr().out == ""
     assert list((worker.data_dir / "worker-children").iterdir()) == []
+
+
+def test_drafts_check_takes_one_slot(harness, monkeypatch, tmp_path):
+    project = str(tmp_path / "project")
+    worker, _ = drafts_worker(harness, max_parallel=2)
+    assert worker._start_drafts(project)
+    (child,) = worker.children
+    check = {"pid": child.process.pid, "repo": project}
+    checks = [check]
+    monkeypatch.setattr(supervisor, "active_checks", lambda data_dir: checks)
+    assert worker._may_start()
+    checks.append({"pid": child.process.pid + 1, "repo": project})
+    assert not worker._may_start()
+    checks.pop()
+    child.kind = "scout"
+    assert not worker._may_start()
+
+
+def test_drafts_restart_handoff(harness, monkeypatch, tmp_path, capsys):
+    project = str(tmp_path / "project")
+    rows = [{"task_id": "draft", "queued": True, "reason": "queued"}]
+    harness.drafts_finish = lambda project: (result_line(project, results=rows), 0)
+    harness.adopt_waits(monkeypatch)
+    monkeypatch.setenv("HELMRAISER_CODE_SNAPSHOT", OLD.commit)
+    monkeypatch.setenv(supervisor.RESTART_CHILDREN_ENV, "null")
+    handoffs = []
+
+    def reexec(version, announce):
+        assert version == NEW
+        handoffs.append(json.loads(os.environ[supervisor.RESTART_CHILDREN_ENV]))
+        announce()
+        raise Execed
+
+    worker, _ = drafts_worker(harness, reexec=reexec)
+    worker_commands.write_record({"pid": os.getpid()}, worker.data_dir)
+    assert worker._start_drafts(project)
+    (original,) = worker.children
+    worker.code, worker.restart_to = OLD, NEW
+    with pytest.raises(Execed):
+        worker._restart()
+    assert handoffs == [{"pid": os.getpid(), "children": [original.restart_dict()]}]
+    adopted = supervisor.restore_children(worker.data_dir)
+    assert [child.restart_dict() for child in adopted] == [original.restart_dict()]
+    assert supervisor.read_restart_children(worker.data_dir) == []
+
+    replacement, notices = drafts_worker(harness, children=adopted, max_parallel=1)
+    assert not replacement._may_start()
+    assert not replacement._reap()
+    harness.now += harness.duration
+    assert replacement._reap()
+    assert replacement._may_start()
+    finished = [
+        event["drafts_finished"]
+        for event in events(capsys.readouterr().out)
+        if "drafts_finished" in event
+    ]
+    assert finished == [{**original.as_dict(), "exit_code": 0, "reason": None, "results": rows}]
+    assert original.code_commit == OLD.commit
+    assert not original.output.exists()
+    assert replacement.started == 0 and replacement.result.outcomes == notices == []
+
+
+@pytest.mark.parametrize(
+    "kinds, restored",
+    [
+        ("run drafts", 2),
+        ("drafts run", 2),
+        ("scout drafts", 1),
+        ("drafts scout", 1),
+        ("drafts drafts", 1),
+    ],
+)
+def test_drafts_restart_same_project_combinations(harness, monkeypatch, tmp_path, kinds, restored):
+    base = harness.ledger.db_path.parent
+    project = str(tmp_path / "project")
+    entries = [
+        supervisor.Child(
+            project,
+            FakeChild(harness, pid, lambda: 0),
+            base / "worker-children" / f"{pid}.jsonl",
+            0.0,
+            kind=kind,
+            start_token=str(pid),
+            run_id="run-id" if kind == "run" else None,
+            scout_id="scout-id" if kind == "scout" else None,
+        ).restart_dict()
+        for pid, kind in enumerate(kinds.split(), 1000)
+    ]
+    monkeypatch.setenv(
+        supervisor.RESTART_CHILDREN_ENV, json.dumps({"pid": os.getpid(), "children": entries})
+    )
+    assert [child.restart_dict() for child in supervisor.restore_children(base)] == entries[
+        :restored
+    ]

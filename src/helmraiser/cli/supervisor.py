@@ -340,9 +340,11 @@ def read_restart_children(data_dir: Path) -> list[Child]:
                 and (not isinstance(entry["run_id"], str) or entry["run_id"] in run_ids)
             )
             or any(
-                c.project == project and (c.kind == "scout" or kind == "scout") for c in children
+                c.project == project
+                and (c.kind == "scout" or kind == "scout" or c.kind == kind == "drafts")
+                for c in children
             )
-            or kind not in ("run", "scout", "batch")
+            or kind not in ("run", "scout", "batch", "drafts")
             or (kind == "batch" and (not isinstance(job_id, str) or not job_id))
             or not isinstance(entry.get("lens", "state"), str)
             or entry.get("lens", "state") not in LENSES
@@ -726,13 +728,12 @@ class Supervisor:
         return self.max_runs is not None and self.started >= self.max_runs
 
     def _may_start(self) -> bool:
-        # A scout doing preflight deliberately counts as both a child and a check.
-        return (
-            not self.stopping
-            and self.restart_to is None
-            and not self._limit_reached()
-            and len(self.children) + len(active_checks(self.data_dir)) < self.max_parallel
-        )
+        if self.stopping or self.restart_to is not None or self._limit_reached():
+            return False
+        # A drafts pass and its own check share a slot; a scout and its check do not.
+        drafts_pids = {child.process.pid for child in self.children if child.kind == "drafts"}
+        checks = sum(check["pid"] not in drafts_pids for check in active_checks(self.data_dir))
+        return len(self.children) + checks < self.max_parallel
 
     # ── restarting on new code ────────────────────────────────────────
 
@@ -821,7 +822,9 @@ class Supervisor:
     def _run_scope(self) -> ProjectScope:
         self._identify_children()
         blocked = self._backing_off(set(self.backoff))
-        project_children = [child for child in self.children if child.kind != "batch"]
+        project_children = [
+            child for child in self.children if child.kind not in ("batch", "drafts")
+        ]
         for project in {child.project for child in project_children}:
             children = [child for child in project_children if child.project == project]
             if any(c.kind == "scout" or c.process.pid not in self.registered for c in children):

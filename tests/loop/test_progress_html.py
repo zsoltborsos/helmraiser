@@ -380,7 +380,13 @@ def test_progress_html_lists_drafts_by_task_not_title(report: dict[str, Any]) ->
     assert "<h2>Kept for later</h2>" not in render_progress_html(report)
 
 
-def test_progress_html_shows_escaped_refusal_as_activity(report: dict[str, Any]) -> None:
+@pytest.mark.parametrize(
+    "key, heading",
+    [("left_for_a_person", "Left for a person"), ("waiting_for_a_turn", "Waiting for its turn")],
+)
+def test_progress_html_shows_escaped_refusal_as_activity(
+    report: dict[str, Any], key: str, heading: str
+) -> None:
     title = "Improve the <b> report"
     reason = "Waiting for <b> to settle"
     report.update(landed=[], in_flight=[], plan={}, other_commits=[], triage=None)
@@ -389,12 +395,14 @@ def test_progress_html_shows_escaped_refusal_as_activity(report: dict[str, Any])
     report["drafts"] = {
         "reported": [],
         "dropped": [],
-        "left_for_a_person": [{"task_id": "project/draft", "title": title, "reason": reason}],
+        "left_for_a_person": [],
+        "waiting_for_a_turn": [],
+        key: [{"task_id": "project/draft", "title": title, "reason": reason}],
     }
 
     html = render_progress_html(report)
 
-    assert _Page(html).headings == ["project: 0 landed", "Left for a person"]
+    assert _Page(html).headings == ["project: 0 landed", heading]
     assert f"<li><strong>{escape(title)}</strong> — {escape(reason)}</li>" in html
     assert title not in html and reason not in html
     assert "Nothing moved in the window." not in html

@@ -1304,6 +1304,36 @@ def test_drafts_in_written_order(eligible_draft, monkeypatch, scenario):
         assert c.saved_results() == [accepted]
 
 
+@pytest.mark.parametrize("eligible_draft", ["docs"], indirect=True)
+def test_worker_start_check_uses_only_waiting_enabled_kinds(eligible_draft, monkeypatch):
+    c = eligible_draft
+    history_checks = []
+    ledger_check = scout_auto._ledger_check
+
+    def track_history(*args):
+        history_checks.append(args[1])
+        ledger_check(*args)
+
+    monkeypatch.setattr(scout_auto, "_ledger_check", track_history)
+
+    def can_start():
+        return scout_auto.can_start_waiting_draft_pass(c.repo, c.ledger, c.data_dir, c.config)
+
+    assert can_start()
+    c.vote("report")
+    assert not can_start()
+    c.vote()
+    c.ledger.set_task_status(c.task_id, "reported")
+    assert not can_start()
+    c.ledger.set_task_status(c.task_id, "draft")
+    c.settings["kinds"] = ["tests"]
+    assert not can_start()
+    assert history_checks == [str(c.repo)]
+    assert c.checks == []
+    assert not c.record.exists()
+    assert c.row["status"] == "draft"
+
+
 def test_waiting_pass_queues_second_draft_after_first_lands(eligible_draft):
     c = eligible_draft
     second = c.new_draft("second")

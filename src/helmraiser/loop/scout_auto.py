@@ -105,14 +105,19 @@ def _has_direction_heading(text: str) -> bool:
     return False
 
 
-def _project_check(repo: Path, ledger: Ledger, config: dict[str, Any]) -> dict[str, Any]:
+def _auto_queue_settings(config: dict[str, Any]) -> dict[str, Any]:
     routing = config.get("routing")
     scout = routing.get("scout") if isinstance(routing, dict) else None
     if not isinstance(scout, dict) or not isinstance(settings := scout.get("auto_queue"), dict):
         raise _Ineligible("could not read automatic queue settings")
+    return settings
+
+
+def _project_check(repo: Path, ledger: Ledger, config: dict[str, Any]) -> dict[str, Any]:
+    settings = _auto_queue_settings(config)
     if not scout_auto_queue_enabled(config, repo):
         raise _Ineligible("project is not enabled for automatic queueing")
-    if scout["triage"] is not True:
+    if config["routing"]["scout"]["triage"] is not True:
         raise _Ineligible("triage is off")
     if repo not in configured_focus_projects(config):
         raise _Ineligible("project is not a focus project")
@@ -938,6 +943,49 @@ class AutoQueuePass(TypedDict):
     project: str
     reason: str | None
     results: list[AutoQueueResult]
+
+
+def _has_waiting_draft(ledger: Ledger, project: str, kinds: list[str]) -> bool:
+    if not kinds or not ledger.triage_available:
+        return False
+    placeholders = ", ".join("?" for _ in kinds)
+    row = (
+        ledger._get_conn()
+        .execute(
+            f"""
+        SELECT 1 FROM tasks
+        JOIN scout_drafts USING (task_id)
+        JOIN triage_decisions USING (task_id)
+        JOIN scouts ON scouts.id = scout_drafts.scout_id
+        WHERE tasks.project = ? AND tasks.status = 'draft' AND triage_decisions.decision = 'queue'
+          AND scouts.lens IN ({placeholders})
+        LIMIT 1
+        """,
+            (project, *kinds),
+        )
+        .fetchone()
+    )
+    return row is not None
+
+
+def can_start_waiting_draft_pass(
+    repo: Path, ledger: Ledger, data_dir: Path, config: dict[str, Any]
+) -> bool:
+    """Read-only worker start trigger; the command rechecks eligibility under its lock."""
+    project = str(repo)
+    try:
+        settings = _auto_queue_settings(config)
+        if not scout_auto_queue_enabled(config, repo):
+            return False
+        if not _has_waiting_draft(ledger, project, settings["kinds"]):
+            return False
+        _project_check(repo, ledger, config)
+        if any(scout["project"] == project for scout in ledger.list_running_scouts()):
+            return False
+        _ledger_check(ledger, project, data_dir, settings)
+    except _Ineligible:
+        return False
+    return True
 
 
 def _waiting_drafts(ledger: Ledger, project: str) -> Iterator[tuple[str, str, str]]:

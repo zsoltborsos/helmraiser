@@ -387,7 +387,10 @@ def test_progress_empty_sections(tmp_project: Path, tmp_path: Path) -> None:
     assert data["headline"]["drafts_auto_closed"] == 0
 
 
-def test_progress_prints_drafts_waiting_for_a_turn(tmp_project: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("triaged_to_queue", [False, True])
+def test_progress_prints_automatic_queue_refusals(
+    tmp_project: Path, tmp_path: Path, triaged_to_queue: bool
+) -> None:
     data_dir = tmp_path / "selected-data"
     ended_at = time.time() - 60
     title = "Improve the report"
@@ -397,7 +400,8 @@ def test_progress_prints_drafts_waiting_for_a_turn(tmp_project: Path, tmp_path: 
         path = _seed_scout_result_path(
             ledger, tmp_project, "scout", started_at=ended_at - 10, ended_at=ended_at
         )
-        _record_scout_decisions(ledger, tmp_project, "scout", {task_id: "queue"}, at=ended_at)
+        if triaged_to_queue:
+            _record_scout_decisions(ledger, tmp_project, "scout", {task_id: "queue"}, at=ended_at)
         path.write_text(
             json.dumps([{"task_id": task_id, "queued": False, "reason": reason}]), encoding="utf-8"
         )
@@ -405,14 +409,19 @@ def test_progress_prints_drafts_waiting_for_a_turn(tmp_project: Path, tmp_path: 
     args = ["progress", str(tmp_project), "--data-dir", str(data_dir)]
     result = runner.invoke(app, args)
     assert result.exit_code == 0, result.output
-    assert f"\nWaiting for its turn\n- {title} — {reason}\n" in result.stdout
-    assert "Left for a person" not in result.stdout
+    row = {"task_id": task_id, "title": title, "reason": reason}
+    if triaged_to_queue:
+        assert f"\nWaiting for its turn\n- {title} — {reason}\n" in result.stdout
+        assert "Left for a person" not in result.stdout
+    else:
+        assert f"\nLeft for a person\n- {title} — {reason}\n" in result.stdout
+        assert "Waiting for its turn" not in result.stdout
 
     result = runner.invoke(app, [*args, "--json"])
     assert result.exit_code == 0, result.output
     drafts = json.loads(result.stdout)["drafts"]
-    assert drafts["waiting_for_a_turn"] == [{"task_id": task_id, "title": title, "reason": reason}]
-    assert drafts["left_for_a_person"] == []
+    assert drafts["waiting_for_a_turn"] == ([row] if triaged_to_queue else [])
+    assert drafts["left_for_a_person"] == ([] if triaged_to_queue else [row])
 
 
 def test_progress_rejects_html_and_json_together(tmp_path: Path, monkeypatch) -> None:

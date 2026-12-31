@@ -926,11 +926,12 @@ def test_draft_or_plan_change_alone_is_enough_to_publish(
 
 
 @pytest.mark.parametrize(
-    "queued, reason, heading",
+    "queued, triaged_to_queue, reason, heading",
     [
-        (True, "queued", None),
-        (False, "weekly task limit reached (1 of 1)", "Waiting for its turn"),
-        (False, "acceptance check did not pass", "Left for a person"),
+        (True, False, "queued", None),
+        (False, False, "weekly task limit reached (1 of 1)", "Left for a person"),
+        (False, True, "weekly task limit reached (1 of 1)", "Waiting for its turn"),
+        (False, True, "acceptance check did not pass", "Left for a person"),
     ],
 )
 def test_automatic_queue_result_alone_publishes_only_for_refusals(
@@ -938,6 +939,7 @@ def test_automatic_queue_result_alone_publishes_only_for_refusals(
     data_dir: Path,
     tmp_project: Path,
     queued: bool,
+    triaged_to_queue: bool,
     reason: str,
     heading: str | None,
 ) -> None:
@@ -947,7 +949,10 @@ def test_automatic_queue_result_alone_publishes_only_for_refusals(
     record = _seed_scout_result_path(
         ledger, tmp_project, "sunday-scout", started_at=ended_at - 60, ended_at=ended_at
     )
-    _record_scout_decisions(ledger, tmp_project, "sunday-scout", {task_id: "queue"}, at=ended_at)
+    if triaged_to_queue:
+        _record_scout_decisions(
+            ledger, tmp_project, "sunday-scout", {task_id: "queue"}, at=ended_at
+        )
     record.write_text(
         json.dumps([{"task_id": task_id, "queued": queued, "reason": reason}]), encoding="utf-8"
     )

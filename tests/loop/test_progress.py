@@ -782,8 +782,13 @@ def test_progress_draft_transitions_and_triage(
     }
 
 
+@pytest.mark.parametrize("triaged", [False, True])
 def test_progress_partitions_automatic_queue_refusals(
-    ledger: Ledger, tmp_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ledger: Ledger,
+    tmp_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    triaged: bool,
 ) -> None:
     def draft(slug: str, **fields: Any) -> str:
         return _seed_task(ledger, tmp_project, slug, source="scout tests", **fields)
@@ -852,13 +857,18 @@ def test_progress_partitions_automatic_queue_refusals(
         ),
         encoding="utf-8",
     )
-    _record_scout_decisions(
-        ledger, tmp_project, "newer-end", {z: "queue", busy: "queue", a: "queue"}, at=NOW - 3
-    )
-    _record_scout_decisions(
-        ledger, tmp_project, "older-end", dict.fromkeys([retriaged, *permanent], "queue"), at=CUTOFF
-    )
-    _record_scout_decisions(ledger, tmp_project, "older-end", {retriaged: "report"}, at=NOW)
+    if triaged:
+        _record_scout_decisions(
+            ledger, tmp_project, "newer-end", {z: "queue", busy: "queue", a: "queue"}, at=NOW - 3
+        )
+        _record_scout_decisions(
+            ledger,
+            tmp_project,
+            "older-end",
+            dict.fromkeys([retriaged, *permanent], "queue"),
+            at=CUTOFF,
+        )
+        _record_scout_decisions(ledger, tmp_project, "older-end", {retriaged: "report"}, at=NOW)
     scout("live-boundary", NOW).write_text(json.dumps([result(boundary)]), encoding="utf-8")
     for scout_id, end, project in (
         ("old", OLD, tmp_project),
@@ -895,6 +905,10 @@ def test_progress_partitions_automatic_queue_refusals(
         {"task_id": no_verdict, "title": "no-verdict", "reason": pass_busy},
         *({"task_id": task_id, **row} for task_id, row in permanent.items()),
     ]
+    if not triaged:
+        # Legacy records can have refusals even though the project has no triage verdicts.
+        left = [waiting[0], left[0], waiting[1], *left[1:]]
+        waiting = []
     live = build_progress(ledger, tmp_project, now=NOW)
     assert live["drafts"]["waiting_for_a_turn"] == waiting
     assert live["drafts"]["left_for_a_person"] == [
@@ -905,13 +919,22 @@ def test_progress_partitions_automatic_queue_refusals(
     assert historical["drafts"]["waiting_for_a_turn"] == waiting
     assert historical["drafts"]["left_for_a_person"] == left
     text = render_progress(live)
-    assert (
-        f"\nWaiting for its turn\n- Current title — {weekly_limit}\n- busy — {pass_busy}\n" in text
-    )
-    assert (
-        "\nLeft for a person\n- boundary — Other refusal\n- a — Project is paused\n- older — Other refusal"
-        f"\n- retriaged — queue is paused\n- no-verdict — {pass_busy}\n" in text
-    )
+    if triaged:
+        assert (
+            f"\nWaiting for its turn\n- Current title — {weekly_limit}\n- busy — {pass_busy}\n"
+            in text
+        )
+        assert (
+            "\nLeft for a person\n- boundary — Other refusal\n- a — Project is paused\n- older — Other refusal"
+            f"\n- retriaged — queue is paused\n- no-verdict — {pass_busy}\n" in text
+        )
+    else:
+        assert "Waiting for its turn" not in text
+        assert (
+            "\nLeft for a person\n- boundary — Other refusal\n"
+            f"- Current title — {weekly_limit}\n- a — Project is paused\n- busy — {pass_busy}\n"
+            "- older — Other refusal\n" in text
+        )
 
     def no_record_read(path: Path, *args: Any, **kwargs: Any) -> str:
         assert path.name != "auto-queue.json", "trend rows must not read auto queue results"

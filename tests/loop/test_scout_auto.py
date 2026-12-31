@@ -1,6 +1,7 @@
 import copy
 import json
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -107,7 +108,7 @@ class Case:
     def saved_results(self):
         return json.loads(self.record.read_text(encoding="utf-8"))
 
-    def new_draft(self, slug, lens="tests"):
+    def new_draft(self, slug, lens="tests", *, proof=PROOF):
         test = lens != "docs"
         path = self.repo / "drafts" / f"{slug}.md"
         path.parent.mkdir(exist_ok=True)
@@ -122,7 +123,7 @@ class Case:
             "policy": "approve-plan-first",
             "priority": "high",
             "origin": {"kind": "fo", "session": "scout-origin"},
-            "verify": [PROOF if test else {**PROOF, "red_output": "outdated instructions"}],
+            "verify": [proof if test else {**proof, "red_output": "outdated instructions"}],
         }
         text = serialize_frontmatter(fm, "Repair the proof.\n")
         path.write_text(text)
@@ -201,6 +202,22 @@ class Case:
         return scout_auto.auto_queue_drafts(
             self.repo, self.ledger, self.data_dir, outcome, self.session
         )
+
+    def waiting_pass(self):
+        return scout_auto.auto_queue_waiting_drafts(self.repo, self.ledger, self.data_dir)
+
+    def new_scout(self, scout_id, session_id, *, started_at=NOW - 1):
+        self.scout = seed_scout(
+            self.ledger,
+            self.repo,
+            scout_id,
+            lens="tests",
+            head_commit=self.commit,
+            outcome="succeeded",
+        )
+        self.session = session_id
+        self.record.parent.mkdir(mode=0o700)
+        self.start_session(started_at=started_at)
 
     def commit_change(self, path):
         (self.repo / path).write_text("changed\n")
@@ -981,7 +998,7 @@ def test_completed_proof_refusal_is_reused_until_inputs_change(eligible_draft, m
     assert c.saved_results() == [{**saved, **cheap}]
     c.settings["projects"] = [str(c.repo)]
     monkeypatch.setattr(scout_auto, "time", lambda: NOW + 2 * 86_400)
-    assert assert_refused(c, reason, checks=("HEAD",)) == first
+    assert c.waiting_pass() == {"project": str(c.repo), "reason": None, "results": [first]}
     assert c.saved_results() == [saved]
     assert len(calls) == 1
 
@@ -1094,6 +1111,229 @@ def test_drafts_in_written_order(eligible_draft, monkeypatch, scenario):
         assert saved[0]["proof_refusal"]["incomplete"] is True
     else:
         assert "proof_refusal" not in saved[0]
+
+
+def test_waiting_pass_queues_second_draft_after_first_lands(eligible_draft):
+    c = eligible_draft
+    second = c.new_draft("second")
+    c.vote(task_id=second)
+    results = [
+        {"task_id": c.task_id, "queued": True, "reason": "queued"},
+        {"task_id": second, "queued": False, "reason": "another automatic task is unfinished"},
+    ]
+    assert c.auto_queue(c.task_id, second) == results
+    assert c.saved_results() == results
+    assert c.waiting_pass() == {
+        "project": str(c.repo),
+        "reason": results[1]["reason"],
+        "results": [],
+    }
+    assert c.checks == ["HEAD"]
+    assert c.ledger.get_task(second)["status"] == "draft"
+
+    c.commit_change(TEST)
+    c.ledger.set_task_status(c.task_id, "landed")
+    queued = {"task_id": second, "queued": True, "reason": "queued"}
+    assert c.waiting_pass() == {"project": str(c.repo), "reason": None, "results": [queued]}
+    assert c.ledger.get_task(second)["status"] == "queued"
+    assert c.checks == ["HEAD", "HEAD"]
+    assert c.saved_results() == [results[0], queued]
+
+
+@pytest.mark.parametrize("order", ["older-first", "tie-by-id", "older-edited"])
+def test_waiting_pass_uses_each_scout_and_triage_session(eligible_draft, order):
+    c = eligible_draft
+    original = c.task_id
+    original_record = c.record
+    if order != "tie-by-id":
+        c.clock.now += 1
+    if order == "older-edited":
+        c.clock.now += 0.5
+        c.amend(title="False picture: edited after its own triage")
+    c.new_scout("next-scout", "next-triage", started_at=NOW)
+    other = c.new_draft("a-next", proof={**PROOF, "run": "./check-other-mutant"})
+    c.vote(task_id=other)
+    assert other < original
+    older_first = order == "older-first"
+    first, second = (original, other) if older_first else (other, original)
+    first_record, second_record = (
+        (original_record, c.record) if older_first else (c.record, original_record)
+    )
+    first_result = {"task_id": first, "queued": True, "reason": "queued"}
+    expected = [first_result]
+    if order == "older-edited":
+        refused = {
+            "task_id": original,
+            "queued": False,
+            "reason": "draft changed since triage started",
+        }
+        expected.insert(0, refused)
+    assert c.waiting_pass() == {"project": str(c.repo), "reason": None, "results": expected}
+    assert c.ledger.get_task(first)["status"] == "queued"
+    assert json.loads(first_record.read_text()) == [first_result]
+    assert c.ledger.get_task(second)["status"] == "draft"
+    assert c.checks == ["HEAD"]
+    if order != "older-edited":
+        assert not second_record.exists()
+        c.ledger.set_task_status(first, "landed")
+        second_result = {"task_id": second, "queued": True, "reason": "queued"}
+        assert c.waiting_pass() == {
+            "project": str(c.repo),
+            "reason": None,
+            "results": [second_result],
+        }
+        assert c.ledger.get_task(second)["status"] == "queued"
+        assert json.loads(second_record.read_text()) == [second_result]
+        assert c.checks == ["HEAD", "HEAD"]
+    else:
+        assert json.loads(second_record.read_text()) == [refused]
+
+
+def test_waiting_pass_ignores_drafts_without_a_current_queue_decision(eligible_draft, monkeypatch):
+    c = eligible_draft
+    c.vote("report")
+    dropped = c.new_draft("dropped-by-triage")
+    c.vote(task_id=dropped)
+    c.vote("drop", task_id=dropped)
+    c.new_draft("no-decision")
+    manual = seed_draft(c.ledger, c.repo, None, "manual")
+    c.vote(task_id=manual)
+    reported = c.new_draft("already-reported")
+    c.vote(task_id=reported)
+    c.ledger.set_task_status(reported, "reported")
+    other_repo = c.repo.parent / "other"
+    other_scout = seed_scout(c.ledger, other_repo, "elsewhere")
+    c.vote(task_id=seed_draft(c.ledger, other_repo, other_scout))
+
+    def not_called(*args, **kwargs):
+        pytest.fail("a non-candidate reached preparation or proof")
+
+    monkeypatch.setattr(scout_auto, "prepare", not_called)
+    monkeypatch.setattr(scout_auto, "check_acceptance", not_called)
+    assert c.waiting_pass() == {"project": str(c.repo), "reason": None, "results": []}
+    assert not c.record.exists()
+
+
+@pytest.mark.parametrize(
+    "gate, reason",
+    [
+        ("disabled", "project is not enabled for automatic queueing"),
+        ("triage-off", "triage is off"),
+        ("project-paused", "project scouting is paused"),
+        ("queue-paused", "queue is paused"),
+        ("experiment", "an experiment is active"),
+        ("unfinished", "another automatic task is unfinished"),
+        ("max_per_week", "weekly task limit reached (1 of 1)"),
+        ("max_cost_usd_per_week", "weekly run cost limit reached ($1 of $1)"),
+        ("max_bad_runs_per_week", "weekly bad run limit reached (1 of 1)"),
+    ],
+)
+def test_waiting_pass_refuses_project_before_preparation(eligible_draft, monkeypatch, gate, reason):
+    c = eligible_draft
+    if gate == "disabled":
+        c.settings["projects"] = []
+    elif gate == "triage-off":
+        c.scout_config["triage"] = False
+    elif gate == "project-paused":
+        c.scout_config["paused_projects"] = [str(c.repo)]
+    elif gate == "queue-paused":
+        c.ledger.pause_queue("paused by owner")
+    elif gate == "experiment":
+        c.ledger.start_experiment("trial", {}, quota_brake=0.1, exclude_projects=[])
+    elif gate == "unfinished":
+        history_task(c, "running", status="queued")
+    else:
+        c.settings[gate] = 1
+        task = history_task(c, "weekly")
+        run = history_run(c, task, "past-run", status="failed", cost=1)
+        c.ledger.append_event(run, "helmraiser", "run_end", {"status": "failed"})
+
+    def not_called(*args, **kwargs):
+        pytest.fail("project refusal did not short-circuit the pass")
+
+    monkeypatch.setattr(scout_auto, "_waiting_drafts", not_called)
+    monkeypatch.setattr(scout_auto, "prepare", not_called)
+    monkeypatch.setattr(scout_auto, "check_acceptance", not_called)
+    assert c.waiting_pass() == {"project": str(c.repo), "reason": reason, "results": []}
+    assert not c.record.exists()
+
+
+def test_project_lock_excludes_both_passes(eligible_draft, monkeypatch):
+    c = eligible_draft
+    other = c.new_draft("a-earlier-id")
+    reason = "another automatic queueing pass is running"
+    busy = [{"task_id": task, "queued": False, "reason": reason} for task in (c.task_id, other)]
+
+    def not_called(*args, **kwargs):
+        pytest.fail("busy pass reached preparation or proof")
+
+    with scout_auto._project_pass_lock(c.repo, c.data_dir) as acquired:
+        assert acquired
+        with monkeypatch.context() as m:
+            m.setattr(scout_auto, "prepare", not_called)
+            m.setattr(scout_auto, "check_acceptance", not_called)
+            assert c.waiting_pass() == {"project": str(c.repo), "reason": reason, "results": []}
+            assert not c.record.exists()
+            assert c.auto_queue(c.task_id, other) == busy
+            assert c.saved_results() == busy
+        assert c.row["status"] == c.ledger.get_task(other)["status"] == "draft"
+    queued = {"task_id": c.task_id, "queued": True, "reason": "queued"}
+    assert c.waiting_pass() == {"project": str(c.repo), "reason": None, "results": [queued]}
+    assert c.saved_results() == [queued, busy[1]]
+
+
+def test_project_lock_is_released_when_process_exits(eligible_draft):
+    c = eligible_draft
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """import os, sys
+from pathlib import Path
+from helmraiser.loop.scout_auto import _project_pass_lock
+with _project_pass_lock(Path(sys.argv[1]), Path(sys.argv[2])) as acquired:
+    os._exit(0 if acquired else 1)
+""",
+            str(c.repo),
+            str(c.data_dir),
+        ],
+        check=True,
+        timeout=15,
+    )
+    (lock,) = c.data_dir.glob("auto-queue-*.lock")
+    with scout_auto._project_pass_lock(c.repo, c.data_dir) as acquired:
+        assert acquired
+    assert lock.is_file()
+
+
+@pytest.mark.parametrize("malformed", [b"[", b"\xff", b"{}", b"[" * 10_000])
+def test_waiting_pass_recovers_records_without_losing_other_rows(eligible_draft, malformed):
+    c = eligible_draft
+    first = c.task_id
+    c.amend(size="M")
+    bad_record = c.record
+    bad_record.write_bytes(malformed)
+    c.clock.now += 0.5
+    c.new_scout("next-scout", "next-triage")
+    second = c.new_draft("b-ready")
+    third = c.new_draft("c-unreached")
+    c.vote(task_id=second)
+    c.vote(task_id=third)
+    unrelated = {"task_id": "unrelated", "queued": False, "reason": "keep this"}
+    ready = {"task_id": second, "queued": False, "reason": "old reason", "extra": 1}
+    unreached = {"task_id": third, "queued": False, "reason": "not reached"}
+    c.record.write_text(json.dumps([unrelated, {"task_id": False}, ready, unreached]))
+    refused = {"task_id": first, "queued": False, "reason": "draft is not size S"}
+    queued = {"task_id": second, "queued": True, "reason": "queued"}
+    assert c.waiting_pass() == {
+        "project": str(c.repo),
+        "reason": None,
+        "results": [refused, queued],
+    }
+    assert json.loads(bad_record.read_text()) == [refused]
+    assert c.saved_results() == [unrelated, {**ready, **queued}, unreached]
+    assert c.ledger.get_task(third)["status"] == "draft"
+    assert c.checks == ["HEAD"]
 
 
 def test_auto_queue_record_write_error_keeps_results(eligible_draft, monkeypatch):

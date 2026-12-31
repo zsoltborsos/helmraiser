@@ -8,8 +8,8 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Iterable
-from contextlib import suppress
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
@@ -64,6 +64,7 @@ _DOC_EXCLUDED_DIRS = {"skills", ".claude", ".pi", ".helmraiser", ".github"}
 _STALE = "draft files changed since the scout"
 _UNKNOWN_BASE = "could not verify files at the scout commit and current base"
 _CHANGED_DRAFT = "draft changed since triage started"
+_PASS_BUSY = "another automatic queueing pass is running"
 
 
 class _Ineligible(Exception):
@@ -734,6 +735,8 @@ def _consider_drafts(
     ledger: Ledger,
     data_dir: Path,
     drafts: Iterable[tuple[str, str, str]],
+    *,
+    stop_on_success: bool,
 ) -> list[AutoQueueResult]:
     results: list[AutoQueueResult] = []
     updates: dict[str, list[_AutoQueueRecord]] = {}
@@ -782,7 +785,7 @@ def _consider_drafts(
                     "incomplete": attempt.incomplete,
                 }
             updates.setdefault(scout_id, []).append(update)
-            if interrupted:
+            if interrupted or (queued and stop_on_success):
                 break
     except KeyboardInterrupt:
         if not results:
@@ -793,9 +796,78 @@ def _consider_drafts(
     return results
 
 
+@contextmanager
+def _project_pass_lock(repo: Path, data_dir: Path) -> Iterator[bool]:
+    key = sha256(os.fsencode(repo.resolve())).hexdigest()
+    path = data_dir / f"auto-queue-{key}.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("automatic queueing lock is not a regular file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        # Never unlink the lock file: later passes must lock the same inode.
+        os.close(fd)
+
+
 def auto_queue_drafts(
     repo: Path, ledger: Ledger, data_dir: Path, outcome: ScoutOutcome, session_id: str
 ) -> list[AutoQueueResult]:
     """Consider only this scout's drafts, in the order they were written."""
-    drafts = ((task_id, outcome.scout_id, session_id) for task_id in outcome.written_task_ids)
-    return _consider_drafts(repo, ledger, data_dir, drafts)
+    if not outcome.written_task_ids:
+        return []
+    with _project_pass_lock(repo, data_dir) as acquired:
+        if acquired:
+            drafts = (
+                (task_id, outcome.scout_id, session_id) for task_id in outcome.written_task_ids
+            )
+            return _consider_drafts(repo, ledger, data_dir, drafts, stop_on_success=False)
+        busy: list[_AutoQueueRecord] = [
+            {"task_id": task_id, "queued": False, "reason": _PASS_BUSY}
+            for task_id in outcome.written_task_ids
+        ]
+        _merge_auto_queue_record(data_dir, outcome.scout_id, busy)
+        return list(busy)
+
+
+class AutoQueuePass(TypedDict):
+    project: str
+    reason: str | None
+    results: list[AutoQueueResult]
+
+
+def _waiting_drafts(ledger: Ledger, project: str) -> list[tuple[str, str, str]]:
+    if not ledger.triage_available:
+        return []
+    rows = ledger._get_conn().execute(
+        """SELECT tasks.task_id, scout_drafts.scout_id, triage_decisions.session_id
+           FROM tasks
+           JOIN scout_drafts USING (task_id)
+           JOIN triage_decisions USING (task_id)
+           WHERE tasks.project = ? AND tasks.status = 'draft' AND triage_decisions.decision = 'queue'
+           ORDER BY tasks.created_at ASC, tasks.task_id ASC""",
+        (project,),
+    )
+    return [(row["task_id"], row["scout_id"], row["session_id"]) for row in rows]
+
+
+def auto_queue_waiting_drafts(repo: Path, ledger: Ledger, data_dir: Path) -> AutoQueuePass:
+    """Reconsider the project's triaged drafts, queueing at most one."""
+    project = str(repo)
+    with _project_pass_lock(repo, data_dir) as acquired:
+        if not acquired:
+            return {"project": project, "reason": _PASS_BUSY, "results": []}
+        try:
+            settings = _project_check(repo, ledger, _fresh_config())
+            _ledger_check(ledger, project, data_dir, settings)
+        except _Ineligible as exc:
+            return {"project": project, "reason": str(exc), "results": []}
+        results = _consider_drafts(
+            repo, ledger, data_dir, _waiting_drafts(ledger, project), stop_on_success=True
+        )
+        return {"project": project, "reason": None, "results": results}

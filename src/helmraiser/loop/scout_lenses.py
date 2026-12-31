@@ -104,6 +104,10 @@ strengthened. When the named test survives its mutation, print the fixed marker
 step's red_output in the hint. Never print the survival marker for runner-loading errors
 or other infrastructure failures.
 
+Each mutation check must prove that it applied the intended mutation and that the
+mutated code ran during the named test. A passing test run alone proves neither.
+If either is unproven, exit nonzero without the survival marker.
+
 Each mutation check makes its own fresh copy outside the worktree from the git-tracked
 files only, symlinks kept (for example `git ls-files -z | tar --null -T - -cf - | tar -xf -
 -C <copy>`; the sandbox masks some untracked files, which cannot be copied), links in

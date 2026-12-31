@@ -287,6 +287,8 @@ def compact_line(line: str, width: int = TAIL_WIDTH) -> str:
 def _event_text(event: dict[str, Any]) -> str:
     started, finished = event.get("started"), event.get("finished")
     scout_started, scout_finished = event.get("scout_started"), event.get("scout_finished")
+    drafts_started, drafts_finished = event.get("drafts_started"), event.get("drafts_finished")
+    drafts_error = event.get("drafts_error")
     error, summary = event.get("project_error"), event.get("summary")
     if isinstance(started, dict):
         text = f"started {started.get('project')} (pid {started.get('pid')})"
@@ -307,6 +309,26 @@ def _event_text(event: dict[str, Any]) -> str:
             f"{scout_finished.get('outcome') or 'no outcome'}): "
             f"{scout_finished.get('drafts', 0)} draft(s)"
         )
+    if isinstance(drafts_started, dict):
+        return (
+            f"draft pass started {drafts_started.get('project')} (pid {drafts_started.get('pid')})"
+        )
+    if isinstance(drafts_finished, dict):
+        detail = drafts_finished.get("error", drafts_finished.get("reason"))
+        if detail is None:
+            results = drafts_finished.get("results")
+            rows = results if isinstance(results, list) else []
+            queued = sum(isinstance(row, dict) and row.get("queued") is True for row in rows)
+            detail = f"{len(rows)} considered, {queued} queued"
+        return (
+            f"draft pass finished {drafts_finished.get('project')} "
+            f"(pid {drafts_finished.get('pid')}, exit {drafts_finished.get('exit_code')}): "
+            + " ".join(str(detail).splitlines())
+        )
+    if isinstance(drafts_error, dict):
+        project = drafts_error.get("project") or "worker"
+        message = " ".join(str(drafts_error.get("error")).splitlines())
+        return f"draft pass error: {project} ({drafts_error.get('stage')}): {message}"
     if isinstance(error, dict):
         return f"error: {error.get('project')} ({error.get('stage')}): {error.get('error')}"
     if isinstance(summary, dict) and isinstance(summary.get("counts"), dict):
@@ -422,6 +444,8 @@ def status(
         typer.echo(f"runs: {len(children)} of {payload['max_parallel_runs']}")
         for child in children:
             suffix = f", run {str(child['run_id'])[:8]}" if child.get("run_id") else ""
+            if child.get("kind") == "drafts":
+                suffix = ", draft pass"
             typer.echo(f"  {child['project']} (pid {child['pid']}){suffix}")
     for error in payload.get("errors") or []:
         typer.echo(f"error: {error['project']} ({error['stage']}): {error['error']}")

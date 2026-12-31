@@ -51,7 +51,7 @@ import time
 import traceback
 import uuid
 from collections.abc import Callable, Collection, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -62,7 +62,13 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 import typer
 
 from helmraiser.cli.base_sync import HeldBaseSync, base_sync_text
-from helmraiser.cli.worker_commands import batch_pid_alive, read_record, update_record, write_active
+from helmraiser.cli.worker_commands import (
+    _event_text,
+    batch_pid_alive,
+    read_record,
+    update_record,
+    write_active,
+)
 from helmraiser.code_snapshot import PACKAGE_PATH, source_repo
 from helmraiser.config import load_config
 from helmraiser.ledger.db import (
@@ -557,6 +563,7 @@ class Supervisor:
         run_config: dict[str, Any] | None = None,
         scout_config: dict[str, Any] | None = None,
         spawn_scout: ScoutSpawn | None = None,
+        spawn_drafts: Spawn | None = None,
         spawn_batch: Callable[[str, Path], ChildProcess] | None = None,
         spawn_structure_notes: StructureNoteSpawn | None = None,
         no_caps: bool = False,
@@ -595,6 +602,9 @@ class Supervisor:
         self._idle_last_seen: dict[str, float] = {}
         self._pending_idle_mark_clears: set[str] = set()
         self.spawn_scout = spawn_scout
+        self.spawn_drafts = spawn_drafts
+        self._drafts_last_look: dict[str, float] = {}
+        self._drafts_alerted: set[tuple[str, str]] = set()
         self.spawn_batch = spawn_batch
         self.no_caps = no_caps
         self.children = list(children or [])
@@ -1675,6 +1685,37 @@ class Supervisor:
         self._publish()
         return True
 
+    def _start_drafts(self, project: str) -> bool:
+        from helmraiser.cli.commands import WorkerTerminated
+
+        assert self.spawn_drafts is not None
+        output = self.data_dir / "worker-children" / f"{uuid.uuid4().hex}.jsonl"
+        try:
+            output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            process = self.spawn_drafts(project, output)
+        except Exception as exc:
+            with suppress(OSError):
+                output.unlink(missing_ok=True)
+            if isinstance(exc, WorkerTerminated):
+                raise
+            self._drafts_error(project, "start", str(exc))
+            return False
+        stat = _read_child_stat(process.pid)
+        child = Child(
+            project,
+            process,
+            output,
+            self.wall_clock(),
+            kind="drafts",
+            start_token=stat[1] if stat else None,
+            code_commit=os.environ.get("HELMRAISER_CODE_SNAPSHOT"),
+        )
+        self.children.append(child)
+        event = {"drafts_started": child.as_dict()}
+        self._say(event, _event_text(event))
+        self._publish()
+        return True
+
     def _start_scout(
         self, project: str, request_id: int | None, lens: str = "state", *, idle: bool = False
     ) -> bool:
@@ -1794,6 +1835,17 @@ class Supervisor:
             self.alert(f"{Path(project).name}: {text}")
         self._publish()
 
+    def _drafts_error(self, project: str | None, stage: str, error: str) -> None:
+        event = {"drafts_error": {"project": project, "stage": stage, "error": error}}
+        self._say(event, _event_text(event))
+        if project is not None:
+            self._alert_drafts_error(project, error)
+
+    def _alert_drafts_error(self, project: str, error: str) -> None:
+        if (project, error) not in self._drafts_alerted:
+            self._drafts_alerted.add((project, error))
+            self.alert(f"{Path(project).name}: draft pass: {error}")
+
     def _clear_error(self, project: str, stage: str, started_at: float | None = None) -> None:
         """Only a later attempt can clear an infrastructure error from a sibling."""
         if started_at is not None and started_at <= self.error_times.get(project, float("-inf")):
@@ -1826,6 +1878,9 @@ class Supervisor:
         return bool(done)
 
     def _finish(self, child: Child, exit_code: int) -> None:
+        if child.kind == "drafts":
+            self._finish_drafts(child, exit_code)
+            return
         if child.kind == "scout":
             self._finish_scout(child, exit_code)
             return
@@ -1965,6 +2020,67 @@ class Supervisor:
                 self.batch_backoff[job_id] = self.clock() + BATCH_RETRY_BACKOFF_S
             elif job is not None and job["status"] == "running" and job["pid"] == child.process.pid:
                 self._pause_lost_batch(job_id, child.process.pid, reason)
+
+    def _finish_drafts(self, child: Child, exit_code: int) -> None:
+        self._drafts_last_look[child.project] = self.clock()
+        reason = None
+        results: list[dict[str, Any]] = []
+        valid = 0
+        cli_error = None
+        try:
+            with child.output.open("rb") as output:
+                for line in output:
+                    try:
+                        data = json.loads(line.decode("utf-8"))
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    if isinstance(data.get("error"), str) and data["error"]:
+                        cli_error = data["error"]
+                    rows = data.get("results")
+                    if (
+                        data.get("project") == child.project
+                        and "reason" in data
+                        and (data["reason"] is None or isinstance(data["reason"], str))
+                        and isinstance(rows, list)
+                        and all(
+                            isinstance(row, dict)
+                            and isinstance(row.get("task_id"), str)
+                            and isinstance(row.get("queued"), bool)
+                            and isinstance(row.get("reason"), str)
+                            for row in rows
+                        )
+                    ):
+                        valid += 1
+                        reason = data["reason"]
+                        results = [
+                            {key: row[key] for key in ("task_id", "queued", "reason")}
+                            for row in rows
+                        ]
+        except OSError:
+            valid = 0
+        finally:
+            with suppress(OSError):
+                child.output.unlink(missing_ok=True)
+
+        finished = {
+            **child.as_dict(),
+            "exit_code": exit_code,
+            "reason": reason if valid == 1 else None,
+            "results": results if valid == 1 else [],
+        }
+        error = None
+        if exit_code != 0:
+            error = cli_error or f"child exited ({exit_code})"
+        elif valid != 1:
+            error = "child returned no valid automatic queueing result"
+        if error is not None:
+            finished["error"] = error
+        event = {"drafts_finished": finished}
+        self._say(event, _event_text(event))
+        if error is not None:
+            self._alert_drafts_error(child.project, error)
 
     def _finish_scout(self, child: Child, exit_code: int) -> None:
         try:

@@ -33,6 +33,10 @@ _Avoid_: Auto task (`policy: auto` is about landing)
 **Bad run**:
 An automatic task's run that failed, was rejected, or was sent back for more than a rebase.
 
+**Waiting for its turn**:
+The project progress label for a draft held by a project-wide automatic queueing gate or a busy
+pass. Other refusals appear under **Left for a person**.
+
 **Intake**:
 The step that turns a draft into a queued task, with a model proposing the acceptance block
 unless the task file already has one.

@@ -1147,10 +1147,10 @@ Meeting this bar does not enable any action.
 #### Automatic queueing of proved drafts
 
 `routing.scout.auto_queue` opts individual projects into automatic queueing after a successful
-`scout` triage session. `projects` is a list of absolute project paths (default `[]`, off
-everywhere). `kinds` is a list containing `tests` and/or `docs` (default `["tests"]`;
-`[]` allows neither). Documents are off by default. Nothing enables them or opts in
-projects automatically.
+`scout` triage session or through [`drafts auto-queue`](#managing-drafts). `projects` lists
+absolute project paths (default `[]`, off everywhere). `kinds` is a list containing `tests`
+and/or `docs` (default `["tests"]`; `[]` allows neither). Documents are off by default. Nothing
+enables them or opts in projects automatically.
 
 The project must have triage on, be a focus project, have neither scouting nor queue dispatch
 paused, and have a `Direction…` heading in readable, untruncated `.helmraiser/notes.md`.
@@ -1167,17 +1167,21 @@ and match one of the enabled kinds:
   `CLAUDE.md`, `CLAUDE.local.md`, `SKILL.md`, and anything under `skills`, `.claude`, `.pi`,
   `.helmraiser` or `.github`.
 
-The final declared paths, including related tests and co-change additions, must name only
-literal regular files at the scout commit. No globs, directories, or symlinks qualify.
-Changed or unverifiable cited or declared paths hold the draft. A draft must have its own valid
-acceptance block and a `verify` step with `red_on_base: true` and a nonblank `red_output`.
-Tests require `MUTANT SURVIVED:` in that same marker. A task that could never start under
-enforced subscription caps stays a draft. After those checks and the limits below,
-only a `queue` verdict from the session that just ended allows intake to check acceptance
-on the current base. The whole check must pass and the declared step must come back
-`expected red`. Project-default checks, evidence checks, and implicit reds don't count as proof.
-Helmraiser reloads settings and rechecks eligibility before saving; a draft changed during
-intake is not overwritten.
+Cited and final declared paths, including related tests and co-change additions, must name
+only literal regular files at the scout commit. No globs, directories, or symlinks qualify.
+Unverifiable paths hold any draft. For `tests`, these paths must also be regular files at the
+current acceptance base, but changed contents do not hold the draft: the red step must still
+show a missed fault on that base. For `docs`, changed paths still hold the draft: finding the
+old wording does not prove that the proposed wording is still true.
+
+A draft must have its own valid acceptance block and a `verify` step with `red_on_base: true`
+and a nonblank `red_output`. Tests require `MUTANT SURVIVED:` in that same marker. A task that
+could never start under enforced subscription caps stays a draft. After those checks and the
+limits below, only a `queue` verdict from the draft's successful triage session lets intake
+check acceptance on the current base. The whole check must pass and the declared step must
+come back `expected red`. Project-default checks, evidence checks, and implicit reds don't count
+as proof. Helmraiser reloads settings and rechecks eligibility before saving; a draft changed
+during intake is not overwritten.
 
 No draft queues during an active experiment or while that project has an automatic task queued,
 running, or waiting for approval. Three per-project limits apply over a rolling seven days:
@@ -1208,12 +1212,34 @@ in the order the drafts were written. It is empty if nothing was considered. Tex
 one line per result. The first refusal is shown without quoting check output or triage's reason.
 A draft that passes the factual gates still reveals whether triage let it proceed (`left for a
 person` otherwise); earlier refusals say nothing about the verdict. Automatic queueing does not
-alter the scout or triage outcome, exit code, or scout report. If the result list is nonempty,
-Helmraiser writes that same list to `<data-dir>/runs/<scout-id>/auto-queue.json`, including a
-partial list after an interruption. This applies to worker-started scouts too. If the file
-cannot be written, the results and exit code are unchanged.
+alter the scout or triage outcome, exit code, or scout report. This applies to worker-started
+scouts too.
+
+Both passes save the latest result per draft in `<data-dir>/runs/<scout-id>/auto-queue.json`,
+including results reached before an interruption. The file may also hold a refusal from an
+attempt that started an acceptance check. After the cheap gates pass, either pass reuses that
+refusal without checking acceptance again if the base commit and SHA-256 of the draft text are
+unchanged. An incomplete check, including a check error or interruption, is remembered for
+24 hours. Cheap refusals are re-evaluated on each pass because the gates can change. A missing
+or malformed record means no remembered refusal; an unwritable record does not change the
+results or exit code.
 
 #### Managing drafts
+
+Use `helmraiser drafts auto-queue <repo> [--json] [--data-dir PATH]` to reconsider scout drafts
+still in `draft` whose latest triage decision is `queue`. It uses each draft's own scout and that
+decision's triage session, considers drafts oldest first (by creation time, then task ID), and
+stops after the first success. It never calls a model or approves, lands or drops anything.
+Project-wide gates such as a paused queue, an unfinished automatic task or a weekly limit can
+refuse the whole pass before any draft is prepared. If a scout or another command is already
+running an automatic queueing pass for the project in that data directory, the command returns
+`another automatic queueing pass is running` without waiting. A scout that encounters the same
+contention records that reason for its written drafts.
+
+`--json` returns `{project, reason, results}`: the repository root, the pass-level reason or
+`null`, and `{task_id, queued, reason}` for each draft reached. Text prints one line per result,
+the pass-level reason, or `No scout draft is waiting for automatic queueing.` Refusals exit 0;
+errors such as an invalid repository exit 1.
 
 Use `helmraiser drafts [--project P] [--all] [--json]` (or `drafts list`) to list project, ID, title, size, source,
 age, kind, and the human preflight summary. Only scout drafts are listed by default;
@@ -3283,6 +3309,7 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser eval review <cases.json> --variant V… [--case ID]… [--out DIR] [--max-cost USD] [--repeat N] [--review-model M] [--skill DIR]… [--dry-run] [--json]` / `helmraiser eval report <out> [--json]` | Replays past review stages under reviewer variants and scores them against labelled defects (see [Review replay](#review-replay)) |
 | `helmraiser scout <repo> [--lens NAME] [--max N] [--force]` | Runs one read-only scout session and writes validated, non-ruling candidates as draft task files (see [Scout drafts](#scout-drafts)) |
 | `helmraiser drafts [--project P]` / `drafts drop <task> --reason TEXT [--class CLASS]` | Lists pending scout drafts, or retains one as dropped with its reason and optional class |
+| `helmraiser drafts auto-queue <repo> [--json] [--data-dir PATH]` | Reconsiders a project's triaged scout drafts and automatically queues at most one |
 | `helmraiser drafts report <task> --reason TEXT [--json]` | Keeps a draft with its reason and removes it from pending drafts |
 | `helmraiser drafts promote <task> [--json]` | Returns a reported task to pending drafts without queueing |
 | `helmraiser drafts close-reported [--project P] [--dry-run] [--json]` | Closes reports past the configured age, or previews what would close |
@@ -3337,8 +3364,9 @@ shell redirection, not Helmraiser, writes the file.
 The HTML header shows the project name, full path, window dates and key figures. Below it are
 landed runs, live in-flight runs if any, issues and tasks that changed, drafts kept for later
 and dropped (with reasons), then folded sections for other commits and triage agreement.
-Both text and project HTML list drafts still waiting after automatic queueing under “Left for a
-person”, with each draft's title and saved reason. The section is omitted when empty.
+Text and project HTML show the title and saved automatic queueing reason of drafts still in
+`draft`. “Waiting for its turn” lists project-wide refusals and busy passes; “Left for a person”
+lists the other refusals. Empty sections are omitted.
 Open a landed line for the run ID, exact spend, review rounds, diff size, reason (with inline
 code) and pull request. Text and expanded HTML details show the recorded estimate beside the
 landed run's spend, for example `$1.0700 (estimated $3.00)`. A run without a recorded estimate
@@ -3446,12 +3474,13 @@ The live JSON object has these fields:
   automatic closures “closed automatically”. Each list uses the latest recorded
   transition of its kind, even if the draft has since moved on. The promote command
   shell-quotes the full task ID and works only while the draft is still reported.
-  `left_for_a_person` lists `{task_id, title, reason}` for tasks still in `draft` when the report
-  is built. It takes `queued: false` results from `auto-queue.json` under the ledger's data
-  directory, only for scouts of this project that ended in the window. Rows are ordered by
-  newest scout end time, then file order within each scout. The first valid refusal per task
-  wins. Missing, unreadable or malformed files and malformed items are ignored. The list is
-  empty if there are no qualifying results. Trend rows do not read these files.
+  `waiting_for_a_turn` lists project-wide refusals and busy passes, and `left_for_a_person`
+  lists other refusals. Both use `{task_id, title, reason}` for tasks still in `draft` when
+  the report is built. They take `queued: false` results from `auto-queue.json` under the ledger's
+  data directory, only for scouts of this project that ended in the window. Rows are ordered by
+  newest scout end time, then file order within each scout. The first valid refusal per task wins
+  across both lists. Missing, unreadable or malformed files and malformed items are ignored.
+  Each list is empty if it has no qualifying results. Trend rows do not read these files.
 - `other_commits`: `{sha, subject, committed_at}` on the primary checkout's current
   branch, oldest first by committer time. A commit is excluded if its `git patch-id --stable`
   matches a commit in a confirmed landed run's effective range (the same range used for
@@ -3523,8 +3552,9 @@ zero. Automatic queueing is not a decision by a person; automatic closures are e
 they were already counted when reported.
 
 A missing dated project page is written only if the window contains a landing, a reported or dropped
-draft to show, a draft listed under “Left for a person”, a committed issue or task change, or another
-commit. A listed refusal is enough on its own; a successful automatic queue result is not.
+draft to show, a draft listed under “Waiting for its turn” or “Left for a person”, a committed
+issue or task change, or another commit. A listed refusal is enough on its own; a successful
+automatic queue result is not.
 Triage agreement, spend and earlier chart activity do not make a window active. Existing pages
 are skipped, never deleted, even if the window would now be quiet.
 
@@ -3544,9 +3574,10 @@ The headline shows counts of changes and of landed runs that needed no review fi
 rounds), plus how many of that day's scout landings started automatically, if any. The overview
 shows spend on runs, scouts and draft triage. The draft breakdown shows counts for “Hand-queued”,
 “Auto-queued”, “Reported” and “Dropped” for the day, plus “Waiting”: scout drafts still in
-`draft` at collection time, regardless of age. The overview does not list drafts left for a person
-or their reasons. Scout spend is recorded cost for scouts started in the day, excluding those
-still running. Failed scouts are listed by when they ended, and
+`draft` at collection time, regardless of age. This is not a count of the “Waiting for its turn”
+list. The overview does not list automatic queueing refusals or their reasons. Scout spend is
+recorded cost for scouts started in the day, excluding those still running. Failed scouts are
+listed by when they ended, and
 landed runs are grouped by project with details folded. Every selected project is listed,
 including quiet ones. The per-project rows omit reported and owner-dropped drafts whose tasks
 landed that day, by task ID. The overall draft breakdown keeps the raw decision counts.

@@ -145,8 +145,8 @@ rule and a fresh proof on the current base; (2) the worker calls it when a proje
 draft and no unfinished automatic task.
 
 **Acceptance:** a draft refused only because another automatic task was unfinished is queued after
-that task ends, without a new scout; a draft whose proof fails is not tried again until the base or
-the draft changes.
+that task ends, without a new scout; a draft whose fault the test already catches is not checked
+again until the draft or its files change; a temporary refusal is never held against a draft.
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

@@ -18,7 +18,7 @@ from math import isfinite
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from time import time
-from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
 from helmraiser.config import load_config, scout_auto_queue_enabled
 from helmraiser.ledger.db import TERMINAL_RUN_STATUSES, Ledger
@@ -65,10 +65,16 @@ _STALE = "draft files changed since the scout"
 _UNKNOWN_BASE = "could not verify files at the scout commit and current base"
 _CHANGED_DRAFT = "draft changed since triage started"
 _PASS_BUSY = "another automatic queueing pass is running"
+_PROOF_FAILED = "acceptance check did not pass"
+_RETRY_SECONDS = 86_400
 
 
 class _Ineligible(Exception):
     """A refusal safe to show to the person deciding on a draft."""
+
+
+class _ProofCameBackGreen(_Ineligible):
+    """The declared red step passed, and no other step failed unexpectedly."""
 
 
 class _QueuedBeforeInterrupt(KeyboardInterrupt):
@@ -233,7 +239,26 @@ def _base_commit(spec: TaskSpec) -> str:
         raise _Ineligible(_UNKNOWN_BASE) from exc
 
 
-def _staleness_check(ledger: Ledger, draft: _Draft, base: str, paths: tuple[str, ...]) -> None:
+def _files_changed(repo: Path, older: str, newer: str, paths: tuple[str, ...]) -> bool:
+    return bool(
+        _git(
+            repo,
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "-z",
+            older,
+            newer,
+            "--",
+            *paths,
+        )
+    )
+
+
+def _staleness_check(
+    ledger: Ledger, draft: _Draft, base: str, paths: tuple[str, ...]
+) -> tuple[str, ...]:
     candidate = draft.candidate
     if not isinstance(candidate, dict):
         raise _Ineligible("could not verify the draft's citations")
@@ -259,23 +284,13 @@ def _staleness_check(ledger: Ledger, draft: _Draft, base: str, paths: tuple[str,
     stale = draft_staleness(ledger, draft.spec.task_id)
     if stale is None:
         raise _Ineligible(_UNKNOWN_BASE)
+    ordered = tuple(sorted(premise))
     if draft.lens == "tests":
-        if not _all_regular_at_commit(repo, base, tuple(sorted(premise))):
+        if not _all_regular_at_commit(repo, base, ordered):
             raise _Ineligible("a cited or declared path is not a regular file at the current base")
-        return
-    if stale or _git(
-        repo,
-        "diff",
-        "--name-only",
-        "--no-renames",
-        "--no-ext-diff",
-        "-z",
-        draft.commit,
-        base,
-        "--",
-        *sorted(premise),
-    ):
+    elif stale or _files_changed(repo, draft.commit, base, ordered):
         raise _Ineligible(_STALE)
+    return ordered
 
 
 def _matching_triage_session(
@@ -495,24 +510,35 @@ def _proof_indexes(spec: TaskSpec, lens: str) -> list[int]:
     return indexes
 
 
-def _proof_check(
-    checked: dict[str, Any], steps: list[VerifyStep], indexes: list[int], base: str
-) -> None:
-    reused = checked.get("reused")
-    if reused is not None and (not isinstance(reused, dict) or reused.get("commit") != base):
-        raise _Ineligible("acceptance check was for a different base")
+def _proof_check(checked: dict[str, Any], steps: list[VerifyStep], indexes: list[int]) -> None:
     results = checked.get("steps")
-    if checked.get("error") or not isinstance(results, list) or len(results) != len(steps):
-        raise _Ineligible("acceptance check did not pass")
-    for result, step in zip(results, steps, strict=True):
-        if (
-            not isinstance(result, dict)
-            or result.get("name") != step.name
-            or result.get("class") not in ("green", "expected red")
-        ):
-            raise _Ineligible("acceptance check did not pass")
-    if not any(results[i]["class"] == "expected red" for i in indexes):
-        raise _Ineligible("declared verify step did not come back expected red")
+    if (
+        checked.get("error") is not None
+        or not isinstance(results, list)
+        or len(results) != len(steps)
+    ):
+        raise _Ineligible(_PROOF_FAILED)
+    proved = unexpected_green = False
+    for i, (result, step) in enumerate(zip(results, steps, strict=True)):
+        if not isinstance(result, dict) or result.get("name") != step.name:
+            raise _Ineligible(_PROOF_FAILED)
+        classification = result.get("class")
+        # Preflight classifies a declared red that exits 0 as a failure, even
+        # though the command itself completed successfully.
+        if i in indexes and classification == "fail" and result.get("exit_code") == 0:
+            unexpected_green = True
+        elif classification not in ("green", "expected red"):
+            raise _Ineligible(_PROOF_FAILED)
+        elif i in indexes and classification == "expected red":
+            proved = True
+    if not proved:
+        raise _ProofCameBackGreen(
+            _PROOF_FAILED
+            if unexpected_green
+            else "declared verify step did not come back expected red"
+        )
+    if unexpected_green:
+        raise _Ineligible(_PROOF_FAILED)
 
 
 def _subscription_check(ledger: Ledger, config: dict[str, Any], spec: TaskSpec) -> None:
@@ -520,18 +546,37 @@ def _subscription_check(ledger: Ledger, config: dict[str, Any], spec: TaskSpec) 
         raise _Ineligible("task cannot start under enforced subscription caps")
 
 
+_Retry = Literal["when_files_change", "after_day"]
+
+
 class _ProofRefusal(TypedDict):
     base_commit: str
     draft_sha256: str
     reason: str
     checked_at: float
-    incomplete: bool
+    retry: _Retry
 
 
 @dataclass
 class _ProofAttempt:
     identity: tuple[str, str] | None = None
-    incomplete: bool = False
+    retry: _Retry | None = None
+
+
+def _reuse_refusal(
+    memo: _ProofRefusal, repo: Path, base: str, digest: str, premise: tuple[str, ...]
+) -> bool:
+    if memo["draft_sha256"] != digest:
+        return False
+    if memo["retry"] == "after_day":
+        return 0 <= time() - memo["checked_at"] < _RETRY_SECONDS
+    if memo["base_commit"] == base:
+        return True
+    try:
+        return not _files_changed(repo, memo["base_commit"], base, premise)
+    except _Ineligible:
+        # An old commit may no longer be readable. Prove the draft again.
+        return False
 
 
 def _queue_one(
@@ -560,7 +605,7 @@ def _queue_one(
         _path_check(repo, draft.lens, draft.commit, paths)
     _size_risk_check(draft.spec)
     base = _base_commit(draft.spec)
-    _staleness_check(ledger, draft, base, paths or ())
+    premise = _staleness_check(ledger, draft, base, paths or ())
     session = _matching_triage_session(ledger, str(repo), scout_id, session_id)
     if session is not None and draft.updated_at > session["started_at"]:
         raise _Ineligible(_CHANGED_DRAFT)
@@ -579,19 +624,29 @@ def _queue_one(
     # No cheap factual refusal depends on what the judge said.
     _triage_check(ledger, draft, scout_id, session_id)
     digest = sha256(draft.text.encode("utf-8")).hexdigest()
-    if (
-        remembered is not None
-        and remembered["base_commit"] == base
-        and remembered["draft_sha256"] == digest
-        and (not remembered["incomplete"] or 0 <= time() - remembered["checked_at"] < 86_400)
-    ):
+    if remembered is not None and _reuse_refusal(remembered, repo, base, digest, premise):
         raise _Ineligible(remembered["reason"])
     attempt.identity = base, digest
-    checked = check_acceptance(prepared.spec, config=config, data_dir=data_dir)
-    attempt.incomplete = checked.get("error") is not None
+    try:
+        checked = check_acceptance(prepared.spec, config=config, data_dir=data_dir)
+    except Exception:
+        if _base_commit(prepared.spec) != base:
+            raise _Ineligible("base moved during the acceptance check") from None
+        attempt.retry = "after_day"
+        raise
     if _base_commit(prepared.spec) != base:
         raise _Ineligible("base moved during the acceptance check")
-    _proof_check(checked, steps, indexes, base)
+    reused = checked.get("reused")
+    if reused is not None and (not isinstance(reused, dict) or reused.get("commit") != base):
+        raise _Ineligible("acceptance check was for a different base")
+    try:
+        _proof_check(checked, steps, indexes)
+    except _ProofCameBackGreen:
+        attempt.retry = "when_files_change"
+        raise
+    except Exception:
+        attempt.retry = "after_day"
+        raise
 
     # The check may have taken a while. Honour newer settings and owner decisions.
     config = _fresh_config()
@@ -623,8 +678,6 @@ def _queue_one(
         saved = queue(
             replace(prepared, check=checked), ledger, config=config, auto_queue_guard=guard
         )
-        if isinstance(saved, Refused):
-            raise _Ineligible(guard_reason or "intake could not save the draft")
     except KeyboardInterrupt:
         # Intake has already reconciled an interrupted save. Read the committed
         # snapshot: a worker may have claimed the task since it was queued.
@@ -638,6 +691,20 @@ def _queue_one(
                 ):
                     raise _QueuedBeforeInterrupt from None
         raise
+    except Exception:
+        attempt.retry = "after_day"
+        raise
+    if isinstance(saved, Refused):
+        if guard_reason is not None:
+            raise _Ineligible(guard_reason)
+        # Intake can also refuse an invalid scope, a newly held subscription,
+        # or a file edited after our last check. None is a failed write.
+        if saved.errors is None:
+            with suppress(_Ineligible):
+                _subscription_check(ledger, config, prepared.spec)
+                if _read_draft(repo, ledger, config, task_id, scout_id) == current:
+                    attempt.retry = "after_day"
+        raise _Ineligible("intake could not save the draft")
 
 
 class AutoQueueResult(TypedDict):
@@ -683,7 +750,8 @@ def _valid_proof_refusal(memo: object) -> bool:
         and isinstance(digest, str)
         and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
         and _utf8_string(memo.get("reason"))
-        and isinstance(memo.get("incomplete"), bool)
+        # The old incomplete flag cannot distinguish passed proofs held by a gate.
+        and memo.get("retry") in ("when_files_change", "after_day")
     )
 
 
@@ -708,20 +776,20 @@ def read_auto_queue_record(data_dir: Path, scout_id: str) -> list[_AutoQueueReco
             or not _utf8_string(item.get("reason"))
         ):
             continue
-        if not _valid_proof_refusal(item.get("proof_refusal")):
+        if item["queued"] or not _valid_proof_refusal(item.get("proof_refusal")):
             item.pop("proof_refusal", None)
         rows.append(cast(_AutoQueueRecord, item))
     return rows
 
 
 def _merge_auto_queue_record(
-    data_dir: Path, scout_id: str, updates: list[_AutoQueueRecord]
+    data_dir: Path, scout_id: str, updates: list[_AutoQueueRecord], *, clear_refusal: bool = False
 ) -> None:
     record = _record_path(data_dir, scout_id)
     if record is None:
         return
     # A busy scout can still record its refusals while the project pass checks a draft.
-    with suppress(OSError, ValueError, RecursionError, KeyboardInterrupt):
+    with suppress(OSError, ValueError, RecursionError):
         fd = os.open(record.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         temp_path = None
         try:
@@ -736,7 +804,7 @@ def _merge_auto_queue_record(
                     rows.append(update)
                 else:
                     rows[i].update(update)
-                if update["queued"]:
+                if update["queued"] or clear_refusal:
                     rows[i].pop("proof_refusal", None)
             with NamedTemporaryFile(
                 mode="w",
@@ -766,60 +834,61 @@ def _consider_drafts(
     stop_on_success: bool,
 ) -> list[AutoQueueResult]:
     results: list[AutoQueueResult] = []
-    updates: dict[str, list[_AutoQueueRecord]] = {}
-    records: dict[str, dict[str, _ProofRefusal | None]] = {}
     try:
         for task_id, scout_id, session_id in drafts:
             attempt = _ProofAttempt()
             queued = interrupted = False
             try:
-                if scout_id not in records:
-                    memos = records[scout_id] = {}
-                    for row in read_auto_queue_record(data_dir, scout_id):
-                        memos.setdefault(row["task_id"], row.get("proof_refusal"))
-                _queue_one(
-                    repo,
-                    ledger,
-                    data_dir,
-                    task_id,
-                    scout_id,
-                    session_id,
-                    attempt,
-                    records[scout_id].get(task_id),
+                memo = next(
+                    (
+                        row.get("proof_refusal")
+                        for row in read_auto_queue_record(data_dir, scout_id)
+                        if row["task_id"] == task_id
+                    ),
+                    None,
                 )
+                _queue_one(repo, ledger, data_dir, task_id, scout_id, session_id, attempt, memo)
             except KeyboardInterrupt as exc:
-                interrupted = attempt.incomplete = True
+                interrupted = True
                 queued = isinstance(exc, _QueuedBeforeInterrupt)
                 reason = "queued" if queued else "automatic queueing interrupted"
             except _Ineligible as exc:
                 reason = str(exc)
             except Exception:
                 # Never change the scout/triage outcome or leak output from a failed check.
-                attempt.incomplete = True
                 reason = "could not complete automatic queueing"
             else:
                 queued = True
                 reason = "queued"
             results.append({"task_id": task_id, "queued": queued, "reason": reason})
             update: _AutoQueueRecord = {"task_id": task_id, "queued": queued, "reason": reason}
-            if not queued and attempt.identity is not None:
+            if (
+                not queued
+                and not interrupted
+                and attempt.identity is not None
+                and attempt.retry is not None
+            ):
                 base, digest = attempt.identity
                 update["proof_refusal"] = {
                     "base_commit": base,
                     "draft_sha256": digest,
                     "reason": reason,
                     "checked_at": time(),
-                    "incomplete": attempt.incomplete,
+                    "retry": attempt.retry,
                 }
-            updates.setdefault(scout_id, []).append(update)
+            # A fresh attempt supersedes an old memo even if we did not learn a new refusal.
+            # Before a check starts, keep a previous memo (including on a memo hit).
+            _merge_auto_queue_record(
+                data_dir,
+                scout_id,
+                [update],
+                clear_refusal=attempt.identity is not None and "proof_refusal" not in update,
+            )
             if interrupted or (queued and stop_on_success):
                 break
     except KeyboardInterrupt:
         if not results:
             raise
-    finally:
-        for scout_id, rows in updates.items():
-            _merge_auto_queue_record(data_dir, scout_id, rows)
     return results
 
 
@@ -858,7 +927,8 @@ def auto_queue_drafts(
             {"task_id": task_id, "queued": False, "reason": _PASS_BUSY}
             for task_id in outcome.written_task_ids
         ]
-        _merge_auto_queue_record(data_dir, outcome.scout_id, busy)
+        with suppress(KeyboardInterrupt):
+            _merge_auto_queue_record(data_dir, outcome.scout_id, busy)
         return list(busy)
 
 

@@ -302,9 +302,12 @@ def _draft_summary(
 
 
 def _auto_queue_refusals(
-    scout_ids: Iterable[str], tasks: Mapping[str, dict[str, Any]], data_dir: Path
+    scout_ids: Iterable[str],
+    tasks: Mapping[str, dict[str, Any]],
+    queued_by_triage: set[str],
+    data_dir: Path,
 ) -> dict[str, list[dict[str, str]]]:
-    from helmraiser.loop.scout_auto import is_project_auto_queue_refusal, read_auto_queue_record
+    from helmraiser.loop.scout_auto import is_temporary_auto_queue_refusal, read_auto_queue_record
 
     rows: dict[str, list[dict[str, str]]] = {"left_for_a_person": [], "waiting_for_a_turn": []}
     seen: set[str] = set()
@@ -318,7 +321,7 @@ def _auto_queue_refusals(
                 continue
             key = (
                 "waiting_for_a_turn"
-                if is_project_auto_queue_refusal(reason)
+                if task_id in queued_by_triage and is_temporary_auto_queue_refusal(reason)
                 else "left_for_a_person"
             )
             rows[key].append({"task_id": task_id, "title": task["title"], "reason": reason})
@@ -765,6 +768,7 @@ def build_progress(
     in_flight: list[dict[str, Any]] = []
     first_queued_runs: dict[str, str] = {}
     run_tasks: dict[str, dict[str, Any]] = {}
+    queued_by_triage: set[str] = set()
     with ledger.read_snapshot():
         tasks = {}
         for task in ledger.list_tasks(project=project_key):
@@ -838,6 +842,16 @@ def build_progress(
                 )
                 .fetchall()
             )
+            if scouts and ledger.triage_available:
+                # Current decisions, including decisions made after a dated page's window.
+                queued_by_triage = {
+                    task_id
+                    for (task_id,) in ledger._get_conn().execute(
+                        "SELECT tasks.task_id FROM tasks JOIN triage_decisions USING (task_id) "
+                        "WHERE tasks.project = ? AND tasks.status = 'draft' AND decision = 'queue'",
+                        (project_key,),
+                    )
+                }
 
     # Read each needed run declaration once, after releasing the ledger snapshot.
     visible_runs = [entry for _, entry in landed] + in_flight
@@ -866,7 +880,9 @@ def build_progress(
     if primary is None:
         return {"headline": headline, "landed": [entry for _, entry in landed]}
     drafts.update(
-        _auto_queue_refusals((scout_id for (scout_id,) in scouts), tasks, ledger.db_path.parent)
+        _auto_queue_refusals(
+            (scout_id for (scout_id,) in scouts), tasks, queued_by_triage, ledger.db_path.parent
+        )
     )
 
     # Git reads also happen outside the ledger snapshot.

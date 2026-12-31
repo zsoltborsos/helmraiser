@@ -14,6 +14,7 @@ from helmraiser.loop.progress import ProgressProjectError, _goal, build_progress
 from helmraiser.loop.verify import VerifyResult
 from helmraiser.task.loader import parse_task
 from helmraiser.utils.markdown import serialize_frontmatter
+from tests.loop.test_scout_triage import verdict
 
 NOW = 1_750_000_000.0
 CUTOFF = NOW - 86400
@@ -74,6 +75,29 @@ def _seed_scout_result_path(
     rundir = RunDir(scout_id, ledger.db_path.parent).path
     rundir.mkdir(mode=0o700, parents=True)
     return rundir / "auto-queue.json"
+
+
+def _record_scout_decisions(
+    ledger: Ledger, project: Path, scout_id: str, decisions: dict[str, str], *, at: float
+) -> None:
+    session_id = f"{scout_id}-triage-{at}"
+    ledger.create_triage_session(
+        {
+            "id": session_id,
+            "scout_id": scout_id,
+            "project": str(project),
+            "model": "test/triage",
+            "outcome": "succeeded",
+            "started_at": at,
+        }
+    )
+    ledger.record_triage_decisions(
+        session_id,
+        [
+            verdict(task_id, decision=decision, decided_at=at)
+            for task_id, decision in decisions.items()
+        ],
+    )
 
 
 def _seed_run(ledger: Ledger, project: Path, slug: str, task_id: str, **fields: Any) -> str:
@@ -776,7 +800,20 @@ def test_progress_partitions_automatic_queue_refusals(
     a = draft("a")
     older = draft("older")
     busy = draft("busy")
+    retriaged = draft("retriaged")
+    no_verdict = draft("no-verdict")
     boundary = draft("boundary")
+    permanent = {
+        draft(slug): {"title": slug, "reason": why}
+        for slug, why in (
+            ("no-direction", "project notes have no readable Direction heading"),
+            ("disabled", "project is not enabled for automatic queueing"),
+            ("out-of-focus", "project is not a focus project"),
+            ("settings", "could not read automatic queue settings"),
+            ("history", "could not read run task snapshot for weekly limits"),
+            ("triage-off", "triage is off"),
+        )
+    }
     dropped = draft("dropped", status="dropped")
     hand_queued = draft("hand-queued", status="queued", queued_at=NOW - 1)
     queued = draft("queued-item")  # Keep it a draft to test the flag separately from status.
@@ -804,10 +841,24 @@ def test_progress_partitions_automatic_queue_refusals(
     )
     scout("older-end", CUTOFF, start=OLD + 0.5).write_text(
         json.dumps(
-            [result(z, "Duplicate from an older scout"), result(a, pass_busy), result(older)]
+            [
+                result(z, "Duplicate from an older scout"),
+                result(a, pass_busy),
+                result(older),
+                result(retriaged, "queue is paused"),
+                result(no_verdict, pass_busy),
+                *(result(task_id, row["reason"]) for task_id, row in permanent.items()),
+            ]
         ),
         encoding="utf-8",
     )
+    _record_scout_decisions(
+        ledger, tmp_project, "newer-end", {z: "queue", busy: "queue", a: "queue"}, at=NOW - 3
+    )
+    _record_scout_decisions(
+        ledger, tmp_project, "older-end", dict.fromkeys([retriaged, *permanent], "queue"), at=CUTOFF
+    )
+    _record_scout_decisions(ledger, tmp_project, "older-end", {retriaged: "report"}, at=NOW)
     scout("live-boundary", NOW).write_text(json.dumps([result(boundary)]), encoding="utf-8")
     for scout_id, end, project in (
         ("old", OLD, tmp_project),
@@ -840,6 +891,9 @@ def test_progress_partitions_automatic_queue_refusals(
     left = [
         {"task_id": a, "title": "a", "reason": "Project is paused"},
         {"task_id": older, "title": "older", "reason": "Other refusal"},
+        {"task_id": retriaged, "title": "retriaged", "reason": "queue is paused"},
+        {"task_id": no_verdict, "title": "no-verdict", "reason": pass_busy},
+        *({"task_id": task_id, **row} for task_id, row in permanent.items()),
     ]
     live = build_progress(ledger, tmp_project, now=NOW)
     assert live["drafts"]["waiting_for_a_turn"] == waiting
@@ -856,7 +910,7 @@ def test_progress_partitions_automatic_queue_refusals(
     )
     assert (
         "\nLeft for a person\n- boundary — Other refusal\n- a — Project is paused\n- older — Other refusal"
-        in text
+        f"\n- retriaged — queue is paused\n- no-verdict — {pass_busy}\n" in text
     )
 
     def no_record_read(path: Path, *args: Any, **kwargs: Any) -> str:

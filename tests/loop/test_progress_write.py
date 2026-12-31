@@ -21,6 +21,7 @@ from tests.loop.test_progress import (
     _append_event_at,
     _commit_at,
     _git,
+    _record_scout_decisions,
     _seed_run,
     _seed_scout_result_path,
     _seed_task,
@@ -946,6 +947,7 @@ def test_automatic_queue_result_alone_publishes_only_for_refusals(
     record = _seed_scout_result_path(
         ledger, tmp_project, "sunday-scout", started_at=ended_at - 60, ended_at=ended_at
     )
+    _record_scout_decisions(ledger, tmp_project, "sunday-scout", {task_id: "queue"}, at=ended_at)
     record.write_text(
         json.dumps([{"task_id": task_id, "queued": queued, "reason": reason}]), encoding="utf-8"
     )

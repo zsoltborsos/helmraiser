@@ -21,7 +21,12 @@ from helmraiser.task.loader import parse_task
 from helmraiser.utils.markdown import serialize_frontmatter
 from tests.ledger.test_db import run_row
 from tests.loop.test_architecture import PART, SECOND, _put
-from tests.loop.test_progress import _append_event_at, _seed_run, _seed_scout_result_path
+from tests.loop.test_progress import (
+    _append_event_at,
+    _record_scout_decisions,
+    _seed_run,
+    _seed_scout_result_path,
+)
 
 runner = CliRunner()
 SECTIONS = ["Landed", "In flight", "Reported", "Dropped", "Other commits", "Plan"]
@@ -392,6 +397,7 @@ def test_progress_prints_drafts_waiting_for_a_turn(tmp_project: Path, tmp_path: 
         path = _seed_scout_result_path(
             ledger, tmp_project, "scout", started_at=ended_at - 10, ended_at=ended_at
         )
+        _record_scout_decisions(ledger, tmp_project, "scout", {task_id: "queue"}, at=ended_at)
         path.write_text(
             json.dumps([{"task_id": task_id, "queued": False, "reason": reason}]), encoding="utf-8"
         )

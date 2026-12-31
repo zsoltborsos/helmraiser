@@ -1,6 +1,6 @@
 # Helmraiser — Tasks
 <!-- state-files: 1 -->
-Next free ID: T-86
+Next free ID: T-87
 
 Only current, evidence-backed work. Delete a task in the commit that finishes it;
 [CURRENT_STATE.md](CURRENT_STATE.md) and git record what landed, and bugs are in
@@ -129,6 +129,24 @@ nothing (seen 2026-12-01).
 them unpaired, with a test.
 
 ## Scouts
+
+### T-86 Give waiting scout drafts another turn
+- Status: doing
+- Updated: 2026-12-31
+- Summary: A good draft that misses its turn for automatic queueing is forgotten; it should be checked again and queued while it is still valid.
+
+**Evidence:** each scout considers only the drafts it has just written, and one automatic task per
+project may be unfinished. On 2026-12-30 and 2026-12-31 four drafts were refused with "another
+automatic task is unfinished" and not considered again; a person queued all four and they landed.
+Waiting drafts also count towards the cap that stops the next scout.
+
+**Steps:** (1) `helmraiser drafts auto-queue <repo>` considers the waiting drafts again, with every
+rule and a fresh proof on the current base; (2) the worker calls it when a project has a waiting
+draft and no unfinished automatic task.
+
+**Acceptance:** a draft refused only because another automatic task was unfinished is queued after
+that task ends, without a new scout; a draft whose proof fails is not tried again until the base or
+the draft changes.
 
 ### T-16 More scout lenses and a package-health check
 - Status: next

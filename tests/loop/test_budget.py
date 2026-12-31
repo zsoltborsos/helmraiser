@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shlex
+
 import pytest
 
 from helmraiser.loop.budget import BudgetGuard
@@ -58,11 +60,14 @@ async def test_cost_cap_checked_before_implementation(make_task, make_run, ledge
 
 @pytest.mark.parametrize("rpc", [False, True])
 async def test_cost_cap_counts_settled_sessions_before_verify(
-    make_task, make_run, ledger, config, rpc
+    make_task, make_run, ledger, config, rpc, tmp_path
 ):
     config["pi_rpc_implement"] = rpc
     config["run_cost_ceiling_usd"] = 1.0
-    task = make_task(max_cost_usd=1.0, max_iterations=4)
+    trace = tmp_path / "settled-cost-verify.log"
+    trace.write_text("", encoding="utf-8")
+    verify_command = f"printf '%s\\n' verify >> {shlex.quote(str(trace))} && test -f done.txt"
+    task = make_task(verify=[("marker", verify_command)], max_cost_usd=1.0, max_iterations=4)
     adapter = ScriptedPiAdapter(
         {
             "implement": [
@@ -81,6 +86,8 @@ async def test_cost_cap_counts_settled_sessions_before_verify(
     row = ledger.get_run(run.run_id)
     assert row["cost_usd"] == 1.6 and row["tokens_in"] == 200 and row["tokens_out"] == 20
     assert "budget_exceeded" in [e["type"] for e in ledger.events(run.run_id)]
+    launches = trace.read_text(encoding="utf-8").splitlines()
+    assert launches == ["verify"], "settled cost stop must not execute verify"
 
 
 @pytest.mark.parametrize("rpc", [False, True])

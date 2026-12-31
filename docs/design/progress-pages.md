@@ -74,10 +74,12 @@ decisions only.
 A draft that was reported or dropped and whose task then landed in the same window appears only
 under what landed.
 
-“Waiting for its turn” shows drafts whose saved reason is a project-wide automatic queueing
-refusal or a busy pass. “Left for a person” shows other refusals. Both sections show the current
-title and saved reason of each task still in `draft`. Text progress shows the same sections, and
-JSON uses `waiting_for_a_turn` and `left_for_a_person` with `{task_id, title, reason}` rows.
+“Waiting for its turn” shows drafts with a current `queue` verdict held by a pause, an experiment,
+an unfinished automatic task, a weekly limit, or a busy pass. “Left for a person” shows other
+refusals, including ones whose draft does not have a current `queue` verdict. Both sections show
+the current title and saved reason of each task still in `draft`. Text progress shows the same
+sections, and JSON uses `waiting_for_a_turn` and `left_for_a_person` with `{task_id, title, reason}`
+rows.
 Results come from `auto-queue.json` beside `scout.md` in the ledger's data directory, for scouts
 of that project that ended in the window. The newest scout comes first, with results in file
 order within a scout; the first valid refusal per draft wins across both sections. Bad or missing

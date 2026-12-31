@@ -907,6 +907,9 @@ unknown names exit 2 and list the known lenses. Each session follows one method:
   then proven duplicates (`Duplicate:`). Propose uncovered behaviour (`Gap:`) only for
   safety, privacy or loss of data. A `False picture:` needs only its own mutation check;
   only a `Gap:` needs a second check that runs the same mutation against the whole suite.
+  The tests lens requires each mutation check to prove that it applied the intended mutation
+  and that the mutated code ran during the named test. Otherwise the check must exit nonzero
+  without the `MUTANT SURVIVED:` marker.
   Fan-out rows that catch nothing the other rows miss are `Duplicate:` candidates and
   need the same mutation evidence as other duplicates. Strengthen existing tests in place
   and add one only if no existing test can carry the check.
@@ -1215,14 +1218,21 @@ person` otherwise); earlier refusals say nothing about the verdict. Automatic qu
 alter the scout or triage outcome, exit code, or scout report. This applies to worker-started
 scouts too.
 
-Both passes save the latest result per draft in `<data-dir>/runs/<scout-id>/auto-queue.json`,
-including results reached before an interruption. The file may also hold a refusal from an
-attempt that started an acceptance check. After the cheap gates pass, either pass reuses that
-refusal without checking acceptance again if the base commit and SHA-256 of the draft text are
-unchanged. An incomplete check, including a check error or interruption, is remembered for
-24 hours. Cheap refusals are re-evaluated on each pass because the gates can change. A missing
-or malformed record means no remembered refusal; an unwritable record does not change the
-results or exit code.
+Both passes save each result as soon as its draft is done, updating that draft's row in
+`<data-dir>/runs/<scout-id>/auto-queue.json` without replacing other rows. A row can also hold
+an acceptance refusal for the same SHA-256 of the draft text. After the cheap gates pass:
+
+- If the declared red check came back green and the other steps finished well, skip the check
+  until a cited or declared file differs between the checked commit and the current base.
+  Commits that only change unrelated files do not count.
+- Other check failures, including timeouts and exceptions, and failures to save after a passing
+  check are remembered for 24 hours, regardless of the current base.
+- A gate that refuses after a passing check, a base that moved during the check, or an interruption
+  leaves no remembered refusal from that attempt. Cheap refusals before the check are re-evaluated
+  on each pass. Changing the draft text invalidates either kind of remembered refusal.
+
+A missing or malformed record means no remembered refusal; an unwritable record does not change
+what the pass returns.
 
 #### Managing drafts
 
@@ -3368,8 +3378,10 @@ The HTML header shows the project name, full path, window dates and key figures.
 landed runs, live in-flight runs if any, issues and tasks that changed, drafts kept for later
 and dropped (with reasons), then folded sections for other commits and triage agreement.
 Text and project HTML show the title and saved automatic queueing reason of drafts still in
-`draft`. “Waiting for its turn” lists project-wide refusals and busy passes; “Left for a person”
-lists the other refusals. Empty sections are omitted.
+`draft`. “Waiting for its turn” lists drafts with a current `queue` verdict held by a pause,
+an experiment, an unfinished automatic task, a weekly limit, or a busy pass. “Left for a person”
+lists the other refusals, including ones whose draft does not have a current `queue` verdict.
+Empty sections are omitted.
 Open a landed line for the run ID, exact spend, review rounds, diff size, reason (with inline
 code) and pull request. Text and expanded HTML details show the recorded estimate beside the
 landed run's spend, for example `$1.0700 (estimated $3.00)`. A run without a recorded estimate
@@ -3477,9 +3489,10 @@ The live JSON object has these fields:
   automatic closures “closed automatically”. Each list uses the latest recorded
   transition of its kind, even if the draft has since moved on. The promote command
   shell-quotes the full task ID and works only while the draft is still reported.
-  `waiting_for_a_turn` lists project-wide refusals and busy passes, and `left_for_a_person`
-  lists other refusals. Both use `{task_id, title, reason}` for tasks still in `draft` when
-  the report is built. They take `queued: false` results from `auto-queue.json` under the ledger's
+  `waiting_for_a_turn` lists temporary project-wide refusals and busy passes for drafts with a
+  current `queue` verdict, and `left_for_a_person` lists other refusals. Both use
+  `{task_id, title, reason}` for tasks still in `draft` when the report is built. They take
+  `queued: false` results from `auto-queue.json` under the ledger's
   data directory, only for scouts of this project that ended in the window. Rows are ordered by
   newest scout end time, then file order within each scout. The first valid refusal per task wins
   across both lists. Missing, unreadable or malformed files and malformed items are ignored.
@@ -3509,8 +3522,8 @@ The live JSON object has these fields:
   and `queue_on_wrong` (triage would queue a draft the owner dropped as `wrong`). The
   object is `null` if the ledger has no triage tables or no project session through report
   time. With a session but no comparable decisions, `agreement_rate` is `null`. Text and
-  HTML show these aggregates as “Triage agreement to date”, without draft-level triage
-  verdicts or reasons.
+  HTML show these aggregates as “Triage agreement to date”, without printing individual verdicts
+  or their reasons. The “Waiting for its turn” section does imply a current `queue` verdict.
 
 #### Written progress pages
 

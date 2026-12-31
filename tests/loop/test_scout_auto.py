@@ -133,7 +133,7 @@ class Case:
         )
         return task_id
 
-    def amend(self, **fields):
+    def amend(self, *, body=None, **fields):
         path = self.path
         parsed = parse_frontmatter(self.row["snapshot"])
         fm = parsed["frontmatter"]
@@ -142,7 +142,7 @@ class Case:
                 fm.pop(key, None)
             else:
                 fm[key] = value
-        text = serialize_frontmatter(fm, parsed["body"])
+        text = serialize_frontmatter(fm, parsed["body"] if body is None else body)
         path.write_text(text)
         self.ledger.upsert_task(parse_task(text, path, self.config), text)
 
@@ -1130,6 +1130,7 @@ def test_waiting_pass_ignores_invalid_refusal_metadata(eligible_draft, record_ki
         ("returned", "acceptance check did not pass"),
         ("raised", "could not complete automatic queueing"),
         ("failed-step", "acceptance check did not pass"),
+        ("timed-out-step", "acceptance check did not pass"),
         ("save-refused", "intake could not save the draft"),
         ("save-error", "could not complete automatic queueing"),
     ],
@@ -1142,6 +1143,18 @@ def test_transient_proof_refusal_retry_ignores_base_changes(
         c.amend(verify=[PROOF, {"name": "unrelated", "run": "true"}])
         c.command_results["mutant"] = {"passed": True, "exit_code": 0}
         c.command_results["unrelated"] = {"exit_code": 1, "passed": False}
+    elif error == "timed-out-step":
+        c.amend(
+            body="Repair the proof in `tests/new_test.py`.\n",
+            verify=[PROOF, {"name": "unrelated", "run": "pytest tests/new_test.py"}],
+        )
+        c.command_results["mutant"] = {"passed": True, "exit_code": 0}
+        c.command_results["unrelated"] = {
+            "exit_code": None,
+            "passed": False,
+            "timed_out": True,
+            "output": "ERROR: file or directory not found: tests/new_test.py",
+        }
     c.clock.now = NOW
     monkeypatch.setattr(scout_auto, "time", lambda: c.clock.now)
     calls = []
@@ -1153,7 +1166,12 @@ def test_transient_proof_refusal_retry_ignores_base_changes(
             raise RuntimeError("private check error")
         if error == "returned":
             return {"error": "private check error"}
-        return check(*args, **kwargs)
+        checked = check(*args, **kwargs)
+        if error == "timed-out-step":
+            # The partial output looks like an implicit red; no exit code means it did not finish.
+            step = checked["steps"][1]
+            assert (step["class"], step["exit_code"]) == ("expected red", None)
+        return checked
 
     def failing_save(*args, **kwargs):
         if error == "save-error":
@@ -1448,6 +1466,7 @@ def test_waiting_pass_continues_after_save_failure_reopens_ledger(eligible_draft
     "gate, reason",
     [
         ("malformed-settings", "could not read automatic queue settings"),
+        ("malformed-routing", "could not read automatic queue settings"),
         ("disabled", "project is not enabled for automatic queueing"),
         ("triage-off", "triage is off"),
         ("project-paused", "project scouting is paused"),
@@ -1463,6 +1482,8 @@ def test_waiting_pass_refuses_project_before_preparation(eligible_draft, monkeyp
     c = eligible_draft
     if gate == "malformed-settings":
         c.config["routing"]["scout"] = None
+    elif gate == "malformed-routing":
+        c.config["routing"] = None
     elif gate == "disabled":
         c.settings["projects"] = []
     elif gate == "triage-off":

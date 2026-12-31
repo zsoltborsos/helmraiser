@@ -96,7 +96,8 @@ def _has_direction_heading(text: str) -> bool:
 
 
 def _project_check(repo: Path, ledger: Ledger, config: dict[str, Any]) -> dict[str, Any]:
-    scout = config["routing"]["scout"]
+    routing = config.get("routing")
+    scout = routing.get("scout") if isinstance(routing, dict) else None
     if not isinstance(scout, dict) or not isinstance(settings := scout.get("auto_queue"), dict):
         raise _Ineligible("could not read automatic queue settings")
     if not scout_auto_queue_enabled(config, repo):
@@ -511,10 +512,14 @@ def _proof_check(checked: dict[str, Any], steps: list[VerifyStep], indexes: list
     for i, (result, step) in enumerate(zip(results, steps, strict=True)):
         if not isinstance(result, dict) or result.get("name") != step.name:
             raise _Ineligible(_PROOF_FAILED)
+        exit_code = result.get("exit_code")
+        # A missing-target diagnostic can look like an expected red even on timeout.
+        if type(exit_code) is not int:
+            raise _Ineligible(_PROOF_FAILED)
         classification = result.get("class")
         # Preflight classifies a declared red that exits 0 as a failure, even
         # though the command itself completed successfully.
-        if i in indexes and classification == "fail" and result.get("exit_code") == 0:
+        if i in indexes and classification == "fail" and exit_code == 0:
             unexpected_green = True
         elif classification not in ("green", "expected red"):
             raise _Ineligible(_PROOF_FAILED)

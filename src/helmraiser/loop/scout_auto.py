@@ -254,6 +254,10 @@ def _staleness_check(ledger: Ledger, draft: _Draft, base: str, paths: tuple[str,
     stale = draft_staleness(ledger, draft.spec.task_id)
     if stale is None:
         raise _Ineligible(_UNKNOWN_BASE)
+    if draft.lens == "tests":
+        if not _all_regular_at_commit(repo, base, tuple(sorted(premise))):
+            raise _Ineligible("a cited or declared path is not a regular file at the current base")
+        return
     if stale or _git(
         repo,
         "diff",

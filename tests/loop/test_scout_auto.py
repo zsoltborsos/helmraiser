@@ -79,6 +79,7 @@ class Case:
     task_id: str = ""
     session: str = "triage"
     checks: list = field(default_factory=list)
+    checked_commits: list = field(default_factory=list)
     mutate: object = None
     command_results: dict = field(default_factory=dict)
 
@@ -164,6 +165,7 @@ class Case:
     def preflight(self, repo, steps, *, ref, **kwargs):
         self.checks.append(ref)
         head = git(repo, "rev-parse", ref)
+        self.checked_commits.append(head)
         if self.mutate is not None:
             self.mutate()
         commands = []
@@ -290,10 +292,6 @@ def assert_refused(c, reason, *, checks=()):
             (case, "not a regular file at the scout commit")
             for case in ("missing", "directory", "symlink")
         ),
-        *(
-            (case, "draft files changed since the scout")
-            for case in ("citation", "head-citation", "declared", "named-base")
-        ),
         ("unavailable-commit", "could not verify files at the scout commit"),
     ],
 )
@@ -352,24 +350,6 @@ def test_cheap_draft_gates(eligible_draft, scenario, reason):
         c.amend(size="M")
     elif scenario.startswith("risk-"):
         c.amend(risk="high" if scenario == "risk-high" else None)
-    elif scenario == "head-citation":
-        # Only draft_staleness sees the changed citation: the intake base hasn't moved.
-        git(c.repo, "branch", "unchanged-base")
-        c.amend(base="unchanged-base")
-        c.commit_change(CITED)
-    elif scenario in {"citation", "declared", "named-base"}:
-        c.commit_change(CITED if scenario == "citation" else TEST)
-        if scenario == "named-base":
-            git(c.repo, "branch", "other-base")
-            git(c.repo, "reset", "--hard", c.commit)
-            c.amend(base="other-base")
-        elif scenario == "declared":
-            # This path was added to the draft, not in the scout's original candidate.
-            with c.ledger._write() as conn:
-                conn.execute(
-                    "UPDATE scout_drafts SET candidate = ? WHERE task_id = ?",
-                    ('{"files":["docs/guide.md"],"evidence":["widget.py:1"]}', c.task_id),
-                )
     elif scenario == "missing-citation":
         with c.ledger._write() as conn:
             conn.execute(
@@ -394,6 +374,50 @@ def test_cheap_draft_gates(eligible_draft, scenario, reason):
         }[scenario]
         c.amend(paths=[TEST, path])
     assert_refused(c, reason)
+
+
+@pytest.mark.parametrize("eligible_draft", ["tests", "docs"], indirect=True)
+@pytest.mark.parametrize("scenario", ["citation", "head-citation", "declared", "named-base"])
+def test_changed_draft_paths(eligible_draft, scenario):
+    c = eligible_draft
+    lens = c.ledger.get_scout(c.scout)["lens"]
+    declared = TEST if lens == "tests" else DOC
+    ref = "HEAD"
+    if scenario == "head-citation":
+        git(c.repo, "branch", "unchanged-base")
+        c.amend(base="unchanged-base")
+        ref = "refs/heads/unchanged-base"
+    c.commit_change(CITED if scenario in {"citation", "head-citation"} else declared)
+    if scenario == "named-base":
+        git(c.repo, "branch", "other-base")
+        git(c.repo, "reset", "--hard", c.commit)
+        c.amend(base="other-base")
+        ref = "refs/heads/other-base"
+    elif scenario == "declared":
+        # This path was added to the draft, not in the scout's original candidate.
+        with c.ledger._write() as conn:
+            conn.execute(
+                "UPDATE scout_drafts SET candidate = ? WHERE task_id = ?",
+                (json.dumps({"files": [], "evidence": [f"{CITED}:1"]}), c.task_id),
+            )
+    if lens == "docs":
+        assert_refused(c, "draft files changed since the scout")
+    else:
+        assert c.auto_queue() == [{"task_id": c.task_id, "queued": True, "reason": "queued"}]
+        assert c.checks == [ref]
+        assert c.checked_commits == [git(c.repo, "rev-parse", ref)]
+
+
+@pytest.mark.parametrize("path", [CITED, TEST])
+@pytest.mark.parametrize("change", ["deleted", "symlink"])
+def test_test_draft_needs_regular_files_at_current_base(eligible_draft, path, change):
+    c = eligible_draft
+    (c.repo / path).unlink()
+    if change == "symlink":
+        (c.repo / path).symlink_to(c.repo / DOC)
+    git(c.repo, "add", "--", path)
+    git(c.repo, "commit", "-qm", change)
+    assert_refused(c, "a cited or declared path is not a regular file at the current base")
 
 
 @pytest.mark.parametrize("eligible_draft", ["docs"], indirect=True)

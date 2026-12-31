@@ -97,8 +97,7 @@ def _has_direction_heading(text: str) -> bool:
 
 def _project_check(repo: Path, ledger: Ledger, config: dict[str, Any]) -> dict[str, Any]:
     scout = config["routing"]["scout"]
-    settings: object = scout["auto_queue"]
-    if not isinstance(settings, dict):
+    if not isinstance(scout, dict) or not isinstance(settings := scout.get("auto_queue"), dict):
         raise _Ineligible("could not read automatic queue settings")
     if not scout_auto_queue_enabled(config, repo):
         raise _Ineligible("project is not enabled for automatic queueing")
@@ -927,26 +926,34 @@ class AutoQueuePass(TypedDict):
 def _waiting_drafts(ledger: Ledger, project: str) -> Iterator[tuple[str, str, str]]:
     if not ledger.triage_available:
         return
-    conn = ledger._get_conn()
     eligible = """
         FROM tasks
         JOIN scout_drafts USING (task_id)
         JOIN triage_decisions USING (task_id)
         WHERE tasks.project = ? AND tasks.status = 'draft' AND triage_decisions.decision = 'queue'
     """
-    candidates = conn.execute(
-        "SELECT tasks.task_id " + eligible + "ORDER BY tasks.created_at ASC, tasks.task_id ASC",
-        (project,),
-    ).fetchall()
+    candidates = (
+        ledger._get_conn()
+        .execute(
+            "SELECT tasks.task_id " + eligible + "ORDER BY tasks.created_at ASC, tasks.task_id ASC",
+            (project,),
+        )
+        .fetchall()
+    )
     for (task_id,) in candidates:
         # A previous proof may have taken minutes. Read the current decision and
-        # its session before sending this draft to intake, outside any old snapshot.
-        row = conn.execute(
-            "SELECT scout_drafts.scout_id, triage_decisions.session_id "
-            + eligible
-            + "AND tasks.task_id = ?",
-            (project, task_id),
-        ).fetchone()
+        # its session before sending this draft to intake. Saving the previous draft
+        # may have replaced the ledger connection.
+        row = (
+            ledger._get_conn()
+            .execute(
+                "SELECT scout_drafts.scout_id, triage_decisions.session_id "
+                + eligible
+                + "AND tasks.task_id = ?",
+                (project, task_id),
+            )
+            .fetchone()
+        )
         if row is not None:
             yield task_id, row["scout_id"], row["session_id"]
 

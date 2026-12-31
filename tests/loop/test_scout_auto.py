@@ -1398,9 +1398,56 @@ def test_waiting_pass_refreshes_later_triage_decisions_before_preparing(
     assert [row["task_id"] for row in c.saved_results()] == [c.task_id, ready]
 
 
+def test_waiting_pass_continues_after_save_failure_reopens_ledger(eligible_draft, monkeypatch):
+    c = eligible_draft
+    before = c.path.read_bytes(), c.row
+    c.clock.now += 0.5
+    ready = c.new_draft("second", proof={**PROOF, "run": "./check-second-mutant"})
+    c.vote(task_id=ready)
+    upsert = c.ledger.upsert_task
+    attempts = []
+
+    def fail_first_save(spec, document):
+        attempts.append(spec.task_id)
+        if len(attempts) == 1:
+            raise OSError("private save error")
+        return upsert(spec, document)
+
+    monkeypatch.setattr(c.ledger, "upsert_task", fail_first_save)
+    failed = {
+        "task_id": c.task_id,
+        "queued": False,
+        "reason": "could not complete automatic queueing",
+    }
+    accepted = {"task_id": ready, "queued": True, "reason": "queued"}
+    assert c.waiting_pass() == {
+        "project": str(c.repo),
+        "reason": None,
+        "results": [failed, accepted],
+    }
+    assert attempts == [c.task_id, ready]
+    assert c.checks == ["HEAD", "HEAD"]
+    assert (c.path.read_bytes(), c.row) == before
+    assert c.ledger.get_task(ready)["status"] == "queued"
+    assert c.saved_results() == [
+        {
+            **failed,
+            "proof_refusal": {
+                "base_commit": c.commit,
+                "draft_sha256": sha256(before[0]).hexdigest(),
+                "reason": failed["reason"],
+                "checked_at": NOW,
+                "retry": "after_day",
+            },
+        },
+        accepted,
+    ]
+
+
 @pytest.mark.parametrize(
     "gate, reason",
     [
+        ("malformed-settings", "could not read automatic queue settings"),
         ("disabled", "project is not enabled for automatic queueing"),
         ("triage-off", "triage is off"),
         ("project-paused", "project scouting is paused"),
@@ -1414,7 +1461,9 @@ def test_waiting_pass_refreshes_later_triage_decisions_before_preparing(
 )
 def test_waiting_pass_refuses_project_before_preparation(eligible_draft, monkeypatch, gate, reason):
     c = eligible_draft
-    if gate == "disabled":
+    if gate == "malformed-settings":
+        c.config["routing"]["scout"] = None
+    elif gate == "disabled":
         c.settings["projects"] = []
     elif gate == "triage-off":
         c.scout_config["triage"] = False

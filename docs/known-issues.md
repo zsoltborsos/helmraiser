@@ -535,3 +535,14 @@ an `intake --check`, with other checks running on the machine. The next full sui
 did 63 runs of the test by itself, 60 of them in six parallel loops. The cause is not known: `intake --check` without
 `--json` shows only the end of the output, and the logs are deleted with the check. If it happens again, keep the assertion
 message: the test expects exit code 3 and "paused", and no `base_sync` line.
+
+## KI-39 — Progress pages can miss a later automatic queueing result
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2026-12-31
+- **Updated:** 2026-12-31
+- **Summary:** when an older draft is considered again, the new result may not appear in that day's report.
+
+"Waiting for its turn" and "Left for a person" are read from scouts that ended in the report's window.
+`helmraiser drafts auto-queue` also updates the results of older scouts, so a draft that moves from one list to the
+other days later is on neither list of that day's page. `helmraiser drafts` still lists it.

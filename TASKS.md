@@ -140,9 +140,9 @@ project may be unfinished. On 2026-12-30 and 2026-12-31 four drafts were refused
 automatic task is unfinished" and not considered again; a person queued all four and they landed.
 Waiting drafts also count towards the cap that stops the next scout.
 
-**Steps:** (1) `helmraiser drafts auto-queue <repo>` considers the waiting drafts again, with every
-rule and a fresh proof on the current base; (2) the worker calls it when a project has a waiting
-draft and no unfinished automatic task.
+**Steps:** (1) done: `helmraiser drafts auto-queue <repo>` considers the waiting drafts again, with
+every rule and a fresh proof on the current base; (2) queued as `worker-considers-waiting-drafts`:
+the worker calls it when a project has a waiting draft and no unfinished automatic task.
 
 **Acceptance:** a draft refused only because another automatic task was unfinished is queued after
 that task ends, without a new scout; a draft whose fault the test already catches is not checked

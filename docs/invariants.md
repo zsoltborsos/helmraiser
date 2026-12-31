@@ -29,6 +29,10 @@ reuse the result.
 Why: `host add --replace` can point the same name at another machine, and a fetch can move a
 synced ref without changing the base. A stale pass then queues work that fails.
 
+One exception: automatic queueing remembers a *refused* scout draft by its text and its cited and
+declared files, or for 24 hours, not by every input (`loop/scout_auto.py`). A stale refusal only
+leaves a draft for a person; nothing is queued from it.
+
 ## Temporary folders are private before anything is written
 
 Create each run or check folder with `os.mkdir(path, 0o700)` before writing logs, fetched

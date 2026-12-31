@@ -1567,8 +1567,9 @@ def test_auto_queue_import_weight(tmp_path, tmp_project, monkeypatch):
     data_dir = tmp_path / "data"
     with Ledger(data_dir / "helmraiser.db") as ledger:
         seed_draft(ledger, tmp_project)
-    script = dedent("""
+    script = dedent(r"""
         import json
+        import re
         import sys
 
         from typer.testing import CliRunner
@@ -1581,6 +1582,11 @@ def test_auto_queue_import_weight(tmp_path, tmp_project, monkeypatch):
             assert result.exit_code == 0, result.output
             json.loads(result.stdout)
             assert "helmraiser.loop.scout_auto" not in sys.modules, command
+        help_result = runner.invoke(app, ["drafts", "auto-queue", "--help"], env={"COLUMNS": "120"})
+        assert help_result.exit_code == 0, help_result.output
+        help_text = re.sub(r"\x1b\[[0-9;]*m", "", help_result.output)
+        assert "--json" in help_text and "--data-dir" in help_text
+        assert "helmraiser.loop.scout_auto" not in sys.modules
         """)
     process = subprocess.run(
         [sys.executable, "-c", script, str(data_dir)], capture_output=True, text=True
@@ -3344,7 +3350,122 @@ def run_close_reported(data_dir: Path, *args: str):
     return runner.invoke(app, ["drafts", "close-reported", "--data-dir", str(data_dir), *args])
 
 
+def run_drafts_auto_queue(repo: Path, data_dir: Path, *args: str):
+    return runner.invoke(
+        app, ["drafts", "auto-queue", str(repo), "--data-dir", str(data_dir), *args]
+    )
+
+
 class TestDraftCommands:
+    @pytest.mark.parametrize("mode", ["disabled", "busy", "empty"])
+    def test_auto_queue_cli_backend_refusal_or_empty(
+        self, tmp_path, tmp_project, monkeypatch, cli_config, mode
+    ):
+        from helmraiser.loop import scout_auto
+
+        data_dir = tmp_path / "selected"
+        data_dir.mkdir()
+        repo = tmp_project.resolve()
+        scouting = cli_config["routing"]["scout"]
+        scouting.update(focus_projects=[str(repo)], triage=True)
+        scouting["auto_queue"]["projects"] = [] if mode == "disabled" else [str(repo)]
+        notes = repo / ".helmraiser" / "notes.md"
+        notes.parent.mkdir(exist_ok=True)
+        notes.write_text("## Direction\n\nUseful tests.\n")
+        monkeypatch.setattr(scout_auto, "load_config", lambda: cli_config)
+        publish = Mock()
+        monkeypatch.setattr(scout_commands, "write_status", publish)
+        reason = {
+            "disabled": "project is not enabled for automatic queueing",
+            "busy": "another automatic queueing pass is running",
+            "empty": None,
+        }[mode]
+        if mode == "busy":
+            with scout_auto._project_pass_lock(repo, data_dir) as acquired:
+                assert acquired
+                result = run_drafts_auto_queue(repo, data_dir, "--json")
+                text = run_drafts_auto_queue(repo, data_dir)
+        else:
+            result = run_drafts_auto_queue(repo, data_dir, "--json")
+            text = run_drafts_auto_queue(repo, data_dir)
+        assert result.exit_code == text.exit_code == 0, (result.output, text.output)
+        assert json.loads(result.stdout) == {"project": str(repo), "reason": reason, "results": []}
+        assert text.stdout == (reason or "No scout draft is waiting for automatic queueing.") + "\n"
+        assert (data_dir / "helmraiser.db").is_file()
+        publish.assert_not_called()
+
+    def test_auto_queue_cli_preserves_result_if_status_publication_fails(
+        self, tmp_path, tmp_project, monkeypatch
+    ):
+        from helmraiser.loop import scout_auto
+
+        data_dir = tmp_path / "selected"
+        repo = tmp_project.resolve()
+        subdir = repo / "subdir"
+        subdir.mkdir()
+        rows = [
+            {"task_id": "refused", "queued": False, "reason": "acceptance check did not pass"},
+            {"task_id": "proved", "queued": True, "reason": "queued"},
+        ]
+        writes = []
+
+        def run(root, ledger, base):
+            assert (root, ledger.db_path, base) == (repo, data_dir / "helmraiser.db", data_dir)
+            assert ledger.list_tasks() == []
+            return {"project": str(root), "reason": None, "results": rows}
+
+        def publish(ledger, base):
+            assert base == data_dir and ledger.db_path == base / "helmraiser.db"
+            writes.append(base)
+            raise OSError("status unavailable")
+
+        monkeypatch.setattr(scout_auto, "auto_queue_waiting_drafts", run)
+        monkeypatch.setattr(scout_commands, "write_status", publish)
+        result = run_drafts_auto_queue(subdir, data_dir, "--json")
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {"project": str(repo), "reason": None, "results": rows}
+        text = run_drafts_auto_queue(subdir, data_dir)
+        assert text.exit_code == 0, text.output
+        assert (
+            text.stdout
+            == "auto-queue refused: acceptance check did not pass\nauto-queue proved: queued\n"
+        )
+        assert writes == [data_dir, data_dir]
+
+    def test_auto_queue_cli_sigterm_before_results(self, tmp_path, tmp_project, monkeypatch):
+        from helmraiser.loop import scout_auto
+
+        previous = signal.getsignal(signal.SIGTERM)
+
+        def stop(*args):
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler) and handler is not previous
+            handler(signal.SIGTERM, None)
+            pytest.fail("signal did not interrupt the pass")
+
+        monkeypatch.setattr(scout_auto, "auto_queue_waiting_drafts", stop)
+        result = run_drafts_auto_queue(tmp_project, tmp_path / "data", "--json")
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {
+            "project": str(tmp_project.resolve()),
+            "reason": "automatic queueing interrupted",
+            "results": [],
+        }
+        assert signal.getsignal(signal.SIGTERM) == previous
+
+    def test_auto_queue_cli_errors_exit_one(self, tmp_path, tmp_project):
+        invalid = tmp_path / "missing"
+        result = run_drafts_auto_queue(invalid, tmp_path / "data", "--json")
+        assert result.exit_code == 1, result.output
+        assert json.loads(result.stdout) == {"error": f"not a git repository: {invalid}"}
+        assert not (tmp_path / "data").exists()
+
+        bad_data_dir = tmp_path / "file"
+        bad_data_dir.touch()
+        result = run_drafts_auto_queue(tmp_project, bad_data_dir, "--json")
+        assert result.exit_code == 1, result.output
+        assert str(bad_data_dir) in json.loads(result.stdout)["error"]
+
     def test_close_reported_cli_project_preview_and_close(self, tmp_path, monkeypatch):
         data_dir = tmp_path / "data"
         project, other = tmp_path / "project", tmp_path / "other"

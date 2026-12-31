@@ -40,13 +40,15 @@ from helmraiser.task.schema import validate_task
 if TYPE_CHECKING:
     from helmraiser.loop.intake import AcceptanceCheck, IntakeOutcome
     from helmraiser.loop.scout import AcceptanceCallback, IntakeCallback
-    from helmraiser.loop.scout_auto import AutoQueueResult
+    from helmraiser.loop.scout_auto import AutoQueuePass, AutoQueueResult
     from helmraiser.task.model import TaskSpec
 
 EXIT_ERROR = 1
 EXIT_VALIDATION = 2
 
-drafts_app = typer.Typer(help="List, request, and drop scout-generated draft tasks")
+drafts_app = typer.Typer(
+    help="List, request, and manage scout drafts, including automatic queueing"
+)
 
 
 def _fail(
@@ -274,6 +276,48 @@ def drafts_list(
 ) -> None:
     """List pending scout drafts or reported tasks."""
     _list_drafts(project, as_json, data_dir, all_kinds, reported=reported)
+
+
+@drafts_app.command("auto-queue")
+def drafts_auto_queue(
+    repo: Path = typer.Argument(..., help="Repository whose waiting drafts to consider"),
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+    data_dir: Path | None = typer.Option(None, "--data-dir", help="Override HELMRAISER_DATA_DIR"),
+) -> None:
+    """Consider waiting scout drafts and automatically queue at most one."""
+    from helmraiser.loop.preflight import interrupt_on_sigterm
+    from helmraiser.loop.scout_auto import auto_queue_waiting_drafts
+
+    try:
+        root = _git_root(repo)
+        base = data_dir.expanduser() if data_dir is not None else default_data_dir()
+        payload: AutoQueuePass = {
+            "project": str(root),
+            "reason": "automatic queueing interrupted",
+            "results": [],
+        }
+        with (
+            suppress(KeyboardInterrupt),
+            interrupt_on_sigterm(),
+            Ledger(base / "helmraiser.db") as ledger,
+        ):
+            payload = auto_queue_waiting_drafts(root, ledger, base)
+            if any(result["queued"] for result in payload["results"]):
+                with suppress(Exception, KeyboardInterrupt):
+                    write_status(ledger, base)
+    except (ScoutError, OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        _fail(str(exc), as_json=as_json)
+
+    if as_json:
+        typer.echo(json.dumps(payload))
+    elif payload["reason"] is not None:
+        typer.echo(payload["reason"])
+    elif payload["results"]:
+        for result in payload["results"]:
+            reason = " ".join(result["reason"].splitlines())
+            typer.echo(f"auto-queue {result['task_id']}: {reason}")
+    else:
+        typer.echo("No scout draft is waiting for automatic queueing.")
 
 
 @drafts_app.command("request")

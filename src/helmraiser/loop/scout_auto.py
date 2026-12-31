@@ -521,14 +521,10 @@ def _proof_check(checked: dict[str, Any], steps: list[VerifyStep], indexes: list
             raise _Ineligible(_PROOF_FAILED)
         elif i in indexes and classification == "expected red":
             proved = True
-    if not proved:
-        raise _ProofCameBackGreen(
-            _PROOF_FAILED
-            if unexpected_green
-            else "declared verify step did not come back expected red"
-        )
     if unexpected_green:
-        raise _Ineligible(_PROOF_FAILED)
+        raise _ProofCameBackGreen(_PROOF_FAILED)
+    if not proved:
+        raise _ProofCameBackGreen("declared verify step did not come back expected red")
 
 
 def _subscription_check(ledger: Ledger, config: dict[str, Any], spec: TaskSpec) -> None:
@@ -928,19 +924,31 @@ class AutoQueuePass(TypedDict):
     results: list[AutoQueueResult]
 
 
-def _waiting_drafts(ledger: Ledger, project: str) -> list[tuple[str, str, str]]:
+def _waiting_drafts(ledger: Ledger, project: str) -> Iterator[tuple[str, str, str]]:
     if not ledger.triage_available:
-        return []
-    rows = ledger._get_conn().execute(
-        """SELECT tasks.task_id, scout_drafts.scout_id, triage_decisions.session_id
-           FROM tasks
-           JOIN scout_drafts USING (task_id)
-           JOIN triage_decisions USING (task_id)
-           WHERE tasks.project = ? AND tasks.status = 'draft' AND triage_decisions.decision = 'queue'
-           ORDER BY tasks.created_at ASC, tasks.task_id ASC""",
+        return
+    conn = ledger._get_conn()
+    eligible = """
+        FROM tasks
+        JOIN scout_drafts USING (task_id)
+        JOIN triage_decisions USING (task_id)
+        WHERE tasks.project = ? AND tasks.status = 'draft' AND triage_decisions.decision = 'queue'
+    """
+    candidates = conn.execute(
+        "SELECT tasks.task_id " + eligible + "ORDER BY tasks.created_at ASC, tasks.task_id ASC",
         (project,),
-    )
-    return [(row["task_id"], row["scout_id"], row["session_id"]) for row in rows]
+    ).fetchall()
+    for (task_id,) in candidates:
+        # A previous proof may have taken minutes. Read the current decision and
+        # its session before sending this draft to intake, outside any old snapshot.
+        row = conn.execute(
+            "SELECT scout_drafts.scout_id, triage_decisions.session_id "
+            + eligible
+            + "AND tasks.task_id = ?",
+            (project, task_id),
+        ).fetchone()
+        if row is not None:
+            yield task_id, row["scout_id"], row["session_id"]
 
 
 def auto_queue_waiting_drafts(repo: Path, ledger: Ledger, data_dir: Path) -> AutoQueuePass:

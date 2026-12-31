@@ -1040,9 +1040,20 @@ def test_rechecks_before_save(eligible_draft, monkeypatch, scenario, reason):
     assert c.saved_results() == [queued]
 
 
-@pytest.mark.parametrize("change", [CITED, TEST, "draft"])
-def test_green_proof_refusal_is_reused_until_its_inputs_change(eligible_draft, monkeypatch, change):
+@pytest.mark.parametrize(
+    "change, mixed", [(CITED, False), (TEST, False), ("draft", False), (CITED, True)]
+)
+def test_green_proof_refusal_is_reused_until_its_inputs_change(
+    eligible_draft, monkeypatch, change, mixed
+):
     c = eligible_draft
+    if mixed:
+        c.amend(
+            verify=[
+                PROOF,
+                {**PROOF, "name": "second-mutant", "red_output": "MUTANT SURVIVED: second widget"},
+            ]
+        )
     calls = []
     check = scout_auto.check_acceptance
 
@@ -1071,7 +1082,8 @@ def test_green_proof_refusal_is_reused_until_its_inputs_change(eligible_draft, m
     cheap = assert_refused(c, "project is not enabled", checks=("HEAD",))
     assert c.saved_results() == [{**saved, **cheap}]
     c.settings["projects"] = [str(c.repo)]
-    monkeypatch.setattr(scout_auto, "time", lambda: NOW + 2 * 86_400)
+    # The mixed result must also retry after a relevant edit within 24 hours.
+    monkeypatch.setattr(scout_auto, "time", lambda: NOW + (60 if mixed else 2 * 86_400))
     assert c.waiting_pass() == {"project": str(c.repo), "reason": None, "results": [first]}
     assert c.saved_results() == [saved]
     assert len(calls) == 1
@@ -1347,6 +1359,43 @@ def test_waiting_pass_ignores_drafts_without_a_current_queue_decision(eligible_d
     monkeypatch.setattr(scout_auto, "check_acceptance", not_called)
     assert c.waiting_pass() == {"project": str(c.repo), "reason": None, "results": []}
     assert not c.record.exists()
+
+
+def test_waiting_pass_refreshes_later_triage_decisions_before_preparing(
+    eligible_draft, monkeypatch
+):
+    c = eligible_draft
+    c.clock.now += 0.5
+    reported, dropped, ready = (c.new_draft(slug) for slug in ("a-report", "b-drop", "c-queue"))
+    for task_id in (reported, dropped, ready):
+        c.vote(task_id=task_id)
+    prepared = []
+    prepare = scout_auto.prepare
+
+    def track_prepare(spec, **kwargs):
+        prepared.append(spec.task_id)
+        return prepare(spec, **kwargs)
+
+    def triage_during_first_check():
+        c.start_session(session="newer", started_at=NOW)
+        for task_id, decision in ((reported, "report"), (dropped, "drop"), (ready, "queue")):
+            c.vote(decision, session="newer", task_id=task_id)
+        c.command_results["mutant"] = {"output": "does not match the first draft's marker"}
+        c.mutate = c.command_results.clear
+
+    monkeypatch.setattr(scout_auto, "prepare", track_prepare)
+    c.mutate = triage_during_first_check
+    refused = {"task_id": c.task_id, "queued": False, "reason": "acceptance check did not pass"}
+    accepted = {"task_id": ready, "queued": True, "reason": "queued"}
+    assert c.waiting_pass() == {
+        "project": str(c.repo),
+        "reason": None,
+        "results": [refused, accepted],
+    }
+    assert prepared == [c.task_id, ready]
+    assert c.checks == ["HEAD", "HEAD"]
+    assert c.ledger.get_task(ready)["status"] == "queued"
+    assert [row["task_id"] for row in c.saved_results()] == [c.task_id, ready]
 
 
 @pytest.mark.parametrize(

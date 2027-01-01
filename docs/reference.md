@@ -1150,8 +1150,8 @@ Meeting this bar does not enable any action.
 #### Automatic queueing of proved drafts
 
 `routing.scout.auto_queue` opts individual projects into automatic queueing after a successful
-`scout` triage session or through [`drafts auto-queue`](#managing-drafts). `projects` lists
-absolute project paths (default `[]`, off everywhere). `kinds` is a list containing `tests`
+`scout` triage session or through [`drafts auto-queue`](#managing-drafts), which a watching
+worker can also start for waiting drafts. `projects` lists absolute project paths (default `[]`, off everywhere). `kinds` is a list containing `tests`
 and/or `docs` (default `["tests"]`; `[]` allows neither). Documents are off by default. Nothing
 enables them or opts in projects automatically.
 
@@ -1222,9 +1222,10 @@ Both passes save each result as soon as its draft is done, updating that draft's
 `<data-dir>/runs/<scout-id>/auto-queue.json` without replacing other rows. A row can also hold
 an acceptance refusal for the same SHA-256 of the draft text. After the cheap gates pass:
 
-- If the declared red check came back green and the other steps finished well, skip the check
-  until a cited or declared file differs between the checked commit and the current base.
-  Commits that only change unrelated files do not count.
+- If the declared red check came back green and the other steps finished well, the reason is
+  `the test already catches the fault` for tests or `the check no longer finds the fault` for
+  documents. Skip the check until a cited or declared file differs between the checked commit
+  and the current base. Commits that only change unrelated files do not count.
 - Other check failures, including timeouts and exceptions, and failures to save after a passing
   check are remembered for 24 hours, regardless of the current base.
 - A gate that refuses after a passing check, a base that moved during the check, or an interruption
@@ -1245,6 +1246,15 @@ refuse the whole pass before any draft is prepared. If a scout or another comman
 running an automatic queueing pass for the project in that data directory, the command returns
 `another automatic queueing pass is running` without waiting. A scout that encounters the same
 contention records that reason for its written drafts.
+
+A [watching worker](#running-the-queue) starts the same command in a spare slot if the project
+is in scope, passes the project-wide gates, has no scout running, and has at least one draft
+still in `draft` with a current `queue` decision and a scout lens enabled in `kinds`. The enabled
+kind is a trigger to start the pass; it does not change the command's candidate order or checks.
+The worker looks at each project at most once every 10 minutes, measured from its last look or
+its last pass completion, whichever is later. It reads current settings, so opting out does not
+need a restart. The cadence is kept only in the worker's memory and does not apply when you run
+the command directly.
 
 `--json` returns `{project, reason, results}`: the repository root, the pass-level reason or
 `null`, and `{task_id, queued, reason}` for each draft reached. Text prints one line per result,
@@ -3339,8 +3349,8 @@ The host mirror stays in place and the local temporary check directory is remove
 | `helmraiser caps [on\|off\|reset]` | Show subscription usage, elapsed window share, routing headroom and dollar spend, or control cap enforcement |
 | `helmraiser caps hold <provider> [--until <when>] [--reason <text>]` / `helmraiser caps release <provider>` | Set a manual subscription hold or remove a manual or automatic hold (see [Manual provider holds](#manual-provider-holds)) |
 | `helmraiser worker start [--project P]… [--max N] [--max-parallel N] [--no-caps] [--no-notify]` | Starts `work --watch --json` with those options in the background, detached from the terminal; stdout and stderr go to `<data-dir>/worker.log`. The pid, start time, argv, log path, project scope (`projects`: the `--project` values or `null` for all; `exclude_projects`: from config when no `--project` is given) and `max_parallel_runs` are recorded in `<data-dir>/worker.json`. Refuses a second start while a worker is running |
-| `helmraiser worker status` | `running`, `exited` or `none` for the background worker, with pid, start time, argv, log path, its runs against its limit (`runs: 1 of 2` and one line per run's project) and the last 5 log lines |
-| `helmraiser worker stop` | Writes the stop request the worker honours; it starts no new children, terminates a pending structure-note pass, lets runs, scouts and batch jobs finish, then prints the batch summary and exits. A no-op (exit 0) without a running worker |
+| `helmraiser worker status` | `running`, `exited` or `none` for the background worker, with pid, start time, argv, log path, its children against its limit (`runs: 1 of 2` and one line per child, with draft passes labelled) and the last 5 log lines |
+| `helmraiser worker stop` | Writes the stop request the worker honours; it starts no new children, terminates a pending structure-note pass, lets runs, scouts, batch jobs and draft passes finish, then prints the batch summary and exits. A no-op (exit 0) without a running worker |
 | `helmraiser abort <run-id> --project-dir <repo>` | Stops one exact run through its process lease (SIGTERM, then SIGKILL after a grace period); if no worker is alive, it also closes the ledger run as aborted. On one run of an unpicked pair, or with the pair's task id, it aborts both runs (see [Aborting a pair](#aborting-a-pair)) |
 
 `<run>` accepts a full run ID or a unique prefix. `abort` needs the full UUID4.
@@ -3379,8 +3389,9 @@ landed runs, live in-flight runs if any, issues and tasks that changed, drafts k
 and dropped (with reasons), then folded sections for other commits and triage agreement.
 Text and project HTML show the title and saved automatic queueing reason of drafts still in
 `draft`. “Waiting for its turn” lists drafts with a current `queue` verdict held by a pause,
-an experiment, an unfinished automatic task, a weekly limit, or a busy pass. “Left for a person”
-lists the other refusals, including ones whose draft does not have a current `queue` verdict.
+an experiment, an unfinished automatic task, a weekly limit, a busy or interrupted pass, or a
+base that moved before or during a check. “Left for a person” lists the other refusals, including
+ones whose draft does not have a current `queue` verdict.
 Empty sections are omitted.
 Open a landed line for the run ID, exact spend, review rounds, diff size, reason (with inline
 code) and pull request. Text and expanded HTML details show the recorded estimate beside the
@@ -3489,8 +3500,9 @@ The live JSON object has these fields:
   automatic closures “closed automatically”. Each list uses the latest recorded
   transition of its kind, even if the draft has since moved on. The promote command
   shell-quotes the full task ID and works only while the draft is still reported.
-  `waiting_for_a_turn` lists temporary project-wide refusals and busy passes for drafts with a
-  current `queue` verdict, and `left_for_a_person` lists other refusals. Both use
+  `waiting_for_a_turn` lists temporary project-wide refusals, busy or interrupted passes, and
+  base movement before or during the acceptance check for drafts with a current `queue` verdict;
+  `left_for_a_person` lists other refusals. Both use
   `{task_id, title, reason}` for tasks still in `draft` when the report is built. They take
   `queued: false` results from `auto-queue.json` under the ledger's
   data directory, only for scouts of this project that ended in the window. Rows are ordered by
@@ -4590,7 +4602,7 @@ The `status.json` object has these fields:
 | `held_providers` | object | Provider → `{until, detail, manual}` for active provider holds; `manual` is a boolean, `until` is Unix seconds, and `detail` is the reason or `null`. Expired holds are omitted |
 | `preflight_check` | object or `null` | Earliest live check in this data directory, or `null` if none. Same record shape as `preflight_checks` |
 | `preflight_checks` | list | Live checks in this data directory, oldest first, or `[]`. Each record has `pid`, `process_start_token`, `repo` (repository root), `started_at` (Unix seconds), and `task` (short task ID or `null`). Legacy records may omit `task` |
-| `worker` | object | The background worker: its `worker.json` record (`pid`, `started_at`, `argv`, `log`, `projects`, `exclude_projects`, `max_parallel_runs`) with `state` `running` or `exited`, or `{"state": "none", "leeboard_holds": []}` without a record. A running worker also has `children`: one `{pid, project, run_id, kind, started_at}` per child in flight (`kind` is `run`, `scout`, or `batch`; scout children also have `scout_id`; batch children also have `job_id`, with `project` set to `batch:<job_id>` and `run_id` set to `null`; `run_id` is available for fresh runs after registration via their task lock and child PID, and for selected resumptions), and `errors`: one `{project, stage, error, since, retry_at}` per project whose work currently fails (`stage` is `reconcile`, `task`, `start`, `run` or `scout`; `since` and `retry_at` are Unix timestamps). A running worker also has `skips: [{task_id, reason}]` for all current scheduler skip reasons (invalid tasks, quota, caps and optional [Leeboard holds](#leeboard-optional)), not skip history. The record also carries `code` (`{commit, snapshot}`: the commit of the code snapshot the worker runs, and its directory), `restarted` (`{at, from, to}`, the last restart on new code, commit hashes) after one, and `exit` (`{at, reason, error}`) once the worker has ended: `reason` is `stopped`, `max_runs`, or `error` with `error` saying why |
+| `worker` | object | The background worker: its `worker.json` record (`pid`, `started_at`, `argv`, `log`, `projects`, `exclude_projects`, `max_parallel_runs`) with `state` `running` or `exited`, or `{"state": "none", "leeboard_holds": []}` without a record. A running worker also has `children`: one `{pid, project, run_id, kind, started_at}` per child in flight (`kind` is `run`, `scout`, `batch`, or `drafts`; scout children also have `scout_id`; batch children also have `job_id`, with `project` set to `batch:<job_id>`; batch and drafts children have `run_id` set to `null`; `run_id` is available for fresh runs after registration via their task lock and child PID, and for selected resumptions), and `errors`: one `{project, stage, error, since, retry_at}` per project whose work currently fails (`stage` is `reconcile`, `task`, `start`, `run` or `scout`; `since` and `retry_at` are Unix timestamps). A running worker also has `skips: [{task_id, reason}]` for all current scheduler skip reasons (invalid tasks, quota, caps and optional [Leeboard holds](#leeboard-optional)), not skip history. The record also carries `code` (`{commit, snapshot}`: the commit of the code snapshot the worker runs, and its directory), `restarted` (`{at, from, to}`, the last restart on new code, commit hashes) after one, and `exit` (`{at, reason, error}`) once the worker has ended: `reason` is `stopped`, `max_runs`, or `error` with `error` saying why |
 
 `worker.leeboard_holds` is the last pass's survey from `worker.active.json`: rows have
 `task_id`, `text`, Unix `checked_at` (seconds), and `leeboard_hold: [{id, title, release, until}]`
@@ -5237,8 +5249,8 @@ serves only.
 each run in its own child process (`python -m helmraiser work --once --json --project
 <repo>` with the same data directory and caps flag). Before starting a child, it compares
 `max_parallel_runs` with the number of children plus one for each live preflight check in
-its data directory. A scout doing preflight counts in both roles, and already-running
-children continue. At the default limits, two live checks prevent new starts until one ends.
+its data directory. A scout doing preflight counts in both roles; a supervised draft pass and
+its own acceptance check together count as one slot. Already-running children continue.
 Independently, `max_runs_per_project` limits each project's
 nonterminal runs (default 1); higher limits permit only opted-in,
 disjoint, dependency-independent tasks. The two runs of an experiment's pair take one of
@@ -5251,16 +5263,21 @@ first within each priority. An exact tie goes to the task. Each batch job runs a
 flag if set. It takes one global child slot, no project slot, and does not increment
 `--max N`'s task run count. Provider holds and `stop_at` caps can defer a batch job;
 project Leeboard holds do not apply. Workers with `--project` neither start nor resume
-batch jobs. Only after runnable work is exhausted does the worker fill spare slots
-with eligible focus-project/lens scouts using effective per-lens automation. A scout is a supervised `python -m helmraiser scout
-<repo> --json` child, occupies one parallel slot without incrementing `--max N`, never
-overlaps another child for its project, and inherits the worker's committed-code snapshot
-environment. Foreground `--max-parallel` drains do not scout. The worker starts nothing
+batch jobs. After runnable work is exhausted, a watching worker considers
+[waiting scout drafts](#managing-drafts) before it considers eligible scouts. It starts at most one
+`python -m helmraiser drafts auto-queue <repo> --json` child at a time across all projects it
+serves, using the same data directory. A draft pass does not count towards `--max N` or the
+per-project run limit, so runs can start in its project while it is active. It cannot overlap a
+scout of that project started by the worker, and the worker excludes the project from base sync.
+A scout is a supervised `python -m helmraiser scout <repo> --json` child. It uses effective
+per-lens automation, occupies one parallel slot without incrementing `--max N`, and never
+overlaps another worker child for its project. Foreground `--max-parallel` drains neither start
+draft passes nor scout. The worker starts nothing
 while the queue is paused, for a task that `work` would skip (invalid, provider out of
 quota, over the spend caps, or under an optional [Leeboard hold](#leeboard-optional)), or for a project outside its scope. When nothing is eligible
 it waits and re-checks every `worker_poll_seconds`, and at once when a child ends; it exits only on `worker
 stop`, after `--max N` runs, or on an error outside any one project (the ledger, the pi
-version check at startup). A child that ends without a run (an error such as
+version check at startup). A run child that ends without a run (an error such as
 unavailable isolation, or another worker took the run first) keeps its project out for
 5 minutes. `--max-parallel N` without `--watch` runs the same way but exits once
 nothing is running and nothing is eligible. `--watch` and `--max-parallel` cannot be
@@ -5288,14 +5305,21 @@ A failed scout does not stop the worker. Once
 per distinct error it also writes the traceback, when there is one, to its log and
 sends a desktop notification.
 
+Draft-pass check, start and completion errors do not hold back the project's other work or
+appear under `worker.errors`. The worker logs the error, sends one desktop alert per project and
+distinct error text, and retries on the ordinary draft-pass cadence. An eligibility refusal is not
+an error. If the worker cannot reload draft-pass settings, it logs the error once per consecutive
+distinct message and does not use stale settings. A busy ledger during the eligibility check
+follows normal busy handling and can be retried on the next tick without starting the cooldown.
+
 `work --watch` runs committed Helmraiser code only, so uncommitted edits in the checkout
 never reach its runs. Started from the checkout (the editable install), it exports
 `src/helmraiser` of HEAD with `git archive` into `<data-dir>/code/<commit>/` (through a
 temporary directory renamed into place; an existing snapshot is reused), checks that
 the snapshot imports, and re-execs itself with the same argv and pid, with
 `PYTHONPATH=<snapshot>/src` in front and `HELMRAISER_CODE_SNAPSHOT=<commit>` and
-`HELMRAISER_SOURCE_REPO=<checkout>` set. Its run, scout, batch and structure-note children inherit
-that environment, so they import the same snapshot. On its snapshot it records the commit as `code` in
+`HELMRAISER_SOURCE_REPO=<checkout>` set. Its run, scout, batch, drafts and structure-note
+children inherit that environment, so they import the same snapshot. On its snapshot it records the commit as `code` in
 `worker.json` (`worker status` shows `code: 30f784a (snapshot)`, `status` shows it on
 the `Worker:` line), prints `{"code_snapshot": {commit, path}}`, and deletes older
 snapshots except those still used by running children and the two most recent other
@@ -5311,7 +5335,7 @@ reads, with `git rev-parse`, the tree of `src/helmraiser` at HEAD of the checkou
 committed state only). When a commit changes that tree (a merge into the checkout; not
 a docs-only commit, and not an uncommitted edit), it exports a snapshot of the new
 commit, checks that it imports, and immediately re-execs onto it without waiting for
-runs, scouts or batch jobs to finish. Children keep running on their original snapshots.
+runs, scouts, batch jobs or draft passes to finish. Children keep running on their original snapshots.
 Before re-exec it saves a private `restart_children` handoff in `worker.json`; the new
 image adopts those children before scheduling or orphan reconciliation. They keep their
 parallel slots and any project scheduling constraints. The handoff preserves batch job
@@ -5322,8 +5346,8 @@ unfinished runs are reconciled and orphaned batch jobs are paused.
 
 The argv and pid, and so `worker.json`, stay the same; the record gains `restarted`.
 It notifies `worker restarted on new code (<old> → <new>)`. `worker stop` still starts
-nothing new and waits for runs, scouts and batch jobs, adopted ones included; a pending
-stop takes precedence over restart. When the new snapshot does not import or re-exec fails,
+nothing new and waits for runs, scouts, batch jobs and draft passes, adopted ones included;
+a pending stop takes precedence over restart. When the new snapshot does not import or re-exec fails,
 it stays on its old snapshot with those children, keeps serving, notifies why, and tries
 again only after the next change. It does not restart under `--max`, outside a git checkout,
 or with `"worker_restart_on_code_change": false`.
@@ -5334,8 +5358,8 @@ giving it 10 seconds after SIGTERM before sending SIGKILL. A successful restart 
 waiting publication; the new worker checks for pages in its own sweep. If restart fails,
 the old worker still publishes those pages unless a stop was requested.
 
-`helmraiser queue pause` stops the worker from starting new runs, scouts, batch jobs and
-structure-note passes, and from automatically requeuing paused jobs. Existing children
+`helmraiser queue pause` stops the worker from starting new runs, scouts, batch jobs, draft passes
+and structure-note passes, and from automatically requeuing paused jobs. Existing children
 continue, and a publication already waiting still goes ahead. `queue resume` permits
 starts again; see also [Leeboard holds](#leeboard-optional).
 
@@ -5346,7 +5370,7 @@ notification (`worker exited (error: …)`). A SIGKILL cannot be recorded. A led
 still locked after SQLite's 30-second busy timeout does not end it: the tick or the
 `status.json` rewrite that hit the lock is dropped, the worker prints `ledger_busy`, and
 the next tick tries again; its reconcile closes a run whose child died on the same lock.
-Other SQLite errors still end the worker. The ledger and each project's `state.db` run
+Other SQLite errors outside project-local checks still end the worker. The ledger and each project's `state.db` run
 in WAL mode with `synchronous=NORMAL`: a commit does not fsync, so a slow disk does not
 hold the write lock, and a power loss can drop the last commits but cannot corrupt the
 file.
@@ -5355,6 +5379,11 @@ With `--json` the worker prints one line per event: `{"started": {pid, project,
 run_id, kind, started_at}}`, `{"finished": {…, "exit_code", "runs": [outcome…], "output":
 [the child's other lines]}}`, `{"scout_started": {…}}`, `{"scout_finished": {…,
 "exit_code", "scout_id", "outcome", "drafts", "report", "output"}}`,
+`{"drafts_started": {…}}`, `{"drafts_finished": {…, exit_code, reason, results, error?}}`
+(`reason` and `results` are the command's payload, or `null` and `[]` without a valid result;
+`error` is present on a nonzero exit or invalid result),
+`{"drafts_error": {project, stage, error}}` (`stage` is `check`, `start` or `settings`;
+`project` is `null` for `settings`),
 `{"batch_started": {…, "job_id"}}`, `{"batch_finished": {…, "exit_code", "job_id",
 "outcome", "items_done", "items_failed", "cost_usd", "results_path"}}`,
 `{"batch_resumed": {job_id, reason}}`, `{"batch_start_error": {job_id, error}}`,
@@ -5391,8 +5420,8 @@ To keep the worker running after the terminal closes, start it in the background
 ```bash
 helmraiser worker start              # work --watch in the background
 helmraiser worker start --project ~/Work/a --project ~/Work/b --max-parallel 3
-helmraiser worker status             # running/exited/none, its runs and errors, log tail
-helmraiser worker stop               # lets runs, scouts and batch jobs finish, then stops
+helmraiser worker status             # running/exited/none, active children and errors, log tail
+helmraiser worker stop               # lets active children finish, then stops
 ```
 
 `worker start` spawns `python -m helmraiser work --watch --json` detached (it survives the
@@ -5401,11 +5430,12 @@ time, argv, log path, project scope and parallel limit in `<data-dir>/worker.jso
 second start is refused while a worker is running. The running worker publishes its in-flight
 children, project errors, scheduling skips and `leeboard_holds` survey in
 `<data-dir>/worker.active.json`. `worker status --json` and `status --json` read this file
-when it belongs to the running worker. `worker status` prints the last five log lines as one short
-line per event (a finished run as `finished <project> (pid, exit 0): landed <task>`),
-cut to 120 characters; `worker status --json` keeps them raw in `tail`. `worker stop` only
-asks: the worker starts nothing new, terminates the structure-note pass if running, lets
-runs, scouts and batch jobs finish and prints the usual batch summary (`stopped: on request`).
+when it belongs to the running worker. `worker status` labels active draft passes and prints
+the last five log lines as one short line per event (a finished draft pass shows an error, a
+pass reason, or considered and queued counts). Lines are cut to 120 characters;
+`worker status --json` keeps them raw in `tail`. `worker stop` only asks: the worker starts
+nothing new, terminates the structure-note pass if running, lets runs, scouts, batch jobs and
+draft passes finish, and prints the usual batch summary (`stopped: on request`).
 Use `helmraiser abort <run-id>` for an immediate stop of one run. The worker
 lowers its own soft `RLIMIT_CORE` to 0 at startup, so it and every child process it
 spawns write no core dumps.

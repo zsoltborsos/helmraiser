@@ -4,12 +4,12 @@ A supervisor runs each eligible project's next run in its own child process,
 ``python -m helmraiser work --once --json --supervised --project <p>``, with up to
 ``max_parallel`` children at once. The children take their run from the ledger as
 ``work --once`` always does (resumable runs first, the task lock, the atomic
-``claim_resumable``); the supervisor only picks which projects to start. In watch mode,
-after runnable work is exhausted, eligible focus projects may use spare slots for
-``python -m helmraiser scout`` children. Project siblings require opt-in disjoint paths;
-scouts never overlap a project child. It starts resumable runs first, then selects
-queued tasks and batch jobs through admission, then considers scouts. Batch jobs
-use one child slot each and no project slot. It starts nothing while the queue is paused.
+``claim_resumable``); the supervisor only picks which projects to start. It starts
+resumable runs first, then selects queued tasks and batch jobs through admission. In
+watch mode it then considers ``python -m helmraiser drafts auto-queue`` and scouts,
+in that order. Batch jobs and draft passes take one child slot each and no project run
+slot. Project siblings require opt-in disjoint paths; scouts never overlap a project
+child. It starts nothing while the queue is paused.
 
 With ``watch`` it never exits on its own: when nothing is eligible it re-checks every
 ``poll_s`` seconds, and at once when a child finishes. A stop request
@@ -21,7 +21,8 @@ the project's ``project.toml``, starting its child, or a child that fails withou
 run) does not stop the supervisor: it is reported once per distinct error (an event
 line and a desktop notice), listed in ``worker.active.json`` until that step works
 again, and keeps the project out for ``PROJECT_ERROR_BACKOFF_S`` while the others are
-served. Errors outside one project (the ledger) still end it.
+served. Draft-pass errors have their own events and alerts, without project backoff.
+Errors outside one project (the ledger) can still end the supervisor.
 
 Given ``code_version`` and ``reexec``, it restarts itself on new code: every ``poll_s``
 it compares ``code_version()`` (the checkout's HEAD) with the version it runs

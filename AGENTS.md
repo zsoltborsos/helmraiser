@@ -44,7 +44,7 @@ the `Next free ID` and raise that line. An issue has `Status`, `Severity`, `Disc
 | `cli/base_sync.py` | Host-side base refresh for PR tasks held by delivered-head ancestry |
 | `cli/host_commands.py` | `host add\|remove\|list\|enable\|disable\|check`: remote host management and readiness checks |
 | `cli/host_exec_commands.py` | `host-exec`: host-side CLI for batches, fetch and drop |
-| `cli/worker_commands.py`, `cli/supervisor.py` | `worker start\|stop\|status`; the long-running `work` loop (`--watch`, `--max-parallel`): one `work --once` child process per run, up to `max_parallel_runs` globally and `max_runs_per_project` per project (default 1; siblings require disjoint declared paths) |
+| `cli/worker_commands.py`, `cli/supervisor.py` | `worker start\|stop\|status`; the long-running `work` loop (`--watch`, `--max-parallel`): one `work --once` child process per run, up to `max_parallel_runs` globally and `max_runs_per_project` per project (default 1; siblings require disjoint declared paths); watch dispatch also reconsiders waiting scout drafts (see [Running the queue](docs/reference.md#running-the-queue)) |
 | `config.py` | `~/.helmraiser/config.json`: defaults, subscription templates, load and save |
 | `hosts.py` | Remote host registry, project opt-in, SSH and code sync |
 | `project_notes.py` | Owner-maintained project notes: loading and rendering |

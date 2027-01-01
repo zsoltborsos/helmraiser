@@ -35,7 +35,8 @@ An automatic task's run that failed, was rejected, or was sent back for more tha
 
 **Waiting for its turn**:
 The project progress label for a draft with a current `queue` verdict held by a temporary
-project-wide automatic queueing gate or a busy pass. Other refusals appear under **Left for a person**.
+project-wide automatic queueing gate, a busy or interrupted pass, or base movement before or
+during the acceptance check. Other refusals appear under **Left for a person**.
 
 **Intake**:
 The step that turns a draft into a queued task, with a model proposing the acceptance block
@@ -199,9 +200,8 @@ The ordered set of queued tasks and queued batch jobs across all projects that t
 _Avoid_: Backlog, inbox
 
 **Worker**:
-The long-running process that takes tasks and batch jobs from the queue and runs them,
-several at once up to its limits; a batch job takes one slot. A worker is a queue process,
-not a **Host**.
+The long-running queue process that runs tasks and batch jobs (one slot per batch job) and
+reconsiders waiting scout drafts. A worker is not a **Host**.
 _Avoid_: Daemon, runner, agent
 
 **Host**:

@@ -3,6 +3,7 @@
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, Mock
@@ -10,7 +11,7 @@ from unittest.mock import DEFAULT, Mock
 import pytest
 
 from helmraiser import config as config_module
-from helmraiser.cli import supervisor, worker_commands
+from helmraiser.cli import commands, supervisor, worker_commands
 from helmraiser.cli.commands import WorkerTerminated
 from helmraiser.config import load_config, save_config
 from helmraiser.ledger.db import Ledger, ProjectScope
@@ -27,6 +28,7 @@ from tests.cli.test_supervisor import (
     make_supervisor,
     queue_real,
 )
+from tests.cli.test_supervisor import fake_supervisor as fake_supervisor
 from tests.ledger.test_db import busy_error
 from tests.loop.test_scout_auto import eligible_draft as eligible_draft
 from tests.loop.test_scout_auto import history_run, history_task
@@ -773,3 +775,47 @@ def test_waiting_pass_rechecks_before_spawning(harness, tmp_path, monkeypatch, c
     assert history.call_count == 1
     assert harness.drafts_spawned == []
     assert worker.stopping is (changed == "stop")
+
+
+@pytest.mark.parametrize("watch", [True, False])
+def test_supervise_wires_drafts_child_argv(harness, tmp_path, monkeypatch, fake_supervisor, watch):
+    project = str(tmp_path / "project with spaces")
+    base = harness.ledger.db_path.parent
+    output = base / "worker-children" / "draft-pass.jsonl"
+    launched = FakeChild(harness, 1000, lambda: 0)
+    spawn = Mock(return_value=launched)
+    monkeypatch.setattr(commands, "_spawn_child", spawn)
+    commands._supervise(
+        harness.ledger,
+        config_for(),
+        base,
+        ProjectScope.of(),
+        watch=watch,
+        max_parallel_runs=1,
+        max_runs=None,
+        no_caps=True,
+        notify=False,
+        as_json=True,
+        data_dir=None,
+    )
+    (options,) = fake_supervisor
+    callback = options["spawn_drafts"]
+    if watch:
+        assert callback(project, output) is launched
+        spawn.assert_called_once_with(
+            [
+                sys.executable,
+                "-m",
+                "helmraiser",
+                "drafts",
+                "auto-queue",
+                project,
+                "--json",
+                "--data-dir",
+                str(base),
+            ],
+            output,
+        )
+    else:
+        assert callback is None
+        spawn.assert_not_called()

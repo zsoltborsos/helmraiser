@@ -1116,6 +1116,20 @@ def _scout_child_argv(
     return argv
 
 
+def _drafts_child_argv(project: str, *, data_dir: Path) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "helmraiser",
+        "drafts",
+        "auto-queue",
+        project,
+        "--json",
+        "--data-dir",
+        str(data_dir),
+    ]
+
+
 def _batch_child_argv(job_id: str, *, data_dir: Path, no_caps: bool) -> list[str]:
     """One supervised batch job using the worker's current code snapshot."""
     argv = [sys.executable, "-m", "helmraiser", "batch", "run", job_id, "--json"]
@@ -1540,6 +1554,9 @@ def _supervise(
             output,
         )
 
+    def spawn_drafts(project: str, output: Path) -> subprocess.Popen[bytes]:
+        return _spawn_child(_drafts_child_argv(project, data_dir=base), output)
+
     def spawn_batch(job_id: str, output: Path) -> subprocess.Popen[bytes]:
         return _spawn_child(_batch_child_argv(job_id, data_dir=base, no_caps=no_caps), output)
 
@@ -1607,6 +1624,7 @@ def _supervise(
         stop_file=stop_path(data_dir),
         spawn=spawn,
         spawn_scout=spawn_scout,
+        spawn_drafts=spawn_drafts if watch else None,
         spawn_batch=spawn_batch,
         spawn_structure_notes=spawn_structure_notes if watch else None,
         no_caps=no_caps,

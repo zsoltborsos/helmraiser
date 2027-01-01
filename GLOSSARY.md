@@ -200,8 +200,9 @@ The ordered set of queued tasks and queued batch jobs across all projects that t
 _Avoid_: Backlog, inbox
 
 **Worker**:
-The long-running queue process that runs tasks and batch jobs (one slot per batch job) and
-reconsiders waiting scout drafts. A worker is not a **Host**.
+The long-running process that takes tasks and batch jobs from the queue and runs them, several
+at once up to its limits; a batch job takes one slot. It also reconsiders waiting scout drafts.
+A worker is a queue process, not a **Host**.
 _Avoid_: Daemon, runner, agent
 
 **Host**:

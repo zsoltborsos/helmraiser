@@ -546,3 +546,28 @@ message: the test expects exit code 3 and "paused", and no `base_sync` line.
 "Waiting for its turn" and "Left for a person" are read from scouts that ended in the report's window.
 `helmraiser drafts auto-queue` also updates the results of older scouts, so a draft that moves from one list to the
 other days later is on neither list of that day's page. `helmraiser drafts` still lists it.
+
+## KI-40 — A draft only a person can settle starts a pass every 10 minutes
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2027-01-01
+- **Updated:** 2027-01-01
+- **Summary:** a test draft that cannot be queued makes the worker look at it again and again, which fills its log.
+
+The worker starts `drafts auto-queue` when a draft of an enabled kind waits with a `queue` verdict, also when its saved
+refusal cannot change by itself, such as "draft is not size S" or "the test already catches the fault". A pass is short and
+does not repeat a remembered check, but writes two log lines: 138 passes in a simulated day. Dropping the draft ends it.
+If the result cannot be saved (full disk, or the scout's run folder was deleted), nothing is remembered and every pass
+repeats the whole acceptance check.
+
+## KI-41 — SIGTERM can be lost while the worker reads task files
+- **Status:** open
+- **Severity:** low
+- **Discovered:** 2027-01-01
+- **Updated:** 2027-01-01
+- **Summary:** asking the worker to end with a system signal can very rarely be ignored; `worker stop` is not affected.
+
+`WorkerTerminated` is an ordinary `Exception`, and `parse_frontmatter` (`utils/markdown.py`) catches every `Exception`. A
+signal that arrives while a snapshot is parsed is taken for a malformed file, and the worker carries on. Reproduced by
+raising it there. The window is under a millisecond per file; admission has it, and the look for waiting drafts since T-86.
+`_progress_sweep_sigterm` in `cli/supervisor.py` already solves this for the progress sweep.

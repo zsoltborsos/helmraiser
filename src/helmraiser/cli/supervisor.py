@@ -116,6 +116,7 @@ STRUCTURE_NOTES_TERM_GRACE_S = 10.0
 # did not fail.
 EXIT_PAUSED = 3
 BATCH_RETRY_BACKOFF_S = 60.0
+DRAFTS_LOOK_INTERVAL_S = 600.0
 
 OUTCOME_KEYS = frozenset({"run_id", "status", "iterations", "cost_usd"})
 SCOUT_OUTCOME_KEYS = frozenset({"scout_id", "outcome", "written_task_ids", "report_path"})
@@ -607,6 +608,7 @@ class Supervisor:
         self.spawn_drafts = spawn_drafts
         self._drafts_last_look: dict[str, float] = {}
         self._drafts_alerted: set[tuple[str, str]] = set()
+        self._last_drafts_settings_error: str | None = None
         self.spawn_batch = spawn_batch
         self.no_caps = no_caps
         self.children = list(children or [])
@@ -1411,9 +1413,62 @@ class Supervisor:
             except Exception as exc:
                 self._say({"leeboard_survey_error": str(exc)}, f"Leeboard survey failed: {exc}")
             self._report_leeboard_holds(rows)
+        spawned += self._fill_drafts()
         if self.watch and self.spawn_scout is not None and self.scout_config is not None:
             spawned += self._fill_scouts()
         return spawned
+
+    def _fill_drafts(self) -> int:
+        if (
+            not self.watch
+            or self.spawn_drafts is None
+            or any(child.kind == "drafts" for child in self.children)
+            or not self._may_start()
+        ):
+            return 0
+
+        from helmraiser.cli.commands import WorkerTerminated
+        from helmraiser.loop.scout_auto import can_start_waiting_draft_pass
+
+        try:
+            config = load_config()
+            projects = configured_focus_projects(config)
+        except WorkerTerminated:
+            raise
+        except Exception as exc:
+            error = str(exc)
+            if error != self._last_drafts_settings_error:
+                self._last_drafts_settings_error = error
+                self._drafts_error(None, "settings", error)
+            return 0
+        self._last_drafts_settings_error = None
+
+        scouting = {child.project for child in self.children if child.kind == "scout"}
+        for repo in projects:
+            project = str(repo)
+            if not self.scope.matches(project) or project in scouting:
+                continue
+            now = self.clock()
+            if now - self._drafts_last_look.get(project, float("-inf")) < DRAFTS_LOOK_INTERVAL_S:
+                continue
+            try:
+                eligible = can_start_waiting_draft_pass(repo, self.ledger, self.data_dir, config)
+            except WorkerTerminated:
+                raise
+            except Exception as exc:
+                if isinstance(exc, sqlite3.OperationalError) and is_busy(exc):
+                    raise
+                self._drafts_last_look[project] = now
+                self._drafts_error(project, "check", str(exc))
+                continue
+            self._drafts_last_look[project] = now
+            if eligible:
+                self._check_stop()
+                if not self._may_start():
+                    return 0
+                if self._start_drafts(project):
+                    return 1
+        return 0
 
     def _fill_scouts(self) -> int:
         spawned = 0

@@ -87,8 +87,10 @@ def test_drafts_child_lifecycle(harness, monkeypatch, capsys, tmp_path, reason, 
     worker, notices = drafts_worker(harness, alert=alerts.append, as_json=as_json)
     monkeypatch.setenv("HELMRAISER_CODE_SNAPSHOT", "original-snapshot")
     base = worker.data_dir
+    worker_pid = os.getpid()
+    monkeypatch.setattr(worker_commands, "pid_alive", lambda pid: pid == worker_pid)
     worker_commands.write_record(
-        {"pid": os.getpid(), "started_at": "now", "argv": ["worker"], "log": "worker.log"}, base
+        {"pid": worker_pid, "started_at": "now", "argv": ["worker"], "log": "worker.log"}, base
     )
     project = str(tmp_path / "project")
     assert worker._start_drafts(project)
